@@ -41,8 +41,13 @@ public class PaimonTableMetaExtract implements TableMetaExtract<DataTable> {
   public List<InternalTableMeta> extractTable(DataTable table) {
     SchemaManager schemaManager = new SchemaManager(table.fileIO(), table.location());
     List<TableSchema> tableSchemas = schemaManager.listAll();
+    // SchemaManager#listAll enumerates schema-* files in unsorted filesystem order, while
+    // SchemaManager#commitChanges assigns monotonically increasing causal schema IDs (id + 1);
+    // sort by schema ID so sub-millisecond DDL bursts or clock skew never invert DDL history:
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/schema/SchemaManager.java#L167-L179
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/schema/SchemaManager.java#L578-L586
     return tableSchemas.stream()
-        .sorted(Comparator.comparingLong(TableSchema::timeMillis))
+        .sorted(Comparator.comparingLong(TableSchema::id))
         .map(
             schema ->
                 new InternalTableMeta(
