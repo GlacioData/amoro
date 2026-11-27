@@ -88,11 +88,12 @@
     </distributionManagement>
 
     <properties>
-        <java.source.version>8</java.source.version>
-        <java.target.version>8</java.target.version>
+        <java.source.version>17</java.source.version>
+        <java.target.version>17</java.target.version>
         <maven.compiler.source>${java.source.version}</maven.compiler.source>
         <maven.compiler.target>${java.target.version}</maven.compiler.target>
         <maven.version>3.9.11</maven.version>
+        <argLine></argLine>
 
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.build.outputTimestamp>2026-10-29T09:54:15Z</project.build.outputTimestamp>
@@ -120,7 +121,8 @@
         <maven-clean-plugin.version>3.3.2</maven-clean-plugin.version>
         <maven-checkstyle-plugin.version>3.3.1</maven-checkstyle-plugin.version>
 
-        <iceberg.version>1.6.1</iceberg.version>
+        <iceberg.version>1.10.2</iceberg.version>
+        <connector-iceberg.version>1.8.1</connector-iceberg.version>
         <paimon.version>1.4.2</paimon.version>
         <hive.version>3.1.3</hive.version>
         <hadoop.version>3.4.2</hadoop.version>
@@ -140,12 +142,12 @@
         <commons-pool2.version>2.12.0</commons-pool2.version>
         <commons-lang3.version>3.20.0</commons-lang3.version>
         <commons-net.version>3.12.0</commons-net.version>
-        <cglib.version>2.2.2</cglib.version>
+        <cglib.version>3.3.0</cglib.version>
         <curator.version>5.7.0</curator.version>
         <mockito.version>4.11.0</mockito.version>
         <testcontainers.version>1.21.4</testcontainers.version>
-        <parquet-jackson.version>1.13.1</parquet-jackson.version>
-        <parquet-avro.version>1.15.2</parquet-avro.version>
+        <parquet-jackson.version>1.16.0</parquet-jackson.version>
+        <parquet.version>1.16.0</parquet.version>
         <mysql-jdbc.version>8.0.33</mysql-jdbc.version>
         <orc-core.version>1.9.7</orc-core.version>
         <awssdk.version>2.24.12</awssdk.version>
@@ -187,6 +189,27 @@
         <rocksdb-dependency-scope>compile</rocksdb-dependency-scope>
         <lucene-dependency-scope>compile</lucene-dependency-scope>
         <aliyun-sdk-dependency-scope>provided</aliyun-sdk-dependency-scope>
+
+        <jvm.module.opens>--add-opens=java.base/java.lang=ALL-UNNAMED
+            --add-opens=java.base/java.lang.invoke=ALL-UNNAMED
+            --add-opens=java.base/java.lang.reflect=ALL-UNNAMED
+            --add-opens=java.base/java.io=ALL-UNNAMED
+            --add-opens=java.base/java.net=ALL-UNNAMED
+            --add-opens=java.base/java.nio=ALL-UNNAMED
+            --add-opens=java.base/java.util=ALL-UNNAMED
+            --add-opens=java.base/java.util.concurrent=ALL-UNNAMED
+            --add-opens=java.base/java.util.concurrent.atomic=ALL-UNNAMED
+            --add-opens=java.base/sun.nio.ch=ALL-UNNAMED
+            --add-opens=java.base/sun.nio.cs=ALL-UNNAMED
+            --add-opens=java.base/sun.security.action=ALL-UNNAMED
+            --add-opens=java.base/sun.util.calendar=ALL-UNNAMED
+            --add-opens=java.security.jgss/sun.security.krb5=ALL-UNNAMED</jvm.module.opens>
+
+        <jvm.module.exports>--add-exports=java.base/sun.net.util=ALL-UNNAMED
+            --add-exports=java.rmi/sun.rmi.registry=ALL-UNNAMED
+            --add-exports=java.security.jgss/sun.security.krb5=ALL-UNNAMED</jvm.module.exports>
+
+        <amoro.surefire.baseArgLine>-XX:+UseG1GC -Xms256m -XX:+IgnoreUnrecognizedVMOptions ${jvm.module.opens} ${jvm.module.exports}</amoro.surefire.baseArgLine>
     </properties>
 
     <dependencyManagement>
@@ -405,10 +428,34 @@
             <dependency>
                 <groupId>org.apache.parquet</groupId>
                 <artifactId>parquet-avro</artifactId>
-                <version>${parquet-avro.version}</version>
+                <version>${parquet.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.parquet</groupId>
+                <artifactId>parquet-column</artifactId>
+                <version>${parquet.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.parquet</groupId>
+                <artifactId>parquet-common</artifactId>
+                <version>${parquet.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.parquet</groupId>
+                <artifactId>parquet-encoding</artifactId>
+                <version>${parquet.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.parquet</groupId>
+                <artifactId>parquet-hadoop</artifactId>
+                <version>${parquet.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.parquet</groupId>
+                <artifactId>parquet-format-structures</artifactId>
+                <version>${parquet.version}</version>
             </dependency>
 
-            <!-- TODO: Remove this parquet-jackson when upgrade JDK to 17 or higher -->
             <dependency>
                 <groupId>org.apache.parquet</groupId>
                 <artifactId>parquet-jackson</artifactId>
@@ -626,12 +673,6 @@
                 <groupId>org.slf4j</groupId>
                 <artifactId>slf4j-api</artifactId>
                 <version>${slf4j.version}</version>
-            </dependency>
-
-            <dependency>
-                <groupId>org.apache.logging.log4j</groupId>
-                <artifactId>log4j-slf4j-impl</artifactId>
-                <version>${log4j.version}</version>
             </dependency>
 
             <dependency>
@@ -1301,7 +1342,7 @@
         <!-- tests will have log4j as the default logging framework available -->
         <dependency>
             <groupId>org.apache.logging.log4j</groupId>
-            <artifactId>log4j-slf4j-impl</artifactId>
+            <artifactId>log4j-slf4j2-impl</artifactId>
             <scope>test</scope>
         </dependency>
 
@@ -1444,6 +1485,7 @@
                     <version>${maven-surefire-plugin.version}</version>
                     <configuration>
                         <failIfNoSpecifiedTests>false</failIfNoSpecifiedTests>
+                        <argLine>@{argLine} ${amoro.surefire.baseArgLine}</argLine>
                     </configuration>
                 </plugin>
                 <plugin>
@@ -1455,6 +1497,15 @@
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-compiler-plugin</artifactId>
                     <version>${maven-compiler-plugin.version}</version>
+                    <configuration>
+                        <source>${java.source.version}</source>
+                        <target>${java.target.version}</target>
+                        <compilerArgs combine.children="append">
+                            <arg>--add-exports=java.base/sun.net.util=ALL-UNNAMED</arg>
+                            <arg>--add-exports=java.rmi/sun.rmi.registry=ALL-UNNAMED</arg>
+                            <arg>--add-exports=java.security.jgss/sun.security.krb5=ALL-UNNAMED</arg>
+                        </compilerArgs>
+                    </configuration>
                 </plugin>
                 <plugin>
                     <groupId>org.apache.maven.plugins</groupId>
@@ -1684,6 +1735,9 @@
                         <doclint>none</doclint>
                         <additionalJOptions>
                             <additionalJOption>--allow-script-in-comments</additionalJOption>
+                            <additionalJOption>--add-exports=java.base/sun.net.util=ALL-UNNAMED</additionalJOption>
+                            <additionalJOption>--add-exports=java.rmi/sun.rmi.registry=ALL-UNNAMED</additionalJOption>
+                            <additionalJOption>--add-exports=java.security.jgss/sun.security.krb5=ALL-UNNAMED</additionalJOption>
                         </additionalJOptions>
                     </configuration>
                     <executions>
@@ -1716,6 +1770,53 @@
         </pluginManagement>
 
         <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>enforce-java-17</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <phase>validate</phase>
+                        <configuration>
+                            <rules>
+                                <requireJavaVersion>
+                                    <version>[17,)</version>
+                                    <message>Amoro requires JDK 17 or higher to build.</message>
+                                </requireJavaVersion>
+                            </rules>
+                            <fail>true</fail>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>ban-conflicting-logging-dependencies</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <phase>verify</phase>
+                        <configuration>
+                            <rules>
+                                <bannedDependencies>
+                                    <excludes>
+                                        <!-- Reverses log4j-slf4j2-impl, causing a logging loop -->
+                                        <exclude>org.apache.logging.log4j:log4j-to-slf4j</exclude>
+                                        <!-- SLF4J 1.x bindings — must not coexist with log4j-slf4j2-impl -->
+                                        <exclude>org.apache.logging.log4j:log4j-slf4j-impl</exclude>
+                                        <exclude>org.slf4j:slf4j-log4j12</exclude>
+                                        <exclude>org.slf4j:slf4j-simple</exclude>
+                                        <exclude>org.slf4j:slf4j-nop</exclude>
+                                        <exclude>org.slf4j:slf4j-jdk14</exclude>
+                                    </excludes>
+                                    <message>These logging dependencies conflict with log4j-slf4j2-impl. Exclude them at the source.</message>
+                                </bannedDependencies>
+                            </rules>
+                            <fail>true</fail>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-jar-plugin</artifactId>
@@ -1815,22 +1916,6 @@
             </properties>
         </profile>
 
-        <profile>
-            <id>java11</id>
-            <activation>
-                <jdk>[11,)</jdk>
-            </activation>
-            <properties>
-                <java.target.version>11</java.target.version>
-            </properties>
-        </profile>
-        <profile>
-            <id>java8</id>
-            <properties>
-                <java.source.version>8</java.source.version>
-                <java.target.version>8</java.target.version>
-            </properties>
-        </profile>
         <profile>
             <id>spark-3.5</id>
             <properties>

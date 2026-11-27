@@ -114,7 +114,7 @@ Amoro contains modules as below:
 
 ## Building
 
-Building and running AMS requires JDK 11 or later. The `amoro-format-mixed/amoro-mixed-trino` module requires JDK 17.
+Building and running Amoro requires JDK 17 or later.
 
 * Build all modules without `amoro-mixed-trino`: `./mvnw clean package`
 * Build and skip tests: `./mvnw clean package -DskipTests`

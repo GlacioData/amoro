@@ -35,4 +35,9 @@
         <module>amoro-mixed-hive</module>
     </modules>
 
+    <properties>
+        <!-- Shared with mixed-format modules pinned to the connector Iceberg version. -->
+        <iceberg.version>${connector-iceberg.version}</iceberg.version>
+    </properties>
+
 </project>
