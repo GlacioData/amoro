@@ -10,24 +10,26 @@ concurrency:
 on:
   push:
     branches:
+      - "dev"
       - "master"
       - "0.**"
 
   pull_request:
     branches:
+      - "dev"
       - "master"
       - "0.**"
     paths:
       - ".github/workflows/**"
+      - ".mvn/**"
       - "amoro-ams/**"
       - "amoro-common/**"
       - "amoro-metrics/**"
       - "amoro-optimizer/**"
+      - "amoro-producer/**"
       - "amoro-format-iceberg/**"
       - "amoro-format-paimon/**"
-      - "amoro-format-mixed/amoro-mixed-flink/**"
       - "amoro-format-mixed/amoro-mixed-hive/**"
-      - "amoro-format-mixed/amoro-mixed-spark/**"
       - "pom.xml"
       - "tools/maven/**"
 
@@ -36,8 +38,8 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        jdk: [ '11' ]
-        spark: [ '3.3','3.4', '3.5' ]
+        jdk: [ '17' ]
+        spark: [ '3.5' ]
     name: Build Amoro with JDK ${{ matrix.jdk }} Spark-${{ matrix.spark }}
     steps:
       - uses: actions/checkout@v3
@@ -54,7 +56,7 @@ jobs:
         run: ./mvnw validate
 
       - name: Build all modules with Maven
-        run: ./mvnw clean install -Djacoco.flink.skip=true -B -ntp -Pjava${{ matrix.jdk }} -Pspark-${{ matrix.spark }}
+        run: ./mvnw clean install -Djacoco.flink.skip=true -B -ntp -Pspark-${{ matrix.spark }},scala-2.12
 
       - name: Code coverage
         uses: codecov/codecov-action@v3

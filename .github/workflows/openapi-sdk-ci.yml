@@ -26,11 +26,13 @@ concurrency:
 on:
   push:
     branches:
+      - "dev"
       - "master"
       - "0.**"
 
   pull_request:
     branches:
+      - "dev"
       - "master"
       - "0.**"
     paths:
