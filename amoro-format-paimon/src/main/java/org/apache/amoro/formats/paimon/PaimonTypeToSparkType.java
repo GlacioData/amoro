@@ -18,13 +18,15 @@
 
 package org.apache.amoro.formats.paimon;
 
+import org.apache.paimon.data.variant.Variant;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.BinaryType;
+import org.apache.paimon.types.BlobType;
 import org.apache.paimon.types.BooleanType;
 import org.apache.paimon.types.CharType;
 import org.apache.paimon.types.DataField;
-import org.apache.paimon.types.DataTypeDefaultVisitor;
+import org.apache.paimon.types.DataTypeVisitor;
 import org.apache.paimon.types.DateType;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.DoubleType;
@@ -35,10 +37,13 @@ import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.SmallIntType;
+import org.apache.paimon.types.TimeType;
 import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.TinyIntType;
 import org.apache.paimon.types.VarBinaryType;
 import org.apache.paimon.types.VarCharType;
+import org.apache.paimon.types.VariantType;
+import org.apache.paimon.types.VectorType;
 import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructField;
@@ -46,6 +51,7 @@ import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.types.UserDefinedType;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 
@@ -69,18 +75,30 @@ public class PaimonTypeToSparkType {
     return SparkToPaimonTypeVisitor.visit(dataType);
   }
 
-  private static class PaimonToSparkTypeVisitor extends DataTypeDefaultVisitor<DataType> {
+  /**
+   * Implements all 22 Paimon 1.4.2 {@link DataTypeVisitor} methods while remaining binary
+   * compatible with both Spark 3.5 (default) and Spark 3.3 ({@code -Phadoop2}).
+   *
+   * <p>Source:
+   * https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-api/src/main/java/org/apache/paimon/types/DataTypeVisitor.java#L31-L78
+   * https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-spark/paimon-spark-common/src/main/scala/org/apache/paimon/spark/SparkTypeUtils.java#L141-L285
+   * https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-common/src/main/java/org/apache/paimon/data/variant/Variant.java#L38-L48
+   */
+  private static class PaimonToSparkTypeVisitor implements DataTypeVisitor<DataType> {
 
     private static final PaimonToSparkTypeVisitor INSTANCE = new PaimonToSparkTypeVisitor();
 
     @Override
     public DataType visit(CharType charType) {
-      return DataTypes.StringType;
+      return new org.apache.spark.sql.types.CharType(charType.getLength());
     }
 
     @Override
     public DataType visit(VarCharType varCharType) {
-      return DataTypes.StringType;
+      if (varCharType.getLength() == VarCharType.MAX_LENGTH) {
+        return DataTypes.StringType;
+      }
+      return new org.apache.spark.sql.types.VarcharType(varCharType.getLength());
     }
 
     @Override
@@ -139,6 +157,11 @@ public class PaimonTypeToSparkType {
     }
 
     @Override
+    public DataType visit(TimeType timeType) {
+      return DataTypes.IntegerType;
+    }
+
+    @Override
     public DataType visit(TimestampType timestampType) {
       return DataTypes.TimestampType;
     }
@@ -149,8 +172,27 @@ public class PaimonTypeToSparkType {
     }
 
     @Override
+    public DataType visit(VariantType variantType) {
+      return DataTypes.createStructType(
+          Arrays.asList(
+              DataTypes.createStructField(Variant.VALUE, DataTypes.BinaryType, false),
+              DataTypes.createStructField(Variant.METADATA, DataTypes.BinaryType, false)));
+    }
+
+    @Override
+    public DataType visit(BlobType blobType) {
+      return DataTypes.BinaryType;
+    }
+
+    @Override
     public DataType visit(ArrayType arrayType) {
       org.apache.paimon.types.DataType elementType = arrayType.getElementType();
+      return DataTypes.createArrayType(elementType.accept(this), elementType.isNullable());
+    }
+
+    @Override
+    public DataType visit(VectorType vectorType) {
+      org.apache.paimon.types.DataType elementType = vectorType.getElementType();
       return DataTypes.createArrayType(elementType.accept(this), elementType.isNullable());
     }
 
@@ -168,16 +210,13 @@ public class PaimonTypeToSparkType {
           mapType.getValueType().isNullable());
     }
 
-    /**
-     * For simplicity, as a temporary solution, we directly convert the non-null attribute to
-     * nullable on the Spark side.
-     */
     @Override
     public DataType visit(RowType rowType) {
       List<StructField> fields = new ArrayList<>(rowType.getFieldCount());
       for (DataField field : rowType.getFields()) {
         StructField structField =
-            DataTypes.createStructField(field.name(), field.type().accept(this), true);
+            DataTypes.createStructField(
+                field.name(), field.type().accept(this), field.type().isNullable());
         structField =
             Optional.ofNullable(field.description())
                 .map(structField::withComment)
@@ -185,11 +224,6 @@ public class PaimonTypeToSparkType {
         fields.add(structField);
       }
       return DataTypes.createStructType(fields);
-    }
-
-    @Override
-    protected DataType defaultMethod(org.apache.paimon.types.DataType dataType) {
-      throw new UnsupportedOperationException("Unsupported type: " + dataType);
     }
   }
 
