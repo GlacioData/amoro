@@ -53,7 +53,9 @@ import org.apache.paimon.types.VectorType;
 import java.io.FileNotFoundException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 /** TableMetaExtract for paimon table. */
@@ -104,14 +106,17 @@ public class PaimonTableMetaExtract implements TableMetaExtract<DataTable> {
         List<String> name = Lists.newArrayList(parentName);
         name.add(field.name());
         DataType fieldType = field.type();
+        String comparisonType = fieldType.accept(PaimonDdlTypeVisitor.TYPE_COMPARISON);
         result.add(
             new InternalSchema(
                 field.id(),
                 parent,
                 formatName(name),
-                dateTypeToSparkString(fieldType),
+                comparisonType,
                 field.description(),
-                !field.type().isNullable()));
+                !fieldType.isNullable(),
+                fieldType.accept(PaimonDdlTypeVisitor.ADD_COLUMN),
+                requiredCollectionComponents(fieldType)));
         result.addAll(transform(field.id(), name, field.type()));
       }
     } else if (type instanceof ArrayType) {
@@ -139,23 +144,48 @@ public class PaimonTableMetaExtract implements TableMetaExtract<DataTable> {
     return String.join(".", names);
   }
 
-  private String dateTypeToSparkString(DataType dataType) {
-    return dataType.accept(PaimonDdlTypeVisitor.INSTANCE);
+  private static Map<String, Boolean> requiredCollectionComponents(DataType type) {
+    if (!(type instanceof ArrayType) && !(type instanceof MapType)) {
+      return Collections.emptyMap();
+    }
+    Map<String, Boolean> required = new LinkedHashMap<>();
+    String path = "";
+    // Struct children have their own field IDs and are compared separately.
+    while (type instanceof ArrayType || type instanceof MapType) {
+      if (type instanceof ArrayType) {
+        path += "element";
+        type = ((ArrayType) type).getElementType();
+      } else {
+        path += "value";
+        type = ((MapType) type).getValueType();
+      }
+      required.put(path, !type.isNullable());
+      path += ".";
+    }
+    return required;
   }
 
   /**
    * Lossless Spark-style DDL type formatter preserving Paimon length/precision metadata (such as
    * {@code char(n)}, {@code varchar(n)}, {@code timestamp(p)}, {@code timestamp_ltz(p)}, {@code
    * time(p)}, {@code variant}, {@code blob}, and {@code vector<elem,len>}) that Spark's coarse
-   * {@code DataType#catalogString()} collapses. Nested struct strings intentionally omit {@code NOT
-   * NULL} so child {@link InternalSchema#isRequired()} entries own nested nullability diffs.
+   * {@code DataType#catalogString()} collapses. The add-column form preserves struct child
+   * constraints. For comparisons, field and collection component flags are compared separately so a
+   * nullability change does not appear as a type change.
    *
    * <p>Source:
    * https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-api/src/main/java/org/apache/paimon/types/DataTypeVisitor.java#L31-L78
    */
   private static final class PaimonDdlTypeVisitor implements DataTypeVisitor<String> {
 
-    private static final PaimonDdlTypeVisitor INSTANCE = new PaimonDdlTypeVisitor();
+    private static final PaimonDdlTypeVisitor TYPE_COMPARISON = new PaimonDdlTypeVisitor(false);
+    private static final PaimonDdlTypeVisitor ADD_COLUMN = new PaimonDdlTypeVisitor(true);
+
+    private final boolean includeStructNullability;
+
+    private PaimonDdlTypeVisitor(boolean includeStructNullability) {
+      this.includeStructNullability = includeStructNullability;
+    }
 
     @Override
     public String visit(CharType charType) {
@@ -261,13 +291,13 @@ public class PaimonTableMetaExtract implements TableMetaExtract<DataTable> {
 
     @Override
     public String visit(ArrayType arrayType) {
-      return "array<" + formatContainerChild(arrayType.getElementType()) + ">";
+      return "array<" + arrayType.getElementType().accept(this) + ">";
     }
 
     @Override
     public String visit(VectorType vectorType) {
       return "vector<"
-          + formatContainerChild(vectorType.getElementType())
+          + vectorType.getElementType().accept(this)
           + ","
           + vectorType.getLength()
           + ">";
@@ -275,28 +305,30 @@ public class PaimonTableMetaExtract implements TableMetaExtract<DataTable> {
 
     @Override
     public String visit(MultisetType multisetType) {
-      return "map<" + formatContainerChild(multisetType.getElementType()) + ",int>";
+      return "map<" + multisetType.getElementType().accept(this) + ",int>";
     }
 
     @Override
     public String visit(MapType mapType) {
       return "map<"
-          + formatContainerChild(mapType.getKeyType())
+          + mapType.getKeyType().accept(this)
           + ","
-          + formatContainerChild(mapType.getValueType())
+          + mapType.getValueType().accept(this)
           + ">";
-    }
-
-    private String formatContainerChild(DataType childType) {
-      String rendered = childType.accept(this);
-      return childType.isNullable() ? rendered : rendered + " not null";
     }
 
     @Override
     public String visit(RowType rowType) {
       return "struct<"
           + rowType.getFields().stream()
-              .map(f -> f.name() + ":" + f.type().accept(this))
+              .map(
+                  field ->
+                      field.name()
+                          + ":"
+                          + field.type().accept(this)
+                          + (includeStructNullability && !field.type().isNullable()
+                              ? " not null"
+                              : ""))
               .collect(Collectors.joining(","))
           + ">";
     }

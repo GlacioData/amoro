@@ -18,6 +18,7 @@
 
 package org.apache.amoro.formats.paimon;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -33,6 +34,7 @@ import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.types.DataTypes;
+import org.apache.spark.sql.catalyst.parser.CatalystSqlParser$;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -213,6 +215,9 @@ class TestPaimonTableMetaExtract {
     writer.commitChanges(
         SchemaChange.updateColumnNullability(new String[] {"arr", "element"}, true));
     writer.commitChanges(SchemaChange.updateColumnNullability(new String[] {"mp", "value"}, true));
+    writer.commitChanges(
+        SchemaChange.updateColumnNullability(new String[] {"arr", "element"}, false));
+    writer.commitChanges(SchemaChange.updateColumnNullability(new String[] {"mp", "value"}, false));
 
     FileStoreTable table =
         FileStoreTableFactory.create(
@@ -222,7 +227,7 @@ class TestPaimonTableMetaExtract {
             .getTableOperations(new PaimonTable(TableIdentifier.of("cat", "db", "t_prec"), table));
     List<String> ddls = new java.util.ArrayList<>();
     ops.forEach(op -> ddls.add(op.getDdl()));
-    assertEquals(8, ddls.size(), () -> "Expected 8 distinct DDL changes, got: " + ddls);
+    assertEquals(10, ddls.size(), () -> "Expected 10 distinct DDL changes, got: " + ddls);
     assertTrue(ddls.get(0).contains("ALTER COLUMN c TYPE char(20)"), ddls::toString);
     assertTrue(ddls.get(1).contains("ALTER COLUMN v TYPE varchar(64)"), ddls::toString);
     assertTrue(ddls.get(2).contains("ALTER COLUMN ts TYPE timestamp"), ddls::toString);
@@ -235,14 +240,43 @@ class TestPaimonTableMetaExtract {
         "ALTER TABLE t_prec ALTER COLUMN nested.sub SET NOT NULL",
         ddls.get(5).trim(),
         ddls::toString);
+    assertEquals("ALTER TABLE t_prec ALTER COLUMN arr.element DROP NOT NULL", ddls.get(6).trim());
+    assertEquals("ALTER TABLE t_prec ALTER COLUMN mp.value DROP NOT NULL", ddls.get(7).trim());
+    assertEquals("ALTER TABLE t_prec ALTER COLUMN arr.element SET NOT NULL", ddls.get(8).trim());
+    assertEquals("ALTER TABLE t_prec ALTER COLUMN mp.value SET NOT NULL", ddls.get(9).trim());
+    for (String ddl : ddls.subList(4, 10)) {
+      assertDoesNotThrow(() -> CatalystSqlParser$.MODULE$.parsePlan(ddl), ddl);
+    }
+  }
+
+  @Test
+  void addedStructColumnRetainsRequiredChildInSparkDdl(@TempDir Path dir) throws Exception {
+    org.apache.paimon.fs.Path tablePath = new org.apache.paimon.fs.Path(dir.toUri());
+    LocalFileIO localIo = LocalFileIO.create();
+    SchemaManager writer = new SchemaManager(localIo, tablePath);
+    writer.createTable(
+        Schema.newBuilder()
+            .column("id", DataTypes.INT())
+            .option("path", tablePath.toString())
+            .build());
+    writer.commitChanges(
+        SchemaChange.addColumn(
+            "payload",
+            DataTypes.ROW(
+                DataTypes.FIELD(10, "req", DataTypes.INT().notNull()),
+                DataTypes.FIELD(11, "opt", DataTypes.STRING()))));
+
+    FileStoreTable table =
+        FileStoreTableFactory.create(
+            localIo, tablePath, writer.latest().get(), CatalogEnvironment.empty());
+    PaimonTable amoroTable = new PaimonTable(TableIdentifier.of("cat", "db", "t_struct"), table);
+
+    List<DDLInfo> operations = new PaimonTableDescriptor().getTableOperations(amoroTable);
+    assertEquals(1, operations.size());
+    String ddl = operations.get(0).getDdl();
     assertEquals(
-        "ALTER TABLE t_prec ALTER COLUMN arr TYPE array<string>",
-        ddls.get(6).trim(),
-        ddls::toString);
-    assertEquals(
-        "ALTER TABLE t_prec ALTER COLUMN mp TYPE map<string,int>",
-        ddls.get(7).trim(),
-        ddls::toString);
+        "ALTER TABLE t_struct ADD COLUMNS (payload struct<req:int not null,opt:string>)", ddl);
+    assertDoesNotThrow(() -> CatalystSqlParser$.MODULE$.parsePlan(ddl), ddl);
   }
 
   @Test
