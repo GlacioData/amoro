@@ -23,6 +23,7 @@ import org.apache.amoro.config.OptimizingConfig;
 import org.apache.amoro.formats.paimon.optimizing.PaimonAppendCapabilities;
 import org.apache.amoro.formats.paimon.optimizing.PaimonAppendRewriteOptions;
 import org.apache.amoro.formats.paimon.optimizing.PaimonOptimizingEligibility;
+import org.apache.amoro.formats.paimon.optimizing.plan.PaimonAppendFileScanner;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyOptions;
 import org.apache.amoro.optimizing.OptimizationContext;
 import org.apache.amoro.table.health.TableAnalysisKey;
@@ -400,7 +401,7 @@ public final class PaimonHealthEvaluationContext {
       builder.add("offPeakRatioNow", offPeakRatioNow);
     }
     if (shape == TableShape.APPEND) {
-      addAppendOptions(builder, options, optimizingConfig);
+      addAppendOptions(builder, options, optimizingConfig, context);
     } else if (shape == TableShape.PRIMARY_KEY) {
       addPrimaryKeyOptions(builder, bucketMode, options, optimizingConfig);
     }
@@ -455,7 +456,8 @@ public final class PaimonHealthEvaluationContext {
   private static void addAppendOptions(
       FingerprintBuilder builder,
       EffectiveOptions options,
-      @Nullable OptimizingConfig optimizingConfig) {
+      @Nullable OptimizingConfig optimizingConfig,
+      @Nullable OptimizationContext context) {
     builder
         .add("targetFileSize", options.targetFileSize)
         .add("compactionFileSize", options.compactionFileSize)
@@ -468,7 +470,7 @@ public final class PaimonHealthEvaluationContext {
         .add("deletionVectorsEnabled", options.deletionVectorsEnabled)
         .add("splitOpenFileCost", options.splitOpenFileCost)
         .add("manifestDeleteFileDropStats", options.manifestDeleteFileDropStats);
-    addAppendPlanningOptions(builder, optimizingConfig);
+    addAppendPlanningOptions(builder, optimizingConfig, context);
   }
 
   private static void addPrimaryKeyOptions(
@@ -502,7 +504,9 @@ public final class PaimonHealthEvaluationContext {
   }
 
   private static void addAppendPlanningOptions(
-      FingerprintBuilder builder, @Nullable OptimizingConfig config) {
+      FingerprintBuilder builder,
+      @Nullable OptimizingConfig config,
+      @Nullable OptimizationContext context) {
     if (config == null) {
       builder.add("amoroPlanningConfig", "UNAVAILABLE");
       return;
@@ -510,6 +514,9 @@ public final class PaimonHealthEvaluationContext {
     builder
         .add("optimizingEnabled", config.isEnabled())
         .add("maxTaskSize", config.getMaxTaskSize())
+        .add(
+            "effectiveTaskInputLimit",
+            PaimonAppendFileScanner.resolveEffectiveTaskInputLimit(config, context))
         .add("minorLeastInterval", config.getMinorLeastInterval())
         .add("fullTriggerInterval", config.getFullTriggerInterval())
         .add("fullRewriteAllFiles", config.isFullRewriteAllFiles())

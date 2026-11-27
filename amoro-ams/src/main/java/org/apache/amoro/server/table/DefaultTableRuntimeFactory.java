@@ -57,6 +57,7 @@ public class DefaultTableRuntimeFactory implements TableRuntimeFactory {
   private final List<ActionCoordinator> supportedCoordinators = Lists.newArrayList();
 
   private Function<ServerTableIdentifier, AmoroTable<?>> loader;
+  private java.util.function.ToLongFunction<String> maxInputSizePerThreadResolver;
   private final TableFormatSupports formatSupports;
 
   public DefaultTableRuntimeFactory() {
@@ -106,6 +107,11 @@ public class DefaultTableRuntimeFactory implements TableRuntimeFactory {
   @Override
   public void withTableLoader(Function<ServerTableIdentifier, AmoroTable<?>> loader) {
     this.loader = loader;
+  }
+
+  public void withMaxInputSizePerThreadResolver(
+      java.util.function.ToLongFunction<String> maxInputSizePerThreadResolver) {
+    this.maxInputSizePerThreadResolver = maxInputSizePerThreadResolver;
   }
 
   @Override
@@ -159,8 +165,13 @@ public class DefaultTableRuntimeFactory implements TableRuntimeFactory {
 
     @Override
     public TableRuntime create(TableRuntimeStore store) {
-      return new DefaultTableRuntime(
-          store, () -> loader.apply(store.getTableIdentifier()), pendingInputKey);
+      DefaultTableRuntime runtime =
+          new DefaultTableRuntime(
+              store, () -> loader.apply(store.getTableIdentifier()), pendingInputKey);
+      if (maxInputSizePerThreadResolver != null) {
+        runtime.setMaxInputSizePerThreadResolver(maxInputSizePerThreadResolver);
+      }
+      return runtime;
     }
   }
 

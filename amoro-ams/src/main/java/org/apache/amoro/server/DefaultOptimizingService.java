@@ -434,6 +434,16 @@ public class DefaultOptimizingService extends StatedPersistentBase
         .ifPresent(queue -> queue.updateOptimizerGroup(resourceGroup));
   }
 
+  public long getMaxInputSizePerThread(String groupName) {
+    if (groupName != null) {
+      OptimizingQueue queue = optimizingQueueByGroup.get(groupName);
+      if (queue != null) {
+        return queue.getMaxInputSizePerThread();
+      }
+    }
+    return OptimizerProperties.MAX_INPUT_FILE_SIZE_PER_THREAD_DEFAULT;
+  }
+
   OptimizingOwnership currentOwnership(DefaultTableRuntime tableRuntime) {
     try {
       if (!tableService.isCurrentRuntime(tableRuntime)) {
@@ -535,6 +545,8 @@ public class DefaultOptimizingService extends StatedPersistentBase
     @Override
     public void handleTableAdded(AmoroTable<?> table, TableRuntime runtime) {
       DefaultTableRuntime tableRuntime = (DefaultTableRuntime) runtime;
+      tableRuntime.setMaxInputSizePerThreadResolver(
+          DefaultOptimizingService.this::getMaxInputSizePerThread);
       OptimizingOwnership ownership = currentOwnership(tableRuntime);
       if (ownership == OptimizingOwnership.OWNED) {
         getOptionalQueueByGroup(tableRuntime.getGroupName())
@@ -574,11 +586,16 @@ public class DefaultOptimizingService extends StatedPersistentBase
     @Override
     protected void initHandler(List<TableRuntime> tableRuntimeList) {
       LOG.info("OptimizerManagementService begin initializing");
-      loadOptimizingQueues(
+      List<DefaultTableRuntime> defaultRuntimes =
           tableRuntimeList.stream()
               .filter(t -> t instanceof DefaultTableRuntime)
               .map(t -> (DefaultTableRuntime) t)
-              .collect(Collectors.toList()));
+              .collect(Collectors.toList());
+      defaultRuntimes.forEach(
+          tr ->
+              tr.setMaxInputSizePerThreadResolver(
+                  DefaultOptimizingService.this::getMaxInputSizePerThread));
+      loadOptimizingQueues(defaultRuntimes);
       optimizerKeeper.start();
       optimizerGroupKeeper.start();
       optimizingConfigWatcher.start();

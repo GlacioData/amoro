@@ -226,7 +226,20 @@ final class PaimonPlanContext {
   }
 
   long effectiveTaskInputLimit() {
-    long configLimit = optimizingConfig.getMaxTaskSize();
+    return effectiveTaskInputLimit(optimizingConfig, maxInputSizePerThread);
+  }
+
+  /**
+   * Single authoritative task-input limit resolver shared across refresh demand evaluation, {@code
+   * TableAnalysisKey} fingerprinting, and {@link PaimonOptimizingPlanner}. A non-positive {@code
+   * maxInputSizePerThread} ({@code 0} or {@code -1}) explicitly disables the per-thread cap and
+   * defers to table {@code self-optimizing.max-task-size}, falling back to {@link
+   * OptimizerProperties#MAX_INPUT_FILE_SIZE_PER_THREAD_DEFAULT} only when both limits are {@code <=
+   * 0}.
+   */
+  public static long effectiveTaskInputLimit(
+      OptimizingConfig optimizingConfig, long maxInputSizePerThread) {
+    long configLimit = optimizingConfig == null ? 0L : optimizingConfig.getMaxTaskSize();
     boolean hasConfigLimit = configLimit > 0;
     boolean hasThreadLimit = maxInputSizePerThread > 0;
     if (hasConfigLimit && hasThreadLimit) {

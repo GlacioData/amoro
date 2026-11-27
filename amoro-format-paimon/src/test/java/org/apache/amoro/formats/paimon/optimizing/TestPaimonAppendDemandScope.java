@@ -20,6 +20,7 @@ package org.apache.amoro.formats.paimon.optimizing;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.clearInvocations;
@@ -205,6 +206,145 @@ class TestPaimonAppendDemandScope {
               analysis);
       assertFalse(planner.isNecessary());
       assertSame(analysis, planner.tableAnalysis().get());
+    }
+  }
+
+  @Test
+  void threadInputLimitSuppressesUnpackableDemandAndKeepsPlannerKeyParity(@TempDir Path warehouse)
+      throws Exception {
+    Map<String, String> options = new HashMap<>();
+    options.put("target-file-size", "512 kb");
+    options.put("compaction.small-file-ratio", "0.2");
+    options.put("compaction.min.file-num", "2");
+    options.put("source.split.open-file-cost", "10 b");
+    options.put(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "true");
+    try (PaimonFixedBucketTestSupport fixture =
+        new PaimonFixedBucketTestSupport(warehouse, false, true, options)) {
+      // Write 3 under-sized files (~175 KB each): > smallFileBoundary (~102 KB), < target (512 KB)
+      append(fixture.table, 1, largePayload());
+      append(fixture.table, 2, largePayload());
+      append(fixture.table, 3, largePayload());
+
+      AppendOnlyFileStoreTable table = fixture.table;
+      PaimonTable amoroTable = wrap(table);
+      OptimizingConfig config =
+          new OptimizingConfig()
+              .setEnabled(true)
+              .setMaxTaskSize(2L * 1024 * 1024)
+              .setMinorLeastInterval(-1)
+              .setFullTriggerInterval(0);
+
+      long now = 20_000L;
+      long restrictiveThreadLimit = 120L * 1024;
+      OptimizationContext restrictedRuntime = runtime(config, 0L, 0L);
+      when(restrictedRuntime.getMaxInputSizePerThread()).thenReturn(restrictiveThreadLimit);
+
+      PaimonHealthEvaluationContext restrictedHealth =
+          PaimonHealthEvaluationContext.captureAt(
+              table, amoroTable.id().toString(), restrictedRuntime, table.options(), now);
+      PaimonAppendSnapshotAnalysis restrictedAnalysis =
+          PaimonAppendFileScanner.analyze(table, restrictedHealth, restrictedRuntime, null, now);
+      PaimonAppendFileScanner.AppendDemandEvaluation restrictedDemand =
+          PaimonAppendFileScanner.evaluateAppendDemand(
+              amoroTable,
+              restrictedHealth,
+              restrictedAnalysis,
+              table.options(),
+              restrictedRuntime,
+              now);
+      assertFalse(
+          restrictedDemand.necessary(),
+          "Refresh demand must stay false when files exceed OptimizerGroup maxInputSizePerThread");
+
+      PaimonOptimizingPlanner restrictedPlanner =
+          new PaimonOptimizingPlanner(
+              amoroTable,
+              1L,
+              1L,
+              1.0D,
+              restrictiveThreadLimit,
+              config,
+              0L,
+              0L,
+              0L,
+              null,
+              restrictedRuntime,
+              restrictedAnalysis);
+      assertFalse(restrictedPlanner.isNecessary());
+      assertSame(restrictedAnalysis, restrictedPlanner.tableAnalysis().get());
+
+      // Raising OptimizerGroup maxInputSizePerThread must flip TableAnalysisKey (not health digest)
+      long permissiveThreadLimit = 1024L * 1024;
+      OptimizationContext permissiveRuntime = runtime(config, 0L, 0L);
+      when(permissiveRuntime.getMaxInputSizePerThread()).thenReturn(permissiveThreadLimit);
+      PaimonHealthEvaluationContext permissiveHealth =
+          PaimonHealthEvaluationContext.captureAt(
+              table, amoroTable.id().toString(), permissiveRuntime, table.options(), now);
+      assertNotEquals(restrictedHealth.key(), permissiveHealth.key());
+      assertTrue(
+          new org.apache.amoro.formats.paimon.optimizing.health.PaimonHealthSupport()
+              .sameInput(permissiveHealth.key(), restrictedAnalysis.healthDetails()));
+
+      PaimonAppendSnapshotAnalysis permissiveAnalysis =
+          PaimonAppendFileScanner.analyze(table, permissiveHealth, permissiveRuntime, null, now);
+      PaimonAppendFileScanner.AppendDemandEvaluation permissiveDemand =
+          PaimonAppendFileScanner.evaluateAppendDemand(
+              amoroTable,
+              permissiveHealth,
+              permissiveAnalysis,
+              table.options(),
+              permissiveRuntime,
+              now);
+      assertTrue(permissiveDemand.necessary());
+
+      PaimonOptimizingPlanner permissivePlanner =
+          new PaimonOptimizingPlanner(
+              amoroTable,
+              1L,
+              2L,
+              1.0D,
+              permissiveThreadLimit,
+              config,
+              0L,
+              0L,
+              0L,
+              null,
+              permissiveRuntime,
+              permissiveAnalysis);
+      assertTrue(permissivePlanner.isNecessary());
+      assertSame(permissiveAnalysis, permissivePlanner.tableAnalysis().get());
+
+      // When both maxTaskSize and maxInputSizePerThread are explicitly <= 0, refresh, analysis key,
+      // and planner must resolve to the same 512 MiB fallback without cache-key mismatch.
+      OptimizingConfig uncappedTableConfig =
+          new OptimizingConfig()
+              .setEnabled(true)
+              .setMaxTaskSize(-1L)
+              .setMinorLeastInterval(-1)
+              .setFullTriggerInterval(0);
+      OptimizationContext zeroGroupRuntime = runtime(uncappedTableConfig, 0L, 0L);
+      when(zeroGroupRuntime.getMaxInputSizePerThread()).thenReturn(-1L);
+      PaimonHealthEvaluationContext zeroHealth =
+          PaimonHealthEvaluationContext.captureAt(
+              table, amoroTable.id().toString(), zeroGroupRuntime, table.options(), now);
+      PaimonAppendSnapshotAnalysis zeroAnalysis =
+          PaimonAppendFileScanner.analyze(table, zeroHealth, zeroGroupRuntime, null, now);
+      PaimonOptimizingPlanner zeroPlanner =
+          new PaimonOptimizingPlanner(
+              amoroTable,
+              1L,
+              3L,
+              1.0D,
+              -1L,
+              uncappedTableConfig,
+              0L,
+              0L,
+              0L,
+              null,
+              zeroGroupRuntime,
+              zeroAnalysis);
+      assertTrue(zeroPlanner.isNecessary());
+      assertSame(zeroAnalysis, zeroPlanner.tableAnalysis().get());
     }
   }
 

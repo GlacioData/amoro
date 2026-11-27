@@ -733,6 +733,7 @@ public class PaimonOptimizingPlanner implements TableOptimizingPlanner {
     private final long lastMajorOptimizingTime;
     private final long lastOptimizedSnapshotId;
     private final long fullRetryNotBefore;
+    private final long maxInputSizePerThread;
 
     private RuntimeInputs(
         boolean runtimeAvailable,
@@ -744,7 +745,8 @@ public class PaimonOptimizingPlanner implements TableOptimizingPlanner {
         long lastFullOptimizingTime,
         long lastMajorOptimizingTime,
         long lastOptimizedSnapshotId,
-        long fullRetryNotBefore) {
+        long fullRetryNotBefore,
+        long maxInputSizePerThread) {
       this.runtimeAvailable = runtimeAvailable;
       this.tableIdentifier = tableIdentifier;
       this.optimizingConfig = optimizingConfig;
@@ -755,6 +757,7 @@ public class PaimonOptimizingPlanner implements TableOptimizingPlanner {
       this.lastMajorOptimizingTime = lastMajorOptimizingTime;
       this.lastOptimizedSnapshotId = lastOptimizedSnapshotId;
       this.fullRetryNotBefore = fullRetryNotBefore;
+      this.maxInputSizePerThread = maxInputSizePerThread;
     }
 
     static RuntimeInputs capture(
@@ -774,6 +777,7 @@ public class PaimonOptimizingPlanner implements TableOptimizingPlanner {
             fallbackLastFull,
             fallbackLastMajor,
             -1L,
+            0L,
             0L);
       }
       OptimizingConfig currentConfig = context.getOptimizingConfig();
@@ -787,12 +791,18 @@ public class PaimonOptimizingPlanner implements TableOptimizingPlanner {
           context.getLastFullOptimizingTime(),
           context.getLastMajorOptimizingTime(),
           context.getLastOptimizedSnapshotId(),
-          context.getFullRetryNotBefore());
+          context.getFullRetryNotBefore(),
+          context.getMaxInputSizePerThread());
     }
 
     @Override
     public long getFullRetryNotBefore() {
       return fullRetryNotBefore;
+    }
+
+    @Override
+    public long getMaxInputSizePerThread() {
+      return maxInputSizePerThread;
     }
 
     OptimizationContext healthContext() {
