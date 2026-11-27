@@ -87,8 +87,7 @@ public final class PaimonPrimaryKeySnapshotAnalysis implements FormatTableAnalys
             failed = true;
             reusable = false;
           }
-          facts.add(
-              new BucketFacts(bucket.unit(), bucket.ownedPartitionBytes(), bucket.candidate() > 0));
+          facts.add(new BucketFacts(bucket, bucket.candidate() > 0));
         }
       } catch (RuntimeException failure) {
         // Candidate failure must not replace an independently completed health result.
@@ -100,7 +99,7 @@ public final class PaimonPrimaryKeySnapshotAnalysis implements FormatTableAnalys
     if (retainPlannerFacts && facts.size() != work.bucketFacts().size()) {
       facts.clear();
       for (PaimonPrimaryKeySnapshotWork.BucketFacts bucket : work.bucketFacts()) {
-        facts.add(new BucketFacts(bucket.unit(), bucket.ownedPartitionBytes(), false));
+        facts.add(new BucketFacts(bucket, false));
       }
     }
     this.bucketFacts = Collections.unmodifiableList(facts);
@@ -218,12 +217,15 @@ public final class PaimonPrimaryKeySnapshotAnalysis implements FormatTableAnalys
     private final PaimonBucketCompactionUnit unit;
     private final byte[] partitionBytes;
     private final boolean normalCandidate;
+    private final boolean allFilesAtMaxLevel;
+    private final boolean hasDeletionVectors;
 
-    private BucketFacts(
-        PaimonBucketCompactionUnit unit, byte[] partitionBytes, boolean normalCandidate) {
-      this.unit = unit;
-      this.partitionBytes = partitionBytes;
+    private BucketFacts(PaimonPrimaryKeySnapshotWork.BucketFacts facts, boolean normalCandidate) {
+      this.unit = facts.unit();
+      this.partitionBytes = facts.ownedPartitionBytes();
       this.normalCandidate = normalCandidate;
+      this.allFilesAtMaxLevel = facts.allFilesAtMaxLevel;
+      this.hasDeletionVectors = facts.hasDeletionVectors;
     }
 
     byte[] partitionBytes() {
@@ -240,6 +242,14 @@ public final class PaimonPrimaryKeySnapshotAnalysis implements FormatTableAnalys
 
     boolean normalCandidate() {
       return normalCandidate;
+    }
+
+    boolean allFilesAtMaxLevel() {
+      return allFilesAtMaxLevel;
+    }
+
+    boolean hasDeletionVectors() {
+      return hasDeletionVectors;
     }
 
     long sortedRunCount() {

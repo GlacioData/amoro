@@ -738,6 +738,230 @@ class TestPaimonPrimaryKeyOptimizingEvaluator {
   }
 
   @Test
+  @DisplayName(
+      "FULL evaluation skips single-run maxLevel clean buckets across both overloads and short-circuits watermarks")
+  void evaluateFullSkipsMaxLevelCleanBucketsAndShortCircuitsWatermarks(@TempDir Path warehouse)
+      throws Exception {
+    Catalog catalog = fsCatalog(warehouse);
+    Map<String, String> options = primaryKeyOptions();
+    options.put(PaimonPrimaryKeyOptions.PARTITION_IDLE_TIME, "0s");
+    // Default num-sorted-run.compaction-trigger is 5 -> numLevels() is 6 -> maxLevel is 5.
+    BinaryRow partition = BinaryRow.singleColumn(BinaryString.fromString("p_idle"));
+    List<ManifestEntry> entries =
+        java.util.Arrays.asList(
+            entry(partition, 0, file("max-b0-a", 100L, 10L, 5, 1, 1L, 1_000L)),
+            entry(partition, 0, file("max-b0-b", 100L, 10L, 5, 2, 2L, 1_000L)),
+            entry(partition, 1, file("max-b1-a", 100L, 10L, 5, 3, 3L, 1_000L)));
+    HealthFixture fixture =
+        healthFixture(
+            catalog, "t_full_skip_max_level", options, entries, true, BucketMode.HASH_FIXED);
+    when(fixture.reader.partitionEntries())
+        .thenThrow(
+            new IllegalStateException("partitionEntries must not be read when all buckets skip"));
+
+    // 1) Analysis-backed evaluate overload
+    PaimonPrimaryKeyOptimizingEvaluation analyzedEval =
+        evaluateWithHealth(
+            fixture,
+            defaultConfig().setMinorLeastInterval(Integer.MAX_VALUE).setFullTriggerInterval(1),
+            10_000L,
+            0L,
+            10_000L);
+    assertFalse(analyzedEval.necessary());
+    assertTrue(analyzedEval.units().isEmpty());
+    verify(fixture.reader, never()).partitionEntries();
+
+    // 2) Standalone evaluate overload
+    SnapshotFixture standaloneFixture =
+        fixedSnapshotFixture(catalog, "t_full_skip_max_level_standalone", options, entries, true);
+    when(standaloneFixture.reader.partitionEntries())
+        .thenThrow(
+            new IllegalStateException("partitionEntries must not be read when all buckets skip"));
+    PaimonPrimaryKeyOptimizingEvaluation standaloneEval =
+        PaimonPrimaryKeyOptimizingEvaluator.evaluate(
+            standaloneFixture.table,
+            standaloneFixture.id.getObjectName(),
+            defaultConfig().setMinorLeastInterval(Integer.MAX_VALUE).setFullTriggerInterval(1),
+            10_000L,
+            0L,
+            null,
+            10_000L);
+    assertFalse(standaloneEval.necessary());
+    assertTrue(standaloneEval.units().isEmpty());
+    verify(standaloneFixture.reader, never()).partitionEntries();
+  }
+
+  @Test
+  @DisplayName(
+      "FULL evaluation retains maxLevel single-run buckets with DVs, DV scan failure, forceRewriteAllFiles, or recordLevelExpireTime")
+  void evaluateFullRetainsMaxLevelBucketsRequiringRewrite(@TempDir Path warehouse)
+      throws Exception {
+    Catalog catalog = fsCatalog(warehouse);
+    BinaryRow partition = BinaryRow.EMPTY_ROW;
+    List<ManifestEntry> maxLevelEntry =
+        Collections.singletonList(entry(partition, 0, file("max-dv", 100L, 10L, 5, 1, 1L, 1_000L)));
+    OptimizingConfig fullConfig =
+        defaultConfig().setMinorLeastInterval(Integer.MAX_VALUE).setFullTriggerInterval(1);
+
+    // 1) Bucket with deletion vector entry in dvRanges
+    Map<String, String> dvOptions = primaryKeyOptions();
+    dvOptions.put(PaimonPrimaryKeyOptions.PARTITION_IDLE_TIME, "0s");
+    dvOptions.put("deletion-vectors.enabled", "true");
+    HealthFixture dvFixture =
+        healthFixture(
+            catalog, "t_full_retain_dv", dvOptions, maxLevelEntry, false, BucketMode.HASH_FIXED);
+    doReturn(Optional.of(dvFixture.snapshot)).when(dvFixture.table).latestSnapshot();
+    KeyValueFileStore dvStore = spy((KeyValueFileStore) dvFixture.table.store());
+    doReturn(dvStore).when(dvFixture.table).store();
+    org.apache.paimon.index.IndexFileHandler dvHandler =
+        mock(org.apache.paimon.index.IndexFileHandler.class);
+    doReturn(dvHandler).when(dvStore).newIndexFileHandler();
+    org.apache.paimon.index.IndexFileMeta dvMeta =
+        mock(org.apache.paimon.index.IndexFileMeta.class);
+    java.util.LinkedHashMap<String, org.apache.paimon.index.DeletionVectorMeta> ranges =
+        new java.util.LinkedHashMap<>();
+    ranges.put("max-dv", new org.apache.paimon.index.DeletionVectorMeta("max-dv", 0, 16, 2L));
+    when(dvMeta.dvRanges()).thenReturn(ranges);
+    when(dvHandler.scan(
+            org.mockito.ArgumentMatchers.eq(dvFixture.snapshot),
+            org.mockito.ArgumentMatchers.eq(
+                org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX),
+            org.mockito.ArgumentMatchers.anySet()))
+        .thenReturn(
+            Collections.singletonMap(
+                org.apache.paimon.utils.Pair.of(partition, 0), Collections.singletonList(dvMeta)));
+    assertTrue(evaluateWithHealth(dvFixture, fullConfig, 10_000L, 0L, 10_000L).necessary());
+    assertTrue(
+        PaimonPrimaryKeyOptimizingEvaluator.evaluate(
+                dvFixture.table,
+                dvFixture.id.getObjectName(),
+                fullConfig,
+                10_000L,
+                0L,
+                null,
+                10_000L)
+            .necessary());
+
+    // 2) DV scan throws RuntimeException -> standalone fallback conservatively retains bucket
+    HealthFixture dvErrorFixture =
+        healthFixture(
+            catalog,
+            "t_full_retain_dv_err",
+            dvOptions,
+            maxLevelEntry,
+            false,
+            BucketMode.HASH_FIXED);
+    doReturn(Optional.of(dvErrorFixture.snapshot)).when(dvErrorFixture.table).latestSnapshot();
+    KeyValueFileStore errStore = spy((KeyValueFileStore) dvErrorFixture.table.store());
+    doReturn(errStore).when(dvErrorFixture.table).store();
+    org.apache.paimon.index.IndexFileHandler errHandler =
+        mock(org.apache.paimon.index.IndexFileHandler.class);
+    doReturn(errHandler).when(errStore).newIndexFileHandler();
+    when(errHandler.scan(
+            org.mockito.ArgumentMatchers.any(),
+            org.mockito.ArgumentMatchers.anyString(),
+            org.mockito.ArgumentMatchers.anySet()))
+        .thenThrow(new RuntimeException("dv index manifest IO error"));
+    assertTrue(
+        PaimonPrimaryKeyOptimizingEvaluator.evaluate(
+                dvErrorFixture.table,
+                dvErrorFixture.id.getObjectName(),
+                fullConfig,
+                10_000L,
+                0L,
+                null,
+                10_000L)
+            .necessary());
+
+    // 3) compaction.force-rewrite-all-files = true -> retains clean maxLevel bucket
+    Map<String, String> forceOptions = primaryKeyOptions();
+    forceOptions.put(PaimonPrimaryKeyOptions.PARTITION_IDLE_TIME, "0s");
+    forceOptions.put("compaction.force-rewrite-all-files", "true");
+    HealthFixture forceFixture =
+        healthFixture(
+            catalog,
+            "t_full_retain_force_rewrite",
+            forceOptions,
+            maxLevelEntry,
+            false,
+            BucketMode.HASH_FIXED);
+    doReturn(Optional.of(forceFixture.snapshot)).when(forceFixture.table).latestSnapshot();
+    assertTrue(evaluateWithHealth(forceFixture, fullConfig, 10_000L, 0L, 10_000L).necessary());
+    assertTrue(
+        PaimonPrimaryKeyOptimizingEvaluator.evaluate(
+                forceFixture.table,
+                forceFixture.id.getObjectName(),
+                fullConfig,
+                10_000L,
+                0L,
+                null,
+                10_000L)
+            .necessary());
+
+    // 4) record-level.expire-time = 1h -> retains clean maxLevel bucket
+    Map<String, String> expireOptions = primaryKeyOptions();
+    expireOptions.put(PaimonPrimaryKeyOptions.PARTITION_IDLE_TIME, "0s");
+    expireOptions.put("record-level.expire-time", "1h");
+    HealthFixture expireFixture =
+        healthFixture(
+            catalog,
+            "t_full_retain_record_expire",
+            expireOptions,
+            maxLevelEntry,
+            false,
+            BucketMode.HASH_FIXED);
+    doReturn(Optional.of(expireFixture.snapshot)).when(expireFixture.table).latestSnapshot();
+    assertTrue(evaluateWithHealth(expireFixture, fullConfig, 10_000L, 0L, 10_000L).necessary());
+    assertTrue(
+        PaimonPrimaryKeyOptimizingEvaluator.evaluate(
+                expireFixture.table,
+                expireFixture.id.getObjectName(),
+                fullConfig,
+                10_000L,
+                0L,
+                null,
+                10_000L)
+            .necessary());
+  }
+
+  @Test
+  @DisplayName(
+      "MAJOR bucket ratio denominator preserves active bucket count including maxLevel clean buckets")
+  void majorBucketRatioPreservesTotalActiveBucketsDenominator(@TempDir Path warehouse)
+      throws Exception {
+    Catalog catalog = fsCatalog(warehouse);
+    Map<String, String> options = primaryKeyOptions();
+    options.put("bucket", "4");
+    options.put("num-sorted-run.compaction-trigger", "2");
+    options.put("num-sorted-run.stop-trigger", "2");
+    options.put(PaimonPrimaryKeyOptions.MAJOR_MAX_BUCKET_RATIO, "0.5");
+    List<ManifestEntry> entries = new ArrayList<>();
+    // Buckets 0 and 1 exceed stopTrigger (3 sorted runs each -> MAJOR candidates).
+    entries.addAll(l0Runs(0, 3));
+    entries.addAll(l0Runs(1, 3));
+    // With compaction-trigger = 2, numLevels() is 3 (maxLevel = 2). Buckets 2 and 3 are
+    // single-run maxLevel clean buckets; total active buckets = 4, so ceil(4 * 0.5) = 2 MAJOR
+    // buckets must be selected (not ceil(2 * 0.5) = 1).
+    entries.add(entry(BinaryRow.EMPTY_ROW, 2, file("max-2", 100L, 10L, 2, 1, 1L)));
+    entries.add(entry(BinaryRow.EMPTY_ROW, 3, file("max-3", 100L, 10L, 2, 1, 1L)));
+
+    HealthFixture fixture =
+        healthFixture(
+            catalog, "t_major_ratio_denominator", options, entries, false, BucketMode.HASH_FIXED);
+    doReturn(Optional.of(fixture.snapshot)).when(fixture.table).latestSnapshot();
+    PaimonPrimaryKeyOptimizingEvaluation analyzedMajor =
+        evaluateWithHealth(fixture, defaultConfig(), 0L, 0L, 10_000L);
+    assertEquals(OptimizingType.MAJOR, analyzedMajor.optimizingType());
+    assertEquals(2, analyzedMajor.units().size());
+
+    PaimonPrimaryKeyOptimizingEvaluation standaloneMajor =
+        PaimonPrimaryKeyOptimizingEvaluator.evaluate(
+            fixture.table, fixture.id.getObjectName(), defaultConfig(), 0L, 0L, null, 10_000L);
+    assertEquals(OptimizingType.MAJOR, standaloneMajor.optimizingType());
+    assertEquals(2, standaloneMajor.units().size());
+  }
+
+  @Test
   @DisplayName("enabled table without snapshot is not necessary")
   void noSnapshotIsNotNecessary(@TempDir Path warehouse) throws Exception {
     Catalog catalog = fsCatalog(warehouse);
