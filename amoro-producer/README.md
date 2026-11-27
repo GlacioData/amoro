@@ -32,23 +32,20 @@ procedure 调用。
 
 ## 编译与打包
 
-在仓库根目录按部署环境选择一套组合；这些 profile 仅配置 `amoro-producer`，不改变其他模块的版本。
+构建与运行要求 **JDK 17+**。历史 Spark 3.2.1 / Paimon 0.9.0（`-Pproducer-paimon-0.9.0`）编译支持已废弃移除，当前仅支持 Spark 3.5.4 + Paimon 1.3.2：
 
 ```bash
-# Spark 3.2.1 + Paimon 0.9.0
-./mvnw -pl amoro-producer clean package -Pproducer-paimon-0.9.0 -DskipTests
-
-# Spark 3.5.4 + Paimon 1.3.2（默认组合，建议显式指定）
+# Spark 3.5.4 + Paimon 1.3.2（默认组合）
 ./mvnw -pl amoro-producer clean package -Pproducer-paimon-1.3.2 -DskipTests
 ```
 
-切换组合必须使用 `clean`；不要同时启用两个 profile。`-DskipTests` 跳过测试执行，但仍编译测试代码。
-编译选择与运行时 `--version` 是独立参数，提交时应使用匹配的 Spark 环境和 Paimon 运行包。
+`-DskipTests` 跳过测试执行，但仍编译测试代码。
+编译选择与运行时 `--version` 是独立参数，提交时应使用匹配的 Spark 3.5 / JDK 17 环境和 Paimon 运行包。
 
-两套组合的打包产物路径相同，后一次构建会覆盖前一次；需要同时保留时，在切换前将产物复制并按版本命名：
+打包产物路径：
 
 ```text
-amoro-producer/target/amoro-producer-0.9-SNAPSHOT-jar-with-dependencies.jar
+amoro-producer/target/amoro-producer-<version>-jar-with-dependencies.jar
 ```
 
 ## 通用参数
@@ -226,16 +223,11 @@ Producer 使用模块专属版本属性，不修改父 POM 或其他模块的 Sp
 | 构建选择 | Spark | Paimon | Spark Connector 坐标 |
 |---|---|---|---|
 | 默认 / `-Pproducer-paimon-1.3.2` | 3.5.4 | 1.3.2 | `org.apache.paimon:paimon-spark-3.5:1.3.2` |
-| `-Pproducer-paimon-0.9.0` | 3.2.1 | 0.9.0 | `org.apache.paimon:paimon-spark-3.2:0.9.0` |
 
 具体命令见上方“编译与打包”。
 
-每次切换组合使用 `clean`，避免复用另一 Spark 版本的编译结果。两个 profile 不要同时启用。
 Spark 依赖为 provided，由运行环境提供；所有 Producer Paimon 依赖使用同一版本。
-保留旧 `-Dpaimon.version=0.9.0/1.3.2` 的 profile 激活方式，但推荐上面的模块 profile：
-`-Dpaimon.version` 属于全局用户属性，在多模块构建时可能影响其他模块。
-CLI `--version` 只选择执行路径，不选择编译依赖。
-旧组合同时在本模块内使用 Spark 3.2 对应的 SLF4J 1.7 API；不会改变其他模块的日志依赖。
+CLI `--version` 只选择执行路径，不选择编译依赖；Spark 3.2.1 / Paimon 0.9.0 编译支持已随 JDK 17 升级正式移除。
 
 参考：[Paimon 1.3 procedures](https://paimon.apache.org/docs/1.3/spark/procedures/)、
 [Paimon 0.9 procedures](https://paimon.apache.org/docs/0.9/spark/procedures/)、

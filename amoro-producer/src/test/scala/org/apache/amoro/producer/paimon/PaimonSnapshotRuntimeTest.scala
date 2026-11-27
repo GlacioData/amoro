@@ -75,16 +75,10 @@ class PaimonSnapshotRuntimeTest {
         PaimonSnapshotRuntime.validate("3.5.4", conf.set("spark.task.maxFailures", "2")))
   }
 
-  @Test def verifiesActualLoadedArtifactsAndRejectsLegacyCombination(): Unit = {
+  @Test def verifiesActualLoadedArtifactsAndRejectsMissingComponent(): Unit = {
     val actual = PaimonSnapshotRuntime.versionOf(classOf[Table], "paimon-core")
-    if (actual == "1.3.2") {
-      PaimonSnapshotRuntime.validate("3.5.4", conf)
-    } else {
-      assertEquals("0.9.0", actual)
-      assertThrows(
-        classOf[ProducerRuntimeValidationException],
-        () => PaimonSnapshotRuntime.validate("3.5.4", conf))
-    }
+    assertEquals("1.3.2", actual)
+    PaimonSnapshotRuntime.validate("3.5.4", conf)
     assertThrows(
       classOf[IllegalStateException],
       () =>
