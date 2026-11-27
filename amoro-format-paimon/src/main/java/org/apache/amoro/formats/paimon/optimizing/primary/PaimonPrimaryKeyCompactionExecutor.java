@@ -33,6 +33,7 @@ import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageSerializer;
 import org.apache.paimon.table.sink.InnerTableWrite;
+import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.utils.SerializationUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -128,6 +129,20 @@ public class PaimonPrimaryKeyCompactionExecutor
                 + write.getClass().getName());
       }
       ((InnerTableWrite) write).withWriteRestore(restore);
+      // Paimon 1.4.2 permits ALTER TABLE SET ('bucket' = 'N') on fixed-bucket primary-key tables
+      // while historical partitions retain their previous totalBuckets in manifest entries.
+      // Compaction only merges existing bucket files without rehashing records across buckets, and
+      // AbstractFileStoreWrite preserves restored.totalBuckets() into CommitMessageImpl when
+      // ignoreNumBucketCheck is enabled.
+      // Source:
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/schema/SchemaManager.java#L1194-L1207
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/AbstractFileStoreWrite.java#L249
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/AbstractFileStoreWrite.java#L480-L485
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/AbstractFileStoreWrite.java#L510-L525
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/table/sink/TableWriteImpl.java#L277-L279
+      if (write instanceof TableWriteImpl) {
+        ((TableWriteImpl<?>) write).getWrite().withIgnoreNumBucketCheck(true);
+      }
       for (PaimonBucketCompactionUnit unit : input.getUnits()) {
         BinaryRow partition = SerializationUtils.deserializeBinaryRow(unit.getPartitionBytes());
         write.compact(partition, unit.getBucket(), input.isFullCompaction());
