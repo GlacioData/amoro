@@ -157,7 +157,7 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <configuration>
-                    <argLine>${argLine} --add-exports=java.base/sun.nio.ch=ALL-UNNAMED</argLine>
+                    <argLine>@{argLine} ${amoro.surefire.baseArgLine} --add-exports=java.base/sun.nio.ch=ALL-UNNAMED</argLine>
                 </configuration>
             </plugin>
         </plugins>
