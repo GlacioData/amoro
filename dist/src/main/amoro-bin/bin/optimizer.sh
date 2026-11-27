@@ -48,26 +48,16 @@ if [ ! -f $STDERR_LOG ];then
     touch $STDERR_LOG
 fi
 
-# get jdk major version（such as 8, 11, 17）
-JAVA_VERSION=$(java -version 2>&1 | head -1 | cut -d'"' -f2 | cut -d'.' -f1)
-
-# base jvm parameter
+# base jvm parameter (JAVA_MAJOR >= 17 enforced by load-config.sh)
 BASE_JVM_OPTS="-server -XX:+UseG1GC -Xmx$2m \
 -Dlog4j.configurationFile=${OPTIMIZER_LOG_CONF_FILE} -Dlog.home=${OPTIMIZER_LOG_DIR} \
 -XX:+ExitOnOutOfMemoryError -XX:MaxGCPauseMillis=200"
 
-# set jvm gc log parameter according jdk major version
-if [ "$JAVA_VERSION" -eq "8" ]; then
-    GC_LOG_OPTS="-verbose:gc -XX:+PrintGCDetails -XX:+PrintGCDateStamps \
-    -Xloggc:${OPTIMIZER_LOG_DIR}/gc.log \
-    -XX:+UseGCLogFileRotation -XX:NumberOfGCLogFiles=10 -XX:GCLogFileSize=10M"
-else
-    GC_LOG_OPTS="-Xlog:gc*,gc+heap*,gc+metaspace*:file=${OPTIMIZER_LOG_DIR}/gc-%t.log::filecount=10,filesize=10M:time,level,tags"
-fi
+# JDK 17 unified GC logging
+GC_LOG_OPTS="-Xlog:gc*,gc+heap*,gc+metaspace*:file=${OPTIMIZER_LOG_DIR}/gc-%t.log:time,level,tags:filecount=10,filesize=10M"
 
-# jdk 9+ add-opens
-if [ "$JAVA_VERSION" -ge "9" ]; then
-    MODULE_OPTS="--add-opens=java.base/java.lang=ALL-UNNAMED \
+# JDK 17 module add-opens
+MODULE_OPTS="--add-opens=java.base/java.lang=ALL-UNNAMED \
     --add-opens=java.base/java.lang.invoke=ALL-UNNAMED \
     --add-opens=java.base/java.lang.reflect=ALL-UNNAMED \
     --add-opens=java.base/java.io=ALL-UNNAMED \
@@ -79,10 +69,8 @@ if [ "$JAVA_VERSION" -ge "9" ]; then
     --add-opens=java.base/sun.nio.ch=ALL-UNNAMED \
     --add-opens=java.base/sun.nio.cs=ALL-UNNAMED \
     --add-opens=java.base/sun.security.action=ALL-UNNAMED \
-    --add-opens=java.base/sun.util.calendar=ALL-UNNAMED"
-else
-    MODULE_OPTS=""
-fi
+    --add-opens=java.base/sun.util.calendar=ALL-UNNAMED \
+    --add-opens=java.security.jgss/sun.security.krb5=ALL-UNNAMED"
 
 # merge parameter
 JAVA_OPTS="$BASE_JVM_OPTS $GC_LOG_OPTS $MODULE_OPTS"

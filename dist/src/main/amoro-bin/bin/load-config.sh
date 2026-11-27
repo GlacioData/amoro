@@ -84,3 +84,28 @@ fi
 if [ -n "${HIVE_CONF_DIR}" ]; then
     export AMORO_ADDITION_CLASSPATH=${AMORO_ADDITION_CLASSPATH}:${HIVE_CONF_DIR}
 fi
+
+# Re-resolve JAVA_RUN in case env.sh overrode JAVA_HOME
+if [ -n "${JAVA_HOME:-}" ] && [ -x "${JAVA_HOME}/bin/java" ]; then
+    JAVA_RUN="${JAVA_HOME}/bin/java"
+fi
+
+get_java_major_version() {
+    local version
+    version=$("$JAVA_RUN" -version 2>&1 | head -1 | cut -d'"' -f2)
+    if [[ "$version" == 1.* ]]; then
+        # JDK 8: 1.8.0_xxx -> 8
+        echo "$version" | cut -d'.' -f2
+    else
+        # JDK 9+: 11.0.x -> 11, 17.0.x -> 17
+        echo "$version" | cut -d'.' -f1
+    fi
+}
+
+JAVA_MAJOR=$(get_java_major_version)
+export JAVA_MAJOR
+
+if ! [[ "$JAVA_MAJOR" =~ ^[0-9]+$ ]] || [ "$JAVA_MAJOR" -lt 17 ]; then
+    echo "Error: Amoro requires JDK 17 or higher, but detected Java major version '${JAVA_MAJOR:-unknown}' from '${JAVA_RUN}'." >&2
+    exit 1
+fi

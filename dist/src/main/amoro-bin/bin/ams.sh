@@ -25,9 +25,9 @@ source ${CURRENT_DIR}/load-config.sh
 
 
 JAVA_OPTS="-server -XX:+UseG1GC -XX:MaxGCPauseMillis=200 \
--Xloggc:$AMORO_LOG_DIR/gc.log -XX:+PrintGCDateStamps -XX:+IgnoreUnrecognizedVMOptions -XX:+UseGCLogFileRotation -XX:NumberOfGCLogFiles=10 -XX:GCLogFileSize=10M \
+-XX:+IgnoreUnrecognizedVMOptions \
+-Xlog:gc*,gc+heap*,gc+metaspace*:file=${AMORO_LOG_DIR}/gc-%t.log:time,level,tags:filecount=10,filesize=10M \
 -Xms${JVM_XMS_CONFIG}m -Xmx${JVM_XMX_CONFIG}m \
--verbose:gc -XX:+PrintGCDetails \
 --add-opens=java.base/java.lang=ALL-UNNAMED \
 --add-opens=java.base/java.lang.invoke=ALL-UNNAMED \
 --add-opens=java.base/java.lang.reflect=ALL-UNNAMED \
@@ -41,6 +41,7 @@ JAVA_OPTS="-server -XX:+UseG1GC -XX:MaxGCPauseMillis=200 \
 --add-opens=java.base/sun.nio.cs=ALL-UNNAMED \
 --add-opens=java.base/sun.security.action=ALL-UNNAMED \
 --add-opens=java.base/sun.util.calendar=ALL-UNNAMED \
+--add-opens=java.security.jgss/sun.security.krb5=ALL-UNNAMED \
 "
 
 if [ -n "$JMX_REMOTE_PORT_CONFIG" ];then
@@ -79,7 +80,7 @@ if [ ! -f $STDERR_LOG ];then
 fi
 
 if [ -z "$JAVA_OPTS" ]; then
-    JAVA_OPTS="-Xms512m -Xmx512m -verbose:gc -XX:+PrintGCDetails"
+    JAVA_OPTS="-Xms512m -Xmx512m -Xlog:gc*"
 fi
 
 
