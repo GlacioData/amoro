@@ -620,4 +620,141 @@ class TestPaimonPrimaryKeyManifestCache {
               + caches.estimatedSize());
     }
   }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void batchedReadFilesPushesDownPartitionsAndBucketsAndHonorsDropStatsFallback(
+      boolean dropStats, @TempDir Path dir) throws Exception {
+    try (Catalog catalog = catalog(dir)) {
+      catalog.createDatabase("db", true);
+      org.apache.paimon.schema.Schema.Builder schema =
+          org.apache.paimon.schema.Schema.newBuilder()
+              .column("p", org.apache.paimon.types.DataTypes.INT())
+              .column("k", org.apache.paimon.types.DataTypes.INT())
+              .column("v", org.apache.paimon.types.DataTypes.INT())
+              .primaryKey("p", "k")
+              .partitionKeys("p")
+              .option("bucket", "4")
+              .option(
+                  org.apache.paimon.CoreOptions.MANIFEST_DELETE_FILE_DROP_STATS.key(),
+                  String.valueOf(dropStats));
+      org.apache.paimon.catalog.Identifier id =
+          org.apache.paimon.catalog.Identifier.create("db", "batched_cache");
+      catalog.createTable(id, schema.build(), false);
+      FileStoreTable original = (FileStoreTable) catalog.getTable(id);
+      for (int p = 0; p < 3; p++) {
+        GenericRow[] batch = new GenericRow[32];
+        for (int i = 0; i < batch.length; i++) {
+          batch[i] = GenericRow.of(p, i, i * 10);
+        }
+        append(original, batch);
+      }
+
+      CountingFileIO countingIo = new CountingFileIO();
+      FileStoreTable table =
+          new PrimaryKeyFileStoreTable(
+              countingIo, original.location(), original.schema(), CatalogEnvironment.empty());
+      Snapshot snapshot = table.latestSnapshot().get();
+
+      BinaryRow p0 = intPartitionRow(0);
+      BinaryRow p2 = intPartitionRow(2);
+      List<BinaryRow> targetPartitions = java.util.Arrays.asList(p0, p2);
+      java.util.Set<Integer> targetBuckets = new java.util.HashSet<>(java.util.Arrays.asList(1, 3));
+
+      PaimonTable cachedWrapper =
+          new PaimonTable(
+              TableIdentifier.of("batch-cache-" + dropStats, "db", "batched_cache"),
+              table,
+              Collections.singletonMap("cache-enabled", "true"));
+      List<String> firstNames = new ArrayList<>();
+      try (PaimonPrimaryKeyManifestCache.ScanLease lease =
+          PaimonPrimaryKeyManifestCache.acquire(cachedWrapper, table)) {
+        IteratorSafeDrain.drain(lease.readFiles(snapshot, p0, 0));
+        countingIo.counter().opens.set(0);
+        java.util.Iterator<ManifestEntry> it =
+            lease.readFiles(snapshot, targetPartitions, targetBuckets);
+        while (it.hasNext()) {
+          ManifestEntry entry = it.next();
+          int partVal = entry.partition().getInt(0);
+          assertTrue(partVal == 0 || partVal == 2);
+          assertTrue(targetBuckets.contains(entry.bucket()));
+          firstNames.add(entry.file().fileName());
+        }
+      }
+      assertFalse(firstNames.isEmpty());
+
+      countingIo.counter().opens.set(0);
+      List<String> secondNames = new ArrayList<>();
+      try (PaimonPrimaryKeyManifestCache.ScanLease warmLease =
+          PaimonPrimaryKeyManifestCache.acquire(cachedWrapper, table)) {
+        java.util.Iterator<ManifestEntry> it =
+            warmLease.readFiles(snapshot, targetPartitions, targetBuckets);
+        while (it.hasNext()) {
+          ManifestEntry entry = it.next();
+          int warmStatsFields = entry.file().valueStats().minValues().getFieldCount();
+          if (dropStats) {
+            assertEquals(
+                0,
+                warmStatsFields,
+                "Warm ScanLease must apply dropStats() when manifest.delete-file-drop-stats=true");
+          } else {
+            assertTrue(
+                warmStatsFields > 0,
+                "Warm ScanLease must retain valueStats when manifest.delete-file-drop-stats=false");
+          }
+          secondNames.add(entry.file().fileName());
+        }
+      }
+      assertEquals(
+          0, countingIo.counter().opens.get(), "Warm SegmentsCache hit must open 0 manifests");
+      Collections.sort(firstNames);
+      Collections.sort(secondNames);
+      assertEquals(firstNames, secondNames);
+
+      Map<String, String> uncachedProps = new HashMap<>();
+      uncachedProps.put("cache-enabled", "true");
+      uncachedProps.put("cache.manifest.small-file-threshold", "1 b");
+      PaimonTable fallbackWrapper =
+          new PaimonTable(
+              TableIdentifier.of("batch-fallback-" + dropStats, "db", "batched_cache"),
+              table,
+              uncachedProps);
+      try (PaimonPrimaryKeyManifestCache.ScanLease fallbackLease =
+          PaimonPrimaryKeyManifestCache.acquire(fallbackWrapper, table)) {
+        java.util.Iterator<ManifestEntry> it =
+            fallbackLease.readFiles(snapshot, targetPartitions, targetBuckets);
+        assertTrue(it.hasNext());
+        while (it.hasNext()) {
+          ManifestEntry entry = it.next();
+          int statsFields = entry.file().valueStats().minValues().getFieldCount();
+          if (dropStats) {
+            assertEquals(
+                0,
+                statsFields,
+                "Uncached fallback must apply dropStats() when manifest.delete-file-drop-stats=true");
+          } else {
+            assertTrue(
+                statsFields > 0,
+                "Uncached fallback must retain valueStats when manifest.delete-file-drop-stats=false");
+          }
+        }
+      }
+    }
+  }
+
+  private static BinaryRow intPartitionRow(int value) {
+    BinaryRow row = new BinaryRow(1);
+    org.apache.paimon.data.BinaryRowWriter writer = new org.apache.paimon.data.BinaryRowWriter(row);
+    writer.writeInt(0, value);
+    writer.complete();
+    return row;
+  }
+
+  private static final class IteratorSafeDrain {
+    static void drain(java.util.Iterator<?> it) {
+      while (it.hasNext()) {
+        it.next();
+      }
+    }
+  }
 }

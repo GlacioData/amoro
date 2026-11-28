@@ -258,12 +258,16 @@ class TestPaimonPrimaryKeyCompactionExecutor {
     when(scan.withSnapshot(restoreSnapshot)).thenReturn(scan);
     when(scan.withPartitionBucket(any(BinaryRow.class), eq(0))).thenReturn(scan);
     when(scan.readFileIterator()).thenReturn(Collections.singletonList(entry).iterator());
+    when(entry.partition()).thenReturn(BinaryRow.EMPTY_ROW);
+    when(entry.bucket()).thenReturn(0);
     when(entry.totalBuckets()).thenReturn(1);
     when(entry.file()).thenReturn(dataFile);
-    when(indexFileHandler.scanHashIndex(restoreSnapshot, BinaryRow.EMPTY_ROW, 0))
-        .thenReturn(Optional.of(dynamicBucketIndex));
-    when(indexFileHandler.scan(restoreSnapshot, DELETION_VECTORS_INDEX, BinaryRow.EMPTY_ROW, 0))
-        .thenReturn(Collections.singletonList(deletionVectorIndex));
+    when(indexFileHandler.scan(
+            restoreSnapshot, DELETION_VECTORS_INDEX, Collections.singleton(BinaryRow.EMPTY_ROW)))
+        .thenReturn(
+            Collections.singletonMap(
+                org.apache.paimon.utils.Pair.of(BinaryRow.EMPTY_ROW, 0),
+                Collections.singletonList(deletionVectorIndex)));
     BatchWriteBuilder writeBuilder = mock(BatchWriteBuilder.class);
     InnerTableWrite write = mock(InnerTableWrite.class);
     when(compactTable.newBatchWriteBuilder()).thenReturn(writeBuilder);
@@ -298,7 +302,9 @@ class TestPaimonPrimaryKeyCompactionExecutor {
     assertSame(restoreSnapshot, restored.snapshot());
     assertEquals(1, restored.totalBuckets());
     assertEquals(Collections.singletonList(dataFile), restored.dataFiles());
-    assertSame(dynamicBucketIndex, restored.dynamicBucketIndex());
+    org.junit.jupiter.api.Assertions.assertNull(restored.dynamicBucketIndex());
+    verify(indexFileHandler, never())
+        .scanHashIndex(any(), any(BinaryRow.class), org.mockito.ArgumentMatchers.anyInt());
     assertEquals(Collections.singletonList(deletionVectorIndex), restored.deleteVectorsIndex());
   }
 

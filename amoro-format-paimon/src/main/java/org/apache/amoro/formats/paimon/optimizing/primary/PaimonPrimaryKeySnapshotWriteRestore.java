@@ -20,6 +20,7 @@ package org.apache.amoro.formats.paimon.optimizing.primary;
 
 import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
 
+import org.apache.amoro.formats.paimon.optimizing.PaimonPartitionIndexFileHandler;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.FileStore;
 import org.apache.paimon.Snapshot;
@@ -34,6 +35,7 @@ import org.apache.paimon.operation.WriteRestore;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.utils.HintFileUtils;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.SerializationUtils;
 import org.apache.paimon.utils.SnapshotManager;
 
@@ -44,6 +46,8 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -75,8 +79,6 @@ final class PaimonPrimaryKeySnapshotWriteRestore implements WriteRestore {
   private static final int MAX_CONSECUTIVE_SNAPSHOT_PROBES = 32;
 
   private final SnapshotManager snapshotManager;
-  private final FileStoreScan scan;
-  private final PaimonPrimaryKeyManifestCache.ScanLease scanLease;
   private final IndexFileHandler indexFileHandler;
   private long latestKnownSnapshotId;
   private final Snapshot snapshot;
@@ -106,39 +108,117 @@ final class PaimonPrimaryKeySnapshotWriteRestore implements WriteRestore {
     this.snapshotManager = table.snapshotManager();
     this.latestKnownSnapshotId = snapshotId;
     FileStore<?> store = table.store();
-    this.scanLease = scanLease;
-    this.scan = scanLease == null ? store.newScan() : scanLease.scan();
     this.indexFileHandler = store.newIndexFileHandler();
-    if (CoreOptions.fromMap(table.options()).manifestDeleteFileDropStats()) {
-      this.scan.dropStats();
-    }
+    CoreOptions coreOptions = CoreOptions.fromMap(table.options());
     this.snapshot = latestReachableSnapshot();
     this.dynamicIndex = table.bucketMode() == BucketMode.HASH_DYNAMIC;
-    this.deletionVectors = CoreOptions.fromMap(table.options()).deletionVectorsEnabled();
+    this.deletionVectors = coreOptions.deletionVectorsEnabled();
     // Paimon 1.4.2 AbstractFileStoreWrite#createWriterContainer creates a bucket writer after
-    // restore.
-    // Read data files, hash indexes, and deletion vectors for every unit from the same snapshot
-    // before allowing any writer to be created.
+    // restore. Prepare data files and deletion vectors for every unit from the same snapshot in a
+    // single batched pass before allowing any writer to be created.
     // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/AbstractFileStoreWrite.java#L446-L504
-    for (PaimonBucketCompactionUnit unit : units) {
-      if (unit == null || unit.getPartitionBytes() == null || unit.getBucket() < 0) {
-        throw new IllegalStateException("Invalid Paimon compaction unit");
+    Map<Pair<BinaryRow, Integer>, List<DataFileMeta>> filesByBucket = new LinkedHashMap<>();
+    Map<BinaryRow, BinaryRow> canonicalPartitions = new HashMap<>();
+    Set<BinaryRow> targetPartitions = new LinkedHashSet<>();
+    Set<Integer> targetBuckets = new HashSet<>();
+    if (!units.isEmpty()) {
+      int expectedPartitionFields = table.schema().partitionKeys().size();
+      for (PaimonBucketCompactionUnit unit : units) {
+        if (unit == null || unit.getPartitionBytes() == null || unit.getBucket() < 0) {
+          throw new IllegalStateException("Invalid Paimon compaction unit");
+        }
+        BinaryRow decoded = SerializationUtils.deserializeBinaryRow(unit.getPartitionBytes());
+        if (decoded.getFieldCount() != expectedPartitionFields) {
+          throw new IllegalStateException("Compaction partition does not match table schema");
+        }
+        BinaryRow partition = canonicalPartitions.computeIfAbsent(decoded, BinaryRow::copy);
+        Pair<BinaryRow, Integer> unitKey = Pair.of(partition, unit.getBucket());
+        if (filesByBucket.putIfAbsent(unitKey, new ArrayList<>()) != null) {
+          throw new IllegalStateException("Duplicate Paimon compaction bucket unit");
+        }
+        targetPartitions.add(partition);
+        targetBuckets.add(unit.getBucket());
       }
-      BinaryRow partition =
-          SerializationUtils.deserializeBinaryRow(unit.getPartitionBytes()).copy();
-      if (partition.getFieldCount() != table.schema().partitionKeys().size()) {
-        throw new IllegalStateException("Compaction partition does not match table schema");
+    }
+
+    Map<Pair<BinaryRow, Integer>, Integer> totalBucketsByUnit = new HashMap<>();
+    Map<Pair<BinaryRow, Integer>, List<IndexFileMeta>> dvFilesByBucket = Collections.emptyMap();
+    if (!filesByBucket.isEmpty()) {
+      // Paimon 1.4.2 reads ADD manifests in batches through the iterator, avoiding materializing
+      // all ManifestEntry objects in a plan. This restore scan sets no value filter or limit,
+      // so KeyValueFileStoreScan's post-plan filtering does not apply.
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/AbstractFileStoreScan.java#L390-L433
+      List<BinaryRow> partitionList = new ArrayList<>(targetPartitions);
+      final Iterator<ManifestEntry> entries;
+      if (scanLease == null) {
+        FileStoreScan uncachedScan = store.newScan();
+        if (coreOptions.manifestDeleteFileDropStats()) {
+          uncachedScan.dropStats();
+        }
+        entries =
+            PaimonPrimaryKeyManifestCache.configureScanFilters(
+                    uncachedScan,
+                    snapshot,
+                    partitionList,
+                    targetBuckets,
+                    filesByBucket.keySet(),
+                    false)
+                .readFileIterator();
+      } else {
+        entries =
+            scanLease.readFiles(snapshot, partitionList, targetBuckets, filesByBucket.keySet());
       }
-      Map<Integer, RestoreFiles> buckets =
-          prepared.computeIfAbsent(partition, key -> new HashMap<>());
-      if (buckets.containsKey(unit.getBucket())) {
-        throw new IllegalStateException("Duplicate Paimon compaction bucket unit");
+      collectDataFiles(entries, filesByBucket, totalBucketsByUnit, inputSchemaIds);
+
+      if (deletionVectors) {
+        // Push partition + DELETION_VECTORS_INDEX scalar filters into IndexManifestFile#read when
+        // using Paimon's stock IndexFileHandler so non-target partitions' dvRanges and HASH_INDEX
+        // entries are skipped at the InternalRow level during a single index-manifest pass.
+        if (indexFileHandler.getClass() == IndexFileHandler.class) {
+          Map<Pair<BinaryRow, Integer>, List<IndexFileMeta>> filteredDv = new HashMap<>();
+          PaimonPartitionIndexFileHandler.forPartitions(table, targetPartitions)
+              .forEach(
+                  snapshot,
+                  DELETION_VECTORS_INDEX,
+                  entry -> {
+                    Pair<BinaryRow, Integer> unitKey = Pair.of(entry.partition(), entry.bucket());
+                    if (filesByBucket.containsKey(unitKey)) {
+                      filteredDv
+                          .computeIfAbsent(unitKey, ignored -> new ArrayList<>())
+                          .add(entry.indexFile());
+                    }
+                  });
+          dvFilesByBucket = filteredDv;
+        } else {
+          dvFilesByBucket =
+              indexFileHandler.scan(snapshot, DELETION_VECTORS_INDEX, targetPartitions);
+        }
       }
-      RestoreFiles files = scanFiles(partition, unit.getBucket(), dynamicIndex, deletionVectors);
-      buckets.put(unit.getBucket(), files);
-      for (DataFileMeta file : files.dataFiles()) {
-        inputSchemaIds.add(file.schemaId());
-      }
+    }
+
+    // Paimon 1.4.2 DynamicBucketIndexMaintainer only mutates its IntHashSet on notifyNewRecord(),
+    // never during compact(), and prepareCommit() returns an empty list when modified == false.
+    // Leaving dynamicBucketIndex null skips downloading remote HASH_INDEX files and building
+    // million-entry IntHashSets while keeping persisted hash indexes untouched on commit.
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/index/DynamicBucketIndexMaintainer.java#L44-L108
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/AbstractFileStoreWrite.java#L450-L478
+    for (Map.Entry<Pair<BinaryRow, Integer>, List<DataFileMeta>> entry : filesByBucket.entrySet()) {
+      Pair<BinaryRow, Integer> unitKey = entry.getKey();
+      List<IndexFileMeta> deletionVectorIndexes =
+          deletionVectors
+              ? Collections.unmodifiableList(
+                  new ArrayList<>(dvFilesByBucket.getOrDefault(unitKey, Collections.emptyList())))
+              : null;
+      RestoreFiles restoreFiles =
+          new RestoreFiles(
+              snapshot,
+              totalBucketsByUnit.get(unitKey),
+              Collections.unmodifiableList(entry.getValue()),
+              null,
+              deletionVectorIndexes);
+      prepared
+          .computeIfAbsent(unitKey.getKey(), ignored -> new HashMap<>())
+          .put(unitKey.getValue(), restoreFiles);
     }
   }
 
@@ -179,58 +259,32 @@ final class PaimonPrimaryKeySnapshotWriteRestore implements WriteRestore {
         files.deleteVectorsIndex() == null ? null : new ArrayList<>(files.deleteVectorsIndex()));
   }
 
-  private RestoreFiles scanFiles(
-      BinaryRow partition,
-      int bucket,
-      boolean scanDynamicBucketIndex,
-      boolean scanDeleteVectorsIndex) {
-    List<DataFileMeta> dataFiles = new ArrayList<>();
-    // Paimon 1.4.2 reads ADD manifests in batches through the iterator, avoiding materializing
-    // all ManifestEntry objects in a plan. This restore scan sets no value filter or limit,
-    // so KeyValueFileStoreScan's post-plan filtering does not apply.
-    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/AbstractFileStoreScan.java#L390-L433
-    Iterator<ManifestEntry> entries =
-        scanLease == null
-            ? scan.withSnapshot(snapshot).withPartitionBucket(partition, bucket).readFileIterator()
-            : scanLease.readFiles(snapshot, partition, bucket);
-    Integer totalBuckets = extractDataFiles(entries, dataFiles);
-
-    IndexFileMeta dynamicBucketIndex =
-        scanDynamicBucketIndex
-            ? indexFileHandler.scanHashIndex(snapshot, partition, bucket).orElse(null)
-            : null;
-    List<IndexFileMeta> deletionVectorIndexes =
-        scanDeleteVectorsIndex
-            ? indexFileHandler.scan(snapshot, DELETION_VECTORS_INDEX, partition, bucket)
-            : null;
-    return new RestoreFiles(
-        snapshot,
-        totalBuckets,
-        Collections.unmodifiableList(dataFiles),
-        dynamicBucketIndex,
-        deletionVectorIndexes == null
-            ? null
-            : Collections.unmodifiableList(new ArrayList<>(deletionVectorIndexes)));
-  }
-
-  // Match Paimon 1.4.2 WriteRestore#extractDataFiles: validate bucket counts and return null
-  // for empty input. Unlike the native List-based helper, accept an iterator to avoid
-  // materializing the entries again.
+  // Match Paimon 1.4.2 WriteRestore#extractDataFiles: validate bucket counts per unit and accept
+  // an iterator to avoid materializing ManifestEntry lists again.
   // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/WriteRestore.java#L41-L54
-  static Integer extractDataFiles(Iterator<ManifestEntry> entries, List<DataFileMeta> dataFiles) {
-    Integer totalBuckets = null;
+  static void collectDataFiles(
+      Iterator<ManifestEntry> entries,
+      Map<Pair<BinaryRow, Integer>, List<DataFileMeta>> filesByBucket,
+      Map<Pair<BinaryRow, Integer>, Integer> totalBucketsByUnit,
+      Set<Long> inputSchemaIds) {
     while (entries.hasNext()) {
       ManifestEntry entry = entries.next();
-      if (totalBuckets != null && totalBuckets != entry.totalBuckets()) {
-        throw new RuntimeException(
+      Pair<BinaryRow, Integer> unitKey = Pair.of(entry.partition(), entry.bucket());
+      List<DataFileMeta> bucketFiles = filesByBucket.get(unitKey);
+      if (bucketFiles == null) {
+        continue;
+      }
+      Integer existingTotal = totalBucketsByUnit.putIfAbsent(unitKey, entry.totalBuckets());
+      if (existingTotal != null && existingTotal != entry.totalBuckets()) {
+        throw new IllegalStateException(
             String.format(
                 "Bucket data files has different total bucket number, %s vs %s, this should be a bug.",
-                totalBuckets, entry.totalBuckets()));
+                existingTotal, entry.totalBuckets()));
       }
-      totalBuckets = entry.totalBuckets();
-      dataFiles.add(entry.file());
+      DataFileMeta file = entry.file();
+      bucketFiles.add(file);
+      inputSchemaIds.add(file.schemaId());
     }
-    return totalBuckets;
   }
 
   private synchronized Snapshot latestReachableSnapshot() {

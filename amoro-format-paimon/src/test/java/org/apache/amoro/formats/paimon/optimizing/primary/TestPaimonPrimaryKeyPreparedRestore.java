@@ -72,18 +72,23 @@ public class TestPaimonPrimaryKeyPreparedRestore {
           new java.util.concurrent.atomic.AtomicInteger();
       doAnswer(
               invocation -> {
-                if (reads.incrementAndGet() == 1) {
-                  return invocation.callRealMethod();
-                }
+                reads.incrementAndGet();
+                @SuppressWarnings("unchecked")
+                java.util.Iterator<org.apache.paimon.manifest.ManifestEntry> delegate =
+                    (java.util.Iterator<org.apache.paimon.manifest.ManifestEntry>)
+                        invocation.callRealMethod();
                 return new java.util.Iterator<org.apache.paimon.manifest.ManifestEntry>() {
                   @Override
                   public boolean hasNext() {
-                    throw new IllegalStateException("second unit iterator failed");
+                    if (delegate.hasNext()) {
+                      return true;
+                    }
+                    throw new IllegalStateException("batched unit iterator failed mid-stream");
                   }
 
                   @Override
                   public org.apache.paimon.manifest.ManifestEntry next() {
-                    throw new java.util.NoSuchElementException();
+                    return delegate.next();
                   }
                 };
               })
@@ -104,7 +109,7 @@ public class TestPaimonPrimaryKeyPreparedRestore {
       assertThrows(
           IllegalStateException.class,
           () -> new PaimonPrimaryKeyCompactionExecutor(multi).execute());
-      verify(scan, times(2)).readFileIterator();
+      verify(scan, times(1)).readFileIterator();
       verify(tracked, never()).copy(anyMap());
       verify(tracked, never()).newBatchWriteBuilder();
       assertEquals(planned.getTargetSnapshotId(), old.latestSnapshot().get().id());
@@ -118,7 +123,7 @@ public class TestPaimonPrimaryKeyPreparedRestore {
     try (Catalog catalog = catalog(warehouse)) {
       Map<String, String> opts = options(true);
       opts.put("bucket", dynamic ? "-1" : "1");
-      opts.put("deletion-vectors.enabled", String.valueOf(!dynamic));
+      opts.put("deletion-vectors.enabled", "true");
       FileStoreTable table = table(catalog, "index_failure", opts);
       append(table, GenericRow.of(1, 10, 20, 1L));
       PaimonPrimaryKeyCompactionInput planned = input(table, OptimizingType.MINOR, 99L);
@@ -131,17 +136,12 @@ public class TestPaimonPrimaryKeyPreparedRestore {
       doReturn(indexes).when(store).newIndexFileHandler();
       org.apache.paimon.Snapshot snapshot = table.latestSnapshot().get();
       IllegalStateException failure = new IllegalStateException("index scan failed");
-      if (dynamic) {
-        doThrow(failure).when(indexes).scanHashIndex(snapshot, BinaryRow.EMPTY_ROW, 0);
-      } else {
-        doThrow(failure)
-            .when(indexes)
-            .scan(
-                snapshot,
-                org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX,
-                BinaryRow.EMPTY_ROW,
-                0);
-      }
+      doThrow(failure)
+          .when(indexes)
+          .scan(
+              snapshot,
+              org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX,
+              Collections.singleton(BinaryRow.EMPTY_ROW));
       PaimonPrimaryKeyCompactionInput input =
           new PaimonPrimaryKeyCompactionInput(
               wrap(tracked),
@@ -156,6 +156,11 @@ public class TestPaimonPrimaryKeyPreparedRestore {
               IllegalStateException.class,
               () -> new PaimonPrimaryKeyCompactionExecutor(input).execute());
       assertEquals(failure, error.getCause());
+      verify(indexes, never())
+          .scanHashIndex(
+              org.mockito.ArgumentMatchers.any(),
+              org.mockito.ArgumentMatchers.any(BinaryRow.class),
+              org.mockito.ArgumentMatchers.anyInt());
       assertEquals(
           "Failed to prepare Paimon compaction inputs: table="
               + input.getTable().id()
