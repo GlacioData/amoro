@@ -176,6 +176,16 @@ public class DDLReverser<T> {
             metadataChangeHandler.changeColumnsRequire(
                 currentSchema.getName(), currentSchema.isRequired()));
       }
+      for (Map.Entry<String, Boolean> component :
+          currentSchema.getRequiredComponents().entrySet()) {
+        String path = component.getKey();
+        Boolean wasRequired = preSchema.getRequiredComponents().get(path);
+        if (wasRequired != null && !wasRequired.equals(component.getValue())) {
+          result.add(
+              metadataChangeHandler.changeColumnsRequire(
+                  currentSchema.getName() + "." + path, component.getValue()));
+        }
+      }
     }
 
     return result;

@@ -19,6 +19,7 @@
 package org.apache.amoro.table.descriptor;
 
 import org.apache.amoro.shade.guava32.com.google.common.base.MoreObjects;
+import org.apache.amoro.shade.guava32.com.google.common.collect.ImmutableMap;
 
 import javax.annotation.Nullable;
 
@@ -73,6 +74,10 @@ public interface TableMetaExtract<T> {
 
     private final String type;
 
+    private final String addColumnType;
+
+    private final Map<String, Boolean> requiredComponents;
+
     private final String comment;
 
     private final boolean required;
@@ -84,10 +89,29 @@ public interface TableMetaExtract<T> {
         String type,
         String comment,
         boolean required) {
+      this(id, parentId, name, type, comment, required, type, ImmutableMap.of());
+    }
+
+    /**
+     * @param addColumnType SQL type used when adding the field, including nested struct constraints
+     * @param requiredComponents required flags keyed by relative collection paths such as {@code
+     *     element.value}
+     */
+    public InternalSchema(
+        int id,
+        @Nullable Integer parentId,
+        String name,
+        String type,
+        String comment,
+        boolean required,
+        String addColumnType,
+        Map<String, Boolean> requiredComponents) {
       this.id = id;
       this.parentId = parentId;
       this.name = name;
       this.type = type;
+      this.addColumnType = addColumnType;
+      this.requiredComponents = ImmutableMap.copyOf(requiredComponents);
       this.comment = comment;
       this.required = required;
     }
@@ -116,8 +140,12 @@ public interface TableMetaExtract<T> {
       return required;
     }
 
+    public Map<String, Boolean> getRequiredComponents() {
+      return requiredComponents;
+    }
+
     public String columnString() {
-      return String.format("%s %s", name, type);
+      return String.format("%s %s", name, addColumnType);
     }
 
     @Override
