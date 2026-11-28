@@ -91,6 +91,7 @@ import java.io.FileNotFoundException;
 import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
@@ -1136,6 +1137,123 @@ class TestPaimonAppendFileScanner {
     assertTrue(result.files().isEmpty());
   }
 
+  @Test
+  void fullRewriteReloadFiltersUnawareDvManifestByTargetPartitions(@TempDir Path warehouse)
+      throws Exception {
+    Catalog catalog = fsCatalog(warehouse);
+    Map<String, String> options = new HashMap<>();
+    options.put("deletion-vectors.enabled", "true");
+    options.put("target-file-size", "1 kb");
+    options.put("compaction.delete-ratio-threshold", "0.8");
+    Table table = createAppendOnlyTable(catalog, "t_dv_target_reload", options, true);
+
+    byte[] rawBytes = new byte[4 * 1024];
+    new Random(77L).nextBytes(rawBytes);
+    String largePayload = Base64.getEncoder().encodeToString(rawBytes);
+    // Partition "dt=1" has one large clean file + one small problem file -> selected for FULL.
+    writeRecords(
+        table,
+        Arrays.asList(
+            GenericRow.of(
+                1, BinaryString.fromString(largePayload), BinaryString.fromString("dt=1")),
+            GenericRow.of(
+                2, BinaryString.fromString(largePayload), BinaryString.fromString("dt=1"))));
+    writeRecords(
+        table,
+        Collections.singletonList(
+            GenericRow.of(3, BinaryString.fromString("tiny"), BinaryString.fromString("dt=1"))));
+    // Partition "dt=2" and nullable partition each have one large file with low delete ratio
+    // (<0.8).
+    writeRecords(
+        table,
+        Arrays.asList(
+            GenericRow.of(
+                10, BinaryString.fromString(largePayload), BinaryString.fromString("dt=2")),
+            GenericRow.of(
+                11, BinaryString.fromString(largePayload), BinaryString.fromString("dt=2"))));
+    writeRecords(
+        table,
+        Arrays.asList(
+            GenericRow.of(20, BinaryString.fromString(largePayload), null),
+            GenericRow.of(21, BinaryString.fromString(largePayload), null)));
+
+    AppendOnlyFileStoreTable appendTable =
+        (AppendOnlyFileStoreTable) catalog.getTable(Identifier.create("db1", "t_dv_target_reload"));
+    Map<BinaryRow, List<DataFileMeta>> byPart = new HashMap<>();
+    appendTable
+        .store()
+        .newScan()
+        .plan()
+        .files()
+        .forEach(
+            e ->
+                byPart
+                    .computeIfAbsent(e.partition().copy(), ignored -> new ArrayList<>())
+                    .add(e.file()));
+    for (Map.Entry<BinaryRow, List<DataFileMeta>> entry : byPart.entrySet()) {
+      AppendOnlyFileStoreTable latest =
+          (AppendOnlyFileStoreTable)
+              catalog.getTable(Identifier.create("db1", "t_dv_target_reload"));
+      org.apache.paimon.deletionvectors.append.AppendDeleteFileMaintainer maintainer =
+          org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer.forUnawareAppend(
+              latest.store().newIndexFileHandler(),
+              latest.snapshotManager().latestSnapshot(),
+              entry.getKey());
+      org.apache.paimon.deletionvectors.BitmapDeletionVector dv =
+          new org.apache.paimon.deletionvectors.BitmapDeletionVector();
+      dv.delete(0);
+      maintainer.notifyNewDeletionVector(entry.getValue().get(0).fileName(), dv);
+      List<IndexFileMeta> added =
+          maintainer.persist().stream()
+              .filter(e -> e.kind() == FileKind.ADD)
+              .map(IndexManifestEntry::indexFile)
+              .collect(java.util.stream.Collectors.toList());
+      try (BatchTableCommit commit = latest.newBatchWriteBuilder().newCommit()) {
+        commit.commit(
+            Collections.singletonList(
+                new org.apache.paimon.table.sink.CommitMessageImpl(
+                    entry.getKey(),
+                    0,
+                    -1,
+                    org.apache.paimon.io.DataIncrement.emptyIncrement(),
+                    new org.apache.paimon.io.CompactIncrement(
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        added,
+                        Collections.emptyList()))));
+      }
+    }
+
+    AppendOnlyFileStoreTable withDvs =
+        (AppendOnlyFileStoreTable) catalog.getTable(Identifier.create("db1", "t_dv_target_reload"));
+    PaimonHealthEvaluationContext healthContext =
+        PaimonHealthEvaluationContext.capture(withDvs, "db1.t_dv_target_reload", null);
+    OptimizingConfig fullCfg =
+        new OptimizingConfig()
+            .setEnabled(true)
+            .setMinorLeastInterval(1)
+            .setFullTriggerInterval(1)
+            .setFullRewriteAllFiles(true)
+            .setMaxTaskSize(64L * 1024 * 1024);
+    OptimizationContext runtime = mock(OptimizationContext.class);
+    when(runtime.getOptimizingConfig()).thenReturn(fullCfg);
+    PaimonAppendSnapshotAnalysis analysis =
+        PaimonAppendFileScanner.analyze(withDvs, healthContext, runtime, null, 10_000L);
+    assertEquals(1, analysis.plannerFiles().size());
+
+    PaimonPlanContext fullContext =
+        PaimonPlanContext.forOptions(
+            withDvs.coreOptions(), fullCfg, 0L, 0L, 0L, 1.0, 64L * 1024 * 1024, 10_000L);
+    PaimonAppendFileScanner scanner =
+        new PaimonAppendFileScanner(withDvs, healthContext, fullContext, null);
+    Map<BinaryRow, List<PaimonFileCandidate>> candidates = scanner.candidatesFromAnalysis(analysis);
+    assertEquals(1, candidates.size());
+    assertEquals(2, candidates.values().iterator().next().size());
+    assertEquals(2, scanner.lastTargetedDvSkippedRowCount());
+    assertEquals(1, scanner.lastTargetedDvDeserializedEntryCount());
+  }
+
   private static Catalog fsCatalog(Path warehouse) {
     Map<String, String> props = new HashMap<>();
     props.put(CatalogOptions.WAREHOUSE.key(), warehouse.toUri().toString());
@@ -1231,6 +1349,54 @@ class TestPaimonAppendFileScanner {
         .flatMap(List::stream)
         .map(PaimonFileCandidate::fileName)
         .collect(Collectors.toSet());
+  }
+
+  @Test
+  void partitionIndexHandlerEnforcesPartitionRowFilterOnAllReadEntryPoints(@TempDir Path warehouse)
+      throws Exception {
+    Catalog catalog = fsCatalog(warehouse);
+    Map<String, String> opts = new HashMap<>();
+    opts.put("deletion-vectors.enabled", "true");
+    Table raw = createAppendOnlyTable(catalog, "t_dv_generic_scan", opts, true);
+    writeRecords(
+        raw,
+        Arrays.asList(
+            GenericRow.of(1, BinaryString.fromString("v1"), BinaryString.fromString("p0")),
+            GenericRow.of(2, BinaryString.fromString("v2"), BinaryString.fromString("p1"))));
+
+    AppendOnlyFileStoreTable table =
+        (AppendOnlyFileStoreTable) catalog.getTable(Identifier.create("db1", "t_dv_generic_scan"));
+    List<IndexManifestEntry> entries =
+        Arrays.asList(
+            unawareIndexEntry(partition("p0"), "f0", 0, 10, 1L, "idx-0"),
+            unawareIndexEntry(partition("p1"), "f1", 0, 10, 1L, "idx-1"));
+    String indexManifest =
+        table
+            .store()
+            .indexManifestFileFactory()
+            .create()
+            .writeIndexFiles(null, entries, table.bucketMode());
+    org.apache.paimon.Snapshot withDv = mock(org.apache.paimon.Snapshot.class);
+    when(withDv.indexManifest()).thenReturn(indexManifest);
+
+    org.apache.amoro.formats.paimon.optimizing.PaimonPartitionIndexFileHandler handler =
+        org.apache.amoro.formats.paimon.optimizing.PaimonPartitionIndexFileHandler
+            .forUnawarePartition(table, partition("p1"));
+    List<IndexManifestEntry> filtered =
+        handler.scan(withDv, entry -> "DELETION_VECTORS".equals(entry.indexFile().indexType()));
+    assertEquals(1, filtered.size());
+    assertEquals(partition("p1"), filtered.get(0).partition());
+    assertEquals(2, handler.inspectedRowCount());
+    assertEquals(1, handler.skippedRowCount());
+    assertEquals(1, handler.deserializedEntryCount());
+
+    List<IndexManifestEntry> directManifest = handler.readManifest(indexManifest);
+    assertEquals(1, directManifest.size());
+    assertEquals(partition("p1"), directManifest.get(0).partition());
+
+    List<IndexManifestEntry> directWithIo = handler.readManifestWithIOException(indexManifest);
+    assertEquals(1, directWithIo.size());
+    assertEquals(partition("p1"), directWithIo.get(0).partition());
   }
 
   private static int countFiles(Map<BinaryRow, List<PaimonFileCandidate>> files) {
