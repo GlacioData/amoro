@@ -301,8 +301,14 @@ public class PaimonTable implements AmoroTable<Table>, Serializable {
         (appendTable.bucketMode() == BucketMode.HASH_FIXED
                 || appendTable.bucketMode() == BucketMode.BUCKET_UNAWARE)
             && optimizingNecessary);
+    PaimonAppendSnapshotAnalysis publishedAnalysis =
+        optimizingNecessary ? analysis : analysis.withoutPlannerFacts();
     return new PendingInputResult(
-        pendingInput, optimizingPendingInput, optimizingNecessary, analysis, nextEvaluationTime);
+        pendingInput,
+        optimizingPendingInput,
+        optimizingNecessary,
+        publishedAnalysis,
+        nextEvaluationTime);
   }
 
   @Override

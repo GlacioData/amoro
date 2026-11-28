@@ -131,11 +131,9 @@ class TestPaimonAppendAnalysisCoverage {
       PaimonHealthEvaluationContext context =
           PaimonHealthEvaluationContext.capture(
               table, wrapper.id().toString(), null, wrapper.properties());
+      // Coverage is about reusing bounded facts, including inputs with no refresh-time demand.
       PaimonAppendSnapshotAnalysis analysis =
-          sourceFiltered
-              ? PaimonAppendFileScanner.analyze(table, context, filter(table, 0))
-              : (PaimonAppendSnapshotAnalysis)
-                  wrapper.evaluatePendingInput(null, 100).get().tableAnalysis().get();
+          PaimonAppendFileScanner.analyze(table, context, sourceFiltered ? filter(table, 0) : null);
       assertEquals(9, analysis.fullSnapshotFileCount());
       assertEquals(limit < (sourceFiltered ? 3 : 9), analysis.plannerFilesTruncated());
       int sourcePartition = analysis.plannerFiles().get(0).partition().getInt(0);

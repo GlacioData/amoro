@@ -55,6 +55,22 @@ final class PaimonFixedBucketTaskPacker {
       PaimonPartitionEvaluation evaluation,
       long snapshotId,
       PaimonAppendRewriteOptions rewriteOptions) {
+    return publishableTasks(
+        table,
+        window,
+        evaluation,
+        snapshotId,
+        rewriteOptions,
+        PaimonFixedBucketTask.binding(table));
+  }
+
+  Stream<PaimonFixedBucketTask> publishableTasks(
+      PaimonTable table,
+      PaimonFixedBucketFileWindow window,
+      PaimonPartitionEvaluation evaluation,
+      long snapshotId,
+      PaimonAppendRewriteOptions rewriteOptions,
+      PaimonFixedBucketTask.Binding binding) {
     PaimonFixedBucketTaskSerializer serializer = new PaimonFixedBucketTaskSerializer();
     // Paimon manifest entries carry the native bucket layout. Reuse the proven window's scope.
     return pack(window, evaluation).stream()
@@ -74,7 +90,12 @@ final class PaimonFixedBucketTaskPacker {
             entries ->
                 serializer
                     .splitForPublication(
-                        table, entries, snapshotId, evaluation.optimizingType(), rewriteOptions)
+                        table,
+                        entries,
+                        snapshotId,
+                        evaluation.optimizingType(),
+                        rewriteOptions,
+                        binding)
                     .stream())
         .filter(
             task ->

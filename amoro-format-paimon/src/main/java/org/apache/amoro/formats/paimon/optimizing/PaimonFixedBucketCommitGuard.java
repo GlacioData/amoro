@@ -18,6 +18,8 @@
 
 package org.apache.amoro.formats.paimon.optimizing;
 
+import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.optimizing.plan.PaimonAppendUnitKey;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.fs.Path;
@@ -31,6 +33,7 @@ import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.ScanMode;
+import org.apache.paimon.utils.FileStorePathFactory;
 
 import javax.annotation.Nullable;
 
@@ -38,6 +41,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -70,7 +74,9 @@ public final class PaimonFixedBucketCommitGuard {
     }
     require(tasks.size() == messages.size(), "Fixed task/message count mismatch");
     PaimonFixedBucketCommitGuard guard = null;
+    AliasPathFactories validationPaths = null;
     Iterator<CommitMessage> outputs = messages.iterator();
+    Map<PaimonTable, PaimonFixedBucketTask.Binding> bindings = new IdentityHashMap<>();
     for (PaimonCompactionTask task : tasks) {
       PaimonCompactionInput input = task.getInput();
       require(isFixed(input), "Mixed fixed/unaware commit tasks");
@@ -80,7 +86,8 @@ public final class PaimonFixedBucketCommitGuard {
       PaimonFixedBucketTask payload =
           new PaimonFixedBucketTaskSerializer()
               .deserialize(input.getSerializerVersion(), input.getTaskBytes());
-      payload.validateBinding(input.getTable());
+      payload.validateBinding(
+          bindings.computeIfAbsent(input.getTable(), PaimonFixedBucketTask::binding));
       require(payload.snapshotId() == input.getTargetSnapshotId(), "Fixed snapshot mismatch");
       require(payload.tablePath().equals(current.location().toString()), "Fixed table mismatch");
       AppendOnlyFileStoreTable bound = (AppendOnlyFileStoreTable) input.getTable().originalTable();
@@ -88,6 +95,7 @@ public final class PaimonFixedBucketCommitGuard {
         // Paimon ac223f47, table/AbstractFileStoreTable.java:382-393 preserves bound options.
         // Commit the published task configuration; a later DDL belongs to the next plan.
         guard = new PaimonFixedBucketCommitGuard(bound, payload.snapshotId());
+        validationPaths = new AliasPathFactories(guard.table);
       } else {
         require(
             guard.sourceSnapshot == payload.snapshotId()
@@ -111,14 +119,11 @@ public final class PaimonFixedBucketCommitGuard {
               && compact.deletedIndexFiles().isEmpty()
               && !compact.compactAfter().isEmpty(),
           "Fixed output must contain only an ordinary nonempty rewrite");
-      PaimonFixedBucketOutputValidator.validate(bound, payload, task.getOutput(), message);
+      PaimonFixedBucketOutputValidator.validate(
+          bound, payload, task.getOutput(), message, validationPaths);
       guard.addFiles(message, compact.compactBefore(), guard.before);
       guard.addFiles(message, compact.compactAfter(), guard.after);
-      DataFilePathFactory paths =
-          bound
-              .store()
-              .pathFactory()
-              .createDataFilePathFactory(message.partition(), message.bucket());
+      DataFilePathFactory paths = validationPaths.forBucket(message.partition(), message.bucket());
       for (DataFileMeta file : compact.compactAfter()) {
         for (Path path : file.collectFiles(paths)) {
           require(guard.outputPaths.add(path), "Duplicate fixed output data/index path");
@@ -159,14 +164,16 @@ public final class PaimonFixedBucketCommitGuard {
     for (FileEntry.Identifier file : after.keySet()) {
       units.computeIfAbsent(file.partition, ignored -> new HashSet<>()).add(file.bucket);
     }
-    validateNoOutputAliases(table.snapshotManager().snapshot(sourceSnapshot), units);
+    AliasPathFactories factories = new AliasPathFactories(table);
+    validateNoOutputAliases(table.snapshotManager().snapshot(sourceSnapshot), units, factories);
     Snapshot latest = table.latestSnapshot().get();
     if (latest.id() != sourceSnapshot) {
-      validateNoOutputAliases(latest, units);
+      validateNoOutputAliases(latest, units, factories);
     }
   }
 
-  private void validateNoOutputAliases(Snapshot snapshot, Map<BinaryRow, Set<Integer>> units) {
+  private void validateNoOutputAliases(
+      Snapshot snapshot, Map<BinaryRow, Set<Integer>> units, AliasPathFactories factories) {
     // Paimon ac223f47, manifest/FileEntry.java:85-159 includes index metadata in identity.
     // DataFileMeta.java:332-336 also aligns extra index paths with the data file directory.
     // Compare all physical paths: altered metadata must not disguise retained data or indexes
@@ -182,16 +189,49 @@ public final class PaimonFixedBucketCommitGuard {
             // Preserve exact partition/bucket pairs, not their Cartesian product. Do not filter
             // totalBuckets here: aliases from an older bucket layout must remain detectable.
             .withTotalAwareBucketFilter(
-                (partition, bucket, total) ->
-                    units.containsKey(partition) && units.get(partition).contains(bucket))
+                (partition, bucket, total) -> {
+                  Set<Integer> selected = units.get(partition);
+                  return selected != null && selected.contains(bucket);
+                })
             .readFileIterator();
     while (active.hasNext()) {
       ManifestEntry file = active.next();
-      DataFilePathFactory paths =
-          table.store().pathFactory().createDataFilePathFactory(file.partition(), file.bucket());
+      DataFilePathFactory paths = factories.forBucket(file.partition(), file.bucket());
       for (Path path : file.file().collectFiles(paths)) {
         require(!outputPaths.contains(path), "Fixed rewrite output reuses active data/index path");
       }
+    }
+  }
+
+  static final class AliasPathFactories {
+    private final AppendOnlyFileStoreTable table;
+    private final Map<PaimonAppendUnitKey, DataFilePathFactory> buckets = new HashMap<>();
+    private FileStorePathFactory tablePaths;
+
+    AliasPathFactories(AppendOnlyFileStoreTable table) {
+      this.table = table;
+    }
+
+    FileStorePathFactory tablePaths() {
+      if (tablePaths == null) {
+        // Source:
+        // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/AbstractFileStore.java#L126-L147
+        // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/utils/FileStorePathFactory.java#L108
+        // Reuse one factory per single-threaded validation pass instead of allocating per task;
+        // FileStorePathFactory.getPartitionString (#L251) is not thread-safe.
+        tablePaths = table.store().pathFactory();
+      }
+      return tablePaths;
+    }
+
+    DataFilePathFactory forBucket(BinaryRow partition, int bucket) {
+      DataFilePathFactory paths = buckets.get(PaimonAppendUnitKey.lookupView(partition, bucket));
+      if (paths == null) {
+        PaimonAppendUnitKey key = new PaimonAppendUnitKey(partition, bucket);
+        paths = tablePaths().createDataFilePathFactory(key.partition(), bucket);
+        buckets.put(key, paths);
+      }
+      return paths;
     }
   }
 

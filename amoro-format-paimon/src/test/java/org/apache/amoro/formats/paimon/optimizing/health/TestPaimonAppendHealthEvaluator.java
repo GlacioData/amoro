@@ -201,6 +201,64 @@ public class TestPaimonAppendHealthEvaluator {
     }
   }
 
+  @Test
+  public void intactRowFastPathMatchesExactFormulaAcross2Pow53Boundary() {
+    long boundary = 1L << 53;
+    for (long rows : new long[] {0L, 1L, 100L, boundary - 1L, boundary, boundary + 1L}) {
+      PaimonAppendHealthEvaluator.UnitAccumulator intactOnly = evaluator().newUnitAccumulator();
+      intactOnly.addFile(TARGET_SIZE, rows, 0L);
+      PaimonAppendHealthEvaluator.Result intactResult =
+          evaluator()
+              .evaluate(Collections.singletonList(intactOnly.snapshot()), neutralActivity(100));
+      assertEquals(100, intactResult.deleteScore(), "rows=" + rows);
+      assertEquals(rows, intactResult.totalRecordCount(), "rows=" + rows);
+
+      if (rows > 0L) {
+        long deletedFileRows = Math.max(2L, rows);
+        long deletedRows = Math.max(1L, deletedFileRows / 2L);
+        PaimonAppendHealthEvaluator.UnitAccumulator mixed = evaluator().newUnitAccumulator();
+        mixed.addFile(TARGET_SIZE, rows, 0L);
+        mixed.addFile(TARGET_SIZE, deletedFileRows, deletedRows);
+        PaimonAppendHealthEvaluator.Result mixedResult =
+            evaluator().evaluate(Collections.singletonList(mixed.snapshot()), neutralActivity(100));
+
+        double liveRatio = (double) (deletedFileRows - deletedRows) / deletedFileRows;
+        java.math.BigDecimal expectedIntactWeight =
+            rows <= boundary
+                ? java.math.BigDecimal.valueOf(rows)
+                : java.math.BigDecimal.valueOf(rows * StrictMath.pow(1.0D, 2.3D));
+        java.math.BigDecimal expectedDeletedWeight =
+            java.math.BigDecimal.valueOf(deletedFileRows * StrictMath.pow(liveRatio, 2.3D));
+        long totalRows = Math.addExact(rows, deletedFileRows);
+        int expectedDeleteScore =
+            (int)
+                Math.round(
+                    100.0D
+                        * expectedIntactWeight
+                            .add(expectedDeletedWeight)
+                            .divide(
+                                java.math.BigDecimal.valueOf(totalRows),
+                                java.math.MathContext.DECIMAL128)
+                            .doubleValue());
+        int brokenScoreWithoutIntact =
+            (int)
+                Math.round(
+                    100.0D
+                        * expectedDeletedWeight
+                            .divide(
+                                java.math.BigDecimal.valueOf(totalRows),
+                                java.math.MathContext.DECIMAL128)
+                            .doubleValue());
+        assertEquals(expectedDeleteScore, mixedResult.deleteScore(), "rows=" + rows);
+        org.junit.jupiter.api.Assertions.assertNotEquals(
+            brokenScoreWithoutIntact,
+            mixedResult.deleteScore(),
+            "Intact rows must contribute full healthy weight: rows=" + rows);
+        assertEquals(totalRows, mixedResult.totalRecordCount(), "rows=" + rows);
+      }
+    }
+  }
+
   private void assertFileAnchor(
       Iterable<PaimonAppendHealthEvaluator.UnitStatistics> units,
       int expectedFileScore,

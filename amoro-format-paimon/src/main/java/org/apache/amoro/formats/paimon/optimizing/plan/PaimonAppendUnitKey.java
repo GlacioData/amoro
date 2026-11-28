@@ -27,12 +27,34 @@ public final class PaimonAppendUnitKey {
 
   public PaimonAppendUnitKey(BinaryRow partition, int bucket) {
     // Paimon ac223f47, manifest/FileEntry.java:49-55: never infer bucket from a path string.
-    this.partition = partition.copy();
+    this(partition, bucket, true);
+  }
+
+  private PaimonAppendUnitKey(BinaryRow partition, int bucket, boolean copy) {
+    this.partition = copy ? partition.copy() : partition;
     this.bucket = bucket;
+  }
+
+  /** Wraps an already-interned immutable {@link BinaryRow} without duplicating its bytes. */
+  public static PaimonAppendUnitKey ofCanonical(BinaryRow ownedPartition, int bucket) {
+    return new PaimonAppendUnitKey(ownedPartition, bucket, false);
+  }
+
+  /**
+   * Transient zero-copy key strictly for {@code Map.get} / {@code Map.containsKey} lookups; never
+   * store this view as a retained map key when {@code transientPartition} may be reused by a
+   * serializer.
+   */
+  public static PaimonAppendUnitKey lookupView(BinaryRow transientPartition, int bucket) {
+    return new PaimonAppendUnitKey(transientPartition, bucket, false);
   }
 
   public BinaryRow partition() {
     return partition.copy();
+  }
+
+  BinaryRow partitionView() {
+    return partition;
   }
 
   public int bucket() {

@@ -122,15 +122,19 @@ public final class PaimonFixedBucketTask {
       long snapshotId,
       OptimizingType optimizingType,
       PaimonAppendRewriteOptions rewriteOptions) {
+    return from(wrapper, entries, snapshotId, optimizingType, rewriteOptions, binding(wrapper));
+  }
+
+  public static PaimonFixedBucketTask from(
+      PaimonTable wrapper,
+      List<ManifestEntry> entries,
+      long snapshotId,
+      OptimizingType optimizingType,
+      PaimonAppendRewriteOptions rewriteOptions,
+      Binding expectedBinding) {
     if (!(wrapper.originalTable() instanceof AppendOnlyFileStoreTable)) {
       throw new IllegalArgumentException("Fixed task requires AppendOnlyFileStoreTable");
     }
-    AppendOnlyFileStoreTable table = (AppendOnlyFileStoreTable) wrapper.originalTable();
-    PaimonAppendCapabilities.fixedBucketRejection(table)
-        .ifPresent(
-            reason -> {
-              throw new IllegalArgumentException(reason);
-            });
     if (entries == null
         || entries.isEmpty()
         || entries.size() > PaimonFixedBucketTaskSerializer.MAX_FILES) {
@@ -144,51 +148,84 @@ public final class PaimonFixedBucketTask {
           || !entry.partition().equals(first.partition())
           || entry.bucket() != first.bucket()
           || entry.totalBuckets() != first.totalBuckets()
-          || entry.totalBuckets() != table.coreOptions().bucket()) {
+          || entry.totalBuckets() != expectedBinding.totalBuckets) {
         throw new IllegalArgumentException("Mixed or incompatible manifest bucket layout");
       }
     }
     PaimonFixedBucketTask task =
         new PaimonFixedBucketTask(
-            wrapper.id().toString(),
-            table.location().toString(),
+            expectedBinding.tableId,
+            expectedBinding.tablePath,
             first.partition(),
             first.bucket(),
             first.totalBuckets(),
             snapshotId,
-            table.schema().id(),
-            table.coreOptions().bucketAppendOrdered(),
+            expectedBinding.schemaId,
+            expectedBinding.ordered,
             rewriteOptions.fullRewriteAllFiles(),
             optimizingType,
             rewriteOptions.source(),
-            PaimonAppendCapabilities.rewriteFingerprint(table),
+            expectedBinding.fingerprint,
             entries.stream().map(ManifestEntry::file).collect(Collectors.toList()));
-    task.validateBinding(wrapper);
+    task.validateBinding(expectedBinding);
     return task;
   }
 
   /** Check both freshly-built inputs and deserialized inputs before any writer is created. */
   public void validateBinding(PaimonTable wrapper) {
+    validateBinding(binding(wrapper));
+  }
+
+  public static Binding binding(PaimonTable wrapper) {
     if (wrapper == null || !(wrapper.originalTable() instanceof AppendOnlyFileStoreTable)) {
       throw new IllegalArgumentException("Fixed task requires a bound Append table");
     }
-    AppendOnlyFileStoreTable table = (AppendOnlyFileStoreTable) wrapper.originalTable();
-    if (PaimonAppendCapabilities.fixedBucketRejection(table).isPresent()
-        || !PaimonOptimizingEligibility.isEligible(wrapper.properties())) {
-      throw new IllegalArgumentException("Bound fixed task options are not eligible");
-    }
-    PaimonAppendRewriteOptions rewriteOptions =
-        PaimonAppendRewriteOptions.from(wrapper.properties());
-    if (!tableId.equals(wrapper.id().toString())
-        || !tablePath.equals(table.location().toString())
-        || schemaId != table.schema().id()
-        || totalBuckets != table.coreOptions().bucket()
-        || ordered != table.coreOptions().bucketAppendOrdered()
-        || partition.getFieldCount() != table.schema().partitionKeys().size()
-        || rewriteAll != rewriteOptions.fullRewriteAllFiles()
-        || rewriteSource != rewriteOptions.source()
-        || !rewriteFingerprint.equals(PaimonAppendCapabilities.rewriteFingerprint(table))) {
+    return new Binding(wrapper, (AppendOnlyFileStoreTable) wrapper.originalTable());
+  }
+
+  public void validateBinding(Binding expected) {
+    Objects.requireNonNull(expected, "expected");
+    if (!tableId.equals(expected.tableId)
+        || !tablePath.equals(expected.tablePath)
+        || schemaId != expected.schemaId
+        || totalBuckets != expected.totalBuckets
+        || ordered != expected.ordered
+        || partition.getFieldCount() != expected.partitionArity
+        || rewriteAll != expected.rewriteOptions.fullRewriteAllFiles()
+        || rewriteSource != expected.rewriteOptions.source()
+        || !rewriteFingerprint.equals(expected.fingerprint)) {
       throw new IllegalArgumentException("Fixed task table identity or execution binding mismatch");
+    }
+  }
+
+  public static final class Binding {
+    private final String tableId;
+    private final String tablePath;
+    private final long schemaId;
+    private final int totalBuckets;
+    private final boolean ordered;
+    private final int partitionArity;
+    private final PaimonAppendRewriteOptions rewriteOptions;
+    private final String fingerprint;
+
+    private Binding(PaimonTable wrapper, AppendOnlyFileStoreTable table) {
+      java.util.Map<String, String> properties = wrapper.properties();
+      if (PaimonAppendCapabilities.fixedBucketRejection(table).isPresent()
+          || !PaimonOptimizingEligibility.isEligible(properties)) {
+        throw new IllegalArgumentException("Bound fixed task options are not eligible");
+      }
+      this.rewriteOptions = PaimonAppendRewriteOptions.from(properties);
+      this.tableId = wrapper.id().toString();
+      this.tablePath = table.location().toString();
+      this.schemaId = table.schema().id();
+      this.totalBuckets = table.coreOptions().bucket();
+      this.ordered = table.coreOptions().bucketAppendOrdered();
+      this.partitionArity = table.schema().partitionKeys().size();
+      this.fingerprint = PaimonAppendCapabilities.rewriteFingerprint(table);
+    }
+
+    public String fingerprint() {
+      return fingerprint;
     }
   }
 

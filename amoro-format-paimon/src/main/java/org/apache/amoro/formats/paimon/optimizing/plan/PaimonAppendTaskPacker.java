@@ -43,7 +43,30 @@ final class PaimonAppendTaskPacker {
     this.context = context;
   }
 
+  boolean hasPackableTask(PaimonPartitionEvaluation evaluation) {
+    return !packCandidateGroups(evaluation).isEmpty();
+  }
+
   List<AppendCompactTask> pack(PaimonPartitionEvaluation evaluation) {
+    List<List<PaimonFileCandidate>> groups = packCandidateGroups(evaluation);
+    List<AppendCompactTask> tasks = new ArrayList<>(groups.size());
+    for (List<PaimonFileCandidate> group : groups) {
+      tasks.add(
+          new AppendCompactTask(
+              evaluation.partition(),
+              group.stream()
+                  .map(
+                      candidate ->
+                          java.util.Objects.requireNonNull(
+                              candidate.file(),
+                              "Hydrated DataFileMeta is required to build AppendCompactTask"))
+                  .collect(Collectors.toList())));
+    }
+    return tasks;
+  }
+
+  private List<List<PaimonFileCandidate>> packCandidateGroups(
+      PaimonPartitionEvaluation evaluation) {
     if (!evaluation.necessary()) {
       return new ArrayList<>();
     }
@@ -51,14 +74,14 @@ final class PaimonAppendTaskPacker {
     List<PaimonFileCandidate> regularFiles = new ArrayList<>();
     splitDeletionVectorGroups(evaluation.selectedFiles(), dvGroups, regularFiles);
 
-    List<AppendCompactTask> tasks = new ArrayList<>();
+    List<List<PaimonFileCandidate>> groups = new ArrayList<>();
     if (evaluation.optimizingType() == OptimizingType.MINOR) {
-      tasks.addAll(packDeletionVectorGroupsForMinor(evaluation, dvGroups));
-      tasks.addAll(packMinor(evaluation, regularFiles));
+      groups.addAll(packDeletionVectorGroupsForMinor(evaluation, dvGroups));
+      groups.addAll(packMinor(evaluation, regularFiles));
     } else {
-      tasks.addAll(packMajorOrFull(evaluation, dvGroups, regularFiles));
+      groups.addAll(packMajorOrFull(evaluation, dvGroups, regularFiles));
     }
-    return tasks;
+    return groups;
   }
 
   private void splitDeletionVectorGroups(
@@ -74,11 +97,11 @@ final class PaimonAppendTaskPacker {
     }
   }
 
-  private List<AppendCompactTask> packDeletionVectorGroupsForMinor(
+  private List<List<PaimonFileCandidate>> packDeletionVectorGroupsForMinor(
       PaimonPartitionEvaluation evaluation, Map<String, List<PaimonFileCandidate>> groupedFiles) {
     List<List<PaimonFileCandidate>> groups = new ArrayList<>(groupedFiles.values());
     groups.sort(Comparator.comparingLong(this::totalFileSize));
-    List<AppendCompactTask> tasks = new ArrayList<>();
+    List<List<PaimonFileCandidate>> tasks = new ArrayList<>();
     List<PaimonFileCandidate> bin = new ArrayList<>();
     long total = 0L;
     for (List<PaimonFileCandidate> group : groups) {
@@ -87,28 +110,28 @@ final class PaimonAppendTaskPacker {
         total += file.fileSize() + context.openFileCost();
       }
       if (bin.size() > 1 && total >= context.targetSize() * 2) {
-        addTask(tasks, evaluation, bin);
+        addCandidateGroup(tasks, evaluation, bin);
         bin = new ArrayList<>();
         total = 0L;
       }
     }
     if (!bin.isEmpty()) {
-      addTask(tasks, evaluation, bin);
+      addCandidateGroup(tasks, evaluation, bin);
     }
     return tasks;
   }
 
-  private List<AppendCompactTask> packMinor(
+  private List<List<PaimonFileCandidate>> packMinor(
       PaimonPartitionEvaluation evaluation, List<PaimonFileCandidate> input) {
     List<PaimonFileCandidate> files = sorted(input);
-    List<AppendCompactTask> tasks = new ArrayList<>();
+    List<List<PaimonFileCandidate>> tasks = new ArrayList<>();
     List<PaimonFileCandidate> bin = new ArrayList<>();
     long total = 0L;
     for (PaimonFileCandidate file : files) {
       bin.add(file);
       total += file.fileSize() + context.openFileCost();
       if (bin.size() > 1 && total >= context.targetSize() * 2) {
-        addTask(tasks, evaluation, bin);
+        addCandidateGroup(tasks, evaluation, bin);
         bin = new ArrayList<>();
         total = 0L;
       }
@@ -122,24 +145,24 @@ final class PaimonAppendTaskPacker {
     if (validInput
         && (bin.size() >= context.minorMinFileNum()
             || (bin.size() > 1 && context.reachMinorInterval()))) {
-      addTask(tasks, evaluation, bin);
+      addCandidateGroup(tasks, evaluation, bin);
     }
     return tasks;
   }
 
-  private List<AppendCompactTask> packMajorOrFull(
+  private List<List<PaimonFileCandidate>> packMajorOrFull(
       PaimonPartitionEvaluation evaluation,
       Map<String, List<PaimonFileCandidate>> dvGroups,
       List<PaimonFileCandidate> regularFiles) {
     List<AtomicUnit> units = majorOrFullUnits(dvGroups, regularFiles);
     long limit = context.effectiveTaskInputLimit();
-    List<AppendCompactTask> binPacked =
+    List<List<PaimonFileCandidate>> binPacked =
         packLegalUnitsWithPaimonBinPacking(evaluation, units, limit);
     if (binPacked != null) {
       return binPacked;
     }
     MajorFullLookahead lookahead = new MajorFullLookahead(units, limit);
-    List<AppendCompactTask> tasks = new ArrayList<>();
+    List<List<PaimonFileCandidate>> tasks = new ArrayList<>();
     MajorFullBin bin = new MajorFullBin();
     long total = 0L;
     for (int i = 0; i < units.size(); i++) {
@@ -149,7 +172,7 @@ final class PaimonAppendTaskPacker {
         // dvGroup exceeding the per-task target limit must run as its own standalone task without
         // merging into or clearing reserved regular partners in MajorFullBin:
         // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/deletionvectors/append/AppendDeleteFileMaintainer.java#L127-L168
-        addTask(tasks, evaluation, unit.files());
+        addCandidateGroup(tasks, evaluation, unit.files());
         continue;
       }
       if (isOversizedRegular(unit, limit) && !bin.isEmpty()) {
@@ -170,7 +193,7 @@ final class PaimonAppendTaskPacker {
           && total + unit.totalSize() > limit
           && legal(bin)
           && canStartNewBin(bin, units, i, lookahead, limit)) {
-        addTaskFromUnits(tasks, evaluation, bin);
+        addCandidateGroupFromUnits(tasks, evaluation, bin);
         bin = new MajorFullBin();
         total = 0L;
       }
@@ -178,7 +201,7 @@ final class PaimonAppendTaskPacker {
       total += unit.totalSize();
     }
     if (legal(bin)) {
-      addTaskFromUnits(tasks, evaluation, bin);
+      addCandidateGroupFromUnits(tasks, evaluation, bin);
     } else if (!bin.isEmpty()) {
       LOG.info(
           "Skip illegal Paimon compact bin for partition {} with {} file(s).",
@@ -194,7 +217,7 @@ final class PaimonAppendTaskPacker {
    * units still need Amoro's partner-reservation rules below, so returning {@code null}
    * deliberately falls back to the custom planner.
    */
-  private List<AppendCompactTask> packLegalUnitsWithPaimonBinPacking(
+  private List<List<PaimonFileCandidate>> packLegalUnitsWithPaimonBinPacking(
       PaimonPartitionEvaluation evaluation, List<AtomicUnit> units, long limit) {
     for (AtomicUnit unit : units) {
       if (!unit.hasDeletionVector()) {
@@ -205,9 +228,9 @@ final class PaimonAppendTaskPacker {
     // Paimon 1.4.2 BinPacking.packForOrdered flushes any non-empty bin before and after an item
     // whose weight exceeds targetWeight, keeping every oversized DV unit in a standalone bin:
     // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-common/src/main/java/org/apache/paimon/utils/BinPacking.java#L33-L62
-    List<AppendCompactTask> tasks = new ArrayList<>();
+    List<List<PaimonFileCandidate>> tasks = new ArrayList<>();
     for (List<AtomicUnit> bin : BinPacking.packForOrdered(units, AtomicUnit::totalSize, limit)) {
-      addTaskFromUnits(tasks, evaluation, bin);
+      addCandidateGroupFromUnits(tasks, evaluation, bin);
     }
     return tasks;
   }
@@ -235,12 +258,12 @@ final class PaimonAppendTaskPacker {
     int futureOversizedRegular = lookahead.oversizedRegularAfter(index);
     int reservedPartners = Math.min(futureOversizedRegular, Math.max(0, bin.size() - 1));
     int prefixSize = bin.size() - reservedPartners - 1;
-    List<AppendCompactTask> tasks = new ArrayList<>();
+    List<List<PaimonFileCandidate>> tasks = new ArrayList<>();
     long workingTotal = binTotal;
     if (prefixSize > 0) {
       List<AtomicUnit> prefix = new ArrayList<>(bin.subList(0, prefixSize));
       if (legal(prefix)) {
-        addTaskFromUnits(tasks, evaluation, prefix);
+        addCandidateGroupFromUnits(tasks, evaluation, prefix);
         workingTotal -= totalSizeOfUnits(prefix);
         bin.removePrefix(prefixSize);
       }
@@ -256,7 +279,7 @@ final class PaimonAppendTaskPacker {
       logSkipOversizedRegular(evaluation, unit, limit);
       return PackResult.packed(tasks, bin, workingTotal);
     }
-    addTaskFromUnits(tasks, evaluation, currentTask);
+    addCandidateGroupFromUnits(tasks, evaluation, currentTask);
     long remainingTotal = workingTotal - totalSizeOfUnits(bin, 0, currentTaskSize);
     bin.removePrefix(currentTaskSize);
     return PackResult.packed(tasks, bin, remainingTotal);
@@ -349,42 +372,33 @@ final class PaimonAppendTaskPacker {
         .collect(Collectors.toList());
   }
 
-  private AppendCompactTask task(
-      PaimonPartitionEvaluation evaluation, List<PaimonFileCandidate> candidates) {
-    if (!PaimonAppendCompactBenefit.shouldKeep(evaluation.optimizingType(), candidates, context)) {
-      return null;
-    }
-    return new AppendCompactTask(
-        evaluation.partition(),
-        candidates.stream().map(PaimonFileCandidate::file).collect(Collectors.toList()));
-  }
-
-  private void addTask(
-      List<AppendCompactTask> tasks,
+  private void addCandidateGroup(
+      List<List<PaimonFileCandidate>> groups,
       PaimonPartitionEvaluation evaluation,
       List<PaimonFileCandidate> candidates) {
-    AppendCompactTask task = task(evaluation, candidates);
-    if (task != null) {
-      tasks.add(task);
+    if (PaimonAppendCompactBenefit.shouldKeep(evaluation.optimizingType(), candidates, context)) {
+      groups.add(new ArrayList<>(candidates));
     }
   }
 
-  private void addTaskFromUnits(
-      List<AppendCompactTask> tasks, PaimonPartitionEvaluation evaluation, List<AtomicUnit> units) {
+  private void addCandidateGroupFromUnits(
+      List<List<PaimonFileCandidate>> groups,
+      PaimonPartitionEvaluation evaluation,
+      List<AtomicUnit> units) {
     List<PaimonFileCandidate> candidates =
         units.stream().flatMap(unit -> unit.files().stream()).collect(Collectors.toList());
-    addTask(tasks, evaluation, candidates);
+    addCandidateGroup(groups, evaluation, candidates);
   }
 
   private static class PackResult {
     private final boolean packed;
-    private final List<AppendCompactTask> tasks;
+    private final List<List<PaimonFileCandidate>> tasks;
     private final MajorFullBin remainingBin;
     private final long remainingTotal;
 
     private PackResult(
         boolean packed,
-        List<AppendCompactTask> tasks,
+        List<List<PaimonFileCandidate>> tasks,
         MajorFullBin remainingBin,
         long remainingTotal) {
       this.packed = packed;
@@ -394,7 +408,7 @@ final class PaimonAppendTaskPacker {
     }
 
     private static PackResult packed(
-        List<AppendCompactTask> tasks, MajorFullBin remainingBin, long remainingTotal) {
+        List<List<PaimonFileCandidate>> tasks, MajorFullBin remainingBin, long remainingTotal) {
       return new PackResult(true, tasks, remainingBin, remainingTotal);
     }
 

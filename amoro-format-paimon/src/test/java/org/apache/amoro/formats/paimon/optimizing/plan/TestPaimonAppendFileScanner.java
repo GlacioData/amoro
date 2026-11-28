@@ -313,7 +313,14 @@ class TestPaimonAppendFileScanner {
       assertEquals(left.partition(), right.partition());
       assertEquals(left.bucket(), right.bucket());
       assertEquals(left.totalBuckets(), right.totalBuckets());
-      assertEquals(left.file(), right.file());
+      assertEquals(left.fileName(), right.fileName());
+      assertEquals(left.fileSize(), right.fileSize());
+      assertEquals(left.rowCount(), right.rowCount());
+      assertEquals(left.deleteRowCount(), right.deleteRowCount());
+      assertEquals(left.creationTimeEpochMillis(), right.creationTimeEpochMillis());
+      if (right.file() != null) {
+        assertEquals(left.file(), right.file());
+      }
       assertEquals(left.dvGroupKey(), right.dvGroupKey());
       if (left.deletionFile() == null) {
         assertEquals(null, right.deletionFile());
