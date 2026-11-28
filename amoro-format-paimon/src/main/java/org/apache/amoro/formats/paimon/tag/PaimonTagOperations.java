@@ -24,6 +24,7 @@ import static org.apache.amoro.formats.paimon.tag.PaimonTagReader.retention;
 import static org.apache.amoro.formats.paimon.tag.PaimonTagReader.validateScope;
 import static org.apache.amoro.formats.paimon.tag.PaimonTagReader.view;
 
+import org.apache.amoro.NoSuchTableException;
 import org.apache.amoro.formats.paimon.PaimonSnapshotMetadata;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.table.descriptor.SnapshotReadException;
@@ -91,7 +92,13 @@ public final class PaimonTagOperations implements TableTagOperations {
   }
 
   private FileStoreTable fresh() {
-    Table loaded = refresh == null ? owner.originalTable() : refresh.get();
+    Table loaded;
+    try {
+      loaded = refresh == null ? owner.originalTable() : refresh.get();
+    } catch (NoSuchTableException missing) {
+      throw new TagOperationException(
+          404, "TABLE_NOT_FOUND", "NOT_APPLIED", "Table no longer exists", missing);
+    }
     if (!(loaded instanceof FileStoreTable)) {
       throw TagOperationException.unsupported("TABLE_SHAPE");
     }

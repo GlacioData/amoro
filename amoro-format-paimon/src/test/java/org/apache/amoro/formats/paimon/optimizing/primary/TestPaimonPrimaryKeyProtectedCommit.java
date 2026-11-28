@@ -244,6 +244,7 @@ class TestPaimonPrimaryKeyProtectedCommit {
             .tryGetSnapshot(5L);
         doReturn(manager).when(observed).snapshotManager();
         doReturn(observed).when(observed).copy(any(java.util.Map.class));
+        doReturn(observed).when(observed).copyWithoutTimeTravel(any(java.util.Map.class));
       }
       PaimonPrimaryKeyTableCommit commit = committer(observed, task);
       OptimizingCommitException failure =

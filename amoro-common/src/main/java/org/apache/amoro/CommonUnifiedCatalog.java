@@ -23,7 +23,10 @@ import org.apache.amoro.shade.guava32.com.google.common.collect.Maps;
 import org.apache.amoro.table.TableIdentifier;
 import org.apache.amoro.table.TableMetaStore;
 import org.apache.amoro.utils.CatalogUtil;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -34,6 +37,8 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 public class CommonUnifiedCatalog implements UnifiedCatalog {
+
+  private static final Logger LOG = LoggerFactory.getLogger(CommonUnifiedCatalog.class);
 
   private final String catalogName;
   private final String metaStoreType;
@@ -48,7 +53,7 @@ public class CommonUnifiedCatalog implements UnifiedCatalog {
 
   public CommonUnifiedCatalog(
       Supplier<CatalogMeta> catalogMetaSupplier, Map<String, String> properties) {
-    CatalogMeta catalogMeta = catalogMetaSupplier.get();
+    CatalogMeta catalogMeta = catalogMetaSupplier.get().deepCopy();
     CatalogUtil.mergeCatalogProperties(catalogMeta, properties);
     this.meta = catalogMeta;
     this.catalogName = catalogMeta.getCatalogName();
@@ -178,16 +183,29 @@ public class CommonUnifiedCatalog implements UnifiedCatalog {
   @Override
   public synchronized void refresh() {
     if (metaSupplier != null) {
-      CatalogMeta newMeta = metaSupplier.get();
-      CatalogUtil.mergeCatalogProperties(meta, clientProperties);
+      CatalogMeta newMeta = metaSupplier.get().deepCopy();
+      CatalogUtil.mergeCatalogProperties(newMeta, clientProperties);
       if (newMeta.equals(this.meta)) {
         return;
       }
-      this.catalogProperties = newMeta.getCatalogProperties();
-      this.tableMetaStore = CatalogUtil.buildMetaStore(newMeta);
+      TableMetaStore updatedMetaStore = CatalogUtil.buildMetaStore(newMeta);
+      Map<String, String> updatedProperties = newMeta.getCatalogProperties();
+      Map<TableFormat, FormatCatalog> rebuilt =
+          buildFormatCatalogs(updatedProperties, updatedMetaStore);
+      Map<TableFormat, FormatCatalog> previous = this.formatCatalogs;
+      this.catalogProperties = updatedProperties;
+      this.tableMetaStore = updatedMetaStore;
       this.meta = newMeta;
-      this.initializeFormatCatalogs();
+      this.formatCatalogs = rebuilt;
+      closeFormatCatalogs(previous.values());
     }
+  }
+
+  @Override
+  public synchronized void close() {
+    Map<TableFormat, FormatCatalog> previous = this.formatCatalogs;
+    this.formatCatalogs = Maps.newConcurrentMap();
+    closeFormatCatalogs(previous.values());
   }
 
   @Override
@@ -196,22 +214,51 @@ public class CommonUnifiedCatalog implements UnifiedCatalog {
   }
 
   protected void initializeFormatCatalogs() {
+    Map<TableFormat, FormatCatalog> rebuilt =
+        buildFormatCatalogs(this.catalogProperties, this.tableMetaStore);
+    Map<TableFormat, FormatCatalog> previous = this.formatCatalogs;
+    this.formatCatalogs = rebuilt;
+    closeFormatCatalogs(previous.values());
+  }
+
+  private Map<TableFormat, FormatCatalog> buildFormatCatalogs(
+      Map<String, String> targetProperties, TableMetaStore targetMetaStore) {
     ServiceLoader<FormatCatalogFactory> loader = ServiceLoader.load(FormatCatalogFactory.class);
     String normalizedMetastoreType = CatalogUtil.normalizeMetastoreType(metaStoreType);
-    Set<TableFormat> formats = CatalogUtil.tableFormats(normalizedMetastoreType, catalogProperties);
-    Map<TableFormat, FormatCatalog> formatCatalogs = Maps.newConcurrentMap();
-    for (FormatCatalogFactory factory : loader) {
-      if (formats.contains(factory.format())) {
-        Map<String, String> formatCatalogProperties =
-            factory.convertCatalogProperties(
-                name(), normalizedMetastoreType, this.catalogProperties);
-        FormatCatalog catalog =
-            factory.create(
-                name(), normalizedMetastoreType, formatCatalogProperties, tableMetaStore);
-        formatCatalogs.put(factory.format(), catalog);
+    Set<TableFormat> formats = CatalogUtil.tableFormats(normalizedMetastoreType, targetProperties);
+    Map<TableFormat, FormatCatalog> created = Maps.newConcurrentMap();
+    try {
+      for (FormatCatalogFactory factory : loader) {
+        if (formats.contains(factory.format())) {
+          Map<String, String> formatCatalogProperties =
+              factory.convertCatalogProperties(name(), normalizedMetastoreType, targetProperties);
+          FormatCatalog catalog =
+              factory.create(
+                  name(), normalizedMetastoreType, formatCatalogProperties, targetMetaStore);
+          created.put(factory.format(), catalog);
+        }
+      }
+      return created;
+    } catch (RuntimeException | Error e) {
+      closeFormatCatalogs(created.values());
+      throw e;
+    }
+  }
+
+  private void closeFormatCatalogs(Collection<FormatCatalog> catalogs) {
+    if (catalogs == null || catalogs.isEmpty()) {
+      return;
+    }
+    for (FormatCatalog catalog : catalogs) {
+      if (catalog == null) {
+        continue;
+      }
+      try {
+        catalog.close();
+      } catch (RuntimeException e) {
+        LOG.warn("Failed to close format catalog in unified catalog {}", catalogName, e);
       }
     }
-    this.formatCatalogs = formatCatalogs;
   }
 
   /** get format catalogs as given format order */

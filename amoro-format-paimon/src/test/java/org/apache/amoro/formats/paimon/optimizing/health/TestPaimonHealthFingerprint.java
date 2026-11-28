@@ -130,6 +130,9 @@ class TestPaimonHealthFingerprint {
       assertTrue(PaimonHealthEvaluationContext.intervalReached(1001, 1000, 0));
       assertFalse(PaimonHealthEvaluationContext.intervalReached(999, 1000, 0));
       assertFalse(PaimonHealthEvaluationContext.intervalReached(1001, 1000, -1));
+      assertTrue(
+          PaimonHealthEvaluationContext.intervalReached(1_000L, Long.MIN_VALUE, 500L),
+          "Negative lastOptimizingTime sentinel must not overflow signed subtraction");
     }
   }
 

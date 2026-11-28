@@ -29,6 +29,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -189,6 +190,20 @@ public class TestTableRuntimeRefreshExecutorForPaimon extends AMSServiceTestBase
 
     executor.execute(paimonRuntime);
 
+    assertEquals(OptimizingStatus.PENDING, paimonRuntime.getOptimizingStatus());
+  }
+
+  @Test
+  public void runtimeRefreshUsesReplacementTableForStateAndEvaluation() {
+    AmoroTable<?> cached = paimonAmoroTable(null, false);
+    AmoroTable<?> replacement = paimonAmoroTable(snapshotWithId(101L));
+    doReturn(Optional.of(replacement)).when(cached).refreshCatalogTable();
+
+    executorWith(cached).execute(paimonRuntime);
+
+    verify(cached).refreshCatalogTable();
+    verify(cached, never()).refreshOptimizingState(any());
+    assertEquals(101L, paimonRuntime.getCurrentSnapshotId());
     assertEquals(OptimizingStatus.PENDING, paimonRuntime.getOptimizingStatus());
   }
 

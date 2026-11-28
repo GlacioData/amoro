@@ -115,4 +115,40 @@ public class TestPaimonPrimaryKeySchemaCompatibility {
       assertEquals("historical schema unavailable", error.getCause().getMessage());
     }
   }
+
+  @Test
+  void schedulingOptionsAreExemptedAndPersistedSchemaReadsAreCachedPerRefresh(
+      @TempDir Path warehouse) throws Exception {
+    try (Catalog catalog = catalog(warehouse)) {
+      FileStoreTable original = table(catalog, "schema_sched", options(true));
+      Identifier id = Identifier.create("db", "schema_sched");
+      catalog.alterTable(
+          id,
+          Arrays.asList(
+              SchemaChange.addColumn("c_sched_1", DataTypes.STRING()),
+              SchemaChange.setOption("self-optimizing.min-plan-interval", "60000"),
+              SchemaChange.setOption("paimon-optimizer.primary-key.partition-idle-time", "10 m")),
+          false);
+      catalog.alterTable(
+          id,
+          Collections.singletonList(SchemaChange.addColumn("c_sched_2", DataTypes.INT())),
+          false);
+
+      FileStoreTable spiedOriginal = spy(original);
+      SchemaManager spiedManager = spy(original.schemaManager());
+      doReturn(spiedManager).when(spiedOriginal).schemaManager();
+      doReturn(spy(original.copyWithLatestSchema())).when(spiedOriginal).copyWithLatestSchema();
+      org.mockito.Mockito.doAnswer(inv -> spy((FileStoreTable) inv.callRealMethod()))
+          .when(spiedOriginal)
+          .copy(org.mockito.ArgumentMatchers.any(org.apache.paimon.schema.TableSchema.class));
+
+      FileStoreTable refreshed =
+          PaimonCompactionSchema.refresh(spiedOriginal, Arrays.asList(0L, 1L, 2L), 1L);
+      assertEquals(2L, refreshed.schema().id());
+      // Each persisted schema ID (0, 1, 2) must be loaded at most once from SchemaManager
+      org.mockito.Mockito.verify(spiedManager, org.mockito.Mockito.atMost(1)).schema(0L);
+      org.mockito.Mockito.verify(spiedManager, org.mockito.Mockito.atMost(1)).schema(1L);
+      org.mockito.Mockito.verify(spiedManager, org.mockito.Mockito.atMost(1)).schema(2L);
+    }
+  }
 }

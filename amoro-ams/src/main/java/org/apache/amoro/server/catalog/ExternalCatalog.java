@@ -28,6 +28,8 @@ import org.apache.amoro.api.CatalogMeta;
 import org.apache.amoro.properties.CatalogMetaProperties;
 import org.apache.amoro.server.persistence.mapper.TableMetaMapper;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Maps;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -36,6 +38,8 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public class ExternalCatalog extends ServerCatalog {
+
+  private static final Logger LOG = LoggerFactory.getLogger(ExternalCatalog.class);
 
   UnifiedCatalog unifiedCatalog;
   private Pattern tableFilterPattern;
@@ -127,6 +131,22 @@ public class ExternalCatalog extends ServerCatalog {
   @Override
   public AmoroTable<?> loadTable(String database, String tableName) {
     return doAs(() -> unifiedCatalog.loadTable(database, tableName));
+  }
+
+  @Override
+  public void dispose() {
+    UnifiedCatalog current = this.unifiedCatalog;
+    if (current != null) {
+      try {
+        doAs(
+            () -> {
+              current.close();
+              return null;
+            });
+      } catch (RuntimeException e) {
+        LOG.warn("Failed to close unified catalog during disposal of {}", name(), e);
+      }
+    }
   }
 
   private void updateDatabaseFilter(CatalogMeta metadata) {

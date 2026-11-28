@@ -147,7 +147,7 @@ public class DefaultCatalogManager extends PersistentBase implements CatalogMana
 
   @VisibleForTesting
   public void removeServerCatalog(String catalogName) {
-    serverCatalogMap.remove(catalogName);
+    disposeCatalog(catalogName);
   }
 
   @Override
@@ -185,9 +185,14 @@ public class DefaultCatalogManager extends PersistentBase implements CatalogMana
     fillCatalogProperties(catalogMeta);
     // Build to make sure the catalog is valid
     ServerCatalog catalog = CatalogBuilder.buildServerCatalog(catalogMeta, serverConfiguration);
-    doAs(CatalogMetaMapper.class, mapper -> mapper.insertCatalog(catalog.getMetadata()));
-    disposeCatalog(catalogMeta.getCatalogName());
-    serverCatalogMap.put(catalogMeta.getCatalogName(), catalog);
+    try {
+      doAs(CatalogMetaMapper.class, mapper -> mapper.insertCatalog(catalog.getMetadata()));
+      disposeCatalog(catalogMeta.getCatalogName());
+      serverCatalogMap.put(catalogMeta.getCatalogName(), catalog);
+    } catch (RuntimeException | Error e) {
+      catalog.dispose();
+      throw e;
+    }
     LOG.info(
         "Create catalog {}, type:{}", catalogMeta.getCatalogName(), catalogMeta.getCatalogType());
   }
@@ -247,7 +252,10 @@ public class DefaultCatalogManager extends PersistentBase implements CatalogMana
       doAs(CatalogMetaMapper.class, mapper -> mapper.updateCatalog(catalogMeta));
       try {
         ServerCatalog rebuilt = CatalogBuilder.buildServerCatalog(catalogMeta, serverConfiguration);
-        serverCatalogMap.put(catalogName, rebuilt);
+        ServerCatalog previous = serverCatalogMap.put(catalogName, rebuilt);
+        if (previous != null && previous != rebuilt) {
+          previous.dispose();
+        }
         LOG.info("Catalog {} rebuilt successfully after metadata update", catalogName);
       } catch (Exception e) {
         LOG.warn(

@@ -80,14 +80,25 @@ class TestPaimonPrimaryKeyCommitObservability {
       List<String> expected = PaimonPrimaryKeyCommitTestSupport.rows(fixture.table());
       FileStoreTable source = spy(fixture.table());
       FileStoreTable copy =
-          spy(fixture.table().copy(Collections.singletonMap("write-only", "true")));
+          spy(
+              fixture
+                  .table()
+                  .copyWithoutTimeTravel(
+                      new HashMap<String, String>() {
+                        {
+                          put("write-only", "true");
+                          put("snapshot.expire.execution-mode", "sync");
+                        }
+                      }));
       doAnswer(
               call -> {
-                assertEquals("true", ((Map<?, ?>) call.getArgument(0)).get("write-only"));
+                Map<?, ?> overrides = call.getArgument(0);
+                assertEquals("true", overrides.get("write-only"));
+                assertEquals("sync", overrides.get("snapshot.expire.execution-mode"));
                 return copy;
               })
           .when(source)
-          .copy(anyMap());
+          .copyWithoutTimeTravel(anyMap());
       AtomicBoolean authenticated = new AtomicBoolean();
       PaimonTable authenticatedTable = mock(PaimonTable.class);
       when(authenticatedTable.doAs(any()))
@@ -172,7 +183,7 @@ class TestPaimonPrimaryKeyCommitObservability {
   @CsvSource({"false", "true"})
   void warningFailureDoesNotChangeFallbackOrExceptionChain(boolean fallbackFails) throws Exception {
     FileStoreTable table = mock(FileStoreTable.class);
-    when(table.copy(anyMap())).thenReturn(table);
+    when(table.copyWithoutTimeTravel(anyMap())).thenReturn(table);
     TableCommitImpl direct = mock(TableCommitImpl.class);
     TableCommitImpl fallback = mock(TableCommitImpl.class);
     when(table.newCommit("user")).thenReturn(direct, fallback);

@@ -27,11 +27,18 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import org.apache.amoro.NoSuchTableException;
 import org.apache.amoro.config.OptimizingConfig;
+import org.apache.amoro.formats.paimon.optimizing.health.PaimonAppendSnapshotAnalysis;
 import org.apache.amoro.formats.paimon.optimizing.health.PaimonHealthEvaluationContext;
+import org.apache.amoro.formats.paimon.optimizing.plan.PaimonAppendFileScanner;
 import org.apache.amoro.formats.paimon.optimizing.plan.PaimonPrimaryKeyOptimizingPlanner;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonBucketCompactionUnit;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionTask;
@@ -43,13 +50,18 @@ import org.apache.amoro.table.health.TableHealthStructure;
 import org.apache.amoro.utils.SerializationUtil;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.catalog.CachingCatalog;
 import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.options.CatalogOptions;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -590,5 +602,141 @@ class TestPaimonCatalogTableDefaults {
     Catalog cachedCatalog = mock(Catalog.class);
     when(cachedCatalog.getTable(any())).thenReturn(table);
     return catalog(cachedCatalog, value);
+  }
+
+  @Test
+  void runtimeRefreshReloadsExternalSchemaWhileOrdinaryLoadsKeepTheCache() throws Exception {
+    LocalFileIO fileIO = spy(LocalFileIO.create());
+    try (Catalog baseCatalog =
+        new FileSystemCatalog(fileIO, new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+      Catalog cachedCatalog = spy(CachingCatalog.tryToCreate(baseCatalog, new Options()));
+      FileStoreTable original = createTable(cachedCatalog, true, Collections.emptyMap());
+      PaimonCatalog amoroCatalog = catalog(cachedCatalog, "4");
+      clearInvocations(cachedCatalog, fileIO);
+
+      PaimonTable firstLoad = (PaimonTable) amoroCatalog.loadTable("db", "existing_table");
+      for (int i = 0; i < 10; i++) {
+        assertEquals(
+            original.schema().id(),
+            ((FileStoreTable) amoroCatalog.loadTable("db", "existing_table").originalTable())
+                .schema()
+                .id());
+      }
+      verify(fileIO, never()).exists(any());
+      verify(fileIO, never()).listStatus(any());
+      verify(fileIO, never()).newInputStream(any());
+      assertFalse(firstLoad.refreshCatalogTable().isPresent());
+      verify(cachedCatalog, never()).invalidateTable(TABLE_ID);
+
+      baseCatalog.alterTable(
+          TABLE_ID, SchemaChange.addColumn("ext_added", DataTypes.STRING()), false);
+      PaimonTable stale = (PaimonTable) amoroCatalog.loadTable("db", "existing_table");
+      assertEquals(2, ((FileStoreTable) stale.originalTable()).schema().fields().size());
+      PaimonTable refreshed = (PaimonTable) stale.refreshCatalogTable().get();
+      assertEquals(3, ((FileStoreTable) refreshed.originalTable()).schema().fields().size());
+      assertEquals("4", refreshed.properties().get(SCAN_PARALLELISM));
+      assertFalse(refreshed.refreshCatalogTable().isPresent());
+      assertEquals(
+          3,
+          ((FileStoreTable) amoroCatalog.loadTable("db", "existing_table").originalTable())
+              .schema()
+              .fields()
+              .size());
+      verify(cachedCatalog).invalidateTable(TABLE_ID);
+
+      baseCatalog.dropTable(TABLE_ID, false);
+      assertThrows(NoSuchTableException.class, refreshed::refreshCatalogTable);
+
+      amoroCatalog.close();
+      verify(cachedCatalog).close();
+    }
+  }
+
+  @Test
+  void appendHealthAndPlannerUseTheSameNativeCompactionOptions() throws Exception {
+    try (Catalog nativeCatalog = nativeCatalog()) {
+      AppendOnlyFileStoreTable raw =
+          (AppendOnlyFileStoreTable) createTable(nativeCatalog, false, Collections.emptyMap());
+      for (int i = 0; i < 3; i++) {
+        BatchWriteBuilder builder = raw.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+            BatchTableCommit commit = builder.newCommit()) {
+          write.write(GenericRow.of(i, BinaryString.fromString("v" + i)));
+          commit.commit(write.prepareCommit());
+        }
+      }
+
+      Map<String, String> catalogProps = new HashMap<>();
+      catalogProps.put("table.compaction.file-num-limit", "2");
+      catalogProps.put("table.compaction.small-file-ratio", "invalid");
+      PaimonTable wrapper =
+          (PaimonTable)
+              new PaimonCatalog(nativeCatalog, "test", catalogProps)
+                  .loadTable("db", "existing_table");
+      PaimonHealthEvaluationContext baseline =
+          PaimonHealthEvaluationContext.captureAt(
+              raw, wrapper.id().toString(), null, raw.options(), 0);
+      PaimonHealthEvaluationContext effective =
+          PaimonHealthEvaluationContext.captureAt(
+              raw, wrapper.id().toString(), null, wrapper.properties(), 0);
+      assertFalse(effective.configurationError().isPresent());
+      assertEquals(baseline.key(), effective.key());
+      PaimonAppendSnapshotAnalysis analysis = PaimonAppendFileScanner.analyze(raw, effective, null);
+      assertEquals(3, analysis.plannerFiles().size());
+
+      AppendOnlyFileStoreTable invalidNative =
+          (AppendOnlyFileStoreTable)
+              raw.copyWithoutTimeTravel(
+                  Collections.singletonMap("compaction.small-file-ratio", "invalid"));
+      assertTrue(
+          PaimonHealthEvaluationContext.captureAt(
+                  invalidNative, wrapper.id().toString(), null, wrapper.properties(), 0)
+              .configurationError()
+              .isPresent());
+    }
+  }
+
+  @Test
+  void catalogLevelPrimaryKeyOptionsPropagateToHealthAndPlannerEvaluation() throws Exception {
+    try (Catalog nativeCatalog = nativeCatalog()) {
+      FileStoreTable raw =
+          createTable(
+              nativeCatalog, true, Collections.singletonMap("num-sorted-run.stop-trigger", "1"));
+      BatchWriteBuilder wb = raw.newBatchWriteBuilder();
+      for (int i = 0; i < 2; i++) {
+        try (BatchTableWrite w = wb.newWrite();
+            BatchTableCommit c = wb.newCommit()) {
+          w.write(GenericRow.of(i, BinaryString.fromString("v" + i)));
+          c.commit(w.prepareCommit());
+        }
+      }
+      FileStoreTable tableWithRuns = (FileStoreTable) nativeCatalog.getTable(TABLE_ID);
+      Map<String, String> catalogProps = new HashMap<>();
+      catalogProps.put("table.paimon-optimizer.primary-key.partition-idle-time", "15 m");
+      catalogProps.put("table.paimon-optimizer.primary-key.major.max-bucket-ratio", "0.25");
+      PaimonTable wrapper =
+          (PaimonTable)
+              new PaimonCatalog(nativeCatalog, "test", catalogProps)
+                  .loadTable("db", "existing_table");
+
+      PaimonHealthEvaluationContext ctx =
+          PaimonHealthEvaluationContext.captureAt(
+              tableWithRuns, wrapper.id().toString(), null, wrapper.properties(), 10_000L);
+      FileStoreTable explicitTable =
+          tableWithRuns.copyWithoutTimeTravel(
+              new HashMap<String, String>() {
+                {
+                  put("paimon-optimizer.primary-key.partition-idle-time", "15 m");
+                  put("paimon-optimizer.primary-key.major.max-bucket-ratio", "0.25");
+                }
+              });
+      PaimonHealthEvaluationContext explicitCtx =
+          PaimonHealthEvaluationContext.captureAt(
+              explicitTable, wrapper.id().toString(), null, explicitTable.options(), 10_000L);
+      assertEquals(
+          explicitCtx.key(),
+          ctx.key(),
+          "Catalog-inherited table.paimon-optimizer.primary-key.* must match explicit table option key");
+    }
   }
 }

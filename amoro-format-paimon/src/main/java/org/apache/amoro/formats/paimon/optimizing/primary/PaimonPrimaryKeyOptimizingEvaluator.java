@@ -414,7 +414,7 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
     final PaimonPrimaryKeyOptions primaryKeyOptions;
     final CoreOptions coreOptions;
     try {
-      primaryKeyOptions = PaimonPrimaryKeyOptions.from(table.options());
+      primaryKeyOptions = PaimonPrimaryKeyOptions.from(healthContext.effectiveTableOptions());
       // Reused analysis also creates a new native strategy; a separate copy preserves the health
       // context. See the configuration helper.
       coreOptions =
@@ -483,7 +483,7 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
           && !normalCandidates.isEmpty()
           && effectiveConfig.isEnabled()
           && effectiveConfig.getMinorLeastInterval() >= 0
-          && PaimonOptimizingEligibility.isEligible(table.options())
+          && PaimonOptimizingEligibility.isEligible(healthContext.effectiveTableOptions())
           && !coreOptions.isChainTable()) {
         return full.withNextEvaluationTime(
             nextMinorEvaluationTime(

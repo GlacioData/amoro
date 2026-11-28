@@ -62,6 +62,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Callable;
+import java.util.function.Supplier;
 
 public class PaimonTable implements AmoroTable<Table>, Serializable {
 
@@ -80,12 +81,22 @@ public class PaimonTable implements AmoroTable<Table>, Serializable {
   private final Map<String, String> catalogProperties;
 
   private transient TableMetaStore tableMetaStore;
-  private transient java.util.function.Supplier<Table> tagRefresh;
+  private transient Supplier<Table> tagRefresh;
+  private transient Supplier<Optional<PaimonTable>> catalogRefresh;
   private boolean remoteTagCatalog;
 
-  void withTagContext(java.util.function.Supplier<Table> refresh, boolean remote) {
+  void withTagContext(Supplier<Table> refresh, boolean remote) {
     this.tagRefresh = refresh;
     this.remoteTagCatalog = remote;
+  }
+
+  void withCatalogRefresh(Supplier<Optional<PaimonTable>> refresh) {
+    this.catalogRefresh = refresh;
+  }
+
+  @Override
+  public Optional<PaimonTable> refreshCatalogTable() {
+    return catalogRefresh == null ? Optional.empty() : catalogRefresh.get();
   }
 
   @Override

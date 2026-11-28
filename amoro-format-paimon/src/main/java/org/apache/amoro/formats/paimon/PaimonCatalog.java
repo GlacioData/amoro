@@ -29,12 +29,16 @@ import org.apache.amoro.table.TableIdentifier;
 import org.apache.amoro.table.TableMetaStore;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.Callable;
 
 public class PaimonCatalog implements FormatCatalog {
@@ -162,28 +166,88 @@ public class PaimonCatalog implements FormatCatalog {
 
   @Override
   public AmoroTable<?> loadTable(String database, String table) {
-    return doAs(
+    Identifier identifier = Identifier.create(database, table);
+    return doAs(() -> wrapTable(identifier, getNativeTable(identifier)));
+  }
+
+  private Table getNativeTable(Identifier identifier) {
+    try {
+      return catalog.getTable(identifier);
+    } catch (Catalog.TableNotExistException e) {
+      throw new NoSuchTableException(e);
+    }
+  }
+
+  private PaimonTable wrapTable(Identifier identifier, Table nativeTable) {
+    PaimonTable result =
+        new PaimonTable(
+            TableIdentifier.of(name, identifier.getDatabaseName(), identifier.getObjectName()),
+            withRuntimeTableDefaults(nativeTable),
+            catalogProperties,
+            tableMetaStore);
+    result.withCatalogRefresh(() -> doAs(() -> refreshTable(identifier, nativeTable)));
+    result.withTagContext(
+        () ->
+            doAs(
+                () -> {
+                  // A schema lookup on the cached path cannot detect a catalog remap while the
+                  // previous table still exists. Resolve the identifier again before Tag access.
+                  // Paimon 1.4.2 CachingCatalog#getTable and #invalidateTable:
+                  // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/catalog/CachingCatalog.java#L228-L255
+                  // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/catalog/CachingCatalog.java#L321-L334
+                  return withRuntimeTableDefaults(reloadNativeTable(identifier));
+                }),
+        catalog.supportsVersionManagement());
+    return result;
+  }
+
+  private Table reloadNativeTable(Identifier identifier) {
+    catalog.invalidateTable(identifier);
+    return getNativeTable(identifier);
+  }
+
+  private Optional<PaimonTable> refreshTable(Identifier identifier, Table cached) {
+    if (!(cached instanceof FileStoreTable)) {
+      return Optional.empty();
+    }
+    FileStoreTable storeTable = (FileStoreTable) cached;
+    SchemaManager schemaManager = storeTable.schemaManager();
+    if (schemaManager == null) {
+      return Optional.empty();
+    }
+    // SchemaManager#latest lists schema files and reads the latest one. Check at runtime refresh
+    // and commit boundaries so regular catalog loads can reuse the cached native table.
+    // Paimon 1.4.2 SchemaManager#latest and #commitChanges:
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/schema/SchemaManager.java#L135-L144
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/schema/SchemaManager.java#L252-L280
+    Optional<TableSchema> latest = schemaManager.latest();
+    if (latest.isPresent() && !hasPersistedSchemaChanged(storeTable.schema(), latest.get())) {
+      return Optional.empty();
+    }
+    return Optional.of(wrapTable(identifier, reloadNativeTable(identifier)));
+  }
+
+  private static boolean hasPersistedSchemaChanged(TableSchema cached, TableSchema latest) {
+    if (cached == null) {
+      return true;
+    }
+    // Persisted option changes advance the schema ID. Native runtime copies can also add
+    // in-memory options for the same schema (Paimon 1.4.2 AbstractFileStoreTable.java#L361-L368).
+    return cached.id() != latest.id()
+        || cached.timeMillis() != latest.timeMillis()
+        || cached.highestFieldId() != latest.highestFieldId()
+        || !Objects.equals(cached.fields(), latest.fields())
+        || !Objects.equals(cached.partitionKeys(), latest.partitionKeys())
+        || !Objects.equals(cached.primaryKeys(), latest.primaryKeys())
+        || !Objects.equals(cached.comment(), latest.comment());
+  }
+
+  @Override
+  public void close() {
+    doAs(
         () -> {
-          try {
-            Identifier identifier = Identifier.create(database, table);
-            PaimonTable result =
-                new PaimonTable(
-                    TableIdentifier.of(name, database, table),
-                    withRuntimeTableDefaults(catalog.getTable(identifier)),
-                    catalogProperties,
-                    tableMetaStore);
-            result.withTagContext(
-                () ->
-                    doAs(
-                        () -> {
-                          catalog.invalidateTable(identifier);
-                          return withRuntimeTableDefaults(catalog.getTable(identifier));
-                        }),
-                catalog.supportsVersionManagement());
-            return result;
-          } catch (Catalog.TableNotExistException e) {
-            throw new NoSuchTableException(e);
-          }
+          catalog.close();
+          return null;
         });
   }
 

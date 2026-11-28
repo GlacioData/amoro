@@ -218,7 +218,9 @@ public class PaimonProcessFactory implements ProcessFactory {
           "PaimonProcessFactory.createCommitter requires PaimonTable, got "
               + (table == null ? "null" : table.getClass().getName()));
     }
-    PaimonTable paimonTable = (PaimonTable) table;
+    PaimonTable cached = (PaimonTable) table;
+    // An external DDL can land after the last runtime refresh while tasks are in flight.
+    PaimonTable paimonTable = cached.refreshCatalogTable().orElse(cached);
     Object raw = paimonTable.originalTable();
     TaskGroups taskGroups = splitTaskGroups(successTasks);
     if (!taskGroups.primaryKeyTasks.isEmpty()) {
