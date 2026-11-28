@@ -779,6 +779,188 @@ public class TestTableRuntimeRefreshExecutorForPaimon extends AMSServiceTestBase
             .getHealthScore());
   }
 
+  @Test
+  public void refreshRespectsOptimizerGroupMaxInputSizePerThreadAndReevaluatesOnGroupChange()
+      throws Exception {
+    org.apache.amoro.resource.ResourceGroup originalGroup = defaultResourceGroup();
+    try {
+      org.apache.amoro.resource.ResourceGroup tightGroup =
+          new org.apache.amoro.resource.ResourceGroup.Builder(
+                  originalGroup.getName(), originalGroup.getContainer())
+              .addProperties(originalGroup.getProperties())
+              .addProperty(
+                  org.apache.amoro.OptimizerProperties.MAX_INPUT_FILE_SIZE_PER_THREAD,
+                  String.valueOf(120L * 1024))
+              .build();
+      optimizingService().updateResourceGroup(tightGroup);
+      assertEquals(120L * 1024, paimonRuntime.getMaxInputSizePerThread());
+
+      // Create an unaware-append Paimon table with 3 files (~175 KB each) between tight limit (120
+      // KB) and max-task-size (2 MB), above small-file boundary (102 KB).
+      org.apache.paimon.catalog.Catalog nativeCatalog =
+          org.apache.amoro.formats.paimon.PaimonCatalogFactory.paimonCatalog(
+              Collections.singletonMap(
+                  "warehouse",
+                  catalogHelper.getCatalogMeta().getCatalogProperties().get("warehouse")),
+              new org.apache.hadoop.conf.Configuration());
+      org.apache.paimon.catalog.Identifier nativeId =
+          org.apache.paimon.catalog.Identifier.create(DB_NAME, "t_thread_limit_append");
+      nativeCatalog.createTable(
+          nativeId,
+          org.apache.paimon.schema.Schema.newBuilder()
+              .column("id", org.apache.paimon.types.DataTypes.INT())
+              .column("payload", org.apache.paimon.types.DataTypes.STRING())
+              .option("bucket", "-1")
+              .option("write-only", "true")
+              .option("target-file-size", "512 kb")
+              .option("compaction.small-file-ratio", "0.2")
+              .option("compaction.min.file-num", "2")
+              .option("self-optimizing.max-task-size-bytes", String.valueOf(2L * 1024 * 1024))
+              .option("self-optimizing.minor.trigger.interval", "-1")
+              .option("self-optimizing.full.trigger.interval", "0")
+              .option(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "true")
+              .build(),
+          true);
+      byte[] rawBytes = new byte[128 * 1024];
+      new java.util.Random(42L).nextBytes(rawBytes);
+      String payload = java.util.Base64.getEncoder().encodeToString(rawBytes);
+      org.apache.paimon.table.Table paimonTable = nativeCatalog.getTable(nativeId);
+      for (int i = 0; i < 3; i++) {
+        org.apache.paimon.table.sink.BatchWriteBuilder wb = paimonTable.newBatchWriteBuilder();
+        try (org.apache.paimon.table.sink.BatchTableWrite write = wb.newWrite();
+            org.apache.paimon.table.sink.BatchTableCommit commit = wb.newCommit()) {
+          write.write(
+              org.apache.paimon.data.GenericRow.of(
+                  i, org.apache.paimon.data.BinaryString.fromString(payload)));
+          commit.commit(write.prepareCommit());
+        }
+      }
+
+      tableService().exploreTableRuntimes();
+      ServerTableIdentifier appendId =
+          tableManager().listManagedTables().stream()
+              .filter(s -> "t_thread_limit_append".equals(s.getTableName()))
+              .findFirst()
+              .orElseThrow(() -> new IllegalStateException("Append table not registered"));
+      DefaultTableRuntime appendRuntime =
+          (DefaultTableRuntime) tableService().getRuntime(appendId.getId());
+      ((DefaultTableRuntimeStore) appendRuntime.store()).setRuntimeHandler(null);
+      appendRuntime.completeEmptyProcess();
+
+      TableRuntimeRefreshExecutor realRefreshExecutor =
+          new TableRuntimeRefreshExecutor(tableService(), 1, INTERVAL, MAX_PENDING_PARTITIONS);
+      realRefreshExecutor.execute(appendRuntime);
+      assertEquals(
+          "First refresh must stay IDLE without empty planning when files exceed group thread limit",
+          OptimizingStatus.IDLE,
+          appendRuntime.getOptimizingStatus());
+
+      org.apache.amoro.resource.ResourceGroup wideGroup =
+          new org.apache.amoro.resource.ResourceGroup.Builder(
+                  originalGroup.getName(), originalGroup.getContainer())
+              .addProperties(originalGroup.getProperties())
+              .addProperty(
+                  org.apache.amoro.OptimizerProperties.MAX_INPUT_FILE_SIZE_PER_THREAD,
+                  String.valueOf(1024L * 1024))
+              .build();
+      optimizingService().updateResourceGroup(wideGroup);
+      realRefreshExecutor.execute(appendRuntime);
+      assertEquals(
+          "Raising group max-input-file-size-per-thread must flip analysis key and enter PENDING",
+          OptimizingStatus.PENDING,
+          appendRuntime.getOptimizingStatus());
+
+      // Explicitly configuring 0 or -1 on the resource group must disable the per-thread cap on
+      // refresh, TableAnalysisKey, and planner alike rather than falling back to 512 MiB on
+      // refresh while planner uses table max-task-size.
+      org.apache.paimon.catalog.Identifier largeId =
+          org.apache.paimon.catalog.Identifier.create(DB_NAME, "t_unlimited_group_append");
+      nativeCatalog.createTable(
+          largeId,
+          org.apache.paimon.schema.Schema.newBuilder()
+              .column("id", org.apache.paimon.types.DataTypes.INT())
+              .column("payload", org.apache.paimon.types.DataTypes.STRING())
+              .option("bucket", "-1")
+              .option("write-only", "true")
+              .option("target-file-size", "4 gb")
+              .option("compaction.small-file-ratio", "0.5")
+              .option("compaction.min.file-num", "2")
+              .option(
+                  "self-optimizing.max-task-size-bytes", String.valueOf(2L * 1024 * 1024 * 1024))
+              .option("self-optimizing.minor.trigger.interval", "-1")
+              .option("self-optimizing.full.trigger.interval", "0")
+              .option(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "true")
+              .build(),
+          true);
+      org.apache.paimon.table.FileStoreTable largeStoreTable =
+          (org.apache.paimon.table.FileStoreTable) nativeCatalog.getTable(largeId);
+      for (int i = 0; i < 2; i++) {
+        org.apache.paimon.io.DataFileMeta meta =
+            org.apache.paimon.io.DataFileMeta.forAppend(
+                "data-550mb-" + i + ".parquet",
+                550L * 1024 * 1024,
+                1000L,
+                org.apache.paimon.stats.SimpleStats.EMPTY_STATS,
+                i * 1000L,
+                (i + 1) * 1000L - 1,
+                largeStoreTable.schema().id(),
+                Collections.emptyList(),
+                null,
+                org.apache.paimon.manifest.FileSource.APPEND,
+                null,
+                null,
+                null,
+                null);
+        try (org.apache.paimon.table.sink.BatchTableCommit commit =
+            largeStoreTable.newBatchWriteBuilder().newCommit()) {
+          commit.commit(
+              Collections.singletonList(
+                  new org.apache.paimon.table.sink.CommitMessageImpl(
+                      org.apache.paimon.data.BinaryRow.EMPTY_ROW,
+                      0,
+                      1,
+                      new org.apache.paimon.io.DataIncrement(
+                          Collections.singletonList(meta),
+                          Collections.emptyList(),
+                          Collections.emptyList()),
+                      org.apache.paimon.io.CompactIncrement.emptyIncrement())));
+        }
+      }
+      tableService().exploreTableRuntimes();
+      ServerTableIdentifier largeServerId =
+          tableManager().listManagedTables().stream()
+              .filter(s -> "t_unlimited_group_append".equals(s.getTableName()))
+              .findFirst()
+              .orElseThrow(() -> new IllegalStateException("Large append table not registered"));
+      DefaultTableRuntime largeRuntime =
+          (DefaultTableRuntime) tableService().getRuntime(largeServerId.getId());
+      ((DefaultTableRuntimeStore) largeRuntime.store()).setRuntimeHandler(null);
+
+      for (long disabledThreadCap : new long[] {0L, -1L}) {
+        largeRuntime.completeEmptyProcess();
+        org.apache.amoro.resource.ResourceGroup unlimitedGroup =
+            new org.apache.amoro.resource.ResourceGroup.Builder(
+                    originalGroup.getName(), originalGroup.getContainer())
+                .addProperties(originalGroup.getProperties())
+                .addProperty(
+                    org.apache.amoro.OptimizerProperties.MAX_INPUT_FILE_SIZE_PER_THREAD,
+                    String.valueOf(disabledThreadCap))
+                .build();
+        optimizingService().updateResourceGroup(unlimitedGroup);
+        assertEquals(disabledThreadCap, largeRuntime.getMaxInputSizePerThread());
+        realRefreshExecutor.execute(largeRuntime);
+        assertEquals(
+            "Explicit group max-input-file-size-per-thread="
+                + disabledThreadCap
+                + " must defer to table max-task-size and admit 550 MiB files into PENDING",
+            OptimizingStatus.PENDING,
+            largeRuntime.getOptimizingStatus());
+      }
+    } finally {
+      optimizingService().updateResourceGroup(originalGroup);
+    }
+  }
+
   private AmoroTable<?> keyedPaimonTable(
       TableSnapshot snapshot,
       TableAnalysisKey key,

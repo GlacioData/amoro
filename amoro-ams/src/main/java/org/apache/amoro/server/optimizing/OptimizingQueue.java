@@ -129,7 +129,7 @@ public class OptimizingQueue extends PersistentBase {
   private final int maxPlanningParallelism;
   private final Semaphore planningSlots;
   private final OptimizerGroupMetrics metrics;
-  private ResourceGroup optimizerGroup;
+  private volatile ResourceGroup optimizerGroup;
   private final ProcessFactoryRouter router;
   private final Function<DefaultTableRuntime, OptimizingOwnership> ownershipGuard;
   private final Map<ServerTableIdentifier, AtomicInteger> optimizingTasksMap =
@@ -1327,14 +1327,14 @@ public class OptimizingQueue extends PersistentBase {
             tableRuntime.takeTableAnalysis(currentAnalysisKey.get());
         planner =
             processFactory.createPlanner(
-                tableRuntime, table, getAvailableCore(), maxInputSizePerThread(), tableAnalysis);
+                tableRuntime, table, getAvailableCore(), getMaxInputSizePerThread(), tableAnalysis);
       } else {
         // Keep the legacy overload as the no-key path. Existing Iceberg/Mixed factories do not
         // opt in to keyed one-shot analysis and third-party factories can continue implementing
         // only the original ProcessFactory contract.
         planner =
             processFactory.createPlanner(
-                tableRuntime, table, getAvailableCore(), maxInputSizePerThread());
+                tableRuntime, table, getAvailableCore(), getMaxInputSizePerThread());
       }
 
       boolean necessary = planner.isNecessary();
@@ -1581,7 +1581,7 @@ public class OptimizingQueue extends PersistentBase {
     return Math.max(quotaProvider.getTotalQuota(optimizerGroup.getName()), 1);
   }
 
-  private long maxInputSizePerThread() {
+  public long getMaxInputSizePerThread() {
     return CompatiblePropertyUtil.propertyAsLong(
         optimizerGroup.getProperties(),
         OptimizerProperties.MAX_INPUT_FILE_SIZE_PER_THREAD,

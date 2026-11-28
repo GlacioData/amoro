@@ -115,6 +115,7 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
   protected volatile OptimizingProcess optimizingProcess;
   private Long corruptedProcessCloseReservation;
   private final List<TaskRuntime.TaskQuota> taskQuotas = new CopyOnWriteArrayList<>();
+  private volatile java.util.function.ToLongFunction<String> maxInputSizePerThreadResolver;
 
   private final Supplier<AmoroTable<?>> loader;
 
@@ -317,6 +318,20 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
   @Override
   public long getLastOptimizedSnapshotId() {
     return store().getState(OPTIMIZING_STATE_KEY).getLastOptimizedSnapshotId();
+  }
+
+  public void setMaxInputSizePerThreadResolver(
+      java.util.function.ToLongFunction<String> maxInputSizePerThreadResolver) {
+    this.maxInputSizePerThreadResolver = maxInputSizePerThreadResolver;
+  }
+
+  @Override
+  public long getMaxInputSizePerThread() {
+    java.util.function.ToLongFunction<String> resolver = this.maxInputSizePerThreadResolver;
+    if (resolver != null) {
+      return resolver.applyAsLong(getGroupName());
+    }
+    return org.apache.amoro.OptimizerProperties.MAX_INPUT_FILE_SIZE_PER_THREAD_DEFAULT;
   }
 
   public OptimizingConfig getOptimizingConfig() {

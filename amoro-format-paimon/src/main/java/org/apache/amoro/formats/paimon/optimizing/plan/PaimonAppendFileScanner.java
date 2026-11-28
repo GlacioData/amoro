@@ -164,10 +164,31 @@ public final class PaimonAppendFileScanner {
             context == null ? 0L : context.getLastMinorOptimizingTime(),
             context == null ? 0L : context.getLastMajorOptimizingTime(),
             context == null ? 0L : context.getLastFullOptimizingTime(),
+            resolveMaxInputSizePerThread(context),
             now);
     return new PaimonAppendFileScanner(table, healthContext, planContext, partitionFilter)
         .scanForAnalysis(collectPlannerFacts)
         .analysis();
+  }
+
+  /**
+   * Extracts the raw optimizer-group {@code max-input-file-size-per-thread} from {@link
+   * OptimizationContext} without coercing {@code 0}/{@code -1} to a synthetic positive cap so
+   * {@link PaimonPlanContext#effectiveTaskInputLimit(OptimizingConfig, long)} resolves identical
+   * limits on refresh, {@code TableAnalysisKey}, and {@link PaimonOptimizingPlanner}.
+   *
+   * <p>Source:
+   * https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-common/src/main/java/org/apache/paimon/utils/BinPacking.java#L29-L63
+   * and
+   * https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/append/AppendOnlyCompactionCoordinator.java#L179-L220
+   */
+  public static long resolveMaxInputSizePerThread(@Nullable OptimizationContext context) {
+    return context == null ? 0L : context.getMaxInputSizePerThread();
+  }
+
+  public static long resolveEffectiveTaskInputLimit(
+      @Nullable OptimizingConfig config, @Nullable OptimizationContext context) {
+    return PaimonPlanContext.effectiveTaskInputLimit(config, resolveMaxInputSizePerThread(context));
   }
 
   private static PaimonPlanContext buildAnalysisPlanContext(
@@ -176,6 +197,7 @@ public final class PaimonAppendFileScanner {
       long lastMinor,
       long lastMajor,
       long lastFull,
+      long maxInputSizePerThread,
       long planTime) {
     return PaimonPlanContext.forOptions(
         coreOptions,
@@ -184,7 +206,7 @@ public final class PaimonAppendFileScanner {
         lastMajor,
         lastFull,
         1.0D,
-        Long.MAX_VALUE,
+        maxInputSizePerThread,
         planTime);
   }
 
@@ -213,7 +235,13 @@ public final class PaimonAppendFileScanner {
     long lastFull = context == null ? 0L : context.getLastFullOptimizingTime();
     PaimonPlanContext planContext =
         buildAnalysisPlanContext(
-            healthContext.coreOptions().get(), config, lastMinor, lastMajor, lastFull, now);
+            healthContext.coreOptions().get(),
+            config,
+            lastMinor,
+            lastMajor,
+            lastFull,
+            resolveMaxInputSizePerThread(context),
+            now);
     PaimonAppendRewriteOptions rewriteOptions = null;
     if (table.bucketMode() == BucketMode.HASH_FIXED) {
       try {

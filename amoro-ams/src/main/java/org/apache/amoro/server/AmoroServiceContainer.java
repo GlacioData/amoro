@@ -292,6 +292,8 @@ public class AmoroServiceContainer {
             bucketAssignStore,
             haContainer,
             processFactories);
+    defaultRuntimeFactory.withMaxInputSizePerThreadResolver(
+        optimizingService::getMaxInputSizePerThread);
 
     LOG.info("Setting up AMS table executors...");
     InlineTableExecutors.getInstance().setup(tableService, serviceConfig);

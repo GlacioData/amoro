@@ -63,6 +63,14 @@ public interface OptimizationContext {
   }
 
   /**
+   * Effective optimizer-group per-thread input size limit in bytes, or {@code <= 0L} when unbound
+   * (for example standalone unit tests or unstubbed mocks).
+   */
+  default long getMaxInputSizePerThread() {
+    return 0L;
+  }
+
+  /**
    * Record a non-maintained snapshot timestamp for optimizing lag metrics. Only meaningful for
    * Iceberg-based formats; other formats can ignore this.
    */
