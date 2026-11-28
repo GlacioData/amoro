@@ -18,6 +18,8 @@
 
 package org.apache.amoro.formats.paimon.optimizing.primary;
 
+import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
+
 import org.apache.amoro.config.OptimizingConfig;
 import org.apache.amoro.formats.paimon.optimizing.PaimonOptimizingEligibility;
 import org.apache.amoro.formats.paimon.optimizing.health.PaimonHealthEvaluationContext;
@@ -26,6 +28,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValueFileStore;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.PartitionEntry;
@@ -40,6 +43,7 @@ import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.SerializationUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -230,7 +234,12 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
         Levels levels =
             new Levels(store.newKeyComparator(), bucketFiles.files, coreOptions.numLevels());
         long sortedRunCount = levels.numberOfSortedRuns();
+        bucketFiles.sortedRunCount = sortedRunCount;
+        bucketFiles.allFilesAtMaxLevel =
+            PaimonPrimaryKeySnapshotWork.allFilesAtMaxLevel(
+                bucketFiles.files, levels.numberOfLevels() - 1);
         PaimonBucketCompactionUnit unit = bucketFiles.toUnit(sortedRunCount);
+        bucketFiles.unit = unit;
         allUnits.add(unit);
         if (hasNormalCompactionCandidate(coreOptions, levels, offPeakRatio)) {
           normalCandidates.add(unit);
@@ -252,12 +261,24 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
         return PaimonPrimaryKeyOptimizingEvaluation.of(
             normalCandidates, OptimizingType.MINOR, false, targetSnapshot.id());
       }
+      List<PaimonBucketCompactionUnit> fullEligibleUnits =
+          filterStandaloneFullUnits(
+              store,
+              targetSnapshot,
+              snapshotFiles,
+              allUnits,
+              coreOptions,
+              primaryKeyOptions,
+              effectiveConfig,
+              lastFullOptimizingTime,
+              planTime,
+              fullRetryNotBefore);
       PaimonPrimaryKeyOptimizingEvaluation full =
           evaluateFull(
               table,
               tableName,
               snapshotFiles,
-              allUnits,
+              fullEligibleUnits,
               primaryKeyOptions,
               effectiveConfig,
               lastFullOptimizingTime,
@@ -394,9 +415,11 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
 
     try {
       List<PaimonBucketCompactionUnit> allUnits = new ArrayList<>();
+      List<PaimonBucketCompactionUnit> fullEligibleUnits = new ArrayList<>();
       List<PaimonBucketCompactionUnit> normalCandidates = new ArrayList<>();
       List<PaimonBucketCompactionUnit> majorCandidates = new ArrayList<>();
       int stopTrigger = coreOptions.numSortedRunStopTrigger();
+      boolean mayRewriteMaxLevelRun = mayRewriteMaxLevelRun(coreOptions);
       PaimonPrimaryKeySnapshotAnalysis candidates = analysis;
       if (!freshAnalysis
           && !analysis.reusableCandidates(coreOptions, healthContext.offPeakRatioNow())) {
@@ -408,6 +431,13 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
       for (PaimonPrimaryKeySnapshotAnalysis.BucketFacts facts : candidates.bucketFacts()) {
         PaimonBucketCompactionUnit unit = facts.unit();
         allUnits.add(unit);
+        if (!isMaxLevelNoOpFullBucket(
+            mayRewriteMaxLevelRun,
+            unit.getSortedRunCount(),
+            facts.allFilesAtMaxLevel(),
+            facts.hasDeletionVectors())) {
+          fullEligibleUnits.add(unit);
+        }
         if (facts.normalCandidate()) {
           normalCandidates.add(unit);
           if (unit.getSortedRunCount() > stopTrigger) {
@@ -434,7 +464,7 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
               tableName,
               healthContext,
               analysis,
-              allUnits,
+              fullEligibleUnits,
               primaryKeyOptions,
               effectiveConfig,
               lastFullOptimizingTime,
@@ -554,6 +584,102 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
       return new ArrayList<>(sorted.subList(0, maximum));
     }
     return sorted;
+  }
+
+  /**
+   * Aligns FULL candidate selection with Paimon 1.4.2 {@code CompactStrategy#pickFullCompaction}: a
+   * single sorted run already at {@code maxLevel = numLevels - 1} returns {@code Optional.empty()}
+   * unless {@code forceRewriteAllFiles} is enabled, {@code recordLevelExpire} is configured, or at
+   * least one file in the bucket has a deletion vector.
+   *
+   * <p>Source:
+   * https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/CompactStrategy.java#L53-L92
+   * https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/MergeTreeCompactManager.java#L136-L153
+   * https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-api/src/main/java/org/apache/paimon/CoreOptions.java#L3351-L3353
+   * https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-api/src/main/java/org/apache/paimon/CoreOptions.java#L3577-L3579
+   */
+  static boolean mayRewriteMaxLevelRun(CoreOptions options) {
+    return Boolean.TRUE.equals(options.forceRewriteAllFiles())
+        || options.recordLevelExpireTime() != null;
+  }
+
+  static boolean isMaxLevelNoOpFullBucket(
+      boolean mayRewriteMaxLevelRun,
+      long sortedRunCount,
+      boolean allFilesAtMaxLevel,
+      boolean hasDeletionVectors) {
+    return !mayRewriteMaxLevelRun
+        && sortedRunCount == 1L
+        && allFilesAtMaxLevel
+        && !hasDeletionVectors;
+  }
+
+  private static List<PaimonBucketCompactionUnit> filterStandaloneFullUnits(
+      KeyValueFileStore store,
+      Snapshot targetSnapshot,
+      SnapshotFiles snapshotFiles,
+      List<PaimonBucketCompactionUnit> allUnits,
+      CoreOptions coreOptions,
+      PaimonPrimaryKeyOptions primaryKeyOptions,
+      OptimizingConfig optimizingConfig,
+      long lastFullOptimizingTime,
+      long planTime,
+      long fullRetryNotBefore) {
+    int fullTriggerInterval = optimizingConfig.getFullTriggerInterval();
+    if (allUnits.isEmpty()
+        || planTime < fullRetryNotBefore
+        || fullTriggerInterval <= 0
+        || planTime - lastFullOptimizingTime < fullTriggerInterval
+        || !primaryKeyOptions.partitionIdleTime().isPresent()) {
+      return allUnits;
+    }
+    boolean mayRewrite = mayRewriteMaxLevelRun(coreOptions);
+    if (mayRewrite) {
+      return allUnits;
+    }
+    boolean hasMaxLevelSingleRun = false;
+    for (BucketFiles bucketFiles : snapshotFiles.buckets.values()) {
+      if (bucketFiles.sortedRunCount == 1L && bucketFiles.allFilesAtMaxLevel) {
+        hasMaxLevelSingleRun = true;
+        break;
+      }
+    }
+    if (!hasMaxLevelSingleRun) {
+      return allUnits;
+    }
+    boolean dvScanFailed = false;
+    Map<Pair<BinaryRow, Integer>, List<IndexFileMeta>> deletionVectors = Collections.emptyMap();
+    if (coreOptions.deletionVectorsEnabled()) {
+      try {
+        deletionVectors =
+            store
+                .newIndexFileHandler()
+                .scan(
+                    targetSnapshot,
+                    DELETION_VECTORS_INDEX,
+                    snapshotFiles.buckets.values().stream()
+                        .map(bucket -> bucket.partition)
+                        .collect(java.util.stream.Collectors.toSet()));
+      } catch (RuntimeException failure) {
+        dvScanFailed = true;
+      }
+    }
+    List<PaimonBucketCompactionUnit> filtered = new ArrayList<>(allUnits.size());
+    for (BucketFiles bucketFiles : snapshotFiles.buckets.values()) {
+      boolean hasDeletionVectors =
+          coreOptions.deletionVectorsEnabled()
+              && (dvScanFailed
+                  || PaimonPrimaryKeySnapshotWork.bucketHasDeletionVectors(
+                      bucketFiles.files,
+                      deletionVectors.getOrDefault(
+                          Pair.of(bucketFiles.partition, bucketFiles.bucket),
+                          Collections.emptyList())));
+      if (!isMaxLevelNoOpFullBucket(
+          false, bucketFiles.sortedRunCount, bucketFiles.allFilesAtMaxLevel, hasDeletionVectors)) {
+        filtered.add(bucketFiles.unit);
+      }
+    }
+    return filtered;
   }
 
   static PaimonPrimaryKeyOptimizingEvaluation evaluateFull(
@@ -742,20 +868,27 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
     private void add(BinaryRow partition, int bucket, DataFileMeta file) {
       byte[] partitionBytes = SerializationUtils.serializeBinaryRow(partition);
       BucketKey key = new BucketKey(partitionBytes, bucket);
-      buckets.computeIfAbsent(key, ignored -> new BucketFiles(partitionBytes, bucket)).add(file);
+      buckets
+          .computeIfAbsent(key, ignored -> new BucketFiles(partition, partitionBytes, bucket))
+          .add(file);
     }
   }
 
   private static class BucketFiles {
 
+    private final BinaryRow partition;
     private final byte[] partitionBytes;
     private final int bucket;
     private final List<DataFileMeta> files = new ArrayList<>();
     private long fileSizeInBytes;
     private long recordCount;
     private long lastFileCreationTime;
+    private long sortedRunCount;
+    private boolean allFilesAtMaxLevel;
+    private PaimonBucketCompactionUnit unit;
 
-    private BucketFiles(byte[] partitionBytes, int bucket) {
+    private BucketFiles(BinaryRow partition, byte[] partitionBytes, int bucket) {
+      this.partition = partition.copy();
       this.partitionBytes = Arrays.copyOf(partitionBytes, partitionBytes.length);
       this.bucket = bucket;
     }

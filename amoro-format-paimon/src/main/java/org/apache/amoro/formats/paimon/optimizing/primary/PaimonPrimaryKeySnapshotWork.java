@@ -37,6 +37,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValueFileStore;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.DataFileMeta;
@@ -301,6 +302,8 @@ final class PaimonPrimaryKeySnapshotWork implements AutoCloseable {
     }
     Levels levels = new Levels(store.newKeyComparator(), bucket.files, context.numLevels());
     int sortedRunCount = Math.toIntExact(levels.numberOfSortedRuns());
+    int maxLevel = levels.numberOfLevels() - 1;
+    boolean allFilesAtMaxLevel = allFilesAtMaxLevel(bucket.files, maxLevel);
     int candidate = 0;
     if (retainPlannerFacts && context.bucketMode() != BucketMode.KEY_DYNAMIC) {
       try {
@@ -315,7 +318,63 @@ final class PaimonPrimaryKeySnapshotWork implements AutoCloseable {
     }
     observer.validated(bucket.bucket, bucket.files, levels);
     // Levels and the native strategy/CompactUnit die in this frame, before the next bucket.
-    return bucket.toFacts(sortedRunCount, structuralRuns.snapshot(sortedRunCount), candidate);
+    return bucket.toFacts(
+        sortedRunCount,
+        structuralRuns.snapshot(sortedRunCount),
+        candidate,
+        allFilesAtMaxLevel,
+        context.deletionVectorsEnabled());
+  }
+
+  static boolean allFilesAtMaxLevel(List<DataFileMeta> files, int maxLevel) {
+    if (maxLevel <= 0 || files.isEmpty()) {
+      return false;
+    }
+    for (DataFileMeta file : files) {
+      if (file.level() != maxLevel) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Checks whether any live file in {@code bucketFiles} has an associated deletion vector entry in
+   * {@code dvIndexFiles}, matching Paimon 1.4.2 {@code BucketedDvMaintainer#deletionVectorOf}
+   * without reading bitmap payloads. Conservatively returns {@code true} when {@code dvRanges()} is
+   * absent on a legacy or mocked index file.
+   *
+   * <p>Source:
+   * https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/CompactStrategy.java#L53-L92
+   * and
+   * https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/deletionvectors/BucketedDvMaintainer.java#L130-L132
+   */
+  static boolean bucketHasDeletionVectors(
+      List<DataFileMeta> bucketFiles, @Nullable List<IndexFileMeta> dvIndexFiles) {
+    if (dvIndexFiles == null || dvIndexFiles.isEmpty() || bucketFiles.isEmpty()) {
+      return false;
+    }
+    Set<String> fileNames = new HashSet<>(bucketFiles.size());
+    for (DataFileMeta file : bucketFiles) {
+      if (file.fileName() != null) {
+        fileNames.add(file.fileName());
+      }
+    }
+    for (IndexFileMeta indexFile : dvIndexFiles) {
+      if (indexFile == null || indexFile.dvRanges() == null) {
+        return true;
+      }
+      for (Map.Entry<String, DeletionVectorMeta> entry : indexFile.dvRanges().entrySet()) {
+        if (fileNames.contains(entry.getKey())) {
+          return true;
+        }
+        DeletionVectorMeta range = entry.getValue();
+        if (range != null && fileNames.contains(range.dataFileName())) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private static void releaseBucket(MutableBucket bucket, BucketObserver observer) {
@@ -363,14 +422,19 @@ final class PaimonPrimaryKeySnapshotWork implements AutoCloseable {
     int index = 0;
     for (MutableBucket bucket : orderedBuckets) {
       UnitAccumulator accumulator = healthEvaluator.newUnitAccumulator();
+      List<IndexFileMeta> bucketIndexes =
+          deletionVectorFiles.getOrDefault(
+              new BucketKey(bucket.partition, bucket.bucket), Collections.emptyList());
+      BucketFacts fact = facts.get(index);
+      if (fact.allFilesAtMaxLevel
+          && fact.sortedRunCount() == 1
+          && context.deletionVectorsEnabled()) {
+        fact.hasDeletionVectors = bucketHasDeletionVectors(bucket.files, bucketIndexes);
+      }
       Map<String, Long> deletionCounts =
           context.deletionVectorsEnabled()
               ? PaimonDeletionVectorCounts.read(
-                  indexFileHandler,
-                  bucket.partition,
-                  bucket.bucket,
-                  deletionVectorFiles.getOrDefault(
-                      new BucketKey(bucket.partition, bucket.bucket), Collections.emptyList()))
+                  indexFileHandler, bucket.partition, bucket.bucket, bucketIndexes)
               : Collections.emptyMap();
       for (DataFileMeta file : bucket.files) {
         Long tombstoneCount = file.deleteRowCount().orElse(null);
@@ -750,14 +814,23 @@ final class PaimonPrimaryKeySnapshotWork implements AutoCloseable {
     private final UnitStatistics structuralRuns;
     private final int candidate;
     private final PaimonBucketCompactionUnit unit;
+    final boolean allFilesAtMaxLevel;
+    boolean hasDeletionVectors;
 
     private BucketFacts(
-        int bucket, PaimonBucketCompactionUnit unit, UnitStatistics structuralRuns, int candidate) {
+        int bucket,
+        PaimonBucketCompactionUnit unit,
+        UnitStatistics structuralRuns,
+        int candidate,
+        boolean allFilesAtMaxLevel,
+        boolean hasDeletionVectors) {
       this.bucket = bucket;
       this.unit = unit;
       this.partitionBytes = unit.getPartitionBytes().clone();
       this.structuralRuns = structuralRuns;
       this.candidate = candidate;
+      this.allFilesAtMaxLevel = allFilesAtMaxLevel;
+      this.hasDeletionVectors = hasDeletionVectors;
     }
 
     int bucket() {
@@ -864,7 +937,12 @@ final class PaimonPrimaryKeySnapshotWork implements AutoCloseable {
       lastFileCreationTime = Math.max(lastFileCreationTime, file.creationTimeEpochMillis());
     }
 
-    private BucketFacts toFacts(int sortedRunCount, UnitStatistics structuralRuns, int candidate) {
+    private BucketFacts toFacts(
+        int sortedRunCount,
+        UnitStatistics structuralRuns,
+        int candidate,
+        boolean allFilesAtMaxLevel,
+        boolean hasDeletionVectors) {
       PaimonBucketCompactionUnit unit =
           new PaimonBucketCompactionUnit(
               partitionBytes,
@@ -874,7 +952,8 @@ final class PaimonPrimaryKeySnapshotWork implements AutoCloseable {
               fileSize,
               recordCount,
               lastFileCreationTime);
-      return new BucketFacts(bucket, unit, structuralRuns, candidate);
+      return new BucketFacts(
+          bucket, unit, structuralRuns, candidate, allFilesAtMaxLevel, hasDeletionVectors);
     }
   }
 

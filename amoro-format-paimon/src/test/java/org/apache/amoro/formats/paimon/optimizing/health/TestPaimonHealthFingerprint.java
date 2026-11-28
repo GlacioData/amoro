@@ -361,6 +361,40 @@ class TestPaimonHealthFingerprint {
     }
   }
 
+  @ParameterizedTest
+  @CsvSource({"compaction.force-rewrite-all-files, true", "record-level.expire-time, 1h"})
+  void primaryKeyFullRewriteAndRecordExpireFlipPlanningKeyWithoutChangingStructuralHealth(
+      String option, String value) throws Exception {
+    try (Catalog catalog =
+        PaimonCatalogFactory.paimonCatalog(
+            Collections.singletonMap("warehouse", warehouse.toUri().toString()),
+            new Configuration())) {
+      catalog.createDatabase("d", false);
+      Identifier id = Identifier.create("d", "pk_full_fp");
+      catalog.createTable(
+          id,
+          Schema.newBuilder()
+              .column("id", DataTypes.INT())
+              .primaryKey("id")
+              .option("bucket", "2")
+              .option("write-only", "true")
+              .build(),
+          false);
+      FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+      write(table, 1);
+      FormatTableAnalysis before = analyze(table, null);
+
+      Map<String, String> updated = new HashMap<>(table.options());
+      updated.put(option, value);
+      FileStoreTable copied = table.copy(table.schema().copy(updated));
+      PaimonHealthEvaluationContext changed =
+          PaimonHealthEvaluationContext.capture(copied, "t", null);
+
+      assertNotEquals(before.key(), changed.key());
+      assertTrue(new PaimonHealthSupport().sameInput(changed.key(), before.healthDetails()));
+    }
+  }
+
   private static FormatTableAnalysis analyze(FileStoreTable table, OptimizationContext runtime) {
     PaimonHealthEvaluationContext context =
         PaimonHealthEvaluationContext.capture(table, "t", runtime);

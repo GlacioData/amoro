@@ -496,7 +496,9 @@ public final class PaimonHealthEvaluationContext {
           .add("lookupCompact", options.lookupCompact)
           .add("lookupCompactMaxInterval", options.lookupCompactMaxInterval)
           .add("primaryKeyPartitionIdleTimeMillis", options.primaryKeyPartitionIdleTimeMillis)
-          .add("primaryKeyMajorMaxBucketRatio", options.primaryKeyMajorMaxBucketRatio);
+          .add("primaryKeyMajorMaxBucketRatio", options.primaryKeyMajorMaxBucketRatio)
+          .add("compactionForceRewriteAllFiles", options.compactionForceRewriteAllFiles)
+          .add("recordLevelExpireTimeMillis", options.recordLevelExpireTimeMillis);
       addHashPlanningOptions(builder, optimizingConfig);
     }
   }
@@ -559,6 +561,8 @@ public final class PaimonHealthEvaluationContext {
       addRaw(builder, rawOptions, CoreOptions.LOOKUP_COMPACT_MAX_INTERVAL.key());
       addRaw(builder, rawOptions, PaimonPrimaryKeyOptions.PARTITION_IDLE_TIME);
       addRaw(builder, rawOptions, PaimonPrimaryKeyOptions.MAJOR_MAX_BUCKET_RATIO);
+      addRaw(builder, rawOptions, CoreOptions.COMPACTION_FORCE_REWRITE_ALL_FILES.key());
+      addRaw(builder, rawOptions, CoreOptions.RECORD_LEVEL_EXPIRE_TIME.key());
     }
   }
 
@@ -709,6 +713,8 @@ public final class PaimonHealthEvaluationContext {
     private final boolean pkClusteringOverride;
     private final long primaryKeyPartitionIdleTimeMillis;
     private final String primaryKeyMajorMaxBucketRatio;
+    private final boolean compactionForceRewriteAllFiles;
+    private final long recordLevelExpireTimeMillis;
 
     private EffectiveOptions(
         long targetFileSize,
@@ -734,7 +740,9 @@ public final class PaimonHealthEvaluationContext {
         boolean deletionVectorsEnabled,
         boolean pkClusteringOverride,
         long primaryKeyPartitionIdleTimeMillis,
-        String primaryKeyMajorMaxBucketRatio) {
+        String primaryKeyMajorMaxBucketRatio,
+        boolean compactionForceRewriteAllFiles,
+        long recordLevelExpireTimeMillis) {
       this.targetFileSize = targetFileSize;
       this.compactionFileSize = compactionFileSize;
       this.smallFileBoundary = smallFileBoundary;
@@ -759,6 +767,8 @@ public final class PaimonHealthEvaluationContext {
       this.pkClusteringOverride = pkClusteringOverride;
       this.primaryKeyPartitionIdleTimeMillis = primaryKeyPartitionIdleTimeMillis;
       this.primaryKeyMajorMaxBucketRatio = primaryKeyMajorMaxBucketRatio;
+      this.compactionForceRewriteAllFiles = compactionForceRewriteAllFiles;
+      this.recordLevelExpireTimeMillis = recordLevelExpireTimeMillis;
     }
 
     private static EffectiveOptions capture(
@@ -804,7 +814,9 @@ public final class PaimonHealthEvaluationContext {
             coreOptions.deletionVectorsEnabled(),
             false,
             0L,
-            "<not-applicable>");
+            "<not-applicable>",
+            false,
+            TableAnalysisKey.NO_BASELINE_TIME);
       }
 
       boolean hashMode =
@@ -824,6 +836,7 @@ public final class PaimonHealthEvaluationContext {
                   .partitionIdleTime()
                   .map(Duration::toMillis)
                   .orElse(TableAnalysisKey.NO_BASELINE_TIME);
+      Duration recordLevelExpireTime = hashMode ? coreOptions.recordLevelExpireTime() : null;
       return new EffectiveOptions(
           coreOptions.targetFileSize(true),
           coreOptions.compactionFileSize(true),
@@ -850,7 +863,11 @@ public final class PaimonHealthEvaluationContext {
           partitionIdleTimeMillis,
           primaryKeyOptions == null
               ? "<not-applicable>"
-              : primaryKeyOptions.majorMaxBucketRatio().stripTrailingZeros().toPlainString());
+              : primaryKeyOptions.majorMaxBucketRatio().stripTrailingZeros().toPlainString(),
+          hashMode && Boolean.TRUE.equals(coreOptions.forceRewriteAllFiles()),
+          recordLevelExpireTime == null
+              ? TableAnalysisKey.NO_BASELINE_TIME
+              : recordLevelExpireTime.toMillis());
     }
 
     private static EffectiveOptions invalid() {
@@ -878,7 +895,9 @@ public final class PaimonHealthEvaluationContext {
           false,
           false,
           -1L,
-          "<invalid>");
+          "<invalid>",
+          false,
+          -1L);
     }
   }
 
