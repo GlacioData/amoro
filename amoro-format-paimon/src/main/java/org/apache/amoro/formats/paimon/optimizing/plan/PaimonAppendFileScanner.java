@@ -24,6 +24,7 @@ import org.apache.amoro.config.OptimizingConfig;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.optimizing.PaimonAppendCapabilities;
 import org.apache.amoro.formats.paimon.optimizing.PaimonAppendRewriteOptions;
+import org.apache.amoro.formats.paimon.optimizing.PaimonPartitionIndexFileHandler;
 import org.apache.amoro.formats.paimon.optimizing.health.PaimonAppendHealthEvaluator;
 import org.apache.amoro.formats.paimon.optimizing.health.PaimonAppendHealthEvaluator.UnitAccumulator;
 import org.apache.amoro.formats.paimon.optimizing.health.PaimonAppendHealthEvaluator.UnitStatistics;
@@ -57,6 +58,7 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -84,7 +86,10 @@ public final class PaimonAppendFileScanner {
   private final PaimonPlanContext context;
   @Nullable private final Predicate partitionFilter;
   private final IndexFileHandler indexFileHandler;
+  private final boolean customIndexFileHandler;
   private int fixedScopeScanCount;
+  private int lastTargetedDvSkippedRowCount;
+  private int lastTargetedDvDeserializedEntryCount;
 
   PaimonAppendFileScanner(
       AppendOnlyFileStoreTable table,
@@ -102,7 +107,8 @@ public final class PaimonAppendFileScanner {
       PaimonHealthEvaluationContext healthContext,
       PaimonPlanContext context,
       @Nullable Predicate partitionFilter) {
-    this(table, healthContext, context, partitionFilter, table.store().newIndexFileHandler());
+    this(
+        table, healthContext, context, partitionFilter, table.store().newIndexFileHandler(), false);
   }
 
   PaimonAppendFileScanner(
@@ -111,11 +117,22 @@ public final class PaimonAppendFileScanner {
       PaimonPlanContext context,
       @Nullable Predicate partitionFilter,
       IndexFileHandler indexFileHandler) {
+    this(table, healthContext, context, partitionFilter, indexFileHandler, true);
+  }
+
+  private PaimonAppendFileScanner(
+      AppendOnlyFileStoreTable table,
+      PaimonHealthEvaluationContext healthContext,
+      PaimonPlanContext context,
+      @Nullable Predicate partitionFilter,
+      IndexFileHandler indexFileHandler,
+      boolean customIndexFileHandler) {
     this.table = table;
     this.healthContext = healthContext;
     this.context = context;
     this.partitionFilter = partitionFilter;
     this.indexFileHandler = indexFileHandler;
+    this.customIndexFileHandler = customIndexFileHandler;
   }
 
   public static PaimonAppendSnapshotAnalysis analyze(
@@ -491,6 +508,25 @@ public final class PaimonAppendFileScanner {
         : DeletionMetadataLookup.empty();
   }
 
+  private DeletionMetadataLookup deletionMetadataLookupForPartitions(
+      Snapshot snapshot, Collection<BinaryRow> targetPartitions) {
+    if (!healthContext.deletionVectorsEnabled() || targetPartitions.isEmpty()) {
+      return DeletionMetadataLookup.empty();
+    }
+    if (!customIndexFileHandler
+        && indexFileHandler.getClass() == IndexFileHandler.class
+        && table.bucketMode() == BucketMode.BUCKET_UNAWARE) {
+      PaimonPartitionIndexFileHandler partitionHandler =
+          PaimonPartitionIndexFileHandler.forUnawarePartitions(table, targetPartitions);
+      DeletionMetadataLookup lookup =
+          DeletionMetadataLookup.load(partitionHandler, snapshot, BucketMode.BUCKET_UNAWARE);
+      this.lastTargetedDvSkippedRowCount = partitionHandler.skippedRowCount();
+      this.lastTargetedDvDeserializedEntryCount = partitionHandler.deserializedEntryCount();
+      return lookup;
+    }
+    return DeletionMetadataLookup.load(indexFileHandler, snapshot, table.bucketMode());
+  }
+
   private ScanResult scanCompleteSnapshot(
       Snapshot snapshot,
       DeletionMetadataLookup deletionMetadataLookup,
@@ -732,7 +768,10 @@ public final class PaimonAppendFileScanner {
       Snapshot snapshot = analysis.snapshot();
       if (snapshot != null) {
         return scanAllFilesInPartitions(
-            snapshot, candidates, deletionMetadataLookup(snapshot), retryIncompleteScope);
+            snapshot,
+            candidates,
+            deletionMetadataLookupForPartitions(snapshot, candidates.keySet()),
+            retryIncompleteScope);
       }
     }
     return candidates;
@@ -935,6 +974,14 @@ public final class PaimonAppendFileScanner {
 
   int fixedScopeScanCount() {
     return fixedScopeScanCount;
+  }
+
+  int lastTargetedDvSkippedRowCount() {
+    return lastTargetedDvSkippedRowCount;
+  }
+
+  int lastTargetedDvDeserializedEntryCount() {
+    return lastTargetedDvDeserializedEntryCount;
   }
 
   private Iterator<ManifestEntry> addFileIterator(

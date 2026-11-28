@@ -59,6 +59,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -485,6 +486,267 @@ public class TestPaimonCompactionExecutor {
             IllegalStateException.class,
             () -> new PaimonCompactionExecutor(planned.get(0).getInput()).execute());
     assertTrue(ex.getMessage().contains("Target snapshot"));
+  }
+
+  @Test
+  @DisplayName(
+      "M-06: PaimonPartitionIndexFileHandler skips non-target partition dvRanges deserialization")
+  void testUnawareDvPartitionIndexHandlerSkipsOtherPartitionsAndPreservesCommitDelta(
+      @TempDir Path warehouse) throws Exception {
+    Map<String, String> props = new HashMap<>();
+    props.put(CatalogOptions.WAREHOUSE.key(), warehouse.toUri().toString());
+    Catalog catalog = PaimonCatalogFactory.paimonCatalog(props, new Configuration());
+    catalog.createDatabase("db1", true);
+
+    Identifier partitionedId = Identifier.create("db1", "t_unaware_dv_partition_filter");
+    Schema partitionedSchema =
+        Schema.newBuilder()
+            .column("id", DataTypes.INT())
+            .column("name", DataTypes.STRING())
+            .column("dt", DataTypes.STRING())
+            .partitionKeys("dt")
+            .option("bucket", "-1")
+            .option("deletion-vectors.enabled", "true")
+            .option("target-file-size", "64 kb")
+            .option("compaction.min.file-num", "2")
+            .option("compaction.delete-ratio-threshold", "0.9")
+            .option("write-only", "true")
+            .option(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "true")
+            .build();
+    catalog.createTable(partitionedId, partitionedSchema, true);
+    Table rawPartitioned = catalog.getTable(partitionedId);
+
+    // Target partition "p-target" gets two small files (eligible for minor compaction).
+    writePartitionedRows(
+        rawPartitioned,
+        Arrays.asList(
+            GenericRow.of(
+                1, BinaryString.fromString("keep-1"), BinaryString.fromString("p-target")),
+            GenericRow.of(
+                2, BinaryString.fromString("drop-2"), BinaryString.fromString("p-target"))));
+    writePartitionedRows(
+        rawPartitioned,
+        Arrays.asList(
+            GenericRow.of(
+                3, BinaryString.fromString("keep-3"), BinaryString.fromString("p-target")),
+            GenericRow.of(
+                4, BinaryString.fromString("keep-4"), BinaryString.fromString("p-target"))));
+    // Non-target partition "p-other" and nullable partition (dt = null) each get 1 file + DV.
+    writePartitionedRows(
+        rawPartitioned,
+        Arrays.asList(
+            GenericRow.of(
+                10, BinaryString.fromString("other-keep"), BinaryString.fromString("p-other")),
+            GenericRow.of(
+                11, BinaryString.fromString("other-drop"), BinaryString.fromString("p-other"))));
+    writePartitionedRows(
+        rawPartitioned,
+        Arrays.asList(
+            GenericRow.of(20, BinaryString.fromString("null-keep"), null),
+            GenericRow.of(21, BinaryString.fromString("null-drop"), null)));
+
+    AppendOnlyFileStoreTable partitionedTable =
+        (AppendOnlyFileStoreTable) catalog.getTable(partitionedId);
+    Map<org.apache.paimon.data.BinaryRow, List<DataFileMeta>> filesByPartition = new HashMap<>();
+    partitionedTable
+        .store()
+        .newScan()
+        .plan()
+        .files()
+        .forEach(
+            entry ->
+                filesByPartition
+                    .computeIfAbsent(entry.partition().copy(), ignored -> new ArrayList<>())
+                    .add(entry.file()));
+    assertEquals(3, filesByPartition.size());
+
+    org.apache.paimon.data.BinaryRow targetPart = null;
+    org.apache.paimon.data.BinaryRow otherPart = null;
+    org.apache.paimon.data.BinaryRow nullPart = null;
+    for (org.apache.paimon.data.BinaryRow part : filesByPartition.keySet()) {
+      if (part.isNullAt(0)) {
+        nullPart = part;
+      } else if ("p-target".equals(part.getString(0).toString())) {
+        targetPart = part;
+      } else {
+        otherPart = part;
+      }
+    }
+    assertNotNull(targetPart);
+    assertNotNull(otherPart);
+    assertNotNull(nullPart);
+
+    // Persist 1 DV entry in each of the 3 partitions so index-manifest holds 3 DV entries.
+    for (org.apache.paimon.data.BinaryRow part : Arrays.asList(targetPart, otherPart, nullPart)) {
+      AppendOnlyFileStoreTable latest = (AppendOnlyFileStoreTable) catalog.getTable(partitionedId);
+      org.apache.paimon.deletionvectors.append.AppendDeleteFileMaintainer maintainer =
+          org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer.forUnawareAppend(
+              latest.store().newIndexFileHandler(),
+              latest.snapshotManager().latestSnapshot(),
+              part);
+      org.apache.paimon.deletionvectors.BitmapDeletionVector dv =
+          new org.apache.paimon.deletionvectors.BitmapDeletionVector();
+      dv.delete(1);
+      maintainer.notifyNewDeletionVector(filesByPartition.get(part).get(0).fileName(), dv);
+      List<org.apache.paimon.index.IndexFileMeta> added =
+          maintainer.persist().stream()
+              .filter(e -> e.kind() == org.apache.paimon.manifest.FileKind.ADD)
+              .map(org.apache.paimon.manifest.IndexManifestEntry::indexFile)
+              .collect(java.util.stream.Collectors.toList());
+      try (BatchTableCommit commit = latest.newBatchWriteBuilder().newCommit()) {
+        commit.commit(
+            Collections.singletonList(
+                new org.apache.paimon.table.sink.CommitMessageImpl(
+                    part,
+                    0,
+                    -1,
+                    org.apache.paimon.io.DataIncrement.emptyIncrement(),
+                    new org.apache.paimon.io.CompactIncrement(
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        Collections.emptyList(),
+                        added,
+                        Collections.emptyList()))));
+      }
+    }
+
+    AppendOnlyFileStoreTable beforeCompact =
+        (AppendOnlyFileStoreTable) catalog.getTable(partitionedId);
+    Snapshot latestSnapshot = beforeCompact.snapshotManager().latestSnapshot();
+
+    // Verify row-level filtering for non-null target partition.
+    PaimonPartitionIndexFileHandler targetHandler =
+        PaimonPartitionIndexFileHandler.forUnawarePartition(beforeCompact, targetPart);
+    List<org.apache.paimon.manifest.IndexManifestEntry> targetEntries =
+        targetHandler.scan(
+            latestSnapshot,
+            org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX);
+    assertEquals(1, targetEntries.size());
+    assertEquals(3, targetHandler.inspectedRowCount());
+    assertEquals(2, targetHandler.skippedRowCount());
+    assertEquals(1, targetHandler.deserializedEntryCount());
+
+    // Verify row-level filtering for nullable partition (dt = null).
+    PaimonPartitionIndexFileHandler nullPartHandler =
+        PaimonPartitionIndexFileHandler.forUnawarePartition(beforeCompact, nullPart);
+    List<org.apache.paimon.manifest.IndexManifestEntry> nullEntries =
+        nullPartHandler.scan(
+            latestSnapshot,
+            org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX);
+    assertEquals(1, nullEntries.size());
+    assertEquals(2, nullPartHandler.skippedRowCount());
+    assertEquals(1, nullPartHandler.deserializedEntryCount());
+
+    // Plan and execute unaware DV compaction on "p-target" end-to-end and verify commit parity.
+    List<PaimonCompactionTask> plannedTasks = planTasks(catalog, partitionedId, 1L, 21L);
+    assertEquals(1, plannedTasks.size());
+    PaimonCompactionExecutor executor =
+        new PaimonCompactionExecutor(plannedTasks.get(0).getInput());
+    PaimonCompactionOutput output = executor.execute();
+    assertEquals(2, executor.lastDvIndexSkippedRowCount());
+    assertEquals(1, executor.lastDvIndexDeserializedEntryCount());
+    ByteBuffer outputBytes = SerializationUtil.simpleSerialize(output);
+    byte[] bytes = new byte[outputBytes.remaining()];
+    outputBytes.get(bytes);
+    plannedTasks.get(0).setOutputBytes(bytes);
+
+    new PaimonTableCommit(
+            (AppendOnlyFileStoreTable) catalog.getTable(partitionedId),
+            plannedTasks,
+            plannedTasks.get(0).getInput().getCommitUser(),
+            plannedTasks.get(0).getInput().getCommitIdentifier())
+        .commit();
+
+    AppendOnlyFileStoreTable afterCommit =
+        (AppendOnlyFileStoreTable) catalog.getTable(partitionedId);
+    List<String> remainingRows = readStringRows(afterCommit, 3);
+    assertEquals(
+        Arrays.asList(
+            "1:keep-1:p-target",
+            "3:keep-3:p-target",
+            "4:keep-4:p-target",
+            "10:other-keep:p-other",
+            "20:null-keep:null"),
+        remainingRows);
+
+    // Also verify unpartitioned BUCKET_UNAWARE DV table (BinaryRow.EMPTY_ROW).
+    Identifier unpartitionedId = Identifier.create("db1", "t_unaware_dv_unpartitioned_filter");
+    Map<String, String> unpartitionedOpts = new HashMap<>();
+    unpartitionedOpts.put("deletion-vectors.enabled", "true");
+    createAppendTable(catalog, unpartitionedId, 2, unpartitionedOpts);
+    AppendOnlyFileStoreTable unpartitioned =
+        (AppendOnlyFileStoreTable) catalog.getTable(unpartitionedId);
+    DataFileMeta unpartFile = unpartitioned.store().newScan().plan().files().get(0).file();
+    org.apache.paimon.deletionvectors.append.AppendDeleteFileMaintainer unpartMaintainer =
+        org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer.forUnawareAppend(
+            unpartitioned.store().newIndexFileHandler(),
+            unpartitioned.snapshotManager().latestSnapshot(),
+            org.apache.paimon.data.BinaryRow.EMPTY_ROW);
+    org.apache.paimon.deletionvectors.BitmapDeletionVector unpartDv =
+        new org.apache.paimon.deletionvectors.BitmapDeletionVector();
+    unpartDv.delete(0);
+    unpartMaintainer.notifyNewDeletionVector(unpartFile.fileName(), unpartDv);
+    List<org.apache.paimon.index.IndexFileMeta> unpartAdded =
+        unpartMaintainer.persist().stream()
+            .filter(e -> e.kind() == org.apache.paimon.manifest.FileKind.ADD)
+            .map(org.apache.paimon.manifest.IndexManifestEntry::indexFile)
+            .collect(java.util.stream.Collectors.toList());
+    try (BatchTableCommit commit = unpartitioned.newBatchWriteBuilder().newCommit()) {
+      commit.commit(
+          Collections.singletonList(
+              new org.apache.paimon.table.sink.CommitMessageImpl(
+                  org.apache.paimon.data.BinaryRow.EMPTY_ROW,
+                  0,
+                  -1,
+                  org.apache.paimon.io.DataIncrement.emptyIncrement(),
+                  new org.apache.paimon.io.CompactIncrement(
+                      Collections.emptyList(),
+                      Collections.emptyList(),
+                      Collections.emptyList(),
+                      unpartAdded,
+                      Collections.emptyList()))));
+    }
+    AppendOnlyFileStoreTable unpartAfterDv =
+        (AppendOnlyFileStoreTable) catalog.getTable(unpartitionedId);
+    PaimonPartitionIndexFileHandler emptyRowHandler =
+        PaimonPartitionIndexFileHandler.forUnawarePartition(
+            unpartAfterDv, org.apache.paimon.data.BinaryRow.EMPTY_ROW);
+    assertEquals(
+        1,
+        emptyRowHandler
+            .scan(
+                unpartAfterDv.snapshotManager().latestSnapshot(),
+                org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX)
+            .size());
+    assertEquals(0, emptyRowHandler.skippedRowCount());
+    assertEquals(1, emptyRowHandler.deserializedEntryCount());
+  }
+
+  private static void writePartitionedRows(Table table, List<GenericRow> rows) throws Exception {
+    BatchWriteBuilder builder = table.newBatchWriteBuilder();
+    try (BatchTableWrite write = builder.newWrite();
+        BatchTableCommit commit = builder.newCommit()) {
+      for (GenericRow row : rows) {
+        write.write(row);
+      }
+      commit.commit(write.prepareCommit());
+    }
+  }
+
+  private static List<String> readStringRows(AppendOnlyFileStoreTable table, int arity)
+      throws Exception {
+    List<String> rows = new ArrayList<>();
+    try (org.apache.paimon.reader.RecordReader<org.apache.paimon.data.InternalRow> reader =
+        table.newReadBuilder().newRead().createReader(table.newReadBuilder().newScan().plan())) {
+      reader.forEachRemaining(
+          row -> {
+            String part = arity >= 3 && !row.isNullAt(2) ? row.getString(2).toString() : "null";
+            rows.add(row.getInt(0) + ":" + row.getString(1).toString() + ":" + part);
+          });
+    }
+    rows.sort(
+        java.util.Comparator.comparingInt(s -> Integer.parseInt(s.substring(0, s.indexOf(':')))));
+    return rows;
   }
 
   private static Table createAppendTable(

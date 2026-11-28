@@ -53,6 +53,8 @@ public class PaimonCompactionExecutor implements OptimizingExecutor<PaimonCompac
   private static final Logger LOG = LoggerFactory.getLogger(PaimonCompactionExecutor.class);
 
   private final PaimonCompactionInput input;
+  private transient int lastDvIndexSkippedRowCount;
+  private transient int lastDvIndexDeserializedEntryCount;
 
   public PaimonCompactionExecutor(PaimonCompactionInput input) {
     this.input = input;
@@ -210,7 +212,7 @@ public class PaimonCompactionExecutor implements OptimizingExecutor<PaimonCompac
     }
   }
 
-  private static CommitMessage compactUnawareAtSnapshot(
+  private CommitMessage compactUnawareAtSnapshot(
       AppendOnlyFileStoreTable table,
       BaseAppendFileStoreWrite write,
       AppendCompactTask task,
@@ -221,9 +223,13 @@ public class PaimonCompactionExecutor implements OptimizingExecutor<PaimonCompac
     // when an external DML repacks DV index files. Bind BaseAppendDeleteFileMaintainer to the
     // planned snapshot and pass its getDeletionVector callback to 4-arg compactRewrite:
     // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/append/AppendCompactTask.java#L75-L115
+    PaimonPartitionIndexFileHandler indexFileHandler =
+        PaimonPartitionIndexFileHandler.forUnawarePartition(table, task.partition());
     org.apache.paimon.deletionvectors.append.AppendDeleteFileMaintainer dvIndexFileMaintainer =
         org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer.forUnawareAppend(
-            table.store().newIndexFileHandler(), boundSnapshot, task.partition());
+            indexFileHandler, boundSnapshot, task.partition());
+    this.lastDvIndexSkippedRowCount = indexFileHandler.skippedRowCount();
+    this.lastDvIndexDeserializedEntryCount = indexFileHandler.deserializedEntryCount();
     List<DataFileMeta> compactBefore = new java.util.ArrayList<>(task.compactBefore());
     List<DataFileMeta> compactAfter =
         new java.util.ArrayList<>(
@@ -256,5 +262,13 @@ public class PaimonCompactionExecutor implements OptimizingExecutor<PaimonCompac
         table.coreOptions().bucket(),
         org.apache.paimon.io.DataIncrement.emptyIncrement(),
         compactIncrement);
+  }
+
+  int lastDvIndexSkippedRowCount() {
+    return lastDvIndexSkippedRowCount;
+  }
+
+  int lastDvIndexDeserializedEntryCount() {
+    return lastDvIndexDeserializedEntryCount;
   }
 }
