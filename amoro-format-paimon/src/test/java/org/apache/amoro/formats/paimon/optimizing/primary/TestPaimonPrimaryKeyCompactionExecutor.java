@@ -303,6 +303,137 @@ class TestPaimonPrimaryKeyCompactionExecutor {
   }
 
   @Test
+  @DisplayName(
+      "compacts historical HASH_FIXED partitions after ALTER TABLE SET ('bucket' = N) scale-up and scale-down")
+  void compactsHistoricalPartitionsAfterBucketCountScaleUpAndScaleDown(@TempDir Path warehouse)
+      throws Exception {
+    try (Catalog catalog = fsCatalog(warehouse)) {
+      catalog.createDatabase("db1", true);
+      Identifier id = Identifier.create("db1", "t_pk_bucket_rescale");
+      catalog.createTable(
+          id,
+          Schema.newBuilder()
+              .column("pt", DataTypes.STRING())
+              .column("id", DataTypes.INT())
+              .column("name", DataTypes.STRING())
+              .partitionKeys("pt")
+              .primaryKey("pt", "id")
+              .option(CoreOptions.WRITE_ONLY.key(), "true")
+              .option(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "true")
+              .option("deletion-vectors.enabled", "true")
+              .option("bucket", "8")
+              .option("num-sorted-run.compaction-trigger", "2")
+              .build(),
+          true);
+
+      // Write 2 commits into historical partition pt=2026-11-26 while bucket=8.
+      Table tableAt8 = catalog.getTable(id);
+      for (int batch = 0; batch < 2; batch++) {
+        BatchWriteBuilder wb = tableAt8.newBatchWriteBuilder();
+        try (BatchTableWrite write = wb.newWrite();
+            BatchTableCommit commit = wb.newCommit()) {
+          for (int row = 0; row < 24; row++) {
+            write.write(
+                GenericRow.of(
+                    BinaryString.fromString("2026-11-26"),
+                    row,
+                    BinaryString.fromString("v8-" + batch + "-" + row)));
+          }
+          commit.commit(write.prepareCommit());
+        }
+      }
+
+      // Scale table bucket count UP to 16; historical partition pt=2026-11-26 keeps totalBuckets=8.
+      catalog.alterTable(
+          id, Collections.singletonList(SchemaChange.setOption("bucket", "16")), false);
+      FileStoreTable tableAt16 = (FileStoreTable) catalog.getTable(id);
+      OptimizingPlanResult<PaimonPrimaryKeyCompactionTask> scaleUpPlan =
+          planner(catalog, id, Collections.emptyMap(), defaultConfig()).plan();
+      assertFalse(scaleUpPlan.getTasks().isEmpty());
+      for (PaimonPrimaryKeyCompactionTask task : scaleUpPlan.getTasks()) {
+        PaimonPrimaryKeyCompactionOutput output =
+            new PaimonPrimaryKeyCompactionExecutor(task.getInput()).execute();
+        List<CommitMessage> messages =
+            org.apache.paimon.table.sink.CommitMessageSerializer.deserializeAll(
+                output.getCommitMessageBytesList());
+        assertFalse(messages.isEmpty());
+        for (CommitMessage msg : messages) {
+          assertEquals(
+              Integer.valueOf(8),
+              ((org.apache.paimon.table.sink.CommitMessageImpl) msg).totalBuckets(),
+              "Compaction commit message must preserve historical partition totalBuckets=8");
+        }
+        ByteBuffer buffer = SerializationUtil.simpleSerialize(output);
+        byte[] bytes = new byte[buffer.remaining()];
+        buffer.get(bytes);
+        task.setOutputBytes(bytes);
+      }
+      new PaimonPrimaryKeyTableCommit(
+              wrap(tableAt16, id.getObjectName()), tableAt16, scaleUpPlan.getTasks())
+          .commit();
+
+      // Write 2 commits into partition pt=2026-11-27 while bucket=16, then scale bucket DOWN to 4.
+      for (int batch = 0; batch < 2; batch++) {
+        BatchWriteBuilder wb = tableAt16.newBatchWriteBuilder();
+        try (BatchTableWrite write = wb.newWrite();
+            BatchTableCommit commit = wb.newCommit()) {
+          for (int row = 0; row < 24; row++) {
+            write.write(
+                GenericRow.of(
+                    BinaryString.fromString("2026-11-27"),
+                    row,
+                    BinaryString.fromString("v16-" + batch + "-" + row)));
+          }
+          commit.commit(write.prepareCommit());
+        }
+      }
+      catalog.alterTable(
+          id, Collections.singletonList(SchemaChange.setOption("bucket", "4")), false);
+      FileStoreTable tableAt4 = (FileStoreTable) catalog.getTable(id);
+      OptimizingPlanResult<PaimonPrimaryKeyCompactionTask> scaleDownPlan =
+          planner(catalog, id, Collections.emptyMap(), defaultConfig()).plan();
+      assertFalse(scaleDownPlan.getTasks().isEmpty());
+      for (PaimonPrimaryKeyCompactionTask task : scaleDownPlan.getTasks()) {
+        PaimonPrimaryKeyCompactionOutput output =
+            new PaimonPrimaryKeyCompactionExecutor(task.getInput()).execute();
+        List<CommitMessage> messages =
+            org.apache.paimon.table.sink.CommitMessageSerializer.deserializeAll(
+                output.getCommitMessageBytesList());
+        assertFalse(messages.isEmpty());
+        for (CommitMessage msg : messages) {
+          assertEquals(
+              Integer.valueOf(16),
+              ((org.apache.paimon.table.sink.CommitMessageImpl) msg).totalBuckets(),
+              "Compaction commit message must preserve historical partition totalBuckets=16");
+        }
+        ByteBuffer buffer = SerializationUtil.simpleSerialize(output);
+        byte[] bytes = new byte[buffer.remaining()];
+        buffer.get(bytes);
+        task.setOutputBytes(bytes);
+      }
+      new PaimonPrimaryKeyTableCommit(
+              wrap(tableAt4, id.getObjectName()), tableAt4, scaleDownPlan.getTasks())
+          .commit();
+
+      // Verify all 48 updated primary-key rows across both historical partitions read back intact.
+      FileStoreTable finalTable = (FileStoreTable) catalog.getTable(id);
+      ReadBuilder rb = finalTable.newReadBuilder();
+      Map<String, String> rowsByKey = new HashMap<>();
+      try (RecordReader<org.apache.paimon.data.InternalRow> reader =
+          rb.newRead().createReader(rb.newScan().plan())) {
+        reader.forEachRemaining(
+            row ->
+                rowsByKey.put(row.getString(0) + "#" + row.getInt(1), row.getString(2).toString()));
+      }
+      assertEquals(48, rowsByKey.size());
+      for (int row = 0; row < 24; row++) {
+        assertEquals("v8-1-" + row, rowsByKey.get("2026-11-26#" + row));
+        assertEquals("v16-1-" + row, rowsByKey.get("2026-11-27#" + row));
+      }
+    }
+  }
+
+  @Test
   @DisplayName("execute rejects append-only table")
   void executorRejectsAppendOnlyTable(@TempDir Path warehouse) throws Exception {
     Catalog catalog = fsCatalog(warehouse);
