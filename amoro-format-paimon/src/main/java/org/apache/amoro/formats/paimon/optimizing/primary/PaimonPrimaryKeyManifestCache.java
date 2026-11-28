@@ -37,15 +37,20 @@ import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Cach
 import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.ScanMode;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.SegmentsCache;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.io.ObjectOutputStream;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
@@ -69,6 +74,9 @@ final class PaimonPrimaryKeyManifestCache {
   private PaimonPrimaryKeyManifestCache() {}
 
   static ScanLease acquire(PaimonTable wrapper, FileStoreTable table) {
+    if (wrapper == null || table == null) {
+      return new ScanLease(table, null, false);
+    }
     Options options = Options.fromMap(wrapper.catalogProperties());
     if (table.getManifestCache() != null
         || table.fileIO() == null
@@ -220,13 +228,51 @@ final class PaimonPrimaryKeyManifestCache {
     }
   }
 
+  static FileStoreScan configureScanFilters(
+      FileStoreScan target,
+      Snapshot snapshot,
+      List<BinaryRow> partitions,
+      Set<Integer> buckets,
+      @Nullable Set<Pair<BinaryRow, Integer>> exactUnits,
+      boolean clearBucketFilter) {
+    target.withSnapshot(snapshot);
+    if (partitions.size() == 1 && buckets.size() == 1) {
+      target.withPartitionBucket(partitions.get(0), buckets.iterator().next());
+      if (clearBucketFilter) {
+        target.withBucketFilter(null);
+        target.withTotalAwareBucketFilter(null);
+      }
+    } else {
+      target.withPartitionFilter(partitions);
+      if (buckets.size() == 1) {
+        target.withBucket(buckets.iterator().next());
+        if (clearBucketFilter) {
+          target.withBucketFilter(null);
+          target.withTotalAwareBucketFilter(null);
+        }
+      } else if (exactUnits != null && partitions.size() > 1) {
+        target.withBucketFilter(null);
+        target.withTotalAwareBucketFilter(
+            (partition, bucket, total) -> exactUnits.contains(Pair.of(partition, bucket)));
+      } else {
+        target.withTotalAwareBucketFilter(null);
+        target.withBucketFilter(buckets::contains);
+      }
+    }
+    return target;
+  }
+
   static final class ScanLease implements AutoCloseable {
     private final FileStoreTable table;
-    private final FileStoreScan scan;
+    private final FileStoreTable scanTable;
+    private final boolean dropStats;
+    private FileStoreScan scan;
     // Retain the container during restore; active workers also retain the lease through
     // LoadingCache.
     private final SharedCache shared;
     private final LoadingCache loadingCache;
+    private boolean specifiedBucketConfigured;
+    private boolean multiBucketConfigured;
     private boolean loading;
     private boolean closed;
     private int activeLoads;
@@ -235,9 +281,12 @@ final class PaimonPrimaryKeyManifestCache {
       this.table = table;
       this.shared = shared;
       this.loading = loading;
+      this.dropStats =
+          table != null && CoreOptions.fromMap(table.options()).manifestDeleteFileDropStats();
       this.loadingCache = loading ? new LoadingCache(this, shared.cache) : null;
       if (shared == null) {
-        scan = table.store().newScan();
+        this.scanTable = table;
+        this.scan = table == null ? null : newConfiguredScan(table);
       } else {
         // copy(schema) does not query latest. Only scans use this copy; writers and indexes use the
         // original.
@@ -246,10 +295,19 @@ final class PaimonPrimaryKeyManifestCache {
         if (loading) {
           scanOptions.put(CoreOptions.SCAN_MANIFEST_PARALLELISM.key(), "1");
         }
-        FileStoreTable scanTable = table.copy(table.schema().copy(scanOptions));
-        scanTable.setManifestCache(loading ? loadingCache : shared.readOnly);
-        scan = scanTable.store().newScan();
+        FileStoreTable copiedScanTable = table.copy(table.schema().copy(scanOptions));
+        copiedScanTable.setManifestCache(loading ? loadingCache : shared.readOnly);
+        this.scanTable = copiedScanTable;
+        this.scan = newConfiguredScan(copiedScanTable);
       }
+    }
+
+    private FileStoreScan newConfiguredScan(FileStoreTable target) {
+      FileStoreScan created = target.store().newScan();
+      if (dropStats) {
+        created.dropStats();
+      }
+      return created;
     }
 
     FileStoreScan scan() {
@@ -257,7 +315,38 @@ final class PaimonPrimaryKeyManifestCache {
     }
 
     Iterator<ManifestEntry> readFiles(Snapshot snapshot, BinaryRow partition, int bucket) {
-      scan.withSnapshot(snapshot).withPartitionBucket(partition, bucket);
+      return readFiles(
+          snapshot, Collections.singletonList(partition), Collections.singleton(bucket), null);
+    }
+
+    Iterator<ManifestEntry> readFiles(
+        Snapshot snapshot, List<BinaryRow> partitions, Set<Integer> buckets) {
+      return readFiles(snapshot, partitions, buckets, null);
+    }
+
+    Iterator<ManifestEntry> readFiles(
+        Snapshot snapshot,
+        List<BinaryRow> partitions,
+        Set<Integer> buckets,
+        @Nullable Set<Pair<BinaryRow, Integer>> exactUnits) {
+      if (partitions.isEmpty() || buckets.isEmpty()) {
+        return Collections.emptyIterator();
+      }
+      boolean clearBucketFilter = multiBucketConfigured && buckets.size() == 1;
+      if (buckets.size() == 1) {
+        specifiedBucketConfigured = true;
+        multiBucketConfigured = false;
+      } else {
+        if (specifiedBucketConfigured) {
+          // AbstractFileStoreScan#withBucket sets a non-nullable specifiedBucket field with no
+          // clear API; recreate the lightweight scan handle if a lease switches from 1-bucket to
+          // N-bucket.
+          scan = newConfiguredScan(scanTable);
+          specifiedBucketConfigured = false;
+        }
+        multiBucketConfigured = true;
+      }
+      configureScanFilters(scan, snapshot, partitions, buckets, exactUnits, clearBucketFilter);
       if (loadingCache == null) {
         return scan.readFileIterator();
       }
@@ -275,10 +364,8 @@ final class PaimonPrimaryKeyManifestCache {
         // When every file exceeds the native threshold, preserve scan concurrency and reuse the
         // manifest list.
         FileStoreScan uncached =
-            table.store().newScan().withSnapshot(snapshot).withPartitionBucket(partition, bucket);
-        if (CoreOptions.fromMap(table.options()).manifestDeleteFileDropStats()) {
-          uncached.dropStats();
-        }
+            configureScanFilters(
+                newConfiguredScan(table), snapshot, partitions, buckets, exactUnits, false);
         return uncached.readFileIterator(manifests);
       }
       return scan.readFileIterator(manifests);
