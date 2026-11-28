@@ -2158,4 +2158,114 @@ class TestPaimonPrimaryKeyOptimizingEvaluator {
         .setFullRewriteAllFiles(false)
         .setMaxTaskSize(64L * 1024 * 1024);
   }
+
+  @Test
+  @DisplayName("M-08: BucketFacts omits structuralRuns/eager unit and standalone scan drops stats")
+  void lazyBucketUnitAllocationAndStandaloneDropStats(@TempDir Path warehouse) throws Exception {
+    for (java.lang.reflect.Field field :
+        PaimonPrimaryKeySnapshotAnalysis.BucketFacts.class.getDeclaredFields()) {
+      assertFalse(
+          field.getType() == PaimonBucketCompactionUnit.class,
+          "BucketFacts must not eagerly retain PaimonBucketCompactionUnit");
+    }
+    for (java.lang.reflect.Field field :
+        PaimonPrimaryKeySnapshotWork.BucketFacts.class.getDeclaredFields()) {
+      assertFalse(
+          field.getName().equals("structuralRuns"),
+          "SnapshotWork.BucketFacts must not retain UnitStatistics structuralRuns");
+    }
+
+    try (Catalog catalog = fsCatalog(warehouse)) {
+      List<ManifestEntry> entries = new ArrayList<>();
+      entries.addAll(l0Runs(0, 3));
+      entries.addAll(l0Runs(1, 1));
+      entries.addAll(l0Runs(2, 1));
+      entries.addAll(l0Runs(3, 1));
+      Map<String, String> reusableOpts = strategyOptions();
+      reusableOpts.put("self-optimizing.enabled", "true");
+      HealthFixture fixture =
+          healthFixture(catalog, "lazy_units", reusableOpts, entries, false, BucketMode.HASH_FIXED);
+
+      PaimonPrimaryKeySnapshotAnalysis analysis =
+          PaimonPrimaryKeySnapshotAnalysis.analyze(fixture.table, fixture.context);
+      assertEquals(4, analysis.bucketFacts().size());
+      assertEquals(0, analysis.constructedUnitCount());
+
+      PaimonPrimaryKeyOptimizingEvaluation eval =
+          PaimonPrimaryKeyOptimizingEvaluator.evaluate(
+              fixture.table,
+              "lazy_units",
+              fixture.context,
+              analysis,
+              defaultConfig(),
+              0L,
+              0L,
+              null,
+              now());
+      assertTrue(eval.necessary());
+      assertEquals(OptimizingType.MINOR, eval.optimizingType());
+      assertEquals(1, eval.units().size());
+      assertEquals(
+          1,
+          analysis.constructedUnitCount(),
+          "Only the 1 selected candidate bucket may instantiate PaimonBucketCompactionUnit");
+
+      SnapshotFixture standalone =
+          fixedSnapshotFixture(
+              catalog, "standalone_drop_stats", primaryKeyOptions(), entries, false);
+      PaimonPrimaryKeyOptimizingEvaluator.evaluate(
+          standalone.table, "standalone_drop_stats", defaultConfig(), 0L, 0L, null, now());
+      verify(standalone.reader).dropStats();
+
+      for (java.lang.reflect.Field field :
+          PaimonPrimaryKeySnapshotAnalysis.BucketFacts.class.getDeclaredFields()) {
+        assertFalse(
+            java.util.concurrent.atomic.AtomicInteger.class.isAssignableFrom(field.getType()),
+            "BucketFacts must not retain per-bucket AtomicInteger fields");
+      }
+
+      Map<String, String> partFullOpts = primaryKeyOptions();
+      partFullOpts.put(PaimonPrimaryKeyOptions.PARTITION_IDLE_TIME, "1ms");
+      Identifier partId =
+          createPartitionedPrimaryKeyTable(catalog, "candidate_watermarks", partFullOpts);
+      writeRecords(
+          catalog.getTable(partId),
+          GenericRow.of(BinaryString.fromString("dt=1"), 1, BinaryString.fromString("v1")));
+      FileStoreTable realPartTable = (FileStoreTable) catalog.getTable(partId);
+      PaimonHealthEvaluationContext realPartContext =
+          PaimonHealthEvaluationContext.capture(realPartTable, "db1.candidate_watermarks", null);
+      org.junit.jupiter.api.Assertions.assertNull(
+          PaimonPrimaryKeySnapshotAnalysis.analyzeHealth(realPartTable, realPartContext)
+              .partitionWatermarks(),
+          "Health-only analysis must not retain partitionWatermarks");
+
+      PaimonPrimaryKeySnapshotAnalysis strippedWatermarks =
+          PaimonPrimaryKeySnapshotAnalysis.analyze(realPartTable, realPartContext)
+              .withoutPartitionWatermarks();
+      FileStoreTable spiedPartTable = org.mockito.Mockito.spy(realPartTable);
+      org.apache.paimon.table.source.snapshot.SnapshotReader spiedPartReader =
+          org.mockito.Mockito.spy(realPartTable.newSnapshotReader());
+      org.mockito.Mockito.doReturn(spiedPartReader).when(spiedPartTable).newSnapshotReader();
+      org.mockito.Mockito.doReturn(spiedPartReader)
+          .when(spiedPartReader)
+          .withSnapshot(org.mockito.ArgumentMatchers.any(org.apache.paimon.Snapshot.class));
+      long evalPlanTime = System.currentTimeMillis() + 60_000L;
+      OptimizingConfig fullDueCfg =
+          defaultConfig().setMinorLeastFileCount(10).setFullTriggerInterval(1);
+      PaimonPrimaryKeyOptimizingEvaluation fullEval =
+          PaimonPrimaryKeyOptimizingEvaluator.evaluate(
+              spiedPartTable,
+              "candidate_watermarks",
+              realPartContext,
+              strippedWatermarks,
+              fullDueCfg,
+              evalPlanTime,
+              0L,
+              null,
+              evalPlanTime);
+      assertTrue(fullEval.necessary());
+      assertEquals(OptimizingType.FULL, fullEval.optimizingType());
+      verify(spiedPartReader, org.mockito.Mockito.never()).partitionEntries();
+    }
+  }
 }

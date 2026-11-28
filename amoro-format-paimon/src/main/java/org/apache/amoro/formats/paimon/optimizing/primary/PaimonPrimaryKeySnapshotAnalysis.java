@@ -20,6 +20,7 @@ package org.apache.amoro.formats.paimon.optimizing.primary;
 
 import org.apache.amoro.formats.paimon.optimizing.PaimonOptimizingEligibility;
 import org.apache.amoro.formats.paimon.optimizing.health.PaimonHealthEvaluationContext;
+import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyBucketScanner.ScanConfig;
 import org.apache.amoro.optimizing.FormatTableAnalysis;
 import org.apache.amoro.table.health.TableAnalysisKey;
 import org.apache.amoro.table.health.TableHealthDetails;
@@ -33,14 +34,19 @@ import org.apache.paimon.mergetree.compact.UniversalCompaction;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 
+import javax.annotation.Nullable;
+
 import java.io.File;
 import java.net.URL;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.jar.JarFile;
 
 /** Fixed-snapshot summary. No native file metadata or Levels may escape synchronous work. */
@@ -55,6 +61,9 @@ public final class PaimonPrimaryKeySnapshotAnalysis implements FormatTableAnalys
   private final boolean reusableCandidates;
   private final boolean candidateDecisionFailed;
   private final String candidateFingerprint;
+  @Nullable private final Map<ByteBuffer, Long> partitionWatermarks;
+  private final int scanPassCount;
+  private final AtomicInteger constructedUnitCount;
 
   private PaimonPrimaryKeySnapshotAnalysis(
       PaimonPrimaryKeySnapshotWork work,
@@ -65,7 +74,10 @@ public final class PaimonPrimaryKeySnapshotAnalysis implements FormatTableAnalys
     this.healthDetails = work.healthDetails();
     this.activePartitionCount = work.activePartitionCount();
     this.validForPlanning = retainPlannerFacts && work.validForPlanning();
-    List<BucketFacts> facts = new ArrayList<>();
+    this.partitionWatermarks = this.validForPlanning ? work.partitionWatermarks() : null;
+    this.scanPassCount = work.scanPassCount();
+    this.constructedUnitCount = new AtomicInteger();
+    List<BucketFacts> facts = new ArrayList<>(retainPlannerFacts ? work.bucketFacts().size() : 0);
     boolean reusable = false;
     boolean failed = false;
     String fingerprint = null;
@@ -87,7 +99,7 @@ public final class PaimonPrimaryKeySnapshotAnalysis implements FormatTableAnalys
             failed = true;
             reusable = false;
           }
-          facts.add(new BucketFacts(bucket, bucket.candidate() > 0));
+          facts.add(BucketFacts.fromWork(bucket, bucket.candidate() > 0));
         }
       } catch (RuntimeException failure) {
         // Candidate failure must not replace an independently completed health result.
@@ -99,7 +111,7 @@ public final class PaimonPrimaryKeySnapshotAnalysis implements FormatTableAnalys
     if (retainPlannerFacts && facts.size() != work.bucketFacts().size()) {
       facts.clear();
       for (PaimonPrimaryKeySnapshotWork.BucketFacts bucket : work.bucketFacts()) {
-        facts.add(new BucketFacts(bucket, false));
+        facts.add(BucketFacts.fromWork(bucket, false));
       }
     }
     this.bucketFacts = Collections.unmodifiableList(facts);
@@ -108,10 +120,24 @@ public final class PaimonPrimaryKeySnapshotAnalysis implements FormatTableAnalys
     this.candidateFingerprint = fingerprint;
   }
 
+  private PaimonPrimaryKeySnapshotAnalysis(
+      PaimonPrimaryKeySnapshotAnalysis source,
+      @Nullable Map<ByteBuffer, Long> partitionWatermarks) {
+    this.key = source.key;
+    this.pendingInput = source.pendingInput;
+    this.healthDetails = source.healthDetails;
+    this.bucketFacts = source.bucketFacts;
+    this.activePartitionCount = source.activePartitionCount;
+    this.validForPlanning = source.validForPlanning;
+    this.reusableCandidates = source.reusableCandidates;
+    this.candidateDecisionFailed = source.candidateDecisionFailed;
+    this.candidateFingerprint = source.candidateFingerprint;
+    this.partitionWatermarks = partitionWatermarks;
+    this.scanPassCount = source.scanPassCount;
+    this.constructedUnitCount = source.constructedUnitCount;
+  }
+
   private static boolean verifyNativeStrategies() {
-    // Inspect the actual code sources, not split-package implementation version metadata.
-    // An unverified runtime still computes fresh native decisions but does not retain them for
-    // reuse.
     Set<URL> verified = new HashSet<>();
     for (Class<?> type :
         new Class<?>[] {
@@ -147,18 +173,34 @@ public final class PaimonPrimaryKeySnapshotAnalysis implements FormatTableAnalys
 
   public static PaimonPrimaryKeySnapshotAnalysis analyze(
       FileStoreTable table, PaimonHealthEvaluationContext context) {
-    return analyze(table, context, true);
+    return analyze(table, context, true, ScanConfig.DEFAULT);
   }
 
   public static PaimonPrimaryKeySnapshotAnalysis analyzeHealth(
       FileStoreTable table, PaimonHealthEvaluationContext context) {
-    return analyze(table, context, false);
+    return analyze(table, context, false, ScanConfig.DEFAULT);
+  }
+
+  static PaimonPrimaryKeySnapshotAnalysis analyzeForTesting(
+      FileStoreTable table,
+      PaimonHealthEvaluationContext context,
+      boolean retainPlannerFacts,
+      ScanConfig scanConfig) {
+    return analyze(table, context, retainPlannerFacts, scanConfig);
   }
 
   private static PaimonPrimaryKeySnapshotAnalysis analyze(
-      FileStoreTable table, PaimonHealthEvaluationContext context, boolean retainPlannerFacts) {
+      FileStoreTable table,
+      PaimonHealthEvaluationContext context,
+      boolean retainPlannerFacts,
+      ScanConfig scanConfig) {
     try (PaimonPrimaryKeySnapshotWork work =
-        PaimonPrimaryKeySnapshotWork.analyze(table, context, retainPlannerFacts)) {
+        PaimonPrimaryKeySnapshotWork.analyze(
+            table,
+            context,
+            retainPlannerFacts,
+            PaimonPrimaryKeySnapshotWork.BucketObserver.NONE,
+            scanConfig)) {
       return new PaimonPrimaryKeySnapshotAnalysis(work, context, retainPlannerFacts);
     }
   }
@@ -190,14 +232,34 @@ public final class PaimonPrimaryKeySnapshotAnalysis implements FormatTableAnalys
     return validForPlanning;
   }
 
+  @Nullable
+  Map<ByteBuffer, Long> partitionWatermarks() {
+    return partitionWatermarks;
+  }
+
+  PaimonPrimaryKeySnapshotAnalysis withoutPartitionWatermarks() {
+    return new PaimonPrimaryKeySnapshotAnalysis(this, null);
+  }
+
+  int scanPassCount() {
+    return scanPassCount;
+  }
+
+  int constructedUnitCount() {
+    return constructedUnitCount.get();
+  }
+
+  PaimonBucketCompactionUnit createUnit(BucketFacts facts) {
+    constructedUnitCount.incrementAndGet();
+    return facts.unit();
+  }
+
   boolean reusableCandidates(CoreOptions options, int offPeakRatio) {
     return reusableCandidates
         && candidateFingerprint.equals(candidateFingerprint(options, offPeakRatio));
   }
 
   private static String candidateFingerprint(CoreOptions options, int offPeakRatio) {
-    // Health identity intentionally omits some native EarlyFull options. Keep the complete
-    // strategy configuration separate so equal health keys cannot reuse stale candidates.
     StringBuilder encoded = new StringBuilder().append(offPeakRatio).append(':');
     new TreeMap<>(options.toMap())
         .forEach(
@@ -214,30 +276,77 @@ public final class PaimonPrimaryKeySnapshotAnalysis implements FormatTableAnalys
   }
 
   static final class BucketFacts {
-    private final PaimonBucketCompactionUnit unit;
     private final byte[] partitionBytes;
+    private final int bucket;
+    private final long fileCount;
+    private final long sortedRunCount;
+    private final long fileSize;
+    private final long recordCount;
+    private final long lastFileCreationTime;
     private final boolean normalCandidate;
     private final boolean allFilesAtMaxLevel;
     private final boolean hasDeletionVectors;
 
-    private BucketFacts(PaimonPrimaryKeySnapshotWork.BucketFacts facts, boolean normalCandidate) {
-      this.unit = facts.unit();
-      this.partitionBytes = facts.ownedPartitionBytes();
+    private BucketFacts(
+        byte[] partitionBytes,
+        int bucket,
+        long fileCount,
+        long sortedRunCount,
+        long fileSize,
+        long recordCount,
+        long lastFileCreationTime,
+        boolean normalCandidate,
+        boolean allFilesAtMaxLevel,
+        boolean hasDeletionVectors) {
+      this.partitionBytes = partitionBytes;
+      this.bucket = bucket;
+      this.fileCount = fileCount;
+      this.sortedRunCount = sortedRunCount;
+      this.fileSize = fileSize;
+      this.recordCount = recordCount;
+      this.lastFileCreationTime = lastFileCreationTime;
       this.normalCandidate = normalCandidate;
-      this.allFilesAtMaxLevel = facts.allFilesAtMaxLevel;
-      this.hasDeletionVectors = facts.hasDeletionVectors;
+      this.allFilesAtMaxLevel = allFilesAtMaxLevel;
+      this.hasDeletionVectors = hasDeletionVectors;
+    }
+
+    private static BucketFacts fromWork(
+        PaimonPrimaryKeySnapshotWork.BucketFacts source, boolean normalCandidate) {
+      return new BucketFacts(
+          source.sharedPartitionBytes(),
+          source.bucket(),
+          source.fileCount(),
+          source.sortedRunCount(),
+          source.fileSize(),
+          source.recordCount(),
+          source.lastFileCreationTime(),
+          normalCandidate,
+          source.allFilesAtMaxLevel,
+          source.hasDeletionVectors);
     }
 
     byte[] partitionBytes() {
       return partitionBytes.clone();
     }
 
-    int bucket() {
-      return unit.getBucket();
+    byte[] partitionBytesView() {
+      return partitionBytes;
     }
 
+    int bucket() {
+      return bucket;
+    }
+
+    /** Lazily instantiates a {@link PaimonBucketCompactionUnit} only for selected candidates. */
     PaimonBucketCompactionUnit unit() {
-      return unit;
+      return new PaimonBucketCompactionUnit(
+          partitionBytes.clone(),
+          bucket,
+          fileCount,
+          sortedRunCount,
+          fileSize,
+          recordCount,
+          lastFileCreationTime);
     }
 
     boolean normalCandidate() {
@@ -253,15 +362,23 @@ public final class PaimonPrimaryKeySnapshotAnalysis implements FormatTableAnalys
     }
 
     long sortedRunCount() {
-      return unit.getSortedRunCount();
+      return sortedRunCount;
     }
 
     long fileCount() {
-      return unit.getFileCount();
+      return fileCount;
     }
 
     long fileSize() {
-      return unit.getFileSizeInBytes();
+      return fileSize;
+    }
+
+    long recordCount() {
+      return recordCount;
+    }
+
+    long lastFileCreationTime() {
+      return lastFileCreationTime;
     }
   }
 }

@@ -328,4 +328,91 @@ class TestPaimonPrimaryKeyReadDependencies {
         .map(DataFileMeta::fileName)
         .collect(Collectors.toSet());
   }
+
+  @org.junit.jupiter.api.Test
+  void streamingSha256SignatureMatchesLegacyReferenceAndResetsAfterFailure() throws Exception {
+    DataFileMeta sampleFile =
+        TestPaimonPrimaryKeyOptimizingEvaluator.file("f-1.parquet", 4096L, 128L, 2, 7, 42L);
+    String expectedFileSig =
+        legacyDigest(
+            out -> {
+              legacyString(out, sampleFile.fileName());
+              legacyString(out, sampleFile.externalPath().orElse(null));
+              out.writeInt(sampleFile.level());
+              out.writeLong(sampleFile.schemaId());
+              out.writeLong(sampleFile.fileSize());
+              out.writeLong(sampleFile.rowCount());
+              out.writeLong(sampleFile.minSequenceNumber());
+              out.writeLong(sampleFile.maxSequenceNumber());
+            });
+    assertEquals(expectedFileSig, PaimonPrimaryKeyReadDependency.fileIdentity(sampleFile));
+
+    // Trigger an exception mid-digest via a mocked DataFileMeta to verify ThreadLocal reset safety.
+    DataFileMeta brokenFile = org.mockito.Mockito.mock(DataFileMeta.class);
+    org.mockito.Mockito.when(brokenFile.fileName()).thenReturn("partial-before-throw");
+    org.mockito.Mockito.when(brokenFile.externalPath())
+        .thenThrow(new IllegalStateException("boom"));
+    org.junit.jupiter.api.Assertions.assertThrows(
+        IllegalStateException.class, () -> PaimonPrimaryKeyReadDependency.fileIdentity(brokenFile));
+    // Subsequent digest on the same thread must be completely unaffected by partial bytes.
+    assertEquals(expectedFileSig, PaimonPrimaryKeyReadDependency.fileIdentity(sampleFile));
+
+    java.util.LinkedHashMap<String, org.apache.paimon.index.DeletionVectorMeta> ranges =
+        new java.util.LinkedHashMap<>();
+    ranges.put(
+        "z.parquet", new org.apache.paimon.index.DeletionVectorMeta("z.parquet", 10, 20, 5L));
+    ranges.put(
+        "a.parquet", new org.apache.paimon.index.DeletionVectorMeta("a.parquet", 30, 40, null));
+    org.apache.paimon.index.IndexFileMeta idx =
+        new org.apache.paimon.index.IndexFileMeta(
+            "DELETION_VECTORS", "index-1", 512L, 2L, ranges, "oss://bucket/ext");
+    String expectedDvSig =
+        legacyDigest(
+            out -> {
+              legacyString(out, idx.indexType());
+              legacyString(out, idx.fileName());
+              legacyString(out, idx.externalPath());
+              out.writeLong(idx.fileSize());
+              out.writeLong(idx.rowCount());
+              out.writeBoolean(true);
+              out.writeInt(2);
+              for (Map.Entry<String, org.apache.paimon.index.DeletionVectorMeta> e :
+                  new java.util.TreeMap<>(ranges).entrySet()) {
+                legacyString(out, e.getKey());
+                legacyString(out, e.getValue().dataFileName());
+                out.writeInt(e.getValue().offset());
+                out.writeInt(e.getValue().length());
+                out.writeBoolean(e.getValue().cardinality() != null);
+                if (e.getValue().cardinality() != null) {
+                  out.writeLong(e.getValue().cardinality());
+                }
+              }
+            });
+    assertEquals(
+        Collections.singleton(expectedDvSig),
+        PaimonPrimaryKeyReadDependency.dvIdentities(Collections.singletonList(idx)));
+  }
+
+  private static void legacyString(java.io.DataOutputStream out, String value)
+      throws java.io.IOException {
+    out.writeBoolean(value != null);
+    if (value != null) {
+      byte[] bytes = value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      out.writeInt(bytes.length);
+      out.write(bytes);
+    }
+  }
+
+  private static String legacyDigest(
+      org.apache.paimon.utils.ThrowingConsumer<java.io.DataOutputStream, java.io.IOException>
+          writer)
+      throws Exception {
+    java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+    try (java.io.DataOutputStream out = new java.io.DataOutputStream(bytes)) {
+      writer.accept(out);
+    }
+    return java.util.Base64.getEncoder()
+        .encodeToString(
+            java.security.MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray()));
+  }
 }

@@ -23,6 +23,8 @@ import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETIO
 import org.apache.amoro.config.OptimizingConfig;
 import org.apache.amoro.formats.paimon.optimizing.PaimonOptimizingEligibility;
 import org.apache.amoro.formats.paimon.optimizing.health.PaimonHealthEvaluationContext;
+import org.apache.amoro.formats.paimon.optimizing.primary.PartitionInternPool.BucketKey;
+import org.apache.amoro.formats.paimon.optimizing.primary.PartitionInternPool.PartitionIdentity;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValueFileStore;
@@ -30,6 +32,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.mergetree.Levels;
@@ -53,7 +56,6 @@ import java.math.RoundingMode;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -224,7 +226,7 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
       }
       KeyValueFileStore store = (KeyValueFileStore) table.store();
       SnapshotFiles snapshotFiles = scanSnapshot(table, targetSnapshot);
-      List<PaimonBucketCompactionUnit> allUnits = new ArrayList<>();
+      List<BucketSummary> allBuckets = new ArrayList<>(snapshotFiles.buckets.size());
       List<PaimonBucketCompactionUnit> normalCandidates = new ArrayList<>();
       List<PaimonBucketCompactionUnit> majorCandidates = new ArrayList<>();
       int stopTrigger = coreOptions.numSortedRunStopTrigger();
@@ -238,47 +240,56 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
         bucketFiles.allFilesAtMaxLevel =
             PaimonPrimaryKeySnapshotWork.allFilesAtMaxLevel(
                 bucketFiles.files, levels.numberOfLevels() - 1);
-        PaimonBucketCompactionUnit unit = bucketFiles.toUnit(sortedRunCount);
-        bucketFiles.unit = unit;
-        allUnits.add(unit);
+        BucketSummary summary = bucketFiles.toSummary(sortedRunCount);
+        bucketFiles.summary = summary;
+        allBuckets.add(summary);
         if (hasNormalCompactionCandidate(coreOptions, levels, offPeakRatio)) {
+          PaimonBucketCompactionUnit unit = summary.toUnit();
           normalCandidates.add(unit);
           if (sortedRunCount > stopTrigger) {
             majorCandidates.add(unit);
           }
         }
+        if (!(sortedRunCount == 1L
+            && bucketFiles.allFilesAtMaxLevel
+            && coreOptions.deletionVectorsEnabled())) {
+          bucketFiles.files.clear();
+        }
       }
 
       if (!majorCandidates.isEmpty()) {
+        clearFiles(snapshotFiles);
         List<PaimonBucketCompactionUnit> selected =
             selectMajorCandidates(
-                majorCandidates, allUnits.size(), primaryKeyOptions.majorMaxBucketRatio());
+                majorCandidates, allBuckets.size(), primaryKeyOptions.majorMaxBucketRatio());
         return PaimonPrimaryKeyOptimizingEvaluation.of(
             selected, OptimizingType.MAJOR, false, targetSnapshot.id());
       }
       if (!normalCandidates.isEmpty()
           && reachMinorInterval(effectiveConfig, lastMinorOptimizingTime, planTime)) {
+        clearFiles(snapshotFiles);
         return PaimonPrimaryKeyOptimizingEvaluation.of(
             normalCandidates, OptimizingType.MINOR, false, targetSnapshot.id());
       }
-      List<PaimonBucketCompactionUnit> fullEligibleUnits =
-          filterStandaloneFullUnits(
+      List<BucketSummary> fullEligibleBuckets =
+          filterStandaloneFullBuckets(
               store,
               targetSnapshot,
               snapshotFiles,
-              allUnits,
+              allBuckets,
               coreOptions,
               primaryKeyOptions,
               effectiveConfig,
               lastFullOptimizingTime,
               planTime,
               fullRetryNotBefore);
+      clearFiles(snapshotFiles);
       PaimonPrimaryKeyOptimizingEvaluation full =
-          evaluateFull(
+          evaluateFullStandalone(
               table,
               tableName,
               snapshotFiles,
-              fullEligibleUnits,
+              fullEligibleBuckets,
               primaryKeyOptions,
               effectiveConfig,
               lastFullOptimizingTime,
@@ -304,6 +315,12 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
           tableName,
           e);
       return PaimonPrimaryKeyOptimizingEvaluation.empty(targetSnapshot.id());
+    }
+  }
+
+  private static void clearFiles(SnapshotFiles snapshotFiles) {
+    for (BucketFiles bucketFiles : snapshotFiles.buckets.values()) {
+      bucketFiles.files.clear();
     }
   }
 
@@ -414,12 +431,9 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
     }
 
     try {
-      List<PaimonBucketCompactionUnit> allUnits = new ArrayList<>();
-      List<PaimonBucketCompactionUnit> fullEligibleUnits = new ArrayList<>();
       List<PaimonBucketCompactionUnit> normalCandidates = new ArrayList<>();
       List<PaimonBucketCompactionUnit> majorCandidates = new ArrayList<>();
       int stopTrigger = coreOptions.numSortedRunStopTrigger();
-      boolean mayRewriteMaxLevelRun = mayRewriteMaxLevelRun(coreOptions);
       PaimonPrimaryKeySnapshotAnalysis candidates = analysis;
       if (!freshAnalysis
           && !analysis.reusableCandidates(coreOptions, healthContext.offPeakRatioNow())) {
@@ -428,19 +442,12 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
       if (!candidates.validForPlanning() || candidates.candidateDecisionFailed()) {
         return PaimonPrimaryKeyOptimizingEvaluation.healthOnly(targetSnapshotId, analysis);
       }
-      for (PaimonPrimaryKeySnapshotAnalysis.BucketFacts facts : candidates.bucketFacts()) {
-        PaimonBucketCompactionUnit unit = facts.unit();
-        allUnits.add(unit);
-        if (!isMaxLevelNoOpFullBucket(
-            mayRewriteMaxLevelRun,
-            unit.getSortedRunCount(),
-            facts.allFilesAtMaxLevel(),
-            facts.hasDeletionVectors())) {
-          fullEligibleUnits.add(unit);
-        }
+      List<PaimonPrimaryKeySnapshotAnalysis.BucketFacts> bucketFacts = candidates.bucketFacts();
+      for (PaimonPrimaryKeySnapshotAnalysis.BucketFacts facts : bucketFacts) {
         if (facts.normalCandidate()) {
+          PaimonBucketCompactionUnit unit = candidates.createUnit(facts);
           normalCandidates.add(unit);
-          if (unit.getSortedRunCount() > stopTrigger) {
+          if (facts.sortedRunCount() > stopTrigger) {
             majorCandidates.add(unit);
           }
         }
@@ -449,7 +456,7 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
       if (!majorCandidates.isEmpty()) {
         List<PaimonBucketCompactionUnit> selected =
             selectMajorCandidates(
-                majorCandidates, allUnits.size(), primaryKeyOptions.majorMaxBucketRatio());
+                majorCandidates, bucketFacts.size(), primaryKeyOptions.majorMaxBucketRatio());
         return PaimonPrimaryKeyOptimizingEvaluation.of(
             selected, OptimizingType.MAJOR, false, targetSnapshotId, analysis);
       }
@@ -464,7 +471,8 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
               tableName,
               healthContext,
               analysis,
-              fullEligibleUnits,
+              candidates,
+              coreOptions,
               primaryKeyOptions,
               effectiveConfig,
               lastFullOptimizingTime,
@@ -518,10 +526,14 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
 
   private static SnapshotFiles scanSnapshot(FileStoreTable table, Snapshot targetSnapshot) {
     SnapshotReader reader = table.newSnapshotReader().withSnapshot(targetSnapshot);
+    reader.dropStats();
     SnapshotFiles snapshotFiles = new SnapshotFiles(reader);
     Iterator<ManifestEntry> entries = reader.readFileIterator();
     while (entries.hasNext()) {
       ManifestEntry entry = entries.next();
+      if (entry.kind() != FileKind.ADD) {
+        continue;
+      }
       snapshotFiles.add(entry.partition(), entry.bucket(), entry.file());
     }
     return snapshotFiles;
@@ -546,7 +558,7 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
             options.numSortedRunCompactionTrigger(),
             EarlyFullCompaction.create(options),
             // Freeze this strategy's ratio even if native pick() crosses an hour boundary.
-            // Paimon 1.4.2 OffPeakHours.create accepts [0, 24), covering every JVM-local hour.
+            // Paimon 1.4.2 OffPeakHours.create accepts [0, 24), covering every JVM-local hour:
             // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/OffPeakHours.java#L37-L65
             offPeakRatio == 0 ? null : OffPeakHours.create(0, 24, offPeakRatio));
     if (options.needLookup()) {
@@ -614,11 +626,11 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
         && !hasDeletionVectors;
   }
 
-  private static List<PaimonBucketCompactionUnit> filterStandaloneFullUnits(
+  private static List<BucketSummary> filterStandaloneFullBuckets(
       KeyValueFileStore store,
       Snapshot targetSnapshot,
       SnapshotFiles snapshotFiles,
-      List<PaimonBucketCompactionUnit> allUnits,
+      List<BucketSummary> allBuckets,
       CoreOptions coreOptions,
       PaimonPrimaryKeyOptions primaryKeyOptions,
       OptimizingConfig optimizingConfig,
@@ -626,16 +638,15 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
       long planTime,
       long fullRetryNotBefore) {
     int fullTriggerInterval = optimizingConfig.getFullTriggerInterval();
-    if (allUnits.isEmpty()
+    if (allBuckets.isEmpty()
         || planTime < fullRetryNotBefore
         || fullTriggerInterval <= 0
         || planTime - lastFullOptimizingTime < fullTriggerInterval
         || !primaryKeyOptions.partitionIdleTime().isPresent()) {
-      return allUnits;
+      return allBuckets;
     }
-    boolean mayRewrite = mayRewriteMaxLevelRun(coreOptions);
-    if (mayRewrite) {
-      return allUnits;
+    if (mayRewriteMaxLevelRun(coreOptions)) {
+      return allBuckets;
     }
     boolean hasMaxLevelSingleRun = false;
     for (BucketFiles bucketFiles : snapshotFiles.buckets.values()) {
@@ -645,7 +656,7 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
       }
     }
     if (!hasMaxLevelSingleRun) {
-      return allUnits;
+      return allBuckets;
     }
     boolean dvScanFailed = false;
     Map<Pair<BinaryRow, Integer>, List<IndexFileMeta>> deletionVectors = Collections.emptyMap();
@@ -654,17 +665,12 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
         deletionVectors =
             store
                 .newIndexFileHandler()
-                .scan(
-                    targetSnapshot,
-                    DELETION_VECTORS_INDEX,
-                    snapshotFiles.buckets.values().stream()
-                        .map(bucket -> bucket.partition)
-                        .collect(java.util.stream.Collectors.toSet()));
+                .scan(targetSnapshot, DELETION_VECTORS_INDEX, snapshotFiles.pool.partitions());
       } catch (RuntimeException failure) {
         dvScanFailed = true;
       }
     }
-    List<PaimonBucketCompactionUnit> filtered = new ArrayList<>(allUnits.size());
+    List<BucketSummary> filtered = new ArrayList<>(allBuckets.size());
     for (BucketFiles bucketFiles : snapshotFiles.buckets.values()) {
       boolean hasDeletionVectors =
           coreOptions.deletionVectorsEnabled()
@@ -672,11 +678,11 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
                   || PaimonPrimaryKeySnapshotWork.bucketHasDeletionVectors(
                       bucketFiles.files,
                       deletionVectors.getOrDefault(
-                          Pair.of(bucketFiles.partition, bucketFiles.bucket),
+                          Pair.of(bucketFiles.partition.row, bucketFiles.bucket),
                           Collections.emptyList())));
       if (!isMaxLevelNoOpFullBucket(
           false, bucketFiles.sortedRunCount, bucketFiles.allFilesAtMaxLevel, hasDeletionVectors)) {
-        filtered.add(bucketFiles.unit);
+        filtered.add(bucketFiles.summary);
       }
     }
     return filtered;
@@ -693,11 +699,47 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
       long planTime,
       long targetSnapshotId,
       long fullRetryNotBefore) {
+    List<BucketSummary> summaries = new ArrayList<>(allUnits.size());
+    for (PaimonBucketCompactionUnit unit : allUnits) {
+      summaries.add(
+          new BucketSummary(
+              unit.getPartitionBytes(),
+              unit.getBucket(),
+              unit.getFileCount(),
+              unit.getSortedRunCount(),
+              unit.getFileSizeInBytes(),
+              unit.getRecordCount(),
+              unit.getLastFileCreationTime()));
+    }
+    return evaluateFullStandalone(
+        table,
+        tableName,
+        snapshotFiles,
+        summaries,
+        primaryKeyOptions,
+        optimizingConfig,
+        lastFullOptimizingTime,
+        planTime,
+        targetSnapshotId,
+        fullRetryNotBefore);
+  }
+
+  private static PaimonPrimaryKeyOptimizingEvaluation evaluateFullStandalone(
+      FileStoreTable table,
+      String tableName,
+      SnapshotFiles snapshotFiles,
+      List<BucketSummary> allBuckets,
+      PaimonPrimaryKeyOptions primaryKeyOptions,
+      OptimizingConfig optimizingConfig,
+      long lastFullOptimizingTime,
+      long planTime,
+      long targetSnapshotId,
+      long fullRetryNotBefore) {
     int fullTriggerInterval = optimizingConfig.getFullTriggerInterval();
     if (planTime < fullRetryNotBefore
         || fullTriggerInterval <= 0
         || planTime - lastFullOptimizingTime < fullTriggerInterval
-        || allUnits.isEmpty()) {
+        || allBuckets.isEmpty()) {
       return PaimonPrimaryKeyOptimizingEvaluation.empty(targetSnapshotId);
     }
     if (!primaryKeyOptions.partitionIdleTime().isPresent()) {
@@ -714,18 +756,17 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
             ? Collections.emptyMap()
             : loadPartitionWatermarks(snapshotFiles.reader);
     List<PaimonBucketCompactionUnit> fullCandidates = new ArrayList<>();
-    for (PaimonBucketCompactionUnit unit : allUnits) {
-      long lastCreationTime = unit.getLastFileCreationTime();
+    for (BucketSummary bucket : allBuckets) {
+      long lastCreationTime = bucket.lastFileCreationTime;
       if (!table.partitionKeys().isEmpty()) {
-        Long partitionWatermark =
-            partitionWatermarks.get(ByteBuffer.wrap(unit.getPartitionBytes()));
+        Long partitionWatermark = partitionWatermarks.get(ByteBuffer.wrap(bucket.partitionBytes));
         if (partitionWatermark == null) {
           throw new IllegalStateException("Missing partition watermark for analyzed bucket");
         }
         lastCreationTime = partitionWatermark;
       }
       if (isIdle(lastCreationTime, idleTime, planTime)) {
-        fullCandidates.add(unit);
+        fullCandidates.add(bucket.toUnit());
       }
     }
     if (fullCandidates.isEmpty()) {
@@ -739,57 +780,81 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
       FileStoreTable table,
       String tableName,
       PaimonHealthEvaluationContext healthContext,
-      PaimonPrimaryKeySnapshotAnalysis analysis,
-      List<PaimonBucketCompactionUnit> allUnits,
+      PaimonPrimaryKeySnapshotAnalysis publishedAnalysis,
+      PaimonPrimaryKeySnapshotAnalysis candidateAnalysis,
+      CoreOptions coreOptions,
       PaimonPrimaryKeyOptions primaryKeyOptions,
       OptimizingConfig optimizingConfig,
       long lastFullOptimizingTime,
       long planTime,
       long targetSnapshotId,
       long fullRetryNotBefore) {
+    List<PaimonPrimaryKeySnapshotAnalysis.BucketFacts> bucketFacts =
+        candidateAnalysis.bucketFacts();
     int fullTriggerInterval = optimizingConfig.getFullTriggerInterval();
     if (planTime < fullRetryNotBefore
         || fullTriggerInterval <= 0
         || planTime - lastFullOptimizingTime < fullTriggerInterval
-        || allUnits.isEmpty()) {
-      return PaimonPrimaryKeyOptimizingEvaluation.healthOnly(targetSnapshotId, analysis);
+        || bucketFacts.isEmpty()) {
+      return PaimonPrimaryKeyOptimizingEvaluation.healthOnly(targetSnapshotId, publishedAnalysis);
     }
     if (!primaryKeyOptions.partitionIdleTime().isPresent()) {
       LOG.warn(
           "Paimon primary-key table [{}] requires {} for FULL planning, skip planning.",
           tableName,
           PaimonPrimaryKeyOptions.PARTITION_IDLE_TIME);
-      return PaimonPrimaryKeyOptimizingEvaluation.healthOnly(targetSnapshotId, analysis);
+      return PaimonPrimaryKeyOptimizingEvaluation.healthOnly(targetSnapshotId, publishedAnalysis);
+    }
+
+    boolean mayRewriteMaxLevelRun = mayRewriteMaxLevelRun(coreOptions);
+    List<PaimonPrimaryKeySnapshotAnalysis.BucketFacts> fullEligibleFacts = new ArrayList<>();
+    for (PaimonPrimaryKeySnapshotAnalysis.BucketFacts facts : bucketFacts) {
+      if (!isMaxLevelNoOpFullBucket(
+          mayRewriteMaxLevelRun,
+          facts.sortedRunCount(),
+          facts.allFilesAtMaxLevel(),
+          facts.hasDeletionVectors())) {
+        fullEligibleFacts.add(facts);
+      }
+    }
+    if (fullEligibleFacts.isEmpty()) {
+      return PaimonPrimaryKeyOptimizingEvaluation.healthOnly(targetSnapshotId, publishedAnalysis);
     }
 
     Duration idleTime = primaryKeyOptions.partitionIdleTime().get();
-    // Read watermarks only after FULL eligibility passes; use the captured snapshot S without
-    // resolving latest again.
-    Map<ByteBuffer, Long> partitionWatermarks =
-        table.partitionKeys().isEmpty()
-            ? Collections.emptyMap()
-            : loadPartitionWatermarks(
-                table.newSnapshotReader().withSnapshot(healthContext.snapshot().get()));
+    Map<ByteBuffer, Long> partitionWatermarks;
+    if (table.partitionKeys().isEmpty()) {
+      partitionWatermarks = Collections.emptyMap();
+    } else if (candidateAnalysis.partitionWatermarks() != null) {
+      partitionWatermarks = candidateAnalysis.partitionWatermarks();
+    } else if (publishedAnalysis.partitionWatermarks() != null) {
+      partitionWatermarks = publishedAnalysis.partitionWatermarks();
+    } else {
+      partitionWatermarks =
+          loadPartitionWatermarks(
+              table.newSnapshotReader().withSnapshot(healthContext.snapshot().get()));
+    }
+
     List<PaimonBucketCompactionUnit> fullCandidates = new ArrayList<>();
-    for (PaimonBucketCompactionUnit unit : allUnits) {
-      long lastCreationTime = unit.getLastFileCreationTime();
+    for (PaimonPrimaryKeySnapshotAnalysis.BucketFacts facts : fullEligibleFacts) {
+      long lastCreationTime = facts.lastFileCreationTime();
       if (!table.partitionKeys().isEmpty()) {
         Long partitionWatermark =
-            partitionWatermarks.get(ByteBuffer.wrap(unit.getPartitionBytes()));
+            partitionWatermarks.get(ByteBuffer.wrap(facts.partitionBytesView()));
         if (partitionWatermark == null) {
           throw new IllegalStateException("Missing partition watermark for analyzed bucket");
         }
         lastCreationTime = partitionWatermark;
       }
       if (isIdle(lastCreationTime, idleTime, planTime)) {
-        fullCandidates.add(unit);
+        fullCandidates.add(candidateAnalysis.createUnit(facts));
       }
     }
     if (fullCandidates.isEmpty()) {
-      return PaimonPrimaryKeyOptimizingEvaluation.healthOnly(targetSnapshotId, analysis);
+      return PaimonPrimaryKeyOptimizingEvaluation.healthOnly(targetSnapshotId, publishedAnalysis);
     }
     return PaimonPrimaryKeyOptimizingEvaluation.of(
-        fullCandidates, OptimizingType.FULL, true, targetSnapshotId, analysis);
+        fullCandidates, OptimizingType.FULL, true, targetSnapshotId, publishedAnalysis);
   }
 
   private static OptimizingConfig defaultOptimizingConfig() {
@@ -824,7 +889,6 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
     if (interval < 0) {
       return 0L;
     }
-    // Preserve the evaluator's strict elapsed > interval boundary without wrapping on overflow.
     if (lastMinorTime > Long.MAX_VALUE - interval - 1L) {
       return Long.MAX_VALUE;
     }
@@ -844,9 +908,7 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
 
   private static Map<ByteBuffer, Long> loadPartitionWatermarks(SnapshotReader reader) {
     // Paimon 1.4.2 includes DELETE creation times in the PartitionEntry maximum; live files cannot
-    // substitute for it.
-    // withSnapshot accepts a Snapshot object; preserve native manifest/cache readability without a
-    // separate JSON existence check.
+    // substitute for it:
     // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/manifest/PartitionEntry.java#L85-L129
     Map<ByteBuffer, Long> watermarks = new HashMap<>();
     for (PartitionEntry entry : reader.partitionEntries()) {
@@ -859,6 +921,7 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
   static class SnapshotFiles {
 
     final SnapshotReader reader;
+    private final PartitionInternPool pool = new PartitionInternPool();
     private final Map<BucketKey, BucketFiles> buckets = new LinkedHashMap<>();
 
     SnapshotFiles(SnapshotReader reader) {
@@ -866,18 +929,13 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
     }
 
     private void add(BinaryRow partition, int bucket, DataFileMeta file) {
-      byte[] partitionBytes = SerializationUtils.serializeBinaryRow(partition);
-      BucketKey key = new BucketKey(partitionBytes, bucket);
-      buckets
-          .computeIfAbsent(key, ignored -> new BucketFiles(partition, partitionBytes, bucket))
-          .add(file);
+      pool.bucket(buckets, partition, bucket, BucketFiles::new).add(file);
     }
   }
 
   private static class BucketFiles {
 
-    private final BinaryRow partition;
-    private final byte[] partitionBytes;
+    private final PartitionIdentity partition;
     private final int bucket;
     private final List<DataFileMeta> files = new ArrayList<>();
     private long fileSizeInBytes;
@@ -885,11 +943,10 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
     private long lastFileCreationTime;
     private long sortedRunCount;
     private boolean allFilesAtMaxLevel;
-    private PaimonBucketCompactionUnit unit;
+    private BucketSummary summary;
 
-    private BucketFiles(BinaryRow partition, byte[] partitionBytes, int bucket) {
-      this.partition = partition.copy();
-      this.partitionBytes = Arrays.copyOf(partitionBytes, partitionBytes.length);
+    private BucketFiles(PartitionIdentity partition, int bucket) {
+      this.partition = partition;
       this.bucket = bucket;
     }
 
@@ -900,9 +957,9 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
       lastFileCreationTime = Math.max(lastFileCreationTime, file.creationTimeEpochMillis());
     }
 
-    private PaimonBucketCompactionUnit toUnit(long sortedRunCount) {
-      return new PaimonBucketCompactionUnit(
-          Arrays.copyOf(partitionBytes, partitionBytes.length),
+    private BucketSummary toSummary(long sortedRunCount) {
+      return new BucketSummary(
+          partition.bytes,
           bucket,
           files.size(),
           sortedRunCount,
@@ -912,31 +969,41 @@ public class PaimonPrimaryKeyOptimizingEvaluator {
     }
   }
 
-  private static class BucketKey {
-
+  private static final class BucketSummary {
     private final byte[] partitionBytes;
     private final int bucket;
+    private final long fileCount;
+    private final long sortedRunCount;
+    private final long fileSizeInBytes;
+    private final long recordCount;
+    private final long lastFileCreationTime;
 
-    private BucketKey(byte[] partitionBytes, int bucket) {
-      this.partitionBytes = Arrays.copyOf(partitionBytes, partitionBytes.length);
+    private BucketSummary(
+        byte[] partitionBytes,
+        int bucket,
+        long fileCount,
+        long sortedRunCount,
+        long fileSizeInBytes,
+        long recordCount,
+        long lastFileCreationTime) {
+      this.partitionBytes = partitionBytes;
       this.bucket = bucket;
+      this.fileCount = fileCount;
+      this.sortedRunCount = sortedRunCount;
+      this.fileSizeInBytes = fileSizeInBytes;
+      this.recordCount = recordCount;
+      this.lastFileCreationTime = lastFileCreationTime;
     }
 
-    @Override
-    public boolean equals(Object other) {
-      if (this == other) {
-        return true;
-      }
-      if (!(other instanceof BucketKey)) {
-        return false;
-      }
-      BucketKey that = (BucketKey) other;
-      return bucket == that.bucket && Arrays.equals(partitionBytes, that.partitionBytes);
-    }
-
-    @Override
-    public int hashCode() {
-      return 31 * Arrays.hashCode(partitionBytes) + bucket;
+    private PaimonBucketCompactionUnit toUnit() {
+      return new PaimonBucketCompactionUnit(
+          partitionBytes.clone(),
+          bucket,
+          fileCount,
+          sortedRunCount,
+          fileSizeInBytes,
+          recordCount,
+          lastFileCreationTime);
     }
   }
 }
