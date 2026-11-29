@@ -30,6 +30,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 public abstract class AbstractOptimizerContainer implements InternalResourceContainer {
   private String containerName;
@@ -79,76 +80,84 @@ public abstract class AbstractOptimizerContainer implements InternalResourceCont
   }
 
   protected String buildOptimizerStartupArgsString(Resource resource) {
-    StringBuilder stringBuilder = new StringBuilder();
-    stringBuilder
-        .append(" -a ")
-        .append(getOptimizingUri(resource.getProperties()))
-        .append(" -p ")
-        .append(resource.getThreadCount())
-        .append(" -g ")
-        .append(resource.getGroupName());
-    if (resource.getProperties().containsKey(OptimizerProperties.OPTIMIZER_HEART_BEAT_INTERVAL)) {
-      stringBuilder
-          .append(" -hb ")
-          .append(resource.getProperties().get(OptimizerProperties.OPTIMIZER_HEART_BEAT_INTERVAL));
+    return buildOptimizerStartupArgs(resource).stream()
+        .map(AbstractOptimizerContainer::quoteShellArgument)
+        .collect(Collectors.joining(" ", " ", ""));
+  }
+
+  protected List<String> buildOptimizerStartupArgs(Resource resource) {
+    Map<String, String> properties = resource.getProperties();
+    List<String> args = new ArrayList<>();
+    args.add("-a");
+    args.add(getOptimizingUri(properties));
+    args.add("-p");
+    args.add(String.valueOf(resource.getThreadCount()));
+    args.add("-g");
+    args.add(resource.getGroupName());
+    addConfiguredArgument(
+        args, properties, OptimizerProperties.OPTIMIZER_HEART_BEAT_INTERVAL, "-hb");
+    addConfiguredArgument(
+        args, properties, OptimizerProperties.OPTIMIZER_SHUTDOWN_TIMEOUT_MS, "-st");
+
+    boolean extendDiskStorage =
+        PropertyUtil.propertyAsBoolean(
+            properties,
+            OptimizerProperties.OPTIMIZER_EXTEND_DISK_STORAGE,
+            OptimizerProperties.OPTIMIZER_EXTEND_DISK_STORAGE_DEFAULT);
+    String diskStoragePath =
+        extendDiskStorage
+            ? resource.getRequiredProperty(OptimizerProperties.OPTIMIZER_DISK_STORAGE_PATH)
+            : properties.get(OptimizerProperties.OPTIMIZER_DISK_STORAGE_PATH);
+    if (extendDiskStorage) {
+      args.add("-eds");
     }
-    if (resource.getProperties().containsKey(OptimizerProperties.OPTIMIZER_SHUTDOWN_TIMEOUT_MS)) {
-      stringBuilder
-          .append(" -st ")
-          .append(resource.getProperties().get(OptimizerProperties.OPTIMIZER_SHUTDOWN_TIMEOUT_MS));
+    if (extendDiskStorage || StringUtils.isNotBlank(diskStoragePath)) {
+      args.add("-dsp");
+      args.add(diskStoragePath);
     }
+    if (extendDiskStorage) {
+      addConfiguredArgument(
+          args, properties, OptimizerProperties.OPTIMIZER_MEMORY_STORAGE_SIZE, "-msz");
+    }
+
     if (PropertyUtil.propertyAsBoolean(
-        resource.getProperties(),
-        OptimizerProperties.OPTIMIZER_EXTEND_DISK_STORAGE,
-        OptimizerProperties.OPTIMIZER_EXTEND_DISK_STORAGE_DEFAULT)) {
-      stringBuilder
-          .append(" -eds -dsp ")
-          .append(resource.getRequiredProperty(OptimizerProperties.OPTIMIZER_DISK_STORAGE_PATH));
-      if (resource.getProperties().containsKey(OptimizerProperties.OPTIMIZER_MEMORY_STORAGE_SIZE)) {
-        stringBuilder
-            .append(" -msz ")
-            .append(
-                resource.getProperties().get(OptimizerProperties.OPTIMIZER_MEMORY_STORAGE_SIZE));
-      }
-    }
-    if (PropertyUtil.propertyAsBoolean(
-        resource.getProperties(),
+        properties,
         OptimizerProperties.OPTIMIZER_CACHE_ENABLED,
         OptimizerProperties.OPTIMIZER_CACHE_ENABLED_DEFAULT)) {
-      stringBuilder.append(" -ce ");
-      if (resource
-          .getProperties()
-          .containsKey(OptimizerProperties.OPTIMIZER_CACHE_MAX_TOTAL_SIZE)) {
-        stringBuilder
-            .append(" -cmts ")
-            .append(
-                resource.getProperties().get(OptimizerProperties.OPTIMIZER_CACHE_MAX_TOTAL_SIZE));
-      }
-      if (resource
-          .getProperties()
-          .containsKey(OptimizerProperties.OPTIMIZER_CACHE_MAX_ENTRY_SIZE)) {
-        stringBuilder
-            .append(" -cmes ")
-            .append(
-                resource.getProperties().get(OptimizerProperties.OPTIMIZER_CACHE_MAX_ENTRY_SIZE));
-      }
-      if (resource.getProperties().containsKey(OptimizerProperties.OPTIMIZER_CACHE_TIMEOUT)) {
-        stringBuilder
-            .append(" -ct ")
-            .append(resource.getProperties().get(OptimizerProperties.OPTIMIZER_CACHE_TIMEOUT));
-      }
+      args.add("-ce");
+      addConfiguredArgument(
+          args, properties, OptimizerProperties.OPTIMIZER_CACHE_MAX_TOTAL_SIZE, "-cmts");
+      addConfiguredArgument(
+          args, properties, OptimizerProperties.OPTIMIZER_CACHE_MAX_ENTRY_SIZE, "-cmes");
+      addConfiguredArgument(args, properties, OptimizerProperties.OPTIMIZER_CACHE_TIMEOUT, "-ct");
     }
     if (StringUtils.isNotEmpty(resource.getResourceId())) {
-      stringBuilder.append(" -id ").append(resource.getResourceId());
+      args.add("-id");
+      args.add(resource.getResourceId());
     }
-    // Add master-slave mode flag if enabled
     if (containerProperties != null
         && "true"
             .equalsIgnoreCase(
                 containerProperties.get(OptimizerProperties.OPTIMIZER_MASTER_SLAVE_MODE_ENABLED))) {
-      stringBuilder.append(" -msm");
+      args.add("-msm");
     }
-    return stringBuilder.toString();
+    return args;
+  }
+
+  private static void addConfiguredArgument(
+      List<String> args, Map<String, String> properties, String key, String flag) {
+    if (properties.containsKey(key)) {
+      args.add(flag);
+      args.add(String.valueOf(properties.get(key)));
+    }
+  }
+
+  private static String quoteShellArgument(String argument) {
+    String value = String.valueOf(argument);
+    if (value.matches("[A-Za-z0-9_/:.,=@%+-]+")) {
+      return value;
+    }
+    return "'" + value.replace("'", "'\"'\"'") + "'";
   }
 
   protected List<String> exportSystemProperties() throws IOException {

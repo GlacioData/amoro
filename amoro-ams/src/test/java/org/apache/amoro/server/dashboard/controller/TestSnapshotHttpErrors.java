@@ -22,12 +22,15 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
 import io.javalin.Javalin;
+import io.javalin.http.HttpStatus;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.server.catalog.CatalogManager;
+import org.apache.amoro.server.dashboard.DashboardServer;
 import org.apache.amoro.server.dashboard.JavalinJsonMapper;
 import org.apache.amoro.server.dashboard.ServerTableDescriptor;
 import org.apache.amoro.server.dashboard.response.PageResult;
@@ -38,6 +41,7 @@ import org.apache.hadoop.security.UserGroupInformation;
 import org.junit.jupiter.api.Test;
 
 import java.io.BufferedReader;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -95,6 +99,80 @@ class TestSnapshotHttpErrors {
   }
 
   @Test
+  void partitionAndFileRequestsMapOnlyAvailabilityErrorsToHttpStatuses() throws Exception {
+    ServerTableDescriptor descriptor = mock(ServerTableDescriptor.class);
+    TableController controller =
+        new TableController(
+            mock(CatalogManager.class), mock(TableManager.class), descriptor, new Configurations());
+    DashboardServer dashboard = mock(DashboardServer.class, CALLS_REAL_METHODS);
+    String path = "/catalogs/{catalog}/dbs/{db}/tables/{table}/partitions";
+    Javalin app =
+        Javalin.create(c -> c.jsonMapper(JavalinJsonMapper.createDefaultJsonMapper()))
+            .get(path, controller::getTablePartitions)
+            .get(path + "/{partition}/files", controller::getPartitionFileListInfo)
+            .exception(Exception.class, dashboard::handleException)
+            .error(
+                500,
+                ctx ->
+                    DashboardServer.handleHttpError(
+                        ctx, HttpStatus.INTERNAL_SERVER_ERROR, "internal error!"))
+            .start(0);
+    try {
+      assertBoundedResponses(
+          app.port(),
+          descriptor,
+          new SnapshotReadException(SnapshotReadException.Reason.TIMEOUT, "budget exceeded"),
+          504,
+          504);
+      assertBoundedResponses(
+          app.port(),
+          descriptor,
+          new SnapshotReadException(SnapshotReadException.Reason.UNAVAILABLE, "scan interrupted"),
+          503,
+          503);
+      assertBoundedResponses(
+          app.port(), descriptor, new IllegalStateException("storage error"), 200, 500);
+    } finally {
+      app.stop();
+    }
+  }
+
+  private static void assertBoundedResponses(
+      int port, ServerTableDescriptor descriptor, RuntimeException failure, int status, int code)
+      throws Exception {
+    RuntimeException wrapped = new RuntimeException("outer storage failure", failure);
+    doAnswer(
+            call -> {
+              throw wrapped;
+            })
+        .when(descriptor)
+        .getTablePartition(any());
+    doAnswer(
+            call -> {
+              throw wrapped;
+            })
+        .when(descriptor)
+        .getTableFile(any(), any(), any());
+    for (String suffix : new String[] {"", "/dt=1/files"}) {
+      HttpURLConnection connection = open(port, "/catalogs/c/dbs/d/tables/t/partitions" + suffix);
+      try {
+        assertEquals(status, connection.getResponseCode());
+        InputStream body =
+            status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+        try (BufferedReader reader =
+            new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8))) {
+          String json = reader.lines().collect(Collectors.joining());
+          assertTrue(json.contains("\"code\":" + code), json);
+          assertTrue(
+              json.contains(status >= 400 ? failure.getMessage() : wrapped.getMessage()), json);
+        }
+      } finally {
+        connection.disconnect();
+      }
+    }
+  }
+
+  @Test
   void jsonKeepsLongTotalAndDoesNotInventDetailTotal() {
     JavalinJsonMapper mapper = JavalinJsonMapper.createDefaultJsonMapper();
     assertTrue(
@@ -109,14 +187,12 @@ class TestSnapshotHttpErrors {
   }
 
   private static HttpURLConnection request(int port, String query) throws Exception {
+    return open(port, "/catalogs/c/dbs/d/tables/t/snapshots/1/detail" + query);
+  }
+
+  private static HttpURLConnection open(int port, String path) throws Exception {
     HttpURLConnection connection =
-        (HttpURLConnection)
-            new URL(
-                    "http://localhost:"
-                        + port
-                        + "/catalogs/c/dbs/d/tables/t/snapshots/1/detail"
-                        + query)
-                .openConnection();
+        (HttpURLConnection) new URL("http://localhost:" + port + path).openConnection();
     connection.setConnectTimeout(5000);
     connection.setReadTimeout(5000);
     return connection;

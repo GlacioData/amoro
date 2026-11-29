@@ -21,12 +21,18 @@ package org.apache.amoro.server.manager;
 import static org.apache.amoro.server.manager.FlinkOptimizerContainer.FlinkConfKeys.JOB_MANAGER_TOTAL_PROCESS_MEMORY;
 import static org.apache.amoro.server.manager.FlinkOptimizerContainer.FlinkConfKeys.TASK_MANAGER_TOTAL_PROCESS_MEMORY;
 
+import io.javalin.Javalin;
 import org.apache.amoro.OptimizerProperties;
 import org.apache.amoro.resource.Resource;
 import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.resource.ResourceType;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Maps;
+import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
+import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.amoro.utils.MemorySize;
+import org.apache.flink.api.common.JobID;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.RestOptions;
 import org.junit.Assert;
 import org.junit.Rule;
 import org.junit.Test;
@@ -40,6 +46,7 @@ import java.nio.file.Paths;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class TestFlinkOptimizerContainer {
   FlinkOptimizerContainer container = new FlinkOptimizerContainer();
@@ -244,5 +251,46 @@ public class TestFlinkOptimizerContainer {
     Assert.assertTrue(startUpArgs.contains("-Dkey1=\"value1\""));
     Assert.assertTrue(startUpArgs.contains("-Djobmanager.memory.process.size=\"100 mb\""));
     Assert.assertTrue(startUpArgs.contains("-Dtaskmanager.memory.process.size=\"10 gb\""));
+  }
+
+  @Test
+  public void testSessionRestRequestPreservesDiskPathAsOneArgument() throws Exception {
+    String diskPath = "/mnt/warehouse's $SSD, /mnt/spill2";
+    Resource resource =
+        new Resource.Builder("flink", "test-group", ResourceType.OPTIMIZER)
+            .setThreadCount(1)
+            .addProperties(OptimizerProperties.OPTIMIZER_DISK_STORAGE_PATH, diskPath)
+            .build();
+    container.init("test", containerProperties);
+
+    AtomicReference<String> request = new AtomicReference<>();
+    Javalin app =
+        Javalin.create()
+            .post(
+                "/v1/jars/{jarid}/run",
+                ctx -> {
+                  request.set(ctx.body());
+                  ctx.contentType("application/json")
+                      .result("{\"jobid\":\"" + JobID.generate() + "\"}");
+                })
+            .start(0);
+    try {
+      Configuration configuration = new Configuration();
+      configuration.set(RestOptions.ADDRESS, "127.0.0.1");
+      configuration.set(RestOptions.PORT, app.port());
+      container.runJar("test.jar", configuration, resource);
+      JsonNode body = new ObjectMapper().readTree(request.get());
+      JsonNode args = body.path("programArgsList");
+      Assert.assertTrue(args.isArray());
+      for (int i = 0; i < args.size() - 1; i++) {
+        if ("-dsp".equals(args.get(i).asText())) {
+          Assert.assertEquals(diskPath, args.get(i + 1).asText());
+          return;
+        }
+      }
+      Assert.fail("Flink submission did not include -dsp");
+    } finally {
+      app.stop();
+    }
   }
 }

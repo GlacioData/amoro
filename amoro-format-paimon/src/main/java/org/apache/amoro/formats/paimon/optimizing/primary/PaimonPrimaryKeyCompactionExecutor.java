@@ -38,6 +38,7 @@ import org.apache.paimon.utils.SerializationUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -51,9 +52,16 @@ public class PaimonPrimaryKeyCompactionExecutor
   private static final long serialVersionUID = 1L;
 
   private final PaimonPrimaryKeyCompactionInput input;
+  private final String[] spillDirs;
 
   public PaimonPrimaryKeyCompactionExecutor(PaimonPrimaryKeyCompactionInput input) {
+    this(input, null);
+  }
+
+  public PaimonPrimaryKeyCompactionExecutor(
+      PaimonPrimaryKeyCompactionInput input, String[] spillDirs) {
     this.input = input;
+    this.spillDirs = sanitizeSpillDirs(spillDirs);
   }
 
   @Override
@@ -120,7 +128,17 @@ public class PaimonPrimaryKeyCompactionExecutor
     FileStoreTable compactTable =
         refreshed.copyWithoutTimeTravel(
             PaimonPrimaryKeyOptions.compactionWriteOverrides(table.options()));
-    try (IOManager ioManager = IOManager.create(System.getProperty("java.io.tmpdir"));
+    // Route Paimon's IOManager to Optimizer-configured disk-storage-path (falling back to
+    // java.io.tmpdir only when unset) so LookupLevels local SST caches and external-sort spills do
+    // not fill container root /tmp. FileChannelManagerImpl#createFiles creates per-task
+    // paimon-io-<uuid> subdirectories under these base paths and deletes them on IOManager#close():
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/KeyValueFileStoreWrite.java#L156-L164
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/MergeTreeCompactManagerFactory.java#L352-L369
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/disk/IOManager.java#L49-L55
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/disk/IOManagerImpl.java#L62-L80
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/disk/FileChannelManagerImpl.java#L72-L99
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/disk/FileChannelManagerImpl.java#L124-L154
+    try (IOManager ioManager = IOManager.create(resolveSpillDirs(spillDirs));
         BatchTableWrite write =
             compactTable.newBatchWriteBuilder().newWrite().withIOManager(ioManager)) {
       if (!(write instanceof InnerTableWrite)) {
@@ -241,5 +259,29 @@ public class PaimonPrimaryKeyCompactionExecutor
         new PaimonPrimaryKeyCompactionOutput(Collections.emptyList(), 0, 0L, 0L, 0L, 0L, 0L);
     output.setRewriteRecords(0L, 0L);
     return output;
+  }
+
+  private static String[] sanitizeSpillDirs(String[] candidateDirs) {
+    if (candidateDirs == null || candidateDirs.length == 0) {
+      return null;
+    }
+    List<String> cleaned = new ArrayList<>(candidateDirs.length);
+    for (String dir : candidateDirs) {
+      if (dir == null) {
+        continue;
+      }
+      String trimmed = dir.trim();
+      if (!trimmed.isEmpty()) {
+        cleaned.add(trimmed);
+      }
+    }
+    return cleaned.isEmpty() ? null : cleaned.toArray(new String[0]);
+  }
+
+  private static String[] resolveSpillDirs(String[] configuredDirs) {
+    if (configuredDirs != null && configuredDirs.length > 0) {
+      return configuredDirs;
+    }
+    return new String[] {System.getProperty("java.io.tmpdir")};
   }
 }

@@ -24,6 +24,9 @@ import static org.apache.amoro.table.descriptor.SnapshotReadException.Reason.UNA
 
 import org.apache.amoro.table.descriptor.SnapshotReadException;
 
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
@@ -45,12 +48,54 @@ public final class PaimonSnapshotReadDeadline {
   }
 
   public void check() {
+    remainingNanos();
+  }
+
+  long remainingNanos() {
     if (Thread.currentThread().isInterrupted()) {
-      throw new SnapshotReadException(UNAVAILABLE, "Snapshot read interrupted");
+      throw interrupted(null);
+    }
+    long remaining = budget - (clock.getAsLong() - started);
+    if (remaining <= 0) {
+      throw timedOut(null);
+    }
+    return remaining;
+  }
+
+  RuntimeException classify(RuntimeException failure) {
+    if (failure instanceof SnapshotReadException) {
+      return failure;
+    }
+    if (Thread.currentThread().isInterrupted() || hasInterruptedCause(failure)) {
+      return interrupted(failure);
     }
     if (clock.getAsLong() - started >= budget) {
-      throw new SnapshotReadException(TIMEOUT, "Snapshot read exceeded its request budget");
+      return timedOut(failure);
     }
+    return failure;
+  }
+
+  static SnapshotReadException interrupted(Throwable cause) {
+    return new SnapshotReadException(UNAVAILABLE, "Snapshot read interrupted", cause);
+  }
+
+  static SnapshotReadException timedOut(Throwable cause) {
+    return new SnapshotReadException(TIMEOUT, "Snapshot read exceeded its request budget", cause);
+  }
+
+  private static boolean hasInterruptedCause(Throwable failure) {
+    // SocketTimeoutException is an InterruptedIOException, independent of the caller's interrupt.
+    // https://docs.oracle.com/en/java/javase/11/docs/api/java.base/java/net/SocketTimeoutException.html
+    if (failure.getCause() == null) {
+      return false;
+    }
+    Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (Throwable cause = failure; cause != null && seen.add(cause); cause = cause.getCause()) {
+      if (cause instanceof InterruptedException) {
+        return true;
+      }
+    }
+    return false;
   }
 
   <T> T call(Callable<T> action) {

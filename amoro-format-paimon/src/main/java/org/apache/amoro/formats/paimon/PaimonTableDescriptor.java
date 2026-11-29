@@ -20,6 +20,7 @@ package org.apache.amoro.formats.paimon;
 
 import org.apache.amoro.AmoroTable;
 import org.apache.amoro.TableFormat;
+import org.apache.amoro.formats.paimon.optimizing.plan.PaimonAppendUnitKey;
 import org.apache.amoro.formats.paimon.tag.PaimonTagReader;
 import org.apache.amoro.formats.paimon.utils.SnapShotsScanUtils;
 import org.apache.amoro.process.ProcessStatus;
@@ -56,11 +57,14 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ManifestList;
+import org.apache.paimon.operation.FileStoreScan;
+import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.table.DataTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.RowType;
@@ -75,6 +79,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -83,6 +88,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -104,6 +111,16 @@ public class PaimonTableDescriptor implements FormatTableDescriptor {
    * of a Paimon partition path.
    */
   private static final Pattern BUCKET_PATTERN = Pattern.compile("bucket-(-?\\d+)$");
+
+  private final Supplier<PaimonSnapshotReadDeadline> deadlineSupplier;
+
+  public PaimonTableDescriptor() {
+    this(PaimonSnapshotReadDeadline::new);
+  }
+
+  PaimonTableDescriptor(Supplier<PaimonSnapshotReadDeadline> deadlineSupplier) {
+    this.deadlineSupplier = Objects.requireNonNull(deadlineSupplier, "deadlineSupplier");
+  }
 
   @Override
   public void withIoExecutor(ExecutorService ioExecutor) {
@@ -127,7 +144,7 @@ public class PaimonTableDescriptor implements FormatTableDescriptor {
 
   @Override
   public ServerTableMeta getTableDetail(AmoroTable<?> amoroTable) {
-    PaimonSnapshotReadDeadline deadline = new PaimonSnapshotReadDeadline();
+    PaimonSnapshotReadDeadline deadline = deadlineSupplier.get();
     return deadline.call(
         () -> doAs(amoroTable, () -> getTableDetailInternal(amoroTable, deadline)));
   }
@@ -217,7 +234,7 @@ public class PaimonTableDescriptor implements FormatTableDescriptor {
       int limit,
       int offset,
       String lastSnapshot) {
-    PaimonSnapshotReadDeadline deadline = new PaimonSnapshotReadDeadline();
+    PaimonSnapshotReadDeadline deadline = deadlineSupplier.get();
     String normalizedRef = PaimonSnapshotMetadata.ref(ref);
     return deadline.call(
         () ->
@@ -271,7 +288,7 @@ public class PaimonTableDescriptor implements FormatTableDescriptor {
     if ("TAG".equals(refType)) {
       PaimonTagReader.validateScope(scope);
     }
-    PaimonSnapshotReadDeadline deadline = new PaimonSnapshotReadDeadline();
+    PaimonSnapshotReadDeadline deadline = deadlineSupplier.get();
     String normalizedRef = PaimonSnapshotMetadata.ref(ref);
     final long id;
     try {
@@ -301,6 +318,11 @@ public class PaimonTableDescriptor implements FormatTableDescriptor {
                                   table, normalizedRef, id, deadline)
                               : PaimonSnapshotMetadata.resolve(table, normalizedRef, id, deadline);
                   FileStore<?> store = table.store();
+                  // AbstractFileStore#pathFactory allocates a fresh FileStorePathFactory (including
+                  // partition computer and external path parsing) on every call; hoist once per
+                  // page:
+                  // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/AbstractFileStore.java#L126-L147
+                  FileStorePathFactory pathFactory = store.pathFactory();
                   return new PaimonSnapshotDetailReader(deadline)
                       .read(
                           store,
@@ -315,8 +337,8 @@ public class PaimonTableDescriptor implements FormatTableDescriptor {
                                   "BASE_FILE",
                                   getFileCreationTimeMillis(entry),
                                   canonicalPartitionBucket(
-                                      entry.partition(), entry.bucket(), store.pathFactory()),
-                                  fullFilePath(store, entry),
+                                      entry.partition(), entry.bucket(), pathFactory),
+                                  fullFilePath(pathFactory, entry),
                                   entry.file().fileSize(),
                                   entry.kind().name()));
                 }));
@@ -336,34 +358,57 @@ public class PaimonTableDescriptor implements FormatTableDescriptor {
 
   @Override
   public List<PartitionBaseInfo> getTablePartitions(AmoroTable<?> amoroTable) {
-    return doAs(amoroTable, () -> getTablePartitionsInternal(amoroTable));
+    return runBoundedScan(
+        amoroTable,
+        deadlineSupplier.get(),
+        deadline -> getTablePartitionsInternal(amoroTable, deadline));
   }
 
-  private List<PartitionBaseInfo> getTablePartitionsInternal(AmoroTable<?> amoroTable) {
+  private List<PartitionBaseInfo> getTablePartitionsInternal(
+      AmoroTable<?> amoroTable, PaimonSnapshotReadDeadline deadline) {
     FileStoreTable table = getTable(amoroTable);
     FileStore<?> store = table.store();
-    FileStorePathFactory fileStorePathFactory = store.pathFactory();
-    List<ManifestEntry> files = store.newScan().plan().files(FileKind.ADD);
-
-    // Accumulate per partition/bucket in a single pass. The canonical partition string is a stable,
-    // unique key for each (partition, bucket) pair, so it doubles as the output identifier and
-    // avoids the unreliable BinaryRow-as-Map-key problem. The accumulator keeps only aggregate
-    // numbers, never a List<ManifestEntry>, so the extra space scales with partition/bucket count
-    // rather than file count.
+    deadline.check();
+    // Accumulate per partition/bucket in a single pass. FileStorePathFactory#getPartitionString
+    // recomputes partition path strings on every call, while InternalRowPartitionComputer maps both
+    // NULL and whitespace-only partition values to defaultPartValue:
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/utils/FileStorePathFactory.java#L251-L257
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-common/src/main/java/org/apache/paimon/utils/InternalRowPartitionComputer.java#L70-L92
+    // Probe a transient PaimonAppendUnitKey#lookupView front-cache first so repeated files in the
+    // same (BinaryRow, bucket) skip string formatting and BinaryRow#copy(), while backing stats by
+    // the canonical partition string so distinct BinaryRows sharing defaultPartValue still merge.
+    FileStorePathFactory fileStorePathFactory = null;
     Map<String, PartitionStats> statsByPartition = new HashMap<>();
-    for (ManifestEntry manifestEntry : files) {
-      String partitionSt =
-          canonicalPartitionBucket(
-              manifestEntry.partition(), manifestEntry.bucket(), fileStorePathFactory);
-      PartitionStats stats =
-          statsByPartition.computeIfAbsent(partitionSt, k -> new PartitionStats());
-      stats.fileCount++;
-      stats.fileSize += manifestEntry.file().fileSize();
-      stats.lastCommitTime =
-          Math.max(stats.lastCommitTime, getFileCreationTimeMillis(manifestEntry));
+    Map<PaimonAppendUnitKey, PartitionStats> statsByUnit = new HashMap<>();
+    try (PaimonDescriptorManifestScan scan =
+        PaimonDescriptorManifestScan.open(store, store.newScan(), null, deadline)) {
+      Iterator<ManifestEntry> files = scan.files();
+      while (true) {
+        deadline.check();
+        if (!files.hasNext()) {
+          break;
+        }
+        ManifestEntry manifestEntry = files.next();
+        BinaryRow partition = manifestEntry.partition();
+        int bucket = manifestEntry.bucket();
+        PartitionStats stats = statsByUnit.get(PaimonAppendUnitKey.lookupView(partition, bucket));
+        if (stats == null) {
+          if (fileStorePathFactory == null) {
+            fileStorePathFactory = store.pathFactory();
+          }
+          String partitionSt = canonicalPartitionBucket(partition, bucket, fileStorePathFactory);
+          stats = statsByPartition.computeIfAbsent(partitionSt, k -> new PartitionStats());
+          statsByUnit.put(PaimonAppendUnitKey.ofCanonical(partition.copy(), bucket), stats);
+        }
+        stats.fileCount++;
+        stats.fileSize += manifestEntry.file().fileSize();
+        stats.lastCommitTime =
+            Math.max(stats.lastCommitTime, getFileCreationTimeMillis(manifestEntry));
+      }
     }
+    deadline.check();
 
-    List<PartitionBaseInfo> partitionBaseInfoList = new ArrayList<>();
+    List<PartitionBaseInfo> partitionBaseInfoList = new ArrayList<>(statsByPartition.size());
     for (Map.Entry<String, PartitionStats> entry : statsByPartition.entrySet()) {
       PartitionStats stats = entry.getValue();
       partitionBaseInfoList.add(
@@ -376,53 +421,110 @@ public class PaimonTableDescriptor implements FormatTableDescriptor {
   @Override
   public List<PartitionFileBaseInfo> getTableFiles(
       AmoroTable<?> amoroTable, String partition, Integer specId) {
-    return doAs(amoroTable, () -> getTableFilesInternal(amoroTable, partition, specId));
+    return runBoundedScan(
+        amoroTable,
+        deadlineSupplier.get(),
+        deadline -> getTableFilesInternal(amoroTable, partition, specId, deadline));
   }
 
   private List<PartitionFileBaseInfo> getTableFilesInternal(
-      AmoroTable<?> amoroTable, String partition, Integer specId) {
+      AmoroTable<?> amoroTable,
+      String partition,
+      Integer specId,
+      PaimonSnapshotReadDeadline deadline) {
     FileStoreTable table = getTable(amoroTable);
     FileStore<?> store = table.store();
-    FileStorePathFactory fileStorePathFactory = store.pathFactory();
 
-    // A single current Scan, scoped to the target partition/bucket when the table is partitioned.
-    // There is no more Snapshot-history walk, no per-snapshot delta-manifest read and no
-    // file-to-snapshot map: commitId is allowed to be null by contract and is not worth a full
-    // history scan.
-    List<ManifestEntry> files;
-    if (table.partitionKeys().isEmpty()) {
-      // Non-partitioned table: ignore the partition input (the frontend sends the literal "null"),
-      // and return every current ADD file.
-      files = store.newScan().plan().files(FileKind.ADD);
-    } else {
-      PartitionTarget target = parsePartitionTarget(store, partition);
+    // Non-partitioned tables ignore the partition input (the frontend sends the literal "null").
+    PartitionTarget target = null;
+    if (!table.partitionKeys().isEmpty()) {
+      target = parsePartitionTarget(store, partition);
       if (target == null) {
-        // Unresolvable input must yield an empty result; never fall back to a full-table scan.
         return Collections.emptyList();
       }
-      files =
-          store
-              .newScan()
-              .withPartitionBucket(target.partition, target.bucket)
-              .plan()
-              .files(FileKind.ADD);
     }
-
+    deadline.check();
+    FileStoreScan scan = store.newScan();
+    if (target != null) {
+      target.applyTo(scan);
+    }
+    // AbstractFileStore#pathFactory allocates a new FileStorePathFactory on every invocation, and
+    // DataFilePathFactory#toPath(DataFileMeta) is stateless across files in the same bucket; lazily
+    // create both only when at least one active ADD file exists and reuse them across all files:
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/AbstractFileStore.java#L126-L147
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/utils/FileStorePathFactory.java#L182-L197
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/io/DataFilePathFactory.java#L143-L145
+    FileStorePathFactory fileStorePathFactory = null;
+    BucketPathMeta fixedTargetBucketMeta = null;
+    Map<Integer, BucketPathMeta> unpartitionedBucketMetas = null;
     List<PartitionFileBaseInfo> partitionFileBases = new ArrayList<>();
-    for (ManifestEntry manifestEntry : files) {
-      partitionFileBases.add(
-          new PartitionFileBaseInfo(
-              null,
-              "INSERT_FILE",
-              getFileCreationTimeMillis(manifestEntry),
-              canonicalPartitionBucket(
-                  manifestEntry.partition(), manifestEntry.bucket(), fileStorePathFactory),
-              0,
-              fullFilePath(store, manifestEntry),
-              manifestEntry.file().fileSize()));
+    try (PaimonDescriptorManifestScan manifestScan =
+        PaimonDescriptorManifestScan.open(
+            store, scan, target == null ? null : target.bucket, deadline)) {
+      Iterator<ManifestEntry> files = manifestScan.files();
+      while (true) {
+        deadline.check();
+        if (!files.hasNext()) {
+          break;
+        }
+        ManifestEntry manifestEntry = files.next();
+        if (fileStorePathFactory == null) {
+          fileStorePathFactory = store.pathFactory();
+        }
+        BucketPathMeta bucketMeta;
+        if (target != null) {
+          if (fixedTargetBucketMeta == null) {
+            fixedTargetBucketMeta =
+                new BucketPathMeta(
+                    canonicalPartitionBucket(target.partition, target.bucket, fileStorePathFactory),
+                    fileStorePathFactory.createDataFilePathFactory(
+                        target.partition, target.bucket));
+          }
+          bucketMeta = fixedTargetBucketMeta;
+        } else {
+          if (unpartitionedBucketMetas == null) {
+            unpartitionedBucketMetas = new HashMap<>();
+          }
+          int bucket = manifestEntry.bucket();
+          bucketMeta = unpartitionedBucketMetas.get(bucket);
+          if (bucketMeta == null) {
+            bucketMeta =
+                new BucketPathMeta(
+                    canonicalPartitionBucket(
+                        manifestEntry.partition(), bucket, fileStorePathFactory),
+                    fileStorePathFactory.createDataFilePathFactory(
+                        manifestEntry.partition(), bucket));
+            unpartitionedBucketMetas.put(bucket, bucketMeta);
+          }
+        }
+        partitionFileBases.add(
+            new PartitionFileBaseInfo(
+                null,
+                "INSERT_FILE",
+                getFileCreationTimeMillis(manifestEntry),
+                bucketMeta.canonicalPartitionBucket,
+                0,
+                bucketMeta.dataFilePathFactory.toPath(manifestEntry.file()).toString(),
+                manifestEntry.file().fileSize()));
+      }
     }
+    deadline.check();
 
     return partitionFileBases;
+  }
+
+  private <T> T runBoundedScan(
+      AmoroTable<?> amoroTable,
+      PaimonSnapshotReadDeadline deadline,
+      Function<PaimonSnapshotReadDeadline, T> action) {
+    deadline.check();
+    try {
+      T result = doAs(amoroTable, () -> action.apply(deadline));
+      deadline.check();
+      return result;
+    } catch (RuntimeException e) {
+      throw deadline.classify(e);
+    }
   }
 
   /** Returns a paged view of the table's COMPACT-commit processes. */
@@ -818,14 +920,24 @@ public class PaimonTableDescriptor implements FormatTableDescriptor {
     }
   }
 
-  /** Resolved partition/bucket target used to push both filters into a single current Scan. */
-  private static class PartitionTarget {
+  private static final class PartitionTarget {
     final BinaryRow partition;
     final int bucket;
+    final PartitionPredicate defaultPartitionFilter;
 
-    PartitionTarget(BinaryRow partition, int bucket) {
+    PartitionTarget(BinaryRow partition, int bucket, PartitionPredicate defaultPartitionFilter) {
       this.partition = partition;
       this.bucket = bucket;
+      this.defaultPartitionFilter = defaultPartitionFilter;
+    }
+
+    void applyTo(FileStoreScan scan) {
+      if (defaultPartitionFilter == null) {
+        scan.withPartitionBucket(partition, bucket);
+      } else {
+        scan.withBucket(bucket);
+        scan.withPartitionFilter(defaultPartitionFilter);
+      }
     }
   }
 
@@ -834,6 +946,17 @@ public class PaimonTableDescriptor implements FormatTableDescriptor {
     int fileCount = 0;
     long fileSize = 0;
     long lastCommitTime = 0;
+  }
+
+  /** Precomputed partition/bucket label and stateless {@link DataFilePathFactory} per bucket. */
+  private static final class BucketPathMeta {
+    final String canonicalPartitionBucket;
+    final DataFilePathFactory dataFilePathFactory;
+
+    BucketPathMeta(String canonicalPartitionBucket, DataFilePathFactory dataFilePathFactory) {
+      this.canonicalPartitionBucket = canonicalPartitionBucket;
+      this.dataFilePathFactory = dataFilePathFactory;
+    }
   }
 
   @Override
@@ -866,7 +989,7 @@ public class PaimonTableDescriptor implements FormatTableDescriptor {
 
   @Override
   public List<ConsumerInfo> getTableConsumerInfos(AmoroTable<?> amoroTable) {
-    PaimonSnapshotReadDeadline deadline = new PaimonSnapshotReadDeadline();
+    PaimonSnapshotReadDeadline deadline = deadlineSupplier.get();
     return deadline.call(
         () -> doAs(amoroTable, () -> getTableConsumerInfosInternal(amoroTable, deadline)));
   }
@@ -985,32 +1108,25 @@ public class PaimonTableDescriptor implements FormatTableDescriptor {
       if (!spec.keySet().equals(new HashSet<>(partitionType.getFieldNames()))) {
         return null;
       }
-      BinaryRow binaryPartition = toBinaryPartition(spec, store);
-      return new PartitionTarget(binaryPartition, bucket);
+      CoreOptions options = store.options();
+      String defaultValue = options.partitionDefaultName();
+      GenericRow row =
+          InternalRowPartitionComputer.convertSpecToInternalRow(spec, partitionType, defaultValue);
+      BinaryRow binaryPartition = new InternalRowSerializer(partitionType).toBinaryRow(row).copy();
+      PartitionPredicate filter =
+          spec.containsValue(defaultValue)
+              ? PaimonDescriptorPartitionFilter.create(
+                  partitionType, row, defaultValue, options.legacyPartitionName())
+              : null;
+      return new PartitionTarget(binaryPartition, bucket, filter);
     } catch (RuntimeException e) {
       return null;
     }
   }
 
-  /**
-   * Converts a partition spec (field name {@code ->} external string value) into the internal
-   * {@link BinaryRow} form used by the scan. Mirrors the package-private {@code
-   * PartitionPredicate.createBinaryPartitions} using only public Paimon API: {@code
-   * convertSpecToInternalRow} casts each value to its partition type and {@link
-   * InternalRowSerializer#toBinaryRow} serialises a stable copy.
-   */
-  private BinaryRow toBinaryPartition(Map<String, String> spec, FileStore<?> store) {
-    RowType partitionType = store.partitionType();
-    String defaultPartValue = store.options().partitionDefaultName();
-    GenericRow row =
-        InternalRowPartitionComputer.convertSpecToInternalRow(
-            spec, partitionType, defaultPartValue);
-    return new InternalRowSerializer(partitionType).toBinaryRow(row).copy();
-  }
-
-  private String fullFilePath(FileStore<?> store, ManifestEntry manifestEntry) {
-    return store
-        .pathFactory()
+  private String fullFilePath(
+      FileStorePathFactory fileStorePathFactory, ManifestEntry manifestEntry) {
+    return fileStorePathFactory
         .createDataFilePathFactory(manifestEntry.partition(), manifestEntry.bucket())
         .toPath(manifestEntry.file())
         .toString();

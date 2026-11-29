@@ -636,18 +636,20 @@ public class TableController {
     Integer page = ctx.queryParamAsClass("page", Integer.class).getOrDefault(1);
     Integer pageSize = ctx.queryParamAsClass("pageSize", Integer.class).getOrDefault(20);
 
-    List<PartitionBaseInfo> partitionBaseInfos =
-        tableDescriptor.getTablePartition(
-            TableIdentifier.of(catalog, database, table).buildTableIdentifier());
-    partitionBaseInfos =
-        partitionBaseInfos.stream()
-            .filter(e -> e.getPartition().contains(filter))
-            .sorted(Comparator.comparing(PartitionBaseInfo::getPartition).reversed())
-            .collect(Collectors.toList());
-    int offset = (page - 1) * pageSize;
-    PageResult<PartitionBaseInfo> amsPageResult =
-        PageResult.of(partitionBaseInfos, offset, pageSize);
-    ctx.json(OkResponse.of(amsPageResult));
+    SnapshotRequestErrors.respondToBoundedRead(
+        ctx,
+        () -> {
+          List<PartitionBaseInfo> partitionBaseInfos =
+              tableDescriptor
+                  .getTablePartition(
+                      TableIdentifier.of(catalog, database, table).buildTableIdentifier())
+                  .stream()
+                  .filter(e -> e.getPartition().contains(filter))
+                  .sorted(Comparator.comparing(PartitionBaseInfo::getPartition).reversed())
+                  .collect(Collectors.toList());
+          int offset = (page - 1) * pageSize;
+          return PageResult.of(partitionBaseInfos, offset, pageSize);
+        });
   }
 
   /**
@@ -665,13 +667,15 @@ public class TableController {
     Integer page = ctx.queryParamAsClass("page", Integer.class).getOrDefault(1);
     Integer pageSize = ctx.queryParamAsClass("pageSize", Integer.class).getOrDefault(20);
 
-    List<PartitionFileBaseInfo> partitionFileBaseInfos =
-        tableDescriptor.getTableFile(
-            TableIdentifier.of(catalog, db, table).buildTableIdentifier(), partition, specId);
-    int offset = (page - 1) * pageSize;
-    PageResult<PartitionFileBaseInfo> amsPageResult =
-        PageResult.of(partitionFileBaseInfos, offset, pageSize);
-    ctx.json(OkResponse.of(amsPageResult));
+    SnapshotRequestErrors.respondToBoundedRead(
+        ctx,
+        () -> {
+          List<PartitionFileBaseInfo> partitionFileBaseInfos =
+              tableDescriptor.getTableFile(
+                  TableIdentifier.of(catalog, db, table).buildTableIdentifier(), partition, specId);
+          int offset = (page - 1) * pageSize;
+          return PageResult.of(partitionFileBaseInfos, offset, pageSize);
+        });
   }
 
   /**
