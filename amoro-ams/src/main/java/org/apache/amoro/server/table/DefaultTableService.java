@@ -229,6 +229,56 @@ public class DefaultTableService extends PersistentBase implements TableService 
   public void initialize() {
     checkNotStarted();
 
+    try {
+      initializeInternal();
+      scheduleBackgroundTasks();
+      initialized.complete(true);
+    } catch (Throwable failure) {
+      // Complete exceptionally so any caller waiting in checkStarted() fails fast instead of
+      // blocking indefinitely.
+      // Source:
+      // https://docs.oracle.com/javase/8/docs/api/java/util/concurrent/CompletableFuture.html#completeExceptionally-java.lang.Throwable-
+      initialized.completeExceptionally(failure);
+      throw failure;
+    }
+  }
+
+  private void scheduleBackgroundTasks() {
+    tableExplorerScheduler.scheduleAtFixedRate(
+        () -> {
+          // The first scan is scheduled immediately, before initialization is published.
+          checkStarted();
+          exploreTableRuntimes();
+        },
+        0,
+        externalCatalogRefreshingInterval,
+        TimeUnit.MILLISECONDS);
+
+    if (isMasterSlaveMode && haContainer != null && bucketAssignStore != null) {
+      // In master-slave mode, start periodic sync for assigned bucket tables
+      // Delay the first sync to allow AmsAssignService to assign bucketIds first
+      bucketTableSyncScheduler =
+          Executors.newSingleThreadScheduledExecutor(
+              new ThreadFactoryBuilder()
+                  .setNameFormat("bucket-table-sync-scheduler-%d")
+                  .setDaemon(true)
+                  .build());
+      bucketTableSyncScheduler.scheduleAtFixedRate(
+          () -> {
+            checkStarted();
+            syncBucketTables();
+          },
+          bucketTableSyncInterval,
+          bucketTableSyncInterval,
+          TimeUnit.MILLISECONDS);
+      LOG.info(
+          "Master-slave mode: Started bucket table sync scheduler with interval {} ms (first sync delayed by {} ms)",
+          bucketTableSyncInterval,
+          bucketTableSyncInterval);
+    }
+  }
+
+  private void initializeInternal() {
     List<TableRuntimeMeta> tableRuntimeMetaList;
     if (isMasterSlaveMode && haContainer != null && bucketAssignStore != null) {
       // In master-slave mode, load only tables assigned to this node
@@ -323,29 +373,16 @@ public class DefaultTableService extends PersistentBase implements TableService 
                   .setDaemon(true)
                   .build());
     }
-    initialized.complete(true);
-    tableExplorerScheduler.scheduleAtFixedRate(
-        this::exploreTableRuntimes, 0, externalCatalogRefreshingInterval, TimeUnit.MILLISECONDS);
+  }
 
-    if (isMasterSlaveMode && haContainer != null && bucketAssignStore != null) {
-      // In master-slave mode, start periodic sync for assigned bucket tables
-      // Delay the first sync to allow AmsAssignService to assign bucketIds first
-      bucketTableSyncScheduler =
-          Executors.newSingleThreadScheduledExecutor(
-              new ThreadFactoryBuilder()
-                  .setNameFormat("bucket-table-sync-scheduler-%d")
-                  .setDaemon(true)
-                  .build());
-      bucketTableSyncScheduler.scheduleAtFixedRate(
-          this::syncBucketTables,
-          bucketTableSyncInterval,
-          bucketTableSyncInterval,
-          TimeUnit.MILLISECONDS);
-      LOG.info(
-          "Master-slave mode: Started bucket table sync scheduler with interval {} ms (first sync delayed by {} ms)",
-          bucketTableSyncInterval,
-          bucketTableSyncInterval);
-    }
+  /**
+   * Return whether {@link #initialize()} has completed normally without blocking.
+   *
+   * <p>Source:
+   * https://docs.oracle.com/javase/8/docs/api/java/util/concurrent/CompletableFuture.html#isDone--
+   */
+  public boolean isInitialized() {
+    return initialized.isDone() && !initialized.isCompletedExceptionally();
   }
 
   @Override
@@ -655,7 +692,7 @@ public class DefaultTableService extends PersistentBase implements TableService 
       LOG.debug("Not the leader node in master-slave mode, skip exploring table runtimes");
       return;
     }
-    if (!initialized.isDone()) {
+    if (!isInitialized()) {
       throw new IllegalStateException("TableService is not initialized");
     }
     long start = System.currentTimeMillis();

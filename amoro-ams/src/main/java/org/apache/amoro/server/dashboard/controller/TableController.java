@@ -26,6 +26,7 @@ import org.apache.amoro.Constants;
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableIDWithFormat;
+import org.apache.amoro.TableRuntime;
 import org.apache.amoro.api.CatalogMeta;
 import org.apache.amoro.api.OptimizingService;
 import org.apache.amoro.client.OptimizingClientPools;
@@ -215,7 +216,8 @@ public class TableController {
           tableSummary.setPositionalDeleteScore(runtimeSummary.getPositionalDeleteScore());
         }
       }
-      org.apache.amoro.TableRuntime detailRuntime = currentRuntime(identifier);
+      TableRuntime detailRuntime =
+          TableService.getRuntimeIfReady(tableServiceSupplier.get(), identifier.getId());
       TableFormatSupports.instance()
           .runtimeSupport(identifier.getFormat())
           .ifPresent(support -> support.projectDetail(detailRuntime, serverTableMeta));
@@ -250,14 +252,6 @@ public class TableController {
           serverTableMeta, runtimeHealth.orElse(null), runtime != null, collectionEnabled);
     }
     ctx.json(OkResponse.of(serverTableMeta));
-  }
-
-  private org.apache.amoro.TableRuntime currentRuntime(ServerTableIdentifier identifier) {
-    TableService tableService = tableServiceSupplier.get();
-    if (tableService == null) {
-      return null;
-    }
-    return tableService.getRuntime(identifier.getId());
   }
 
   private void projectHealthDetails(

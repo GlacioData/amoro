@@ -19,19 +19,25 @@
 package org.apache.amoro.server.dashboard;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
+import org.apache.amoro.config.Configurations;
+import org.apache.amoro.server.catalog.CatalogManager;
 import org.apache.amoro.server.dashboard.model.OverviewTopTableItem;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
 import org.apache.amoro.server.table.DefaultTableRuntime;
+import org.apache.amoro.server.table.DefaultTableService;
 import org.apache.amoro.server.table.RuntimeHealthSnapshot;
 import org.apache.amoro.server.table.TableService;
+import org.apache.amoro.table.TableRuntimeFactory;
 import org.apache.amoro.table.TableSummary;
 import org.apache.amoro.table.health.TableHealthDetails;
 import org.apache.amoro.table.health.TableHealthEvaluation;
+import org.apache.iceberg.common.DynFields;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -66,6 +72,57 @@ class TestOverviewPaimonHealthProjection {
     assertEquals(72, item.getHealthScore());
     assertEquals(7, item.getFileCount());
     assertEquals(700L, item.getTableSize());
+  }
+
+  @Test
+  void returnsPersistedStatisticsWithoutWaitingForRuntimeInitialization() {
+    DefaultTableService service =
+        new DefaultTableService(
+            new Configurations(), mock(CatalogManager.class), mock(TableRuntimeFactory.class));
+    OverviewManager manager = new OverviewManager(10, Duration.ZERO, () -> service);
+    ServerTableIdentifier identifier =
+        ServerTableIdentifier.of(17L, "catalog", "database", "table", TableFormat.PAIMON);
+    try {
+      OverviewTopTableItem item =
+          assertTimeoutPreemptively(
+              Duration.ofSeconds(2),
+              () -> manager.toTopTableItem(identifier, runtimeMeta(91, 7, 700L)).get());
+      assertEquals(-1, item.getHealthScore());
+      assertEquals(7, item.getFileCount());
+      assertEquals(700L, item.getTableSize());
+    } finally {
+      service.dispose();
+    }
+  }
+
+  @Test
+  void cachedTableListDoesNotWaitForRuntimeInitialization() throws Exception {
+    DefaultTableService service =
+        new DefaultTableService(
+            new Configurations(), mock(CatalogManager.class), mock(TableRuntimeFactory.class));
+    try {
+      OverviewManager manager = new OverviewManager(10, Duration.ZERO, () -> service);
+      OverviewTopTableItem cachedStatistics = new OverviewTopTableItem("catalog.database.table");
+      cachedStatistics.setHealthScore(91);
+      cachedStatistics.setFileCount(7);
+      cachedStatistics.setTableSize(700L);
+      DynFields.builder()
+          .hiddenImpl(OverviewManager.class, "allTopTableItem")
+          .build()
+          .bind(manager)
+          .set(
+              Collections.singletonList(
+                  new OverviewManager.CachedTopTableItem(cachedStatistics, 17L)));
+
+      OverviewTopTableItem item =
+          assertTimeoutPreemptively(
+              Duration.ofSeconds(2), () -> manager.getAllTopTableItem().get(0));
+      assertEquals(-1, item.getHealthScore());
+      assertEquals(7, item.getFileCount());
+      assertEquals(700L, item.getTableSize());
+    } finally {
+      service.dispose();
+    }
   }
 
   @Test

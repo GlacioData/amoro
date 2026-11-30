@@ -118,7 +118,9 @@ public class AmoroServiceContainer {
   private CatalogManager catalogManager;
   private TableManager tableManager;
   private OptimizerManager optimizerManager;
-  private TableService tableService;
+  // Published via volatile write only after initialize() completes (JLS SE 8 §17.4.5).
+  // Source: https://docs.oracle.com/javase/specs/jls/se8/html/jls-17.html#jls-17.4.5
+  private volatile TableService tableService;
   private DefaultOptimizingService optimizingService;
   private ProcessService processService;
   private Configurations serviceConfig;
@@ -274,7 +276,7 @@ public class AmoroServiceContainer {
     List<ActionCoordinator> actionCoordinators = defaultRuntimeFactory.supportedCoordinators();
 
     ProcessFactoryRouter optimizingRouter = new ProcessFactoryRouter(processFactories);
-    tableService =
+    TableService candidateTableService =
         new DefaultTableService(
             serviceConfig,
             catalogManager,
@@ -282,34 +284,63 @@ public class AmoroServiceContainer {
             haContainer,
             bucketAssignStore,
             optimizingRouter);
-    processService = new ProcessService(tableService, actionCoordinators, executeEngineManager);
-    optimizingService =
-        new DefaultOptimizingService(
-            serviceConfig,
-            catalogManager,
-            optimizerManager,
-            tableService,
-            bucketAssignStore,
-            haContainer,
-            processFactories);
-    defaultRuntimeFactory.withMaxInputSizePerThreadResolver(
-        optimizingService::getMaxInputSizePerThread);
+    try {
+      processService =
+          new ProcessService(candidateTableService, actionCoordinators, executeEngineManager);
+      optimizingService =
+          new DefaultOptimizingService(
+              serviceConfig,
+              catalogManager,
+              optimizerManager,
+              candidateTableService,
+              bucketAssignStore,
+              haContainer,
+              processFactories);
+      defaultRuntimeFactory.withMaxInputSizePerThreadResolver(
+          optimizingService::getMaxInputSizePerThread);
 
-    LOG.info("Setting up AMS table executors...");
-    InlineTableExecutors.getInstance().setup(tableService, serviceConfig);
-    addHandlerChain(optimizingService.getTableRuntimeHandler());
-    addHandlerChain(processService.getTableHandlerChain());
-    addHandlerChain(InlineTableExecutors.getInstance().getOptimizingCommitExecutor());
-    addHandlerChain(InlineTableExecutors.getInstance().getProcessDataExpiringExecutor());
-    addHandlerChain(InlineTableExecutors.getInstance().getBlockerExpiringExecutor());
-    addHandlerChain(InlineTableExecutors.getInstance().getTableRefreshingExecutor());
-    tableService.initialize();
-    PersistenceFailureReporter.throwIfStartupFailed();
-    LOG.info("AMS table service have been initialized");
-    tableManager.setTableService(tableService);
+      LOG.info("Setting up AMS table executors...");
+      InlineTableExecutors.getInstance().setup(candidateTableService, serviceConfig);
+      addHandlerChain(candidateTableService, optimizingService.getTableRuntimeHandler());
+      addHandlerChain(candidateTableService, processService.getTableHandlerChain());
+      addHandlerChain(
+          candidateTableService, InlineTableExecutors.getInstance().getOptimizingCommitExecutor());
+      addHandlerChain(
+          candidateTableService,
+          InlineTableExecutors.getInstance().getProcessDataExpiringExecutor());
+      addHandlerChain(
+          candidateTableService, InlineTableExecutors.getInstance().getBlockerExpiringExecutor());
+      addHandlerChain(
+          candidateTableService, InlineTableExecutors.getInstance().getTableRefreshingExecutor());
+      initializeTableService(candidateTableService);
+    } catch (Throwable failure) {
+      if (this.tableService == null) {
+        try {
+          candidateTableService.dispose();
+        } catch (Throwable disposeFailure) {
+          if (disposeFailure != failure) {
+            failure.addSuppressed(disposeFailure);
+          }
+        }
+      }
+      throw failure;
+    }
 
     initThriftService();
     startThriftService();
+  }
+
+  void initializeTableService(TableService candidateTableService) {
+    candidateTableService.initialize();
+    PersistenceFailureReporter.throwIfStartupFailed();
+    LOG.info("AMS table service have been initialized");
+    // Safe publication: expose tableService to HTTP/dashboard threads only after initialize()
+    // completes so callers of getTableService() never block on DefaultTableService.checkStarted().
+    // Source: https://docs.oracle.com/javase/specs/jls/se8/html/jls-17.html#jls-17.4.5
+    this.tableService = candidateTableService;
+    if (tableManager != null) {
+      tableManager.setTableService(candidateTableService);
+    }
   }
 
   /**
@@ -380,9 +411,9 @@ public class AmoroServiceContainer {
     haState = HAState.FOLLOWER;
   }
 
-  private void addHandlerChain(RuntimeHandlerChain chain) {
+  private void addHandlerChain(TableService targetTableService, RuntimeHandlerChain chain) {
     if (chain != null) {
-      tableService.addHandlerChain(chain);
+      targetTableService.addHandlerChain(chain);
     }
   }
 
@@ -396,10 +427,14 @@ public class AmoroServiceContainer {
       LOG.info("Stopping optimizing server[serving:{}] ...", optimizingServiceServer.isServing());
       optimizingServiceServer.stop();
     }
-    if (tableService != null) {
+    if (tableManager != null) {
+      tableManager.setTableService(null);
+    }
+    TableService currentTableService = this.tableService;
+    if (currentTableService != null) {
       LOG.info("Stopping table service...");
-      tableService.dispose();
-      tableService = null;
+      this.tableService = null;
+      currentTableService.dispose();
     }
     if (optimizingService != null) {
       LOG.info("Stopping optimizing service...");

@@ -23,6 +23,8 @@ import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableRuntime;
 import org.apache.amoro.server.catalog.InternalCatalog;
 
+import javax.annotation.Nullable;
+
 import java.util.Optional;
 
 public interface TableService extends TableRuntimeHandler {
@@ -38,6 +40,20 @@ public interface TableService extends TableRuntimeHandler {
   void onTableDropped(InternalCatalog catalog, ServerTableIdentifier identifier);
 
   TableRuntime getRuntime(Long tableId);
+
+  /**
+   * Returns the table runtime when available. An absent service or a default service still
+   * initializing or failed returns null without waiting.
+   */
+  @Nullable
+  static TableRuntime getRuntimeIfReady(@Nullable TableService tableService, Long tableId) {
+    if (tableService == null
+        || (tableService instanceof DefaultTableService
+            && !((DefaultTableService) tableService).isInitialized())) {
+      return null;
+    }
+    return tableService.getRuntime(tableId);
+  }
 
   /** Return whether the in-memory runtime is still the current instance, including during init. */
   boolean isCurrentRuntime(TableRuntime tableRuntime);

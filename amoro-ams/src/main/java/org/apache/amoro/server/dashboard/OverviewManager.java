@@ -271,11 +271,7 @@ public class OverviewManager extends PersistentBase {
   }
 
   private Optional<Integer> runtimeHealthScore(long tableId) {
-    TableService tableService = tableServiceSupplier.get();
-    if (tableService == null) {
-      return Optional.empty();
-    }
-    TableRuntime runtime = tableService.getRuntime(tableId);
+    TableRuntime runtime = TableService.getRuntimeIfReady(tableServiceSupplier.get(), tableId);
     if (!(runtime instanceof DefaultTableRuntime)) {
       return Optional.empty();
     }

@@ -21,6 +21,7 @@ package org.apache.amoro.server.dashboard;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -39,11 +40,13 @@ import org.apache.amoro.server.dashboard.controller.TableController;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
 import org.apache.amoro.server.table.DefaultTableRuntime;
+import org.apache.amoro.server.table.DefaultTableService;
 import org.apache.amoro.server.table.RuntimeHealthSnapshot;
 import org.apache.amoro.server.table.TableManager;
 import org.apache.amoro.server.table.TableService;
 import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.amoro.table.TableProperties;
+import org.apache.amoro.table.TableRuntimeFactory;
 import org.apache.amoro.table.descriptor.ServerTableMeta;
 import org.apache.amoro.table.descriptor.TableDetailObservation;
 import org.apache.amoro.table.descriptor.TableHealthDetailsView;
@@ -57,6 +60,7 @@ import org.apache.amoro.table.health.TableHealthEvaluation;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -226,6 +230,30 @@ class TestTableHealthDetailsProjection {
 
     assertEquals(72, serverTableMeta.getTableSummary().getHealthScore());
     verify(replacementService).getRuntime(TABLE_ID);
+  }
+
+  @Test
+  void doesNotBlockTableDetailWhileDefaultTableServiceIsInitializing() {
+    Configurations serviceConfig = new Configurations();
+    DefaultTableService uninitializedService =
+        new DefaultTableService(serviceConfig, catalogManager, mock(TableRuntimeFactory.class));
+    try {
+      assertFalse(uninitializedService.isInitialized());
+      TableController controller =
+          new TableController(
+              catalogManager,
+              tableManager,
+              tableDescriptor,
+              serviceConfig,
+              () -> uninitializedService);
+
+      assertTimeoutPreemptively(Duration.ofSeconds(2), () -> controller.getTableDetail(context));
+
+      assertEquals(-1, serverTableMeta.getTableSummary().getHealthScore());
+      assertNull(serverTableMeta.getTableSummary().getHealthDetails());
+    } finally {
+      uninitializedService.dispose();
+    }
   }
 
   @Test
