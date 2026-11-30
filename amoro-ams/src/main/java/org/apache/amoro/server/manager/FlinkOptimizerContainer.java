@@ -547,11 +547,20 @@ public class FlinkOptimizerContainer extends AbstractOptimizerContainer {
     JarRunHeaders headers = JarRunHeaders.getInstance();
     JarRunMessageParameters parameters = headers.getUnresolvedMessageParameters();
     parameters.jarIdPathParameter.resolve(jarId);
-    String args = super.buildOptimizerStartupArgsString(resource);
+    List<String> args = buildOptimizerStartupArgs(resource);
     JobID jobID = JobID.generate();
     JarRunRequestBody runRequestBody =
         new JarRunRequestBody(
-            FLINK_JOB_MAIN_CLASS, args, null, null, jobID, true, null, RestoreMode.NO_CLAIM, null);
+            FLINK_JOB_MAIN_CLASS,
+            null,
+            args,
+            null,
+            jobID,
+            true,
+            null,
+            null,
+            RestoreMode.NO_CLAIM,
+            null);
     LOG.info("Submitting job: {} to session cluster, args: {}", jobID, args);
     try (RestClusterClient<String> restClusterClient =
         FlinkClientUtil.getRestClusterClient(configuration)) {

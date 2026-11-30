@@ -22,12 +22,16 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -35,16 +39,23 @@ import static org.mockito.Mockito.when;
 import org.apache.amoro.AmoroTable;
 import org.apache.amoro.table.descriptor.PartitionBaseInfo;
 import org.apache.amoro.table.descriptor.PartitionFileBaseInfo;
+import org.apache.amoro.table.descriptor.SnapshotReadException;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.FileStore;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.manifest.ManifestFile;
+import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.operation.FileStoreScan;
+import org.apache.paimon.operation.ManifestsReader;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
@@ -52,17 +63,30 @@ import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.source.ScanMode;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.Filter;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.UncheckedIOException;
+import java.net.SocketTimeoutException;
 import java.nio.file.Path;
+import java.security.PrivilegedAction;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -457,7 +481,6 @@ class TestPaimonTableDescriptorFileListing {
     FileStoreTable table = mock(FileStoreTable.class);
     FileStore<?> store = mock(FileStore.class);
     FileStoreScan scan = mock(FileStoreScan.class);
-    FileStoreScan.Plan plan = mock(FileStoreScan.Plan.class);
 
     when(table.partitionKeys()).thenReturn(Collections.singletonList("dt"));
     // doReturn avoids the FileStore<?> capture-of-? mismatch that when().thenReturn() rejects.
@@ -469,8 +492,7 @@ class TestPaimonTableDescriptorFileListing {
     when(store.options()).thenReturn(options);
     when(store.newScan()).thenReturn(scan);
     when(scan.withPartitionBucket(any(), anyInt())).thenReturn(scan);
-    when(scan.plan()).thenReturn(plan);
-    when(plan.files(FileKind.ADD)).thenReturn(Collections.emptyList());
+    setManifests(scan, Collections.emptyList());
 
     AmoroTable<?> amoroTable = mock(AmoroTable.class);
     when(((AmoroTable) amoroTable).originalTable()).thenReturn(table);
@@ -481,6 +503,9 @@ class TestPaimonTableDescriptorFileListing {
 
     assertTrue(files.isEmpty());
     verify(store, times(1)).newScan();
+    verify(scan.manifestsReader()).read(null, ScanMode.ALL);
+    verify(scan, never()).readManifest(any());
+    verify(scan, never()).plan();
     verify(store, never()).snapshotManager();
   }
 
@@ -515,5 +540,319 @@ class TestPaimonTableDescriptorFileListing {
           assertNull(d.getCommitId());
           assertCanonical(d.getPartition());
         });
+  }
+
+  @Test
+  void defaultPartitionListsAllPhysicalPartitionsSharingItsPath() throws Exception {
+    String defaultPartition = "__MISSING__";
+    FileStoreTable table =
+        createTable(
+            "tdefault_merge",
+            Schema.newBuilder()
+                .column("id", DataTypes.INT())
+                .column("region", DataTypes.STRING())
+                .column("dt", DataTypes.STRING())
+                .partitionKeys("region", "dt")
+                .option("partition.default-name", defaultPartition)
+                .option("bucket", "1")
+                .option("bucket-key", "id")
+                .build());
+    BinaryString region = BinaryString.fromString("a");
+    writeRows(table, GenericRow.of(1, region, null));
+    writeRows(table, GenericRow.of(2, region, BinaryString.fromString("   ")));
+    writeRows(table, GenericRow.of(3, region, BinaryString.fromString(defaultPartition)));
+    writeRows(table, GenericRow.of(6, region, BinaryString.fromString("\u2003")));
+    writeRows(table, GenericRow.of(4, region, BinaryString.fromString("2026-01-22")));
+    writeRows(table, GenericRow.of(5, BinaryString.fromString("b"), null));
+
+    AmoroTable<?> amoro = wrap(table);
+    String target = "region=a/dt=" + defaultPartition + "/bucket-0";
+    PartitionBaseInfo partition =
+        descriptor.getTablePartitions(amoro).stream()
+            .filter(p -> p.getPartition().equals(target))
+            .findFirst()
+            .orElseThrow(AssertionError::new);
+    List<PartitionFileBaseInfo> files = descriptor.getTableFiles(amoro, target, 0);
+    assertEquals(4L, partition.getFileCount());
+    assertEquals(4, files.size());
+    assertEquals(partition.getFileSize(), files.stream().mapToLong(f -> f.getFileSize()).sum());
+    assertTrue(files.stream().allMatch(file -> file.getPartition().equals(target)));
+    assertEquals(4L, files.stream().map(PartitionFileBaseInfo::getPath).distinct().count());
+  }
+
+  @Test
+  void timeDefaultPartitionIncludesFilesWithTruncatedPathPrecision() throws Exception {
+    assertTemporalDefaultPartition(
+        "time_default_alias", DataTypes.TIME(0), "00:00:01", 2000, 1000, 1123);
+  }
+
+  @Test
+  void timestampDefaultPartitionMatchesPathsWithFractionalSeconds() throws Exception {
+    assertTemporalDefaultPartition(
+        "timestamp_default_alias",
+        DataTypes.TIMESTAMP(0),
+        "1970-01-01 00:00:01.123",
+        Timestamp.fromEpochMillis(2000),
+        Timestamp.fromEpochMillis(1123));
+  }
+
+  private void assertTemporalDefaultPartition(
+      String name, DataType type, String defaultName, Object otherValue, Object... aliases)
+      throws Exception {
+    FileStoreTable table =
+        createTable(
+            name,
+            Schema.newBuilder()
+                .column("id", DataTypes.INT())
+                .column("dt", type)
+                .partitionKeys("dt")
+                .option("partition.legacy-name", "false")
+                .option("partition.default-name", defaultName)
+                .option("bucket", "1")
+                .option("bucket-key", "id")
+                .build());
+    writeRows(table, GenericRow.of(0, null));
+    for (int i = 0; i < aliases.length; i++) {
+      writeRows(table, GenericRow.of(i + 1, aliases[i]));
+    }
+    writeRows(table, GenericRow.of(aliases.length + 1, otherValue));
+
+    FileStoreTable current = (FileStoreTable) catalog.getTable(Identifier.create(DB, name));
+    AmoroTable<?> amoro = wrap(current);
+    List<PartitionBaseInfo> partitions = descriptor.getTablePartitions(amoro);
+    assertEquals(2, partitions.size());
+    PartitionBaseInfo grouped =
+        partitions.stream()
+            .filter(partition -> partition.getFileCount() > 1)
+            .findFirst()
+            .orElseThrow(AssertionError::new);
+    assertEquals(aliases.length + 1, grouped.getFileCount());
+    List<PartitionFileBaseInfo> files = descriptor.getTableFiles(amoro, grouped.getPartition(), 0);
+    assertEquals(grouped.getFileCount(), files.size());
+    assertEquals(
+        grouped.getFileSize(), files.stream().mapToLong(PartitionFileBaseInfo::getFileSize).sum());
+  }
+
+  @Test
+  void integerDefaultPartitionPrunesUnrelatedManifestsAndPreservesLiteralAlias() throws Exception {
+    assertIntegerDefaultPartitionPruning("t_int_null", "__DEFAULT_PARTITION__", 1);
+    assertIntegerDefaultPartitionPruning("t_int_alias", "0", 2);
+  }
+
+  private void assertIntegerDefaultPartitionPruning(String name, String defaultName, int expected)
+      throws Exception {
+    FileStoreTable initial =
+        createTable(
+            name,
+            Schema.newBuilder()
+                .column("id", DataTypes.INT())
+                .column("dt", DataTypes.INT())
+                .partitionKeys("dt")
+                .option("partition.default-name", defaultName)
+                .option("bucket", "1")
+                .option("bucket-key", "id")
+                .build());
+    writeRows(initial, GenericRow.of(-1, null));
+    for (int i = 0; i < 4; i++) {
+      writeRows(initial, GenericRow.of(i, i));
+    }
+
+    FileStoreTable raw = (FileStoreTable) catalog.getTable(Identifier.create(DB, name));
+    FileStoreScan scan = raw.store().newScan();
+    ManifestsReader reader = scan.manifestsReader();
+    FileStore<?> store = spy(raw.store());
+    doReturn(scan).when(store).newScan();
+    FileStoreTable table = spy(raw);
+    doReturn(store).when(table).store();
+    assertEquals(
+        expected,
+        descriptor.getTableFiles(wrap(table), "dt=" + defaultName + "/bucket-0", 0).size());
+    ManifestsReader.Result pruned = reader.read(null, ScanMode.ALL);
+    assertEquals(5, pruned.allManifests.size());
+    assertEquals(expected, pruned.filteredManifests.size());
+  }
+
+  @ParameterizedTest
+  @CsvSource({"true, true", "true, false", "false, true", "false, false"})
+  void deadlineStopsAfterAnEmptyManifestInEitherMergePhase(boolean files, boolean deletes) {
+    FileStoreScan scan = mock(FileStoreScan.class);
+    ManifestFileMeta first = manifest("first", deletes);
+    ManifestFileMeta next = manifest("next", deletes);
+    setManifests(scan, Arrays.asList(first, next));
+    AtomicLong clock = new AtomicLong();
+    ManifestFile reader = mock(ManifestFile.class);
+    when(reader.read(eq("first"), any(), any(), any(), any(), any()))
+        .thenAnswer(
+            invocation -> {
+              clock.set(TimeUnit.SECONDS.toNanos(35));
+              return Collections.emptyList();
+            });
+
+    AmoroTable<?> table = tableWithReader(scan, reader);
+    PaimonTableDescriptor bounded =
+        new PaimonTableDescriptor(
+            () -> new PaimonSnapshotReadDeadline(clock::get, TimeUnit.SECONDS.toNanos(30)));
+    SnapshotReadException failure =
+        assertThrows(SnapshotReadException.class, () -> read(bounded, table, files));
+    assertEquals(SnapshotReadException.Reason.TIMEOUT, failure.getReason());
+    verify(reader).read(eq("first"), any(), any(), any(), any(), any());
+    verify(reader, never()).read(eq("next"), any(), any(), any(), any(), any());
+  }
+
+  @ParameterizedTest
+  @CsvSource({"true, 0", "false, 0", "true, 35", "false, 35"})
+  void socketTimeoutUsesElapsedRequestBudgetAndPreservesThreadState(boolean files, int seconds) {
+    FileStoreScan scan = mock(FileStoreScan.class);
+    setManifests(scan, Collections.singletonList(manifest("file", false)));
+    AtomicLong clock = new AtomicLong();
+    ManifestFile reader = mock(ManifestFile.class);
+    UncheckedIOException socketFailure =
+        new UncheckedIOException(new SocketTimeoutException("FileIO socket timed out"));
+    when(reader.read(any(), any(), any(), any(), any(), any()))
+        .thenAnswer(
+            invocation -> {
+              clock.set(TimeUnit.SECONDS.toNanos(seconds));
+              throw socketFailure;
+            });
+
+    AmoroTable<?> table = tableWithReader(scan, reader);
+    PaimonTableDescriptor bounded =
+        new PaimonTableDescriptor(
+            () -> new PaimonSnapshotReadDeadline(clock::get, TimeUnit.SECONDS.toNanos(30)));
+    RuntimeException failure =
+        assertThrows(RuntimeException.class, () -> read(bounded, table, files));
+    if (seconds == 0) {
+      assertSame(socketFailure, failure);
+    } else {
+      assertEquals(
+          SnapshotReadException.Reason.TIMEOUT, ((SnapshotReadException) failure).getReason());
+    }
+    assertFalse(Thread.currentThread().isInterrupted());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void wrappedWorkerInterruptionWithNoInterruptBitRetainsTheCause(boolean files) {
+    FileStoreScan scan = mock(FileStoreScan.class);
+    setManifests(scan, Collections.singletonList(manifest("file", false)));
+    ManifestFile reader = mock(ManifestFile.class);
+    RuntimeException cause = new RuntimeException(new InterruptedException("FileIO interrupted"));
+    when(reader.read(any(), any(), any(), any(), any(), any())).thenThrow(cause);
+    AmoroTable<?> table = tableWithReader(scan, reader);
+    SnapshotReadException failure =
+        assertThrows(SnapshotReadException.class, () -> read(descriptor, table, files));
+    assertEquals(SnapshotReadException.Reason.UNAVAILABLE, failure.getReason());
+    assertSame(cause, failure.getCause());
+    assertFalse(Thread.currentThread().isInterrupted());
+  }
+
+  @Test
+  void manifestReadsRunConcurrentlyUnderRequestIdentityAndFilterKindBeforeDecoding() {
+    FileStoreScan scan = mock(FileStoreScan.class);
+    ManifestFileMeta first = manifest("first", false);
+    ManifestFileMeta second = manifest("second", false);
+    when(first.numDeletedFiles()).thenReturn(1L);
+    when(second.numDeletedFiles()).thenReturn(1L);
+    setManifests(scan, Arrays.asList(first, second));
+    when(scan.parallelism()).thenReturn(2);
+    ManifestFile reader = mock(ManifestFile.class);
+    CountDownLatch deleteReaders = new CountDownLatch(2);
+    CountDownLatch addReaders = new CountDownLatch(2);
+    when(reader.read(any(), any(), any(), any(), any(), any()))
+        .thenAnswer(
+            invocation -> {
+              assertEquals("m07-catalog", UserGroupInformation.getCurrentUser().getShortUserName());
+              Filter<InternalRow> beforeDecoding = invocation.getArgument(4);
+              boolean readsAdd = beforeDecoding.test(GenericRow.of(2, FileKind.ADD.toByteValue()));
+              boolean readsDelete =
+                  beforeDecoding.test(GenericRow.of(2, FileKind.DELETE.toByteValue()));
+              assertTrue(readsAdd ^ readsDelete);
+              CountDownLatch readers = readsAdd ? addReaders : deleteReaders;
+              readers.countDown();
+              assertTrue(readers.await(5, TimeUnit.SECONDS), "expected two readers in the batch");
+              return Collections.emptyList();
+            });
+
+    UserGroupInformation catalogUser = UserGroupInformation.createRemoteUser("m07-catalog");
+    AmoroTable<?> table = tableWithReader(scan, reader);
+    catalogUser.doAs(
+        (PrivilegedAction<Void>)
+            () -> {
+              assertTrue(descriptor.getTablePartitions(table).isEmpty());
+              return null;
+            });
+    verify(reader, times(4)).read(any(), any(), any(), any(), any(), any());
+  }
+
+  @Test
+  void timedOutRequestCancelsRunningManifestReads() throws Exception {
+    FileStoreScan scan = mock(FileStoreScan.class);
+    setManifests(
+        scan,
+        Arrays.asList(
+            manifest("first", false), manifest("second", false), manifest("next", false)));
+    when(scan.parallelism()).thenReturn(2);
+    ManifestFile reader = mock(ManifestFile.class);
+    CountDownLatch started = new CountDownLatch(2);
+    CountDownLatch interrupted = new CountDownLatch(2);
+    when(reader.read(any(), any(), any(), any(), any(), any()))
+        .thenAnswer(
+            invocation -> {
+              started.countDown();
+              try {
+                new CountDownLatch(1).await(10, TimeUnit.SECONDS);
+                throw new AssertionError("manifest read was not cancelled");
+              } catch (InterruptedException e) {
+                interrupted.countDown();
+                throw new RuntimeException(e);
+              }
+            });
+
+    AmoroTable<?> table = tableWithReader(scan, reader);
+    PaimonTableDescriptor bounded =
+        new PaimonTableDescriptor(
+            () -> new PaimonSnapshotReadDeadline(System::nanoTime, TimeUnit.SECONDS.toNanos(1)));
+    SnapshotReadException failure =
+        assertThrows(SnapshotReadException.class, () -> bounded.getTablePartitions(table));
+    assertEquals(SnapshotReadException.Reason.TIMEOUT, failure.getReason());
+    assertEquals(0, started.getCount());
+    assertTrue(interrupted.await(5, TimeUnit.SECONDS));
+    verify(reader, never()).read(eq("next"), any(), any(), any(), any(), any());
+    assertFalse(Thread.currentThread().isInterrupted());
+  }
+
+  private static ManifestFileMeta manifest(String name, boolean deletes) {
+    ManifestFileMeta manifest = mock(ManifestFileMeta.class);
+    when(manifest.fileName()).thenReturn(name);
+    when(manifest.numAddedFiles()).thenReturn(deletes ? 0L : 1L);
+    when(manifest.numDeletedFiles()).thenReturn(deletes ? 1L : 0L);
+    return manifest;
+  }
+
+  private static void setManifests(FileStoreScan scan, List<ManifestFileMeta> files) {
+    ManifestsReader reader = mock(ManifestsReader.class);
+    when(scan.manifestsReader()).thenReturn(reader);
+    when(scan.parallelism()).thenReturn(1);
+    when(reader.read(null, ScanMode.ALL))
+        .thenReturn(new ManifestsReader.Result(null, files, files));
+  }
+
+  private static AmoroTable<?> tableWithReader(FileStoreScan scan, ManifestFile reader) {
+    FileStoreTable table = mock(FileStoreTable.class);
+    FileStore<?> store = mock(FileStore.class);
+    doReturn(store).when(table).store();
+    when(store.newScan()).thenReturn(scan);
+    ManifestFile.Factory factory = mock(ManifestFile.Factory.class);
+    when(factory.create()).thenReturn(reader);
+    when(store.manifestFileFactory()).thenReturn(factory);
+    return wrap(table);
+  }
+
+  private static void read(PaimonTableDescriptor descriptor, AmoroTable<?> table, boolean files) {
+    if (files) {
+      descriptor.getTableFiles(table, null, 0);
+    } else {
+      descriptor.getTablePartitions(table);
+    }
   }
 }

@@ -638,6 +638,110 @@ class TestPaimonPrimaryKeyCompactionExecutor {
   }
 
   @Test
+  @DisplayName(
+      "executor factory routes lookup compaction local spill directories to TaskProperties.DISK_STORAGE_PATH and cleans up channel dirs")
+  void executorFactoryUsesConfiguredDiskStoragePathForLookupCompaction(@TempDir Path tempRoot)
+      throws Exception {
+    Path warehouse = tempRoot.resolve("warehouse");
+    Path spillDir1 = tempRoot.resolve("spill-disk-1");
+    Path spillDir2 = tempRoot.resolve("spill-disk-2");
+    try (Catalog catalog = fsCatalog(warehouse)) {
+      Map<String, String> options = primaryKeyOptions();
+      options.put("deletion-vectors.enabled", "true");
+      options.put("num-sorted-run.compaction-trigger", "99");
+      Identifier id = createPrimaryKeyTable(catalog, "t_lookup_spill_dirs", options);
+
+      // Commit #1 and FULL-compact to maxLevel so subsequent minor/major lookup compaction must
+      // build local LookupLevels SST files through IOManager#createChannel.
+      writeCommits(catalog.getTable(id), 1);
+      PaimonPrimaryKeyCompactionInput seedMinor =
+          planner(catalog, id, Collections.emptyMap(), defaultConfig().setMinorLeastFileCount(1))
+              .plan()
+              .getTasks()
+              .get(0)
+              .getInput();
+      PaimonPrimaryKeyCompactionOutput seedFullOut =
+          new PaimonPrimaryKeyCompactionExecutor(
+                  new PaimonPrimaryKeyCompactionInput(
+                      seedMinor.getTable(),
+                      seedMinor.getUnits(),
+                      OptimizingType.FULL,
+                      true,
+                      seedMinor.getTargetSnapshotId(),
+                      seedMinor.getCommitUser(),
+                      seedMinor.getCommitIdentifier()))
+              .execute();
+      try (org.apache.paimon.table.sink.StreamTableCommit commit =
+          ((FileStoreTable) catalog.getTable(id)).newCommit(seedMinor.getCommitUser())) {
+        commit.commit(
+            seedMinor.getCommitIdentifier(),
+            org.apache.paimon.table.sink.CommitMessageSerializer.deserializeAll(
+                seedFullOut.getCommitMessageBytesList()));
+      }
+
+      // Add two L0 files so minor lookup compaction probes the maxLevel file via local
+      // LookupLevels.
+      writeCommits(catalog.getTable(id), 2);
+      List<PaimonPrimaryKeyCompactionTask> lookupTasks = planMinorTasks(catalog, id);
+      assertFalse(lookupTasks.isEmpty());
+
+      assertFalse(java.nio.file.Files.exists(spillDir1));
+      assertFalse(java.nio.file.Files.exists(spillDir2));
+
+      PaimonPrimaryKeyCompactionExecutorFactory factory =
+          new PaimonPrimaryKeyCompactionExecutorFactory();
+      Map<String, String> factoryProps = new HashMap<>();
+      factoryProps.put(
+          org.apache.amoro.optimizing.TaskProperties.DISK_STORAGE_PATH,
+          "  " + spillDir1 + " , " + java.io.File.pathSeparator + spillDir2 + " , ");
+      factory.initialize(factoryProps);
+
+      PaimonPrimaryKeyCompactionOutput output =
+          factory.createExecutor(lookupTasks.get(0).getInput()).execute();
+      assertFalse(output.getCommitMessageBytesList().isEmpty());
+
+      // FileChannelManagerImpl#createFiles creates baseDirs + paimon-io-<uuid>, and close() removes
+      // the paimon-io-<uuid> subdirectories while leaving the configured baseDirs initialized.
+      assertTrue(java.nio.file.Files.isDirectory(spillDir1));
+      assertTrue(java.nio.file.Files.isDirectory(spillDir2));
+      try (java.util.stream.Stream<Path> left1 = java.nio.file.Files.list(spillDir1);
+          java.util.stream.Stream<Path> left2 = java.nio.file.Files.list(spillDir2)) {
+        assertEquals(0L, left1.count());
+        assertEquals(0L, left2.count());
+      }
+
+      // Null or blank disk-storage-path falls back cleanly to java.io.tmpdir.
+      Map<String, String> nullPathProps = new HashMap<>();
+      nullPathProps.put(org.apache.amoro.optimizing.TaskProperties.DISK_STORAGE_PATH, " , ");
+      PaimonPrimaryKeyCompactionExecutorFactory fallbackFactory =
+          new PaimonPrimaryKeyCompactionExecutorFactory();
+      fallbackFactory.initialize(nullPathProps);
+      assertFalse(
+          fallbackFactory
+              .createExecutor(lookupTasks.get(0).getInput())
+              .execute()
+              .getCommitMessageBytesList()
+              .isEmpty());
+
+      // An uncreatable path (regular file) proves IOManager strictly targets disk-storage-path
+      // rather than silently spilling to /tmp.
+      Path blockedFile = java.nio.file.Files.write(warehouse.resolve("not-a-dir"), new byte[] {1});
+      Map<String, String> invalidPathProps = new HashMap<>();
+      invalidPathProps.put(
+          org.apache.amoro.optimizing.TaskProperties.DISK_STORAGE_PATH, blockedFile.toString());
+      PaimonPrimaryKeyCompactionExecutorFactory invalidFactory =
+          new PaimonPrimaryKeyCompactionExecutorFactory();
+      invalidFactory.initialize(invalidPathProps);
+      IllegalStateException ex =
+          assertThrows(
+              IllegalStateException.class,
+              () -> invalidFactory.createExecutor(lookupTasks.get(0).getInput()).execute());
+      assertNotNull(ex.getCause());
+      assertTrue(ex.getCause().getMessage().contains("No available temporary directories"));
+    }
+  }
+
+  @Test
   @DisplayName("FULL executor returns no-op output when snapshot changed after planning")
   void fullExecutorNoOpsWhenSnapshotChangedAfterPlanning(@TempDir Path warehouse) throws Exception {
     Catalog catalog = fsCatalog(warehouse);

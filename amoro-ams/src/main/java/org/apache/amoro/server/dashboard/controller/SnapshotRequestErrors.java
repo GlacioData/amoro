@@ -37,10 +37,24 @@ final class SnapshotRequestErrors {
   private SnapshotRequestErrors() {}
 
   static void respond(Context ctx, Supplier<?> request) {
+    respond(ctx, request, false);
+  }
+
+  static void respondToBoundedRead(Context ctx, Supplier<?> request) {
+    respond(ctx, request, true);
+  }
+
+  private static void respond(Context ctx, Supplier<?> request, boolean availabilityErrorsOnly) {
     try {
       ctx.json(OkResponse.of(request.get()));
     } catch (RuntimeException failure) {
       SnapshotReadException typed = find(failure);
+      if (availabilityErrorsOnly
+          && (typed == null
+              || (typed.getReason() != SnapshotReadException.Reason.TIMEOUT
+                  && typed.getReason() != SnapshotReadException.Reason.UNAVAILABLE))) {
+        throw failure;
+      }
       int status = 500;
       String message = "Failed to read snapshot metadata";
       if (typed != null) {
@@ -76,7 +90,7 @@ final class SnapshotRequestErrors {
       if (status == 500) {
         LOG.warn("Snapshot metadata request failed", failure);
       }
-      if ("TAG".equals(ctx.queryParam("refType"))) {
+      if (availabilityErrorsOnly || "TAG".equals(ctx.queryParam("refType"))) {
         ctx.attribute(ErrorResponse.HTTP_ERROR_HANDLED, true);
       }
       ctx.status(status).json(new ErrorResponse(status, message, null));

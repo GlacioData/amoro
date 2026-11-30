@@ -18,15 +18,25 @@
 
 package org.apache.amoro.server.manager;
 
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mock;
+
 import org.apache.amoro.OptimizerProperties;
 import org.apache.amoro.resource.Resource;
 import org.apache.amoro.resource.ResourceType;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Maps;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 public class TestSparkOptimizerContainer {
   Map<String, String> containerProperties = Maps.newHashMap();
@@ -120,6 +130,52 @@ public class TestSparkOptimizerContainer {
     Assert.assertFalse(
         startupArgs.contains(
             SparkOptimizerContainer.SparkConfKeys.KUBERNETES_SUBMISSION_WAIT_APP_COMPLETION));
+  }
+
+  @Test
+  public void testDiskStoragePathPassesWithoutEnablingDiskExtension() {
+    SparkOptimizerContainer container = createContainer("yarn");
+    Map<String, String> properties = new HashMap<>();
+    properties.put(OptimizerProperties.OPTIMIZER_DISK_STORAGE_PATH, "/mnt/spill1,/mnt/spill2");
+    properties.put(OptimizerProperties.OPTIMIZER_MEMORY_STORAGE_SIZE, "256");
+
+    String startupArgs = container.buildOptimizerStartupArgsString(createResource(properties));
+    Assert.assertTrue(startupArgs.contains(" -dsp /mnt/spill1,/mnt/spill2"));
+    Assert.assertFalse(startupArgs.contains(" -eds"));
+    Assert.assertFalse(startupArgs.contains(" -msz"));
+
+    properties.put(OptimizerProperties.OPTIMIZER_EXTEND_DISK_STORAGE, "true");
+    String withExtension = container.buildOptimizerStartupArgsString(createResource(properties));
+    Assert.assertTrue(withExtension.contains(" -eds -dsp /mnt/spill1,/mnt/spill2 -msz 256"));
+  }
+
+  @Test
+  public void testDiskStoragePathRemainsOneStartupArgument() throws Exception {
+    String diskPath = "/mnt/warehouse's $SSD, /mnt/spill2";
+    Map<String, String> properties = new HashMap<>();
+    properties.put(OptimizerProperties.OPTIMIZER_DISK_STORAGE_PATH, diskPath);
+    Resource resource = createResource(properties);
+    AbstractOptimizerContainer container =
+        mock(AbstractOptimizerContainer.class, CALLS_REAL_METHODS);
+    container.init("test", containerProperties);
+
+    List<String> args = container.buildOptimizerStartupArgs(resource);
+    Assert.assertTrue(args.contains("-dsp"));
+    Assert.assertEquals(diskPath, args.get(args.indexOf("-dsp") + 1));
+    Assume.assumeTrue(new File("/bin/sh").canExecute());
+    Process shell =
+        new ProcessBuilder(
+                "/bin/sh",
+                "-c",
+                "printf '%s\\n'" + container.buildOptimizerStartupArgsString(resource))
+            .start();
+    try (BufferedReader output =
+        new BufferedReader(new InputStreamReader(shell.getInputStream(), StandardCharsets.UTF_8))) {
+      Assert.assertEquals(args, output.lines().collect(Collectors.toList()));
+      Assert.assertEquals(0, shell.waitFor());
+    } finally {
+      shell.destroy();
+    }
   }
 
   private SparkOptimizerContainer createContainer(String master) {

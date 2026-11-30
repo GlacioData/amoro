@@ -32,7 +32,7 @@ if [ -z "$(find $LIB_PATH/ -type f -name "*.jar" | paste -sd':' -)" ]; then
   exit 1
 fi
 
-ARGS=${@:3}
+ARGS=("${@:3}")
 
 if [ -z "$OPTIMIZER_LOG_DIR_NAME" ]; then
   OPTIMIZER_LOG_DIR=$AMORO_LOG_DIR/optimizer-$(date +%s)
@@ -88,15 +88,16 @@ fi
 JAVA_OPTS="$BASE_JVM_OPTS $GC_LOG_OPTS $MODULE_OPTS"
 
 RUN_SERVER="org.apache.amoro.optimizer.standalone.StandaloneOptimizer"
-CMDS="$JAVA_RUN $JAVA_OPTS $RUN_SERVER $ARGS"
+# JAVA_OPTS is a space-delimited JVM option string. Keep each optimizer argument intact.
+COMMAND=("$JAVA_RUN" $JAVA_OPTS "$RUN_SERVER" "${ARGS[@]}")
 
 start() {
-  nohup $CMDS > /dev/null 2>"$STDERR_LOG" &
+  nohup "${COMMAND[@]}" > /dev/null 2>"$STDERR_LOG" &
   echo "Amoro Optimizer started in background with PID $!"
 }
 
 start-foreground() {
-  exec $CMDS
+  exec "${COMMAND[@]}"
 }
 
 #0:pid bad and proc OK;   1:pid ok and proc bad;    2:pid bad
