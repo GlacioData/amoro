@@ -80,7 +80,9 @@ public class DefaultTableManager extends PersistentBase implements TableManager 
 
   private final CatalogManager catalogManager;
 
-  private @Nullable TableService tableService;
+  // Safe publication from leader startup thread to HTTP/dashboard threads (JLS SE 8 §17.4.5).
+  // Source: https://docs.oracle.com/javase/specs/jls/se8/html/jls-17.html#jls-17.4.5
+  private volatile @Nullable TableService tableService;
 
   public DefaultTableManager(Configurations configuration, CatalogManager catalogManager) {
     this.catalogManager = catalogManager;
@@ -406,10 +408,7 @@ public class DefaultTableManager extends PersistentBase implements TableManager 
     if (identifier.getFormat() != TableFormat.PAIMON) {
       return runtimeMeta.getTableSummary().getHealthScore();
     }
-    if (tableService == null) {
-      return -1;
-    }
-    TableRuntime runtime = tableService.getRuntime(identifier.getId());
+    TableRuntime runtime = TableService.getRuntimeIfReady(tableService, identifier.getId());
     if (!(runtime instanceof DefaultTableRuntime)) {
       return -1;
     }

@@ -22,24 +22,44 @@ import static org.apache.amoro.server.AmoroServiceContainer.HAState.FOLLOWER;
 import static org.apache.amoro.server.AmoroServiceContainer.HAState.INITIALIZING;
 import static org.apache.amoro.server.AmoroServiceContainer.HAState.LEADER;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 
+import org.apache.amoro.config.Configurations;
 import org.apache.amoro.server.persistence.PersistenceFailureReporter;
 import org.apache.amoro.server.persistence.PersistenceUnavailableDuringStartupException;
+import org.apache.amoro.server.process.ProcessService.ExecuteEngineManager;
+import org.apache.amoro.server.process.TableProcessFactoryManager;
+import org.apache.amoro.server.scheduler.inline.InlineTableExecutors;
+import org.apache.amoro.server.table.DefaultTableService;
+import org.apache.amoro.server.table.TableManager;
+import org.apache.amoro.server.table.TableService;
 import org.apache.iceberg.common.DynFields;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedConstruction;
+import org.mockito.MockedStatic;
 
 import java.sql.SQLException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 public class TestAmoroServiceContainer {
 
@@ -49,6 +69,10 @@ public class TestAmoroServiceContainer {
       DynFields.builder().hiddenImpl(AmoroServiceContainer.class, "haState").build();
   private static final DynFields.UnboundField<AmsAssignService> AMS_ASSIGN_SERVICE_FIELD =
       DynFields.builder().hiddenImpl(AmoroServiceContainer.class, "amsAssignService").build();
+  private static final DynFields.UnboundField<TableManager> TABLE_MANAGER_FIELD =
+      DynFields.builder().hiddenImpl(AmoroServiceContainer.class, "tableManager").build();
+  private static final DynFields.UnboundField<TableService> TABLE_SERVICE_FIELD =
+      DynFields.builder().hiddenImpl(AmoroServiceContainer.class, "tableService").build();
 
   private boolean originalMasterSlaveMode;
 
@@ -200,6 +224,103 @@ public class TestAmoroServiceContainer {
     verify(container).startLeaderServices();
     verify(container).waitFollowerShip();
     verify(container, times(2)).stopLeaderServices();
+  }
+
+  @Test
+  public void testTableServiceNotPublishedUntilInitializeCompletes() throws Exception {
+    AmoroServiceContainer container = mockServiceContainer(FOLLOWER);
+    TableManager tableManager = mock(TableManager.class);
+    TABLE_MANAGER_FIELD.bind(container).set(tableManager);
+    doCallRealMethod().when(container).getTableService();
+    doCallRealMethod().when(container).initializeTableService(org.mockito.ArgumentMatchers.any());
+
+    CountDownLatch initStarted = new CountDownLatch(1);
+    CountDownLatch allowInitFinish = new CountDownLatch(1);
+    TableService candidate = mock(TableService.class);
+    doAnswer(
+            invocation -> {
+              initStarted.countDown();
+              assertTrue(allowInitFinish.await(5, TimeUnit.SECONDS));
+              return null;
+            })
+        .when(candidate)
+        .initialize();
+
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      Future<?> future = executor.submit(() -> container.initializeTableService(candidate));
+      assertTrue(initStarted.await(5, TimeUnit.SECONDS));
+
+      // Must remain unpublished while TableService.initialize() is still running.
+      assertNull(container.getTableService());
+      verify(tableManager, never()).setTableService(candidate);
+
+      allowInitFinish.countDown();
+      future.get(5, TimeUnit.SECONDS);
+
+      assertSame(candidate, container.getTableService());
+      verify(tableManager).setTableService(candidate);
+    } finally {
+      allowInitFinish.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void testFailedTableServiceInitializationDisposesUnpublishedCandidate() throws Exception {
+    AmoroServiceContainer container = mockServiceContainer(FOLLOWER);
+    TableManager tableManager = mock(TableManager.class);
+    TABLE_MANAGER_FIELD.bind(container).set(tableManager);
+    DynFields.builder()
+        .hiddenImpl(AmoroServiceContainer.class, "serviceConfig")
+        .build()
+        .bind(container)
+        .set(new Configurations());
+    doCallRealMethod().when(container).getTableService();
+    doCallRealMethod().when(container).initializeOptimizingService();
+    doCallRealMethod().when(container).initializeTableService(org.mockito.ArgumentMatchers.any());
+    doCallRealMethod().when(container).disposeOptimizingService();
+
+    IllegalStateException failure = new IllegalStateException("Table service startup failed");
+    try (MockedConstruction<TableProcessFactoryManager> factories =
+            mockConstruction(TableProcessFactoryManager.class);
+        MockedConstruction<ExecuteEngineManager> engines =
+            mockConstruction(ExecuteEngineManager.class);
+        MockedStatic<InlineTableExecutors> executors = mockStatic(InlineTableExecutors.class);
+        MockedConstruction<DefaultTableService> services =
+            mockConstruction(
+                DefaultTableService.class,
+                (candidate, context) -> doThrow(failure).when(candidate).initialize())) {
+      executors
+          .when(InlineTableExecutors::getInstance)
+          .thenReturn(mock(InlineTableExecutors.class));
+
+      assertSame(
+          failure,
+          assertThrows(IllegalStateException.class, container::initializeOptimizingService));
+      assertNull(container.getTableService());
+      verifyNoInteractions(tableManager);
+      verify(services.constructed().get(0)).dispose();
+    } finally {
+      container.disposeOptimizingService();
+    }
+  }
+
+  @Test
+  public void testDisposeOptimizingServiceClearsTableManagerReference() throws Exception {
+    AmoroServiceContainer container = mockServiceContainer(LEADER);
+    TableManager tableManager = mock(TableManager.class);
+    TableService tableService = mock(TableService.class);
+    TABLE_MANAGER_FIELD.bind(container).set(tableManager);
+    TABLE_SERVICE_FIELD.bind(container).set(tableService);
+    doCallRealMethod().when(container).getTableService();
+    doCallRealMethod().when(container).disposeOptimizingService();
+
+    container.disposeOptimizingService();
+
+    assertNull(container.getTableService());
+    verify(tableManager).setTableService(null);
+    verify(tableService).dispose();
   }
 
   private AmoroServiceContainer mockServiceContainer(AmoroServiceContainer.HAState haState)
