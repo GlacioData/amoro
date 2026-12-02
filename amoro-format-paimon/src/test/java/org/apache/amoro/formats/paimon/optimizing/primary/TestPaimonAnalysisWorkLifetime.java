@@ -176,6 +176,32 @@ class TestPaimonAnalysisWorkLifetime {
     }
   }
 
+  @Test
+  void batchedScanReleasesEachBatchImmediatelyAndBoundsStructureHeapToTwenty(
+      @TempDir Path warehouse) throws Exception {
+    try (Catalog catalog = fsCatalog(warehouse)) {
+      List<ManifestEntry> entries = new ArrayList<>();
+      for (int bucket = 0; bucket < 25; bucket++) {
+        entries.addAll(l0Runs(bucket, 3));
+      }
+      HealthFixture fixture =
+          healthFixture(
+              catalog, "bounded_heap_25", strategyOptions(), entries, false, BucketMode.HASH_FIXED);
+      try (PaimonPrimaryKeySnapshotWork work =
+          PaimonPrimaryKeySnapshotWork.analyze(
+              fixture.table,
+              fixture.context,
+              true,
+              PaimonPrimaryKeySnapshotWork.BucketObserver.NONE)) {
+        assertTrue(work.validForPlanning());
+        assertEquals(0, work.retainedStructureMapUnits());
+        assertEquals(20, work.healthDetails().getStructure().getProblems().size());
+        assertEquals("25", work.healthDetails().getStructure().getTotalUnits());
+        assertEquals("25", work.healthDetails().getStructure().getAffectedUnits());
+      }
+    }
+  }
+
   private static HealthFixture dvFixture(Catalog catalog, String name, List<ManifestEntry> entries)
       throws Exception {
     Map<String, String> options = strategyOptions();

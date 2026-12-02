@@ -122,6 +122,14 @@ class TestPaimonDeletionVectorCounts {
                 (Map<String, org.apache.paimon.table.source.DeletionFile> missing) ->
                     missing.size() == 1 && missing.containsKey("first")));
 
+    clearInvocations(io, index, handler);
+    PaimonDeletionVectorCounts.Prepared prepared = new PaimonDeletionVectorCounts.Prepared();
+    prepared.add(original);
+    prepared.add(legacy);
+    verifyNoInteractions(handler, io, index);
+    assertEquals(expected, prepared.resolve(handler, BinaryRow.EMPTY_ROW, 0));
+    verify(io).newInputStream(index.path(original));
+
     index.delete(original);
     clearInvocations(io, index, handler);
     assertEquals(
@@ -133,6 +141,11 @@ class TestPaimonDeletionVectorCounts {
         expected,
         PaimonDeletionVectorCounts.read(
             handler, BinaryRow.EMPTY_ROW, 0, Arrays.asList(legacy, original)));
+    verifyNoInteractions(handler, io, index);
+    PaimonDeletionVectorCounts.Prepared shadowed = new PaimonDeletionVectorCounts.Prepared();
+    shadowed.add(legacy);
+    shadowed.add(original);
+    assertEquals(expected, shadowed.resolve(handler, BinaryRow.EMPTY_ROW, 0));
     verifyNoInteractions(handler, io, index);
     assertThrows(
         RuntimeException.class,
@@ -197,6 +210,27 @@ class TestPaimonDeletionVectorCounts {
             PaimonDeletionVectorCounts.read(
                 handler, BinaryRow.EMPTY_ROW, 0, Arrays.asList(invalid, valid)));
     verifyNoInteractions(handler);
+  }
+
+  @Test
+  void preparedCountsKeepOnlyWinningRangesAndDeferBucketFailures() {
+    IndexFileHandler handler = mock(IndexFileHandler.class);
+    IndexFileMeta invalid = file("old", -1L);
+    IndexFileMeta valid = file("new", 7L);
+    PaimonDeletionVectorCounts.Prepared counts = new PaimonDeletionVectorCounts.Prepared();
+    counts.add(invalid);
+    counts.add(valid);
+    invalid.dvRanges().clear();
+    valid.dvRanges().clear();
+    assertEquals(
+        Collections.singletonMap("data", 7L), counts.resolve(handler, BinaryRow.EMPTY_ROW, 0));
+    verifyNoInteractions(handler);
+
+    PaimonDeletionVectorCounts.Prepared broken = new PaimonDeletionVectorCounts.Prepared();
+    broken.add(file("valid", 1L));
+    broken.add(file("invalid", -1L));
+    assertThrows(
+        IllegalArgumentException.class, () -> broken.resolve(handler, BinaryRow.EMPTY_ROW, 0));
   }
 
   private static IndexFileMeta file(String name, Long count) {

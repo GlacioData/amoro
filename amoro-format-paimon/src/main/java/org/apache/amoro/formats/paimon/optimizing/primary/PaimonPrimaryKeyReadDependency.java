@@ -28,25 +28,31 @@ import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.utils.SerializationUtils;
 
-import java.io.ByteArrayOutputStream;
+import java.io.BufferedOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.Serializable;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 /** Immutable, format-private evidence of the files and DV state restored by an executor. */
 final class PaimonPrimaryKeyReadDependency implements Serializable {
   private static final long serialVersionUID = 1L;
+  private static final int DIGEST_BUFFER_BYTES = 256;
+  private static final ThreadLocal<SignatureStream> DIGEST =
+      ThreadLocal.withInitial(SignatureStream::new);
+
   final int version;
   final String location;
   final String uuid;
@@ -141,11 +147,11 @@ final class PaimonPrimaryKeyReadDependency implements Serializable {
                   string(out, index.externalPath());
                   out.writeLong(index.fileSize());
                   out.writeLong(index.rowCount());
-                  out.writeBoolean(index.dvRanges() != null);
-                  if (index.dvRanges() != null) {
-                    out.writeInt(index.dvRanges().size());
-                    for (Map.Entry<String, DeletionVectorMeta> entry :
-                        new TreeMap<>(index.dvRanges()).entrySet()) {
+                  Map<String, DeletionVectorMeta> dvRanges = index.dvRanges();
+                  out.writeBoolean(dvRanges != null);
+                  if (dvRanges != null) {
+                    out.writeInt(dvRanges.size());
+                    for (Map.Entry<String, DeletionVectorMeta> entry : orderedRanges(dvRanges)) {
                       string(out, entry.getKey());
                       DeletionVectorMeta meta = entry.getValue();
                       string(out, meta.dataFileName());
@@ -163,25 +169,81 @@ final class PaimonPrimaryKeyReadDependency implements Serializable {
     return identities;
   }
 
+  private static Collection<Map.Entry<String, DeletionVectorMeta>> orderedRanges(
+      Map<String, DeletionVectorMeta> ranges) {
+    if (ranges.size() < 2) {
+      return ranges.entrySet();
+    }
+    List<Map.Entry<String, DeletionVectorMeta>> sorted = new ArrayList<>(ranges.entrySet());
+    sorted.sort(Map.Entry.comparingByKey());
+    return sorted;
+  }
+
   private static void string(DataOutputStream out, String value) throws IOException {
     out.writeBoolean(value != null);
     if (value != null) {
-      byte[] bytes = value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
       out.writeInt(bytes.length);
       out.write(bytes);
     }
   }
 
   private static String digest(IdentityWriter writer) {
+    SignatureStream stream = DIGEST.get();
+    stream.reset();
     try {
-      ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-      try (DataOutputStream out = new DataOutputStream(bytes)) {
-        writer.write(out);
-      }
-      return Base64.getEncoder()
-          .encodeToString(MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray()));
-    } catch (IOException | NoSuchAlgorithmException e) {
+      writer.write(stream.output);
+      stream.output.flush();
+      return Base64.getEncoder().encodeToString(stream.digest.digest());
+    } catch (IOException e) {
       throw new IllegalStateException("Cannot encode primary-key read dependency", e);
+    } finally {
+      stream.reset();
+    }
+  }
+
+  private static final class SignatureStream extends BufferedOutputStream {
+    private final MessageDigest digest;
+    private final DataOutputStream output = new DataOutputStream(this);
+
+    private SignatureStream() {
+      this(sha256());
+    }
+
+    private SignatureStream(MessageDigest digest) {
+      super(new DigestSink(digest), DIGEST_BUFFER_BYTES);
+      this.digest = digest;
+    }
+
+    private void reset() {
+      count = 0;
+      digest.reset();
+    }
+
+    private static MessageDigest sha256() {
+      try {
+        return MessageDigest.getInstance("SHA-256");
+      } catch (NoSuchAlgorithmException e) {
+        throw new IllegalStateException("Cannot encode primary-key read dependency", e);
+      }
+    }
+  }
+
+  private static final class DigestSink extends OutputStream {
+    private final MessageDigest digest;
+
+    private DigestSink(MessageDigest digest) {
+      this.digest = digest;
+    }
+
+    @Override
+    public void write(int b) {
+      digest.update((byte) b);
+    }
+
+    @Override
+    public void write(byte[] b, int off, int len) {
+      digest.update(b, off, len);
     }
   }
 

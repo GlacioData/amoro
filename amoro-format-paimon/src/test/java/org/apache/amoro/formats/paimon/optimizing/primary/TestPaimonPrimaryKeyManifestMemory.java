@@ -94,12 +94,22 @@ class TestPaimonPrimaryKeyManifestMemory {
       assertTrue(full.necessary());
       assertEquals(OptimizingType.FULL, full.optimizingType());
       assertEquals(context.snapshotId(), full.targetSnapshotId());
-      assertEquals(context.snapshotId(), reads.snapshotId);
       assertEquals(1, full.units().get(0).getFileCount());
-      assertEquals(1, reads.calls.get());
+      assertEquals(
+          0,
+          reads.calls.get(),
+          "M-08: inline partitionWatermarks from single-pass scan must avoid a second manifest scan");
       assertTrue(
           evaluate(reads.table, context, analysis, 1000, 0, firstPlanTime + 2000L).necessary());
-      assertEquals(2, reads.calls.get(), "复用事实不应长期持有 FULL 水位缓存");
+      assertEquals(0, reads.calls.get());
+
+      // Fallback path when analysis has no inline watermarks still pins the captured snapshot.
+      PaimonPrimaryKeySnapshotAnalysis withoutInline = analysis.withoutPartitionWatermarks();
+      PaimonPrimaryKeyOptimizingEvaluation fallbackFull =
+          evaluate(reads.table, context, withoutInline, 1000, firstPlanTime, firstPlanTime + 1000L);
+      assertTrue(fallbackFull.necessary());
+      assertEquals(context.snapshotId(), reads.snapshotId);
+      assertEquals(1, reads.calls.get());
     }
   }
 
@@ -159,7 +169,8 @@ class TestPaimonPrimaryKeyManifestMemory {
       WatermarkReads reads = new WatermarkReads(raw);
       PaimonHealthEvaluationContext context = context(reads.table);
       PaimonPrimaryKeySnapshotAnalysis analysis =
-          PaimonPrimaryKeySnapshotAnalysis.analyze(reads.table, context);
+          PaimonPrimaryKeySnapshotAnalysis.analyze(reads.table, context)
+              .withoutPartitionWatermarks();
       reads.fail = failure;
       reads.missing = !failure;
       long planTime = context.snapshotTimeMillis() + 10_000L;
@@ -286,8 +297,11 @@ class TestPaimonPrimaryKeyManifestMemory {
       assertThrows(
           RuntimeException.class,
           () -> uncached.newSnapshotReader().withSnapshot(pinned).partitionEntries());
+      // Inline watermarks allow FULL evaluation without re-reading deleted manifest files.
+      assertTrue(evaluate(uncached, context, analysis, 1000, 0, planTime).necessary());
+      // Without inline watermarks, uncached fallback fails closed and preserves health details.
       PaimonPrimaryKeyOptimizingEvaluation rejected =
-          evaluate(uncached, context, analysis, 1000, 0, planTime);
+          evaluate(uncached, context, analysis.withoutPartitionWatermarks(), 1000, 0, planTime);
       assertFalse(rejected.necessary());
       assertEquals(context.snapshotId(), rejected.targetSnapshotId());
       assertEquals(analysis.healthDetails(), rejected.analysis().get().healthDetails());
@@ -352,6 +366,485 @@ class TestPaimonPrimaryKeyManifestMemory {
           OptimizingType.FULL,
           evaluate(raw, context, analysis, 1, 0, watermark + 1L).optimizingType());
       assertTrue(evaluate(raw, context, analysis, 1, 0, watermark + 1L).necessary());
+    }
+  }
+
+  @Test
+  void adaptiveThresholdBatchScanMatchesSinglePassOrderScoresAndOversizedPartition(
+      @TempDir Path path) throws Exception {
+    try (Catalog catalog = catalog(path)) {
+      FileStoreTable raw = table(catalog, 2, true, 2, 5);
+      // Write multiple commits across 4 partitions; partition "p1" has 3 active files (> batch
+      // budget 2) so it must execute as its own standalone oversized single-partition batch.
+      append(raw, GenericRow.of(BinaryString.fromString("p3"), 1, BinaryString.fromString("v1")));
+      append(raw, GenericRow.of(BinaryString.fromString("p1"), 1, BinaryString.fromString("v1")));
+      append(raw, GenericRow.of(BinaryString.fromString("p1"), 2, BinaryString.fromString("v2")));
+      append(raw, GenericRow.of(BinaryString.fromString("p1"), 3, BinaryString.fromString("v3")));
+      append(raw, GenericRow.of(BinaryString.fromString("p0"), 1, BinaryString.fromString("v1")));
+      append(raw, GenericRow.of(BinaryString.fromString("p2"), 1, BinaryString.fromString("v1")));
+      append(raw, GenericRow.of(BinaryString.fromString("p2"), 2, BinaryString.fromString("v2")));
+
+      PaimonHealthEvaluationContext context = context(raw);
+      PaimonPrimaryKeySnapshotAnalysis singlePass =
+          PaimonPrimaryKeySnapshotAnalysis.analyzeForTesting(
+              raw, context, true, new PaimonPrimaryKeyBucketScanner.ScanConfig(200_000L, 50_000L));
+      PaimonPrimaryKeySnapshotAnalysis batched =
+          PaimonPrimaryKeySnapshotAnalysis.analyzeForTesting(
+              raw, context, true, new PaimonPrimaryKeyBucketScanner.ScanConfig(4L, 2L));
+
+      assertEquals(1, singlePass.scanPassCount());
+      assertTrue(batched.scanPassCount() >= 3);
+      assertEquals(singlePass.activePartitionCount(), batched.activePartitionCount());
+      assertEquals(singlePass.partitionWatermarks(), batched.partitionWatermarks());
+      assertEquals(
+          singlePass.healthDetails().withStructure(null),
+          batched.healthDetails().withStructure(null));
+      assertEquals(
+          singlePass.healthDetails().getStructure().getBands(),
+          batched.healthDetails().getStructure().getBands());
+      assertEquals(
+          singlePass.healthDetails().getStructure().getProblems(),
+          batched.healthDetails().getStructure().getProblems());
+      assertEquals(singlePass.bucketFacts().size(), batched.bucketFacts().size());
+      for (int i = 0; i < singlePass.bucketFacts().size(); i++) {
+        PaimonPrimaryKeySnapshotAnalysis.BucketFacts left = singlePass.bucketFacts().get(i);
+        PaimonPrimaryKeySnapshotAnalysis.BucketFacts right = batched.bucketFacts().get(i);
+        org.junit.jupiter.api.Assertions.assertArrayEquals(
+            left.partitionBytes(), right.partitionBytes());
+        assertEquals(left.bucket(), right.bucket());
+        assertEquals(left.sortedRunCount(), right.sortedRunCount());
+        assertEquals(left.fileCount(), right.fileCount());
+        assertEquals(left.fileSize(), right.fileSize());
+        assertEquals(left.normalCandidate(), right.normalCandidate());
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {2, -1})
+  void adaptiveBatchScanOpensDeletionVectorIndexManifestAtMostOncePerSnapshot(
+      int buckets, @TempDir Path path) throws Exception {
+    try (Catalog catalog = catalog(path)) {
+      catalog.createDatabase("db", true);
+      Identifier id = Identifier.create("db", "dv_batched_" + (buckets < 0 ? "dyn" : "fixed"));
+      catalog.createTable(
+          id,
+          Schema.newBuilder()
+              .column("part", DataTypes.STRING())
+              .column("id", DataTypes.INT())
+              .column("value", DataTypes.STRING())
+              .partitionKeys("part")
+              .primaryKey("part", "id")
+              .option("bucket", String.valueOf(buckets))
+              .option("deletion-vectors.enabled", "true")
+              .option("self-optimizing.enabled", "true")
+              .option("num-sorted-run.compaction-trigger", "2")
+              .option("num-sorted-run.stop-trigger", "5")
+              .build(),
+          false);
+      FileStoreTable raw = (FileStoreTable) catalog.getTable(id);
+
+      // Write base rows, deletes, and extra L0 files per partition separately so each manifest is
+      // partition-scoped (realistic partitioned layout where adaptive multi-batch scanning runs)
+      // while still producing real DELETION_VECTORS_INDEX entries across all 3 partitions.
+      Path ioDir = path.resolve("io-" + (buckets < 0 ? "dyn" : "fixed"));
+      java.nio.file.Files.createDirectories(ioDir);
+      FileStoreTable writeOnlyView = raw.copy(Collections.singletonMap("write-only", "true"));
+      for (String p : new String[] {"p0", "p1", "p2"}) {
+        writeWithIoManager(
+            raw,
+            ioDir,
+            GenericRow.of(BinaryString.fromString(p), 1, BinaryString.fromString("v1")),
+            GenericRow.of(BinaryString.fromString(p), 2, BinaryString.fromString("v2")));
+        writeWithIoManager(
+            raw,
+            ioDir,
+            GenericRow.ofKind(
+                RowKind.DELETE, BinaryString.fromString(p), 1, BinaryString.fromString("v1")));
+        append(
+            writeOnlyView,
+            GenericRow.of(BinaryString.fromString(p), 3, BinaryString.fromString("v3")));
+      }
+
+      Snapshot latest = raw.latestSnapshot().orElseThrow(IllegalStateException::new);
+      org.junit.jupiter.api.Assertions.assertNotNull(
+          latest.indexManifest(), "Expected real index-manifest on DV-enabled PK table");
+
+      AtomicInteger indexManifestOpens = new AtomicInteger();
+      org.apache.paimon.fs.FileIO baseIo = raw.fileIO();
+      org.apache.paimon.fs.FileIO countingIo =
+          new org.apache.paimon.fs.FileIO() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean isObjectStore() {
+              return baseIo.isObjectStore();
+            }
+
+            @Override
+            public void configure(org.apache.paimon.catalog.CatalogContext context) {
+              baseIo.configure(context);
+            }
+
+            @Override
+            public org.apache.paimon.fs.SeekableInputStream newInputStream(
+                org.apache.paimon.fs.Path file) throws java.io.IOException {
+              if (file.getName().startsWith("index-manifest-")) {
+                indexManifestOpens.incrementAndGet();
+              }
+              return baseIo.newInputStream(file);
+            }
+
+            @Override
+            public org.apache.paimon.fs.PositionOutputStream newOutputStream(
+                org.apache.paimon.fs.Path file, boolean overwrite) throws java.io.IOException {
+              return baseIo.newOutputStream(file, overwrite);
+            }
+
+            @Override
+            public org.apache.paimon.fs.FileStatus getFileStatus(org.apache.paimon.fs.Path file)
+                throws java.io.IOException {
+              return baseIo.getFileStatus(file);
+            }
+
+            @Override
+            public org.apache.paimon.fs.FileStatus[] listStatus(org.apache.paimon.fs.Path file)
+                throws java.io.IOException {
+              return baseIo.listStatus(file);
+            }
+
+            @Override
+            public boolean exists(org.apache.paimon.fs.Path file) throws java.io.IOException {
+              return baseIo.exists(file);
+            }
+
+            @Override
+            public boolean delete(org.apache.paimon.fs.Path file, boolean recursive)
+                throws java.io.IOException {
+              return baseIo.delete(file, recursive);
+            }
+
+            @Override
+            public boolean mkdirs(org.apache.paimon.fs.Path file) throws java.io.IOException {
+              return baseIo.mkdirs(file);
+            }
+
+            @Override
+            public boolean rename(org.apache.paimon.fs.Path src, org.apache.paimon.fs.Path dst)
+                throws java.io.IOException {
+              return baseIo.rename(src, dst);
+            }
+          };
+
+      // Use uncached PrimaryKeyFileStoreTable so every index-manifest read hits FileIO directly.
+      FileStoreTable uncachedCounting =
+          new PrimaryKeyFileStoreTable(
+              countingIo, raw.location(), raw.schema(), CatalogEnvironment.empty());
+      assertFalse(uncachedCounting.store().manifestFileFactory().isCacheEnabled());
+      PaimonHealthEvaluationContext context = context(uncachedCounting);
+
+      indexManifestOpens.set(0);
+      PaimonPrimaryKeySnapshotAnalysis singlePass =
+          PaimonPrimaryKeySnapshotAnalysis.analyzeForTesting(
+              uncachedCounting,
+              context,
+              true,
+              new PaimonPrimaryKeyBucketScanner.ScanConfig(200_000L, 50_000L));
+      assertEquals(1, singlePass.scanPassCount());
+      assertEquals(
+          1, indexManifestOpens.get(), "Single-pass DV PK scan must open index-manifest once");
+
+      indexManifestOpens.set(0);
+      PaimonPrimaryKeySnapshotAnalysis batched =
+          PaimonPrimaryKeySnapshotAnalysis.analyzeForTesting(
+              uncachedCounting,
+              context,
+              true,
+              new PaimonPrimaryKeyBucketScanner.ScanConfig(1L, 1L));
+      assertTrue(batched.scanPassCount() >= 3, "Expected >= 3 partition batches");
+      assertEquals(
+          1,
+          indexManifestOpens.get(),
+          "Multi-batch DV PK scan must open index-manifest once per snapshot, not once per batch");
+
+      assertTrue(
+          Long.parseLong(singlePass.healthDetails().getMetrics().get("deletionVectorRecordCount"))
+              >= 3L);
+      assertEquals(
+          singlePass.healthDetails().withStructure(null),
+          batched.healthDetails().withStructure(null));
+      assertEquals(
+          singlePass.healthDetails().getStructure().getBands(),
+          batched.healthDetails().getStructure().getBands());
+      assertEquals(
+          singlePass.healthDetails().getStructure().getProblems(),
+          batched.healthDetails().getStructure().getProblems());
+      assertEquals(singlePass.bucketFacts().size(), batched.bucketFacts().size());
+    }
+  }
+
+  @Test
+  void highOverlapCrossPartitionManifestsStaySinglePassWithoutReadAmplification(@TempDir Path path)
+      throws Exception {
+    int partitions = 8;
+    int manifestCount = 6;
+    int filesPerPartitionPerManifest = 10;
+    long expectedFiles = (long) partitions * manifestCount * filesPerPartitionPerManifest;
+    try (Catalog catalog = catalog(path)) {
+      catalog.createDatabase("db", true);
+      Identifier id = Identifier.create("db", "pk_high_overlap");
+      catalog.createTable(
+          id,
+          Schema.newBuilder()
+              .column("p", DataTypes.INT())
+              .column("k", DataTypes.INT())
+              .partitionKeys("p")
+              .primaryKey("p", "k")
+              .option("bucket", "1")
+              .option("manifest.target-file-size", "64 mb")
+              .build(),
+          false);
+      FileStoreTable source = (FileStoreTable) catalog.getTable(id);
+      java.util.List<ManifestFileMeta> manifests = new java.util.ArrayList<>();
+      int sequence = 0;
+      for (int m = 0; m < manifestCount; m++) {
+        java.util.List<ManifestEntry> entries = new java.util.ArrayList<>();
+        for (int p = 0; p < partitions; p++) {
+          org.apache.paimon.data.BinaryRow partRow = new org.apache.paimon.data.BinaryRow(1);
+          org.apache.paimon.data.BinaryRowWriter writer =
+              new org.apache.paimon.data.BinaryRowWriter(partRow);
+          writer.writeInt(0, p);
+          writer.complete();
+          for (int i = 0; i < filesPerPartitionPerManifest; i++) {
+            sequence++;
+            DataFileMeta meta =
+                DataFileMeta.create(
+                    "file-" + sequence + ".parquet",
+                    1024L,
+                    1L,
+                    org.apache.paimon.data.BinaryRow.EMPTY_ROW,
+                    org.apache.paimon.data.BinaryRow.EMPTY_ROW,
+                    SimpleStats.EMPTY_STATS,
+                    SimpleStats.EMPTY_STATS,
+                    sequence,
+                    sequence,
+                    0L,
+                    0,
+                    0L,
+                    null,
+                    org.apache.paimon.manifest.FileSource.APPEND,
+                    null,
+                    null,
+                    null);
+            entries.add(
+                ManifestEntry.create(org.apache.paimon.manifest.FileKind.ADD, partRow, 0, 1, meta));
+          }
+        }
+        manifests.addAll(source.store().manifestFileFactory().create().write(entries));
+      }
+      assertEquals(manifestCount, manifests.size());
+      org.apache.paimon.manifest.ManifestList list = source.store().manifestListFactory().create();
+      org.apache.paimon.utils.Pair<String, Long> base = list.write(Collections.emptyList());
+      org.apache.paimon.utils.Pair<String, Long> delta = list.write(manifests);
+      Snapshot snapshot =
+          new Snapshot(
+              1L,
+              0L,
+              base.getLeft(),
+              base.getRight(),
+              delta.getLeft(),
+              delta.getRight(),
+              null,
+              null,
+              null,
+              "probe",
+              1L,
+              Snapshot.CommitKind.APPEND,
+              0L,
+              expectedFiles,
+              expectedFiles,
+              null,
+              null,
+              null,
+              Collections.emptyMap(),
+              null);
+
+      AtomicInteger dataManifestOpens = new AtomicInteger();
+      org.apache.paimon.fs.FileIO baseIo = source.fileIO();
+      org.apache.paimon.fs.FileIO countingIo =
+          new org.apache.paimon.fs.FileIO() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean isObjectStore() {
+              return baseIo.isObjectStore();
+            }
+
+            @Override
+            public void configure(org.apache.paimon.catalog.CatalogContext context) {
+              baseIo.configure(context);
+            }
+
+            @Override
+            public org.apache.paimon.fs.SeekableInputStream newInputStream(
+                org.apache.paimon.fs.Path file) throws java.io.IOException {
+              String name = file.getName();
+              if (name.startsWith("manifest-") && !name.startsWith("manifest-list-")) {
+                dataManifestOpens.incrementAndGet();
+              }
+              return baseIo.newInputStream(file);
+            }
+
+            @Override
+            public org.apache.paimon.fs.PositionOutputStream newOutputStream(
+                org.apache.paimon.fs.Path file, boolean overwrite) throws java.io.IOException {
+              return baseIo.newOutputStream(file, overwrite);
+            }
+
+            @Override
+            public org.apache.paimon.fs.FileStatus getFileStatus(org.apache.paimon.fs.Path file)
+                throws java.io.IOException {
+              return baseIo.getFileStatus(file);
+            }
+
+            @Override
+            public org.apache.paimon.fs.FileStatus[] listStatus(org.apache.paimon.fs.Path file)
+                throws java.io.IOException {
+              return baseIo.listStatus(file);
+            }
+
+            @Override
+            public boolean exists(org.apache.paimon.fs.Path file) throws java.io.IOException {
+              return baseIo.exists(file);
+            }
+
+            @Override
+            public boolean delete(org.apache.paimon.fs.Path file, boolean recursive)
+                throws java.io.IOException {
+              return baseIo.delete(file, recursive);
+            }
+
+            @Override
+            public boolean mkdirs(org.apache.paimon.fs.Path file) throws java.io.IOException {
+              return baseIo.mkdirs(file);
+            }
+
+            @Override
+            public boolean rename(org.apache.paimon.fs.Path src, org.apache.paimon.fs.Path dst)
+                throws java.io.IOException {
+              return baseIo.rename(src, dst);
+            }
+          };
+
+      FileStoreTable table =
+          new PrimaryKeyFileStoreTable(
+              countingIo, source.location(), source.schema(), CatalogEnvironment.empty());
+      AtomicInteger scannedFiles = new AtomicInteger();
+      PaimonPrimaryKeyBucketScanner.ScanOutcome outcome =
+          PaimonPrimaryKeyBucketScanner.scanBuckets(
+              table,
+              snapshot,
+              new PaimonPrimaryKeyBucketScanner.ScanConfig(100L, 80L),
+              (buckets, active) -> {
+                for (PaimonPrimaryKeySnapshotWork.MutableBucket bucket : buckets) {
+                  scannedFiles.addAndGet(bucket.files.size());
+                }
+              });
+
+      assertEquals(expectedFiles, scannedFiles.get());
+      assertEquals(partitions, outcome.activePartitionCount);
+      assertEquals(
+          1,
+          outcome.scanPassCount,
+          "Cross-partition overlapping manifests must stay on single-pass instead of amplifying I/O across partition batches");
+      assertEquals(
+          manifestCount,
+          dataManifestOpens.get(),
+          "Physical data manifest opens must remain 1x without readPartitionEntries + per-batch amplification");
+      assertFalse(
+          outcome.usedDeleteMergeIndex,
+          "ADD-only single-pass fallback must bypass PendingBucket delete merge index");
+    }
+  }
+
+  @Test
+  void addOnlySinglePassBypassesDeleteMergeIndexWhileDeleteManifestUsesMerge(@TempDir Path path)
+      throws Exception {
+    try (Catalog catalog = catalog(path)) {
+      FileStoreTable raw = table(catalog, 2, true, 100, 200);
+      append(raw, row(1));
+      append(raw, row(2));
+
+      Snapshot addOnlySnap = raw.latestSnapshot().orElseThrow(IllegalStateException::new);
+      AtomicInteger addOnlyFiles = new AtomicInteger();
+      PaimonPrimaryKeyBucketScanner.ScanOutcome addOnlyOutcome =
+          PaimonPrimaryKeyBucketScanner.scanBuckets(
+              raw,
+              addOnlySnap,
+              PaimonPrimaryKeyBucketScanner.ScanConfig.DEFAULT,
+              (buckets, active) -> {
+                for (PaimonPrimaryKeySnapshotWork.MutableBucket bucket : buckets) {
+                  addOnlyFiles.addAndGet(bucket.files.size());
+                }
+              });
+      assertEquals(2, addOnlyFiles.get());
+      assertEquals(1, addOnlyOutcome.scanPassCount);
+      assertFalse(
+          addOnlyOutcome.usedDeleteMergeIndex,
+          "Snapshot with numDeletedFiles == 0 must stream ADD entries directly without PendingBucket merge map");
+
+      ManifestEntry toDelete =
+          raw.store().newScan().withSnapshot(addOnlySnap).plan().files().get(0);
+      try (BatchTableCommit commit = raw.newBatchWriteBuilder().newCommit()) {
+        commit.commit(
+            Collections.singletonList(
+                new CommitMessageImpl(
+                    toDelete.partition(),
+                    toDelete.bucket(),
+                    toDelete.totalBuckets(),
+                    DataIncrement.emptyIncrement(),
+                    new CompactIncrement(
+                        Collections.singletonList(toDelete.file()),
+                        Collections.emptyList(),
+                        Collections.emptyList()))));
+      }
+
+      Snapshot withDeleteSnap = raw.latestSnapshot().orElseThrow(IllegalStateException::new);
+      AtomicInteger afterDeleteFiles = new AtomicInteger();
+      PaimonPrimaryKeyBucketScanner.ScanOutcome deleteOutcome =
+          PaimonPrimaryKeyBucketScanner.scanBuckets(
+              raw,
+              withDeleteSnap,
+              PaimonPrimaryKeyBucketScanner.ScanConfig.DEFAULT,
+              (buckets, active) -> {
+                for (PaimonPrimaryKeySnapshotWork.MutableBucket bucket : buckets) {
+                  afterDeleteFiles.addAndGet(bucket.files.size());
+                }
+              });
+      assertEquals(1, afterDeleteFiles.get());
+      assertEquals(1, deleteOutcome.scanPassCount);
+      assertTrue(
+          deleteOutcome.usedDeleteMergeIndex,
+          "Snapshot with DELETE manifest entries must use PendingBucket merge index");
+    }
+  }
+
+  private static void writeWithIoManager(FileStoreTable table, Path ioDir, GenericRow... rows)
+      throws Exception {
+    org.apache.paimon.table.sink.BatchWriteBuilder builder = table.newBatchWriteBuilder();
+    try (org.apache.paimon.disk.IOManager ioManager =
+            org.apache.paimon.disk.IOManager.create(ioDir.toString());
+        org.apache.paimon.table.sink.BatchTableWrite write =
+            builder.newWrite().withIOManager(ioManager);
+        BatchTableCommit commit = builder.newCommit()) {
+      for (GenericRow row : rows) {
+        if (table.bucketMode() == org.apache.paimon.table.BucketMode.HASH_DYNAMIC) {
+          write.write(row, 0);
+        } else {
+          write.write(row);
+        }
+      }
+      commit.commit(write.prepareCommit());
     }
   }
 

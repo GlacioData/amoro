@@ -283,6 +283,22 @@ public final class PaimonPrimaryKeyHealthEvaluator {
     private final boolean deleteMetadataIncomplete;
     private final boolean scanMetadataInvalid;
 
+    public static UnitStatistics structural(
+        int sortedRunCount, long totalFileCount, long totalFileSize, long totalRecordCount) {
+      return new UnitStatistics(
+          sortedRunCount,
+          totalFileCount,
+          totalFileSize,
+          0L,
+          0L,
+          totalRecordCount,
+          0L,
+          0L,
+          (double) totalRecordCount,
+          false,
+          false);
+    }
+
     private UnitStatistics(
         int sortedRunCount,
         long totalFileCount,

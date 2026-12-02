@@ -26,6 +26,8 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.utils.FileStorePathFactory;
 
+import javax.annotation.Nullable;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -39,11 +41,27 @@ import java.util.TreeMap;
 /** Collects only metadata aggregates during the existing fixed-snapshot scan. */
 public final class PaimonHealthStructureCollector {
   public static final int MAX_PROBLEMS = 20;
+
+  private static final Comparator<Problem> PROBLEM_ORDER =
+      Comparator.comparing((Problem p) -> !"SEVERE".equals(p.getSeverity()))
+          .thenComparing(
+              Comparator.comparingLong((Problem p) -> Long.parseLong(p.getSortedRuns())).reversed())
+          .thenComparing(
+              Comparator.comparingLong((Problem p) -> Long.parseLong(p.getFileCount())).reversed())
+          .thenComparing(Problem::getPartition)
+          .thenComparing(p -> p.getBucket() == null ? -1 : p.getBucket());
+
   private final FileStoreTable table;
   private final PaimonHealthEvaluationContext context;
   private final boolean primaryKey;
   private final Map<UnitKey, Unit> units = new HashMap<>();
   private final Map<Integer, Counts> bands = new TreeMap<>();
+  private final PriorityQueue<Problem> streamedTop =
+      new PriorityQueue<>(MAX_PROBLEMS, PROBLEM_ORDER.reversed());
+  @Nullable private FileStorePathFactory pathFactory;
+  private long streamedUnits;
+  private long streamedAffected;
+  private long streamedSevere;
 
   public PaimonHealthStructureCollector(
       FileStoreTable table, PaimonHealthEvaluationContext context) {
@@ -56,11 +74,109 @@ public final class PaimonHealthStructureCollector {
     }
   }
 
+  public void validatePrimaryKeyFile(DataFileMeta file) {
+    if (file.fileSize() < 0 || file.rowCount() < 0 || file.level() < 0) {
+      throw new IllegalArgumentException("Invalid structural file metadata");
+    }
+  }
+
+  /**
+   * Streams one primary-key bucket directly into the bounded 20-element problem heap without
+   * retaining per-bucket maps or per-bucket level trees across the whole table.
+   */
+  public void recordPrimaryKeyBucket(
+      BinaryRow partition, int bucket, List<DataFileMeta> files, long dvDeletes) {
+    streamedUnits++;
+    long bucketFiles = 0L;
+    long bucketBytes = 0L;
+    long bucketRows = 0L;
+    long bucketDeletes = 0L;
+    long bucketRuns = 0L;
+    boolean deleteKnown = true;
+    Map<Integer, Counts> localLevels = new TreeMap<>();
+
+    for (DataFileMeta file : files) {
+      validatePrimaryKeyFile(file);
+      bucketFiles = Math.addExact(bucketFiles, 1L);
+      bucketBytes = Math.addExact(bucketBytes, file.fileSize());
+      bucketRows = Math.addExact(bucketRows, file.rowCount());
+      Long deleted = file.deleteRowCount().orElse(null);
+      if (deleted == null || deleted < 0 || deleted > file.rowCount()) {
+        deleteKnown = false;
+      } else {
+        bucketDeletes = Math.addExact(bucketDeletes, deleted);
+      }
+      int band = file.level();
+      Counts total = bands.computeIfAbsent(band, ignored -> new Counts());
+      total.add(file.fileSize());
+      // Paimon 1.4.2 Levels.numberOfSortedRuns: each L0 file, each nonempty higher level.
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/mergetree/Levels.java
+      Counts level = localLevels.computeIfAbsent(band, ignored -> new Counts());
+      if (band == 0 || level.files == 0) {
+        total.runs++;
+        bucketRuns++;
+      }
+      level.add(file.fileSize());
+      level.runs = band == 0 ? level.files : 1;
+    }
+
+    boolean runProblem = bucketRuns >= context.compactionTrigger();
+    boolean deleteProblem = (deleteKnown && bucketDeletes > 0) || dvDeletes > 0;
+    if (!runProblem && !deleteProblem) {
+      return;
+    }
+    streamedAffected++;
+    boolean serious =
+        bucketRuns >= context.stopTrigger()
+            || (bucketRows > 0
+                && ((deleteKnown && bucketDeletes >= bucketRows - bucketDeletes)
+                    || dvDeletes >= bucketRows - dvDeletes));
+    if (serious) {
+      streamedSevere++;
+    }
+    if (streamedTop.size() == MAX_PROBLEMS && !mayBeatWorst(serious, bucketRuns, bucketFiles)) {
+      return;
+    }
+    String code = runProblem ? "SORTED_RUN" : "MATERIALIZED_DELETE";
+    if (deleteProblem && runProblem) {
+      code += "_AND_DELETE";
+    }
+    String partitionString = resolvePartitionString(partition);
+    Problem problem =
+        new Problem(
+            partitionString,
+            bucket < 0 ? null : bucket,
+            code,
+            serious ? "SEVERE" : "ATTENTION",
+            Long.toString(bucketFiles),
+            Long.toString(bucketBytes),
+            Long.toString(bucketRuns),
+            Collections.emptyList());
+    if (streamedTop.size() < MAX_PROBLEMS
+        || PROBLEM_ORDER.compare(problem, streamedTop.peek()) < 0) {
+      problem =
+          new Problem(
+              partitionString,
+              bucket < 0 ? null : bucket,
+              code,
+              serious ? "SEVERE" : "ATTENTION",
+              Long.toString(bucketFiles),
+              Long.toString(bucketBytes),
+              Long.toString(bucketRuns),
+              levelBands(localLevels));
+      if (streamedTop.size() == MAX_PROBLEMS) {
+        streamedTop.poll();
+      }
+      streamedTop.add(problem);
+    }
+  }
+
   public void addFile(BinaryRow partition, int bucket, DataFileMeta file, Long deleted) {
     if (file.fileSize() < 0 || file.rowCount() < 0 || (primaryKey && file.level() < 0)) {
       throw new IllegalArgumentException("Invalid structural file metadata");
     }
-    Unit unit = units.computeIfAbsent(new UnitKey(partition, bucket), ignored -> new Unit());
+    Unit unit =
+        units.computeIfAbsent(new UnitKey(partition, bucket), ignored -> new Unit(primaryKey));
     unit.files = Math.addExact(unit.files, 1);
     unit.bytes = Math.addExact(unit.bytes, file.fileSize());
     unit.rows = Math.addExact(unit.rows, file.rowCount());
@@ -78,8 +194,6 @@ public final class PaimonHealthStructureCollector {
     Counts total = bands.computeIfAbsent(band, ignored -> new Counts());
     total.add(file.fileSize());
     if (primaryKey) {
-      // Paimon 1.4.2 Levels.numberOfSortedRuns: each L0 file, each nonempty higher level.
-      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/mergetree/Levels.java
       Counts level = unit.levels.computeIfAbsent(band, ignored -> new Counts());
       if (band == 0 || level.files == 0) {
         total.runs++;
@@ -102,20 +216,12 @@ public final class PaimonHealthStructureCollector {
 
   /** Finish without sorting all units or retaining their file metadata in the published result. */
   public TableHealthStructure finish(boolean complete) {
-    Comparator<Problem> order =
-        Comparator.comparing((Problem p) -> !"SEVERE".equals(p.getSeverity()))
-            .thenComparing(
-                Comparator.comparingLong((Problem p) -> Long.parseLong(p.getSortedRuns()))
-                    .reversed())
-            .thenComparing(
-                Comparator.comparingLong((Problem p) -> Long.parseLong(p.getFileCount()))
-                    .reversed())
-            .thenComparing(Problem::getPartition)
-            .thenComparing(p -> p.getBucket() == null ? -1 : p.getBucket());
-    PriorityQueue<Problem> top = new PriorityQueue<>(MAX_PROBLEMS, order.reversed());
-    FileStorePathFactory pathFactory = null;
-    long affected = 0;
-    long severe = 0;
+    PriorityQueue<Problem> top = new PriorityQueue<>(MAX_PROBLEMS, PROBLEM_ORDER.reversed());
+    for (Problem existing : streamedTop) {
+      offerProblem(top, existing);
+    }
+    long affected = streamedAffected;
+    long severe = streamedSevere;
     for (Map.Entry<UnitKey, Unit> entry : units.entrySet()) {
       Unit unit = entry.getValue();
       boolean runProblem = primaryKey && unit.runs >= context.compactionTrigger();
@@ -141,13 +247,7 @@ public final class PaimonHealthStructureCollector {
         code += "_AND_DELETE";
       }
       UnitKey key = entry.getKey();
-      if (pathFactory == null) {
-        // Paimon creates a new factory (including a UUID) on every pathFactory() call.
-        // Reuse it within this result without changing native partition encoding or ordering.
-        // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/AbstractFileStore.java#L126-L145
-        pathFactory = table.store().pathFactory();
-      }
-      String partition = pathFactory.getPartitionString(key.partition);
+      String partition = resolvePartitionString(key.partition);
       Problem problem =
           new Problem(
               partition,
@@ -158,9 +258,8 @@ public final class PaimonHealthStructureCollector {
               Long.toString(unit.bytes),
               Long.toString(unit.runs),
               Collections.emptyList());
-      if (top.size() < MAX_PROBLEMS || order.compare(problem, top.peek()) < 0) {
-        // Expand level details only for candidates retained by the bounded problem heap.
-        if (primaryKey) {
+      if (top.size() < MAX_PROBLEMS || PROBLEM_ORDER.compare(problem, top.peek()) < 0) {
+        if (primaryKey && unit.levels != null) {
           problem =
               new Problem(
                   partition,
@@ -172,14 +271,11 @@ public final class PaimonHealthStructureCollector {
                   Long.toString(unit.runs),
                   levelBands(unit.levels));
         }
-        if (top.size() == MAX_PROBLEMS) {
-          top.poll();
-        }
-        top.add(problem);
+        offerProblem(top, problem);
       }
     }
     List<Problem> problems = new ArrayList<>(top);
-    problems.sort(order);
+    problems.sort(PROBLEM_ORDER);
     List<Band> distribution;
     if (primaryKey) {
       distribution = levelBands(bands);
@@ -203,16 +299,60 @@ public final class PaimonHealthStructureCollector {
                 null));
       }
     }
+    long totalUnits = streamedUnits + units.size();
     return new TableHealthStructure(
         context.tableShape().name(),
         complete ? "COMPLETE" : "PARTIAL",
         System.currentTimeMillis(),
         context.snapshotTimeMillis(),
-        Integer.toString(units.size()),
+        Long.toString(totalUnits),
         Long.toString(affected),
         Long.toString(severe),
         distribution,
         problems);
+  }
+
+  public int retainedMapUnitCount() {
+    return units.size();
+  }
+
+  private boolean mayBeatWorst(boolean serious, long bucketRuns, long bucketFiles) {
+    Problem worst = streamedTop.peek();
+    if (worst == null) {
+      return true;
+    }
+    boolean worstSerious = "SEVERE".equals(worst.getSeverity());
+    if (serious != worstSerious) {
+      return serious;
+    }
+    long worstRuns = Long.parseLong(worst.getSortedRuns());
+    if (bucketRuns != worstRuns) {
+      return bucketRuns > worstRuns;
+    }
+    long worstFiles = Long.parseLong(worst.getFileCount());
+    if (bucketFiles != worstFiles) {
+      return bucketFiles > worstFiles;
+    }
+    return true;
+  }
+
+  private static void offerProblem(PriorityQueue<Problem> top, Problem problem) {
+    if (top.size() < MAX_PROBLEMS) {
+      top.add(problem);
+    } else if (PROBLEM_ORDER.compare(problem, top.peek()) < 0) {
+      top.poll();
+      top.add(problem);
+    }
+  }
+
+  private String resolvePartitionString(BinaryRow partition) {
+    if (pathFactory == null) {
+      // Paimon creates a new factory (including a UUID) on every pathFactory() call.
+      // Reuse it within this result without changing native partition encoding or ordering:
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/AbstractFileStore.java#L126-L145
+      pathFactory = table.store().pathFactory();
+    }
+    return pathFactory.getPartitionString(partition);
   }
 
   private List<Band> levelBands(Map<Integer, Counts> values) {
@@ -254,7 +394,11 @@ public final class PaimonHealthStructureCollector {
     private long undersizedFiles;
     private long undersizedBytes;
     private boolean deleteKnown = true;
-    private final Map<Integer, Counts> levels = new TreeMap<>();
+    @Nullable private final Map<Integer, Counts> levels;
+
+    private Unit(boolean primaryKey) {
+      this.levels = primaryKey ? new TreeMap<>() : null;
+    }
   }
 
   private static final class UnitKey {

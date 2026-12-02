@@ -31,6 +31,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.IndexFilePathFactories;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.SerializationUtils;
 import org.apache.paimon.utils.SnapshotManager;
 
@@ -42,27 +43,31 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
 
 /**
- * Partition-filtered {@link IndexFileHandler} for targeted deletion-vector manifest reads across
- * unaware-bucket and primary-key tables.
+ * Partition- and optional bucket-filtered {@link IndexFileHandler} for targeted deletion-vector
+ * manifest reads across unaware-bucket and primary-key tables.
  *
  * <p>Paimon 1.4.2 {@code BaseAppendDeleteFileMaintainer.forUnawareAppend} and {@code
  * IndexFileHandler#scan(Snapshot, String, Set)} both delegate to {@code
  * IndexFileHandler#scan(Snapshot, String)}, which reads the entire {@code index-manifest} and
- * deserializes {@code LinkedHashMap<String, DeletionVectorMeta> dvRanges} for every partition and
- * index type before filtering in memory:
+ * deserializes {@code LinkedHashMap<String, DeletionVectorMeta> dvRanges} for every partition,
+ * bucket, and index type before filtering in memory:
  *
  * <ul>
  *   <li><a
  *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/index/IndexFileHandler.java#L95-L185">IndexFileHandler.java#L95-L185</a>
  *   <li><a
  *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/deletionvectors/append/BaseAppendDeleteFileMaintainer.java#L60-L82">BaseAppendDeleteFileMaintainer.java#L60-L82</a>
+ *   <li><a
+ *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/manifest/IndexManifestEntry.java#L48-L65">IndexManifestEntry.java#L48-L65</a>
  *   <li><a
  *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/manifest/IndexManifestEntrySerializer.java#L52-L99">IndexManifestEntrySerializer.java#L52-L99</a>
  *   <li><a
@@ -71,18 +76,21 @@ import java.util.function.Consumer;
  *
  * <p>Because {@code VersionedObjectSerializer} prepends the 4-byte schema version at slot {@code
  * 0}, outer {@link InternalRow} slot {@code 2} holds {@link
- * SerializationUtils#serializeBinaryRow(BinaryRow)} (with its 4-byte field-count prefix) and slot
- * {@code 4} holds {@code indexType}. Evaluating both scalars inside {@code rowFilter} skips {@code
+ * SerializationUtils#serializeBinaryRow(BinaryRow)} (with its 4-byte field-count prefix), slot
+ * {@code 3} holds {@code _BUCKET} ({@code INT}), and slot {@code 4} holds {@code indexType}.
+ * Evaluating these scalars inside {@code rowFilter} skips {@code
  * IndexManifestEntrySerializer#fromRow} and slot {@code 8} ({@code dvRanges}) deserialization for
- * non-target partitions and non-matching index types.
+ * non-target partitions, non-target buckets, and non-matching index types.
  */
 public final class PaimonPartitionIndexFileHandler extends IndexFileHandler {
 
   private static final int SUPPORTED_SERIALIZER_VERSION = 1;
   private static final int VERSION_ORDINAL = 0;
   private static final int SCHEMA_PARTITION_INDEX = 1;
+  private static final int SCHEMA_BUCKET_INDEX = 2;
   private static final int SCHEMA_INDEX_TYPE_INDEX = 3;
   private static final int PARTITION_BYTES_ORDINAL = SCHEMA_PARTITION_INDEX + 1;
+  private static final int BUCKET_ORDINAL = SCHEMA_BUCKET_INDEX + 1;
   private static final int INDEX_TYPE_ORDINAL = SCHEMA_INDEX_TYPE_INDEX + 1;
 
   static {
@@ -93,8 +101,11 @@ public final class PaimonPartitionIndexFileHandler extends IndexFileHandler {
   private final IndexManifestFile indexManifestFile;
   @Nullable private final BinaryRow singlePartition;
   @Nullable private final byte[] singlePartitionBytes;
+  @Nullable private final Integer singleBucket;
   @Nullable private final Set<BinaryRow> targetPartitions;
   @Nullable private final Set<ByteBuffer> targetPartitionBytes;
+  @Nullable private final Map<BinaryRow, Set<Integer>> targetBucketsByPartition;
+  @Nullable private final Map<ByteBuffer, Set<Integer>> targetBucketsByPartitionBytes;
 
   private int inspectedRowCount;
   private int skippedRowCount;
@@ -106,8 +117,11 @@ public final class PaimonPartitionIndexFileHandler extends IndexFileHandler {
       IndexManifestFile indexManifestFile,
       @Nullable BinaryRow singlePartition,
       @Nullable byte[] singlePartitionBytes,
+      @Nullable Integer singleBucket,
       @Nullable Set<BinaryRow> targetPartitions,
-      @Nullable Set<ByteBuffer> targetPartitionBytes) {
+      @Nullable Set<ByteBuffer> targetPartitionBytes,
+      @Nullable Map<BinaryRow, Set<Integer>> targetBucketsByPartition,
+      @Nullable Map<ByteBuffer, Set<Integer>> targetBucketsByPartitionBytes) {
     super(
         table.fileIO(),
         table.snapshotManager(),
@@ -119,8 +133,11 @@ public final class PaimonPartitionIndexFileHandler extends IndexFileHandler {
     this.indexManifestFile = indexManifestFile;
     this.singlePartition = singlePartition;
     this.singlePartitionBytes = singlePartitionBytes;
+    this.singleBucket = singleBucket;
     this.targetPartitions = targetPartitions;
     this.targetPartitionBytes = targetPartitionBytes;
+    this.targetBucketsByPartition = targetBucketsByPartition;
+    this.targetBucketsByPartitionBytes = targetBucketsByPartitionBytes;
   }
 
   private static void verifyIndexManifestSchema() {
@@ -130,14 +147,19 @@ public final class PaimonPartitionIndexFileHandler extends IndexFileHandler {
           "Unexpected Paimon IndexManifestEntry.SCHEMA field count: " + fields.size());
     }
     DataField partitionField = fields.get(SCHEMA_PARTITION_INDEX);
+    DataField bucketField = fields.get(SCHEMA_BUCKET_INDEX);
     DataField indexTypeField = fields.get(SCHEMA_INDEX_TYPE_INDEX);
     if (!"_PARTITION".equals(partitionField.name())
         || partitionField.type().getTypeRoot() != DataTypeRoot.VARBINARY
+        || !"_BUCKET".equals(bucketField.name())
+        || bucketField.type().getTypeRoot() != DataTypeRoot.INTEGER
         || !"_INDEX_TYPE".equals(indexTypeField.name())
         || indexTypeField.type().getTypeRoot() != DataTypeRoot.VARCHAR) {
       throw new IllegalStateException(
           "Unexpected Paimon IndexManifestEntry.SCHEMA layout: partition="
               + partitionField
+              + ", bucket="
+              + bucketField
               + ", indexType="
               + indexTypeField);
     }
@@ -152,7 +174,7 @@ public final class PaimonPartitionIndexFileHandler extends IndexFileHandler {
     // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/AbstractFileStore.java#L234-L242
     IndexManifestFile manifestFile = table.store().indexManifestFileFactory().create();
     return new PaimonPartitionIndexFileHandler(
-        table, table.coreOptions(), manifestFile, copied, encoded, null, null);
+        table, table.coreOptions(), manifestFile, copied, encoded, null, null, null, null, null);
   }
 
   public static PaimonPartitionIndexFileHandler forPartitions(
@@ -171,7 +193,69 @@ public final class PaimonPartitionIndexFileHandler extends IndexFileHandler {
     }
     IndexManifestFile manifestFile = table.store().indexManifestFileFactory().create();
     return new PaimonPartitionIndexFileHandler(
-        table, table.coreOptions(), manifestFile, null, null, copiedPartitions, encodedPartitions);
+        table,
+        table.coreOptions(),
+        manifestFile,
+        null,
+        null,
+        null,
+        copiedPartitions,
+        encodedPartitions,
+        null,
+        null);
+  }
+
+  public static PaimonPartitionIndexFileHandler forPartitionBucket(
+      FileStoreTable table, BinaryRow targetPartition, int bucket) {
+    Objects.requireNonNull(table, "table");
+    BinaryRow copied = Objects.requireNonNull(targetPartition, "targetPartition").copy();
+    byte[] encoded = SerializationUtils.serializeBinaryRow(copied);
+    IndexManifestFile manifestFile = table.store().indexManifestFileFactory().create();
+    return new PaimonPartitionIndexFileHandler(
+        table, table.coreOptions(), manifestFile, copied, encoded, bucket, null, null, null, null);
+  }
+
+  public static PaimonPartitionIndexFileHandler forPartitionBuckets(
+      FileStoreTable table, Collection<Pair<BinaryRow, Integer>> partitionBuckets) {
+    Objects.requireNonNull(table, "table");
+    Objects.requireNonNull(partitionBuckets, "partitionBuckets");
+    if (partitionBuckets.size() == 1) {
+      Pair<BinaryRow, Integer> only =
+          Objects.requireNonNull(partitionBuckets.iterator().next(), "partitionBucket");
+      return forPartitionBucket(
+          table,
+          Objects.requireNonNull(only.getKey(), "partition"),
+          Objects.requireNonNull(only.getValue(), "bucket"));
+    }
+    Map<BinaryRow, Set<Integer>> byPartition = new HashMap<>();
+    Map<ByteBuffer, Set<Integer>> byPartitionBytes = new HashMap<>();
+    Map<BinaryRow, ByteBuffer> encodedCache = new HashMap<>();
+    for (Pair<BinaryRow, Integer> pair : partitionBuckets) {
+      Objects.requireNonNull(pair, "partitionBucket");
+      BinaryRow rawPartition = Objects.requireNonNull(pair.getKey(), "partition");
+      int bucket = Objects.requireNonNull(pair.getValue(), "bucket");
+      ByteBuffer encoded = encodedCache.get(rawPartition);
+      BinaryRow canonical = rawPartition;
+      if (encoded == null) {
+        canonical = rawPartition.copy();
+        encoded = ByteBuffer.wrap(SerializationUtils.serializeBinaryRow(canonical));
+        encodedCache.put(canonical, encoded);
+      }
+      byPartition.computeIfAbsent(canonical, ignored -> new HashSet<>()).add(bucket);
+      byPartitionBytes.computeIfAbsent(encoded, ignored -> new HashSet<>()).add(bucket);
+    }
+    IndexManifestFile manifestFile = table.store().indexManifestFileFactory().create();
+    return new PaimonPartitionIndexFileHandler(
+        table,
+        table.coreOptions(),
+        manifestFile,
+        null,
+        null,
+        null,
+        null,
+        null,
+        byPartition,
+        byPartitionBytes);
   }
 
   public static PaimonPartitionIndexFileHandler forUnawarePartition(
@@ -254,11 +338,17 @@ public final class PaimonPartitionIndexFileHandler extends IndexFileHandler {
     return readManifestFiltered(indexManifest, expectedType, callerFilter);
   }
 
+  private boolean hasNoTargets() {
+    return singlePartition == null
+        && (targetPartitions == null || targetPartitions.isEmpty())
+        && (targetBucketsByPartition == null || targetBucketsByPartition.isEmpty());
+  }
+
   private List<IndexManifestEntry> readManifestFiltered(
       String indexManifest,
       @Nullable BinaryString expectedType,
       Filter<IndexManifestEntry> callerFilter) {
-    if (singlePartition == null && (targetPartitions == null || targetPartitions.isEmpty())) {
+    if (hasNoTargets()) {
       return Collections.emptyList();
     }
     Filter<InternalRow> rowFilter =
@@ -274,8 +364,7 @@ public final class PaimonPartitionIndexFileHandler extends IndexFileHandler {
           if ((expectedType != null
                   && (row.isNullAt(INDEX_TYPE_ORDINAL)
                       || !expectedType.equals(row.getString(INDEX_TYPE_ORDINAL))))
-              || row.isNullAt(PARTITION_BYTES_ORDINAL)
-              || !matchesPartitionBytes(row.getBinary(PARTITION_BYTES_ORDINAL))) {
+              || !matchesRowTarget(row)) {
             skippedRowCount++;
             return false;
           }
@@ -283,8 +372,30 @@ public final class PaimonPartitionIndexFileHandler extends IndexFileHandler {
           return true;
         };
     Filter<IndexManifestEntry> entryFilter =
-        entry -> matchesPartition(entry.partition()) && callerFilter.test(entry);
+        entry ->
+            matchesPartitionBucket(entry.partition(), entry.bucket()) && callerFilter.test(entry);
     return indexManifestFile.read(indexManifest, null, rowFilter, entryFilter);
+  }
+
+  private boolean matchesRowTarget(InternalRow row) {
+    if (singleBucket != null) {
+      if (row.isNullAt(BUCKET_ORDINAL) || row.getInt(BUCKET_ORDINAL) != singleBucket) {
+        return false;
+      }
+      return !row.isNullAt(PARTITION_BYTES_ORDINAL)
+          && Arrays.equals(singlePartitionBytes, row.getBinary(PARTITION_BYTES_ORDINAL));
+    }
+    if (targetBucketsByPartitionBytes != null) {
+      if (row.isNullAt(BUCKET_ORDINAL) || row.isNullAt(PARTITION_BYTES_ORDINAL)) {
+        return false;
+      }
+      Set<Integer> buckets =
+          targetBucketsByPartitionBytes.get(
+              ByteBuffer.wrap(row.getBinary(PARTITION_BYTES_ORDINAL)));
+      return buckets != null && buckets.contains(row.getInt(BUCKET_ORDINAL));
+    }
+    return !row.isNullAt(PARTITION_BYTES_ORDINAL)
+        && matchesPartitionBytes(row.getBinary(PARTITION_BYTES_ORDINAL));
   }
 
   private boolean matchesPartitionBytes(byte[] candidateBytes) {
@@ -295,7 +406,14 @@ public final class PaimonPartitionIndexFileHandler extends IndexFileHandler {
         && targetPartitionBytes.contains(ByteBuffer.wrap(candidateBytes));
   }
 
-  private boolean matchesPartition(BinaryRow partition) {
+  private boolean matchesPartitionBucket(BinaryRow partition, int bucket) {
+    if (singleBucket != null) {
+      return bucket == singleBucket && singlePartition != null && singlePartition.equals(partition);
+    }
+    if (targetBucketsByPartition != null) {
+      Set<Integer> buckets = targetBucketsByPartition.get(partition);
+      return buckets != null && buckets.contains(bucket);
+    }
     if (singlePartition != null) {
       return singlePartition.equals(partition);
     }
