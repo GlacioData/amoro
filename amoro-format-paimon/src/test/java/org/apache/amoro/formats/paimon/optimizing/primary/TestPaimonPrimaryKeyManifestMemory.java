@@ -583,13 +583,15 @@ class TestPaimonPrimaryKeyManifestMemory {
     }
   }
 
-  @Test
-  void highOverlapCrossPartitionManifestsStaySinglePassWithoutReadAmplification(@TempDir Path path)
-      throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void highOverlapCrossPartitionManifestsStaySinglePassWithoutReadAmplification(
+      boolean sizeSkewed, @TempDir Path path) throws Exception {
     int partitions = 8;
-    int manifestCount = 6;
+    int manifestCount = sizeSkewed ? partitions + 1 : 6;
     int filesPerPartitionPerManifest = 10;
-    long expectedFiles = (long) partitions * manifestCount * filesPerPartitionPerManifest;
+    long expectedFiles =
+        (long) partitions * 6 * filesPerPartitionPerManifest + (sizeSkewed ? partitions : 0);
     try (Catalog catalog = catalog(path)) {
       catalog.createDatabase("db", true);
       Identifier id = Identifier.create("db", "pk_high_overlap");
@@ -610,12 +612,19 @@ class TestPaimonPrimaryKeyManifestMemory {
       for (int m = 0; m < manifestCount; m++) {
         java.util.List<ManifestEntry> entries = new java.util.ArrayList<>();
         for (int p = 0; p < partitions; p++) {
+          if (sizeSkewed && m > 0 && p != m - 1) {
+            continue;
+          }
           org.apache.paimon.data.BinaryRow partRow = new org.apache.paimon.data.BinaryRow(1);
           org.apache.paimon.data.BinaryRowWriter writer =
               new org.apache.paimon.data.BinaryRowWriter(partRow);
           writer.writeInt(0, p);
           writer.complete();
-          for (int i = 0; i < filesPerPartitionPerManifest; i++) {
+          int entriesInPartition =
+              sizeSkewed
+                  ? (m == 0 ? 6 * filesPerPartitionPerManifest : 1)
+                  : filesPerPartitionPerManifest;
+          for (int i = 0; i < entriesInPartition; i++) {
             sequence++;
             DataFileMeta meta =
                 DataFileMeta.create(

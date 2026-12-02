@@ -93,7 +93,7 @@ final class PaimonPrimaryKeyBucketScanner {
 
   static final long DEFAULT_MANIFEST_ENTRY_THRESHOLD = 200_000L;
   static final long DEFAULT_MAX_BATCH_ACTIVE_FILES = 50_000L;
-  static final double DEFAULT_MAX_BATCH_MANIFEST_AMPLIFICATION = 2.0D;
+  static final double DEFAULT_MAX_BATCH_MANIFEST_READ_AMPLIFICATION = 2.0D;
   private static final int MAX_OVERLAP_SAMPLE_ENDPOINTS = 64;
 
   private PaimonPrimaryKeyBucketScanner() {}
@@ -107,35 +107,38 @@ final class PaimonPrimaryKeyBucketScanner {
         new ScanConfig(
             DEFAULT_MANIFEST_ENTRY_THRESHOLD,
             DEFAULT_MAX_BATCH_ACTIVE_FILES,
-            DEFAULT_MAX_BATCH_MANIFEST_AMPLIFICATION);
+            DEFAULT_MAX_BATCH_MANIFEST_READ_AMPLIFICATION);
 
     final long manifestEntryThreshold;
     final long maxBatchActiveFiles;
-    final double maxBatchManifestAmplification;
+    final double maxBatchManifestReadAmplification;
 
     ScanConfig(long manifestEntryThreshold, long maxBatchActiveFiles) {
-      this(manifestEntryThreshold, maxBatchActiveFiles, DEFAULT_MAX_BATCH_MANIFEST_AMPLIFICATION);
+      this(
+          manifestEntryThreshold,
+          maxBatchActiveFiles,
+          DEFAULT_MAX_BATCH_MANIFEST_READ_AMPLIFICATION);
     }
 
     ScanConfig(
         long manifestEntryThreshold,
         long maxBatchActiveFiles,
-        double maxBatchManifestAmplification) {
+        double maxBatchManifestReadAmplification) {
       if (manifestEntryThreshold < 0
           || maxBatchActiveFiles < 1
-          || Double.isNaN(maxBatchManifestAmplification)
-          || maxBatchManifestAmplification < 1.0D) {
+          || Double.isNaN(maxBatchManifestReadAmplification)
+          || maxBatchManifestReadAmplification < 1.0D) {
         throw new IllegalArgumentException(
             "Invalid primary-key scan config: threshold="
                 + manifestEntryThreshold
                 + ", maxBatchActiveFiles="
                 + maxBatchActiveFiles
-                + ", maxBatchManifestAmplification="
-                + maxBatchManifestAmplification);
+                + ", maxBatchManifestReadAmplification="
+                + maxBatchManifestReadAmplification);
       }
       this.manifestEntryThreshold = manifestEntryThreshold;
       this.maxBatchActiveFiles = maxBatchActiveFiles;
-      this.maxBatchManifestAmplification = maxBatchManifestAmplification;
+      this.maxBatchManifestReadAmplification = maxBatchManifestReadAmplification;
     }
   }
 
@@ -259,14 +262,19 @@ final class PaimonPrimaryKeyBucketScanner {
 
     List<PartitionPredicate> endpointPredicates =
         sampleEndpointPredicates(partitionType, distinctEndpoints);
-    double expectedBatchOpens = 0.0D;
+    double readBudget =
+        nativeManifestReadBytes(filteredManifests) * config.maxBatchManifestReadAmplification;
+    double estimatedReadBytes = partitionPrepassBytes(filteredManifests);
     for (ManifestFileMeta manifest : filteredManifests) {
+      if (estimatedReadBytes > readBudget) {
+        return false;
+      }
       long entryCount = saturatedAdd(manifest.numAddedFiles(), manifest.numDeletedFiles());
       if (entryCount <= 0L) {
         continue;
       }
       if (isSinglePartitionManifest(manifest, entryCount, fieldCount)) {
-        expectedBatchOpens += 1.0D;
+        estimatedReadBytes += nativeManifestReadBytes(manifest);
         continue;
       }
       SimpleStats stats = manifest.partitionStats();
@@ -276,7 +284,7 @@ final class PaimonPrimaryKeyBucketScanner {
           || stats.maxValues() == null
           || stats.minValues().getFieldCount() != fieldCount
           || stats.maxValues().getFieldCount() != fieldCount) {
-        expectedBatchOpens += estimatedBatches;
+        estimatedReadBytes += estimatedBatches * nativeManifestReadBytes(manifest);
         continue;
       }
       int matched = 0;
@@ -286,9 +294,30 @@ final class PaimonPrimaryKeyBucketScanner {
         }
       }
       double coverage = (double) matched / endpointPredicates.size();
-      expectedBatchOpens += Math.max(1.0D, estimatedBatches * coverage);
+      estimatedReadBytes +=
+          Math.max(1.0D, estimatedBatches * coverage) * nativeManifestReadBytes(manifest);
     }
-    return expectedBatchOpens <= config.maxBatchManifestAmplification * filteredManifests.size();
+    return estimatedReadBytes <= readBudget;
+  }
+
+  private static double partitionPrepassBytes(List<ManifestFileMeta> manifests) {
+    // Paimon 1.4.2 readPartitionEntries reads each manifest once before any batch.
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/AbstractFileStoreScan.java#L365-L374
+    return manifests.stream().mapToDouble(manifest -> Math.max(1L, manifest.fileSize())).sum();
+  }
+
+  private static double nativeManifestReadBytes(List<ManifestFileMeta> manifests) {
+    return manifests.stream()
+        .mapToDouble(PaimonPrimaryKeyBucketScanner::nativeManifestReadBytes)
+        .sum();
+  }
+
+  private static double nativeManifestReadBytes(ManifestFileMeta manifest) {
+    // Native ALL scans open a mixed manifest in both the DELETE and ADD passes.
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/AbstractFileStoreScan.java#L408-L429
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/manifest/FileEntry.java#L248-L255
+    int passes = (manifest.numAddedFiles() > 0 ? 1 : 0) + (manifest.numDeletedFiles() > 0 ? 1 : 0);
+    return (double) Math.max(1L, manifest.fileSize()) * passes;
   }
 
   private static List<PartitionPredicate> sampleEndpointPredicates(
@@ -395,24 +424,13 @@ final class PaimonPrimaryKeyBucketScanner {
       boolean partitioned,
       boolean hasDeletedEntries,
       BatchConsumer consumer) {
-    if (!hasDeletedEntries) {
-      ScanOutcome addOnly =
-          scanSinglePassAddOnly(table, snapshot, filteredManifests, partitioned, consumer);
-      if (addOnly != null) {
-        return addOnly;
-      }
-    }
-    return scanSinglePassWithMerge(table, snapshot, filteredManifests, partitioned, consumer);
+    return hasDeletedEntries
+        ? scanSinglePassWithMerge(table, snapshot, filteredManifests, partitioned, consumer)
+        : scanSinglePassAddOnly(table, snapshot, filteredManifests, partitioned, consumer);
   }
 
-  /**
-   * Direct ADD-only single-pass path mirroring Paimon 1.4.2 {@code
-   * AbstractFileStoreScan#readAndMergeFileEntries} when {@code numDeletedFiles == 0} across all
-   * manifests: appends active files directly into {@link MutableBucket} without per-file {@link
-   * FileEntry.Identifier} and {@link LinkedHashMap} merge overhead. Returns {@code null} only if an
-   * unexpected {@link FileKind#DELETE} entry is encountered so the caller can fall back to merge.
-   */
-  @Nullable
+  // Paimon ALL already streams ADD directly when no manifest has DELETE entries.
+  // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/AbstractFileStoreScan.java#L395-L435
   private static ScanOutcome scanSinglePassAddOnly(
       FileStoreTable table,
       Snapshot snapshot,
@@ -423,17 +441,11 @@ final class PaimonPrimaryKeyBucketScanner {
     Map<BucketKey, MutableBucket> buckets = new LinkedHashMap<>();
     Map<ByteBuffer, Long> activeWatermarks = partitioned ? new HashMap<>() : Collections.emptyMap();
 
-    FileStoreScan rawScan = table.store().newScan().withSnapshot(snapshot).withKind(ScanMode.DELTA);
+    FileStoreScan rawScan = table.store().newScan().withSnapshot(snapshot).withKind(ScanMode.ALL);
     rawScan.dropStats();
     Iterator<ManifestEntry> entries = rawScan.readFileIterator(filteredManifests);
     while (entries.hasNext()) {
       ManifestEntry entry = entries.next();
-      if (entry.kind() == FileKind.DELETE) {
-        return null;
-      }
-      if (entry.kind() != FileKind.ADD) {
-        throw new UnsupportedOperationException("Unknown manifest FileKind: " + entry.kind());
-      }
       PartitionIdentity partition = pool.intern(entry.partition());
       if (partitioned) {
         activeWatermarks.merge(
@@ -530,7 +542,9 @@ final class PaimonPrimaryKeyBucketScanner {
                 left.identity.bytes, right.identity.bytes));
 
     List<PlannedBatch> plannedBatches = new ArrayList<>();
-    long totalBatchManifestOpens = 0L;
+    double readBudget =
+        nativeManifestReadBytes(allManifests) * config.maxBatchManifestReadAmplification;
+    double estimatedReadBytes = partitionPrepassBytes(allManifests);
     int index = 0;
     while (index < sortedPartitions.size()) {
       List<BinaryRow> batchRows = new ArrayList<>();
@@ -556,14 +570,23 @@ final class PaimonPrimaryKeyBucketScanner {
               .withKind(ScanMode.ALL)
               .withPartitionFilter(batchRows);
       batchScan.dropStats();
-      List<ManifestFileMeta> batchManifests =
-          filterManifestsForBatch(allManifests, batchScan.manifestsReader().partitionFilter());
-      totalBatchManifestOpens = saturatedAdd(totalBatchManifestOpens, batchManifests.size());
+      PartitionPredicate predicate = batchScan.manifestsReader().partitionFilter();
+      List<ManifestFileMeta> batchManifests = new ArrayList<>();
+      for (ManifestFileMeta manifest : allManifests) {
+        if (matchesPartitionBatch(manifest, predicate)) {
+          estimatedReadBytes += nativeManifestReadBytes(manifest);
+          if (estimatedReadBytes > readBudget) {
+            plannedBatches.clear();
+            return scanSinglePass(table, snapshot, allManifests, true, hasDeletedEntries, consumer);
+          }
+          batchManifests.add(manifest);
+        }
+      }
       plannedBatches.add(new PlannedBatch(batchScan, batchManifests));
     }
 
-    if (plannedBatches.size() <= 1
-        || totalBatchManifestOpens > config.maxBatchManifestAmplification * allManifests.size()) {
+    if (plannedBatches.size() <= 1) {
+      plannedBatches.clear();
       return scanSinglePass(table, snapshot, allManifests, true, hasDeletedEntries, consumer);
     }
 
@@ -600,26 +623,19 @@ final class PaimonPrimaryKeyBucketScanner {
     }
   }
 
-  private static List<ManifestFileMeta> filterManifestsForBatch(
-      List<ManifestFileMeta> manifests, @Nullable PartitionPredicate predicate) {
+  private static boolean matchesPartitionBatch(
+      ManifestFileMeta manifest, @Nullable PartitionPredicate predicate) {
     if (predicate == null) {
-      return manifests;
+      return true;
     }
-    // Mirrors Paimon 1.4.2 ManifestsReader#filterManifestFileMeta so multi-batch scans prune
-    // manifests in memory without re-reading base/delta manifest-list files per batch:
+    // Mirrors the Paimon 1.4.2 manifest-list partition pruning for an already resolved list.
     // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/ManifestsReader.java#L172-L185
-    List<ManifestFileMeta> selected = new ArrayList<>(manifests.size());
-    for (ManifestFileMeta manifest : manifests) {
-      SimpleStats stats = manifest.partitionStats();
-      if (predicate.test(
-          manifest.numAddedFiles() + manifest.numDeletedFiles(),
-          stats.minValues(),
-          stats.maxValues(),
-          stats.nullCounts())) {
-        selected.add(manifest);
-      }
-    }
-    return selected;
+    SimpleStats stats = manifest.partitionStats();
+    return predicate.test(
+        manifest.numAddedFiles() + manifest.numDeletedFiles(),
+        stats.minValues(),
+        stats.maxValues(),
+        stats.nullCounts());
   }
 
   private static List<MutableBucket> sortBuckets(Map<BucketKey, MutableBucket> buckets) {
