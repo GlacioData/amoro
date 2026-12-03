@@ -25,6 +25,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.mutable
 import scala.util.control.NonFatal
 
+import org.slf4j.LoggerFactory
+
 import org.apache.amoro.producer.core.{ActionResult, ActionStatus, ActionTaskTotals, TargetTable}
 import org.apache.amoro.producer.spi.ProducerBatchExecutor
 
@@ -34,11 +36,19 @@ final private[paimon] class PaimonSnapshotExecutor(
     continueOnFailure: Boolean,
     backend: PaimonSnapshotBackend) extends ProducerBatchExecutor {
 
+  private val log = LoggerFactory.getLogger(classOf[PaimonSnapshotExecutor])
+
   override def execute(
       targets: Seq[TargetTable],
       onResult: (TargetTable, ActionResult) => Unit): Seq[(TargetTable, ActionResult)] = {
     require(concurrency > 0, "tableConcurrency must be positive")
     val runId = UUID.randomUUID().toString
+    log.info(
+      "Starting Paimon snapshot executor: runId={}, targets={}, concurrency={}, continueOnFailure={}",
+      runId,
+      Int.box(targets.size),
+      Int.box(concurrency),
+      Boolean.box(continueOnFailure))
     val names = new AtomicInteger()
     val pool = Executors.newFixedThreadPool(
       concurrency,
@@ -86,7 +96,7 @@ final private[paimon] class PaimonSnapshotExecutor(
       active.put(pending.workId, pending)
       completion.submit(new Callable[Event] {
         override def call(): Event = {
-          try Prepared(pending, backend.prepare(target, runId, pending.workId))
+          try Prepared(pending, backend.prepareOutcome(target, runId, pending.workId))
           catch {
             case error: InterruptedException =>
               Thread.currentThread().interrupt()
@@ -115,9 +125,31 @@ final private[paimon] class PaimonSnapshotExecutor(
     }
 
     def handle(event: Event): Unit = event match {
-      case Prepared(pending, work) =>
+      case Prepared(pending, PaimonSnapshotPreparation.Skipped(reason, metrics)) =>
+        log.warn(
+          "Skipping table during snapshot preparation: runId={}, workId={}, table={}, reason={}",
+          runId,
+          pending.workId,
+          pending.target.raw,
+          reason)
+        finish(
+          pending,
+          ActionResult(
+            ActionStatus.Skipped,
+            Seq.empty,
+            Some(reason),
+            metrics ++ Map("completionState" -> "SKIPPED", "countsComplete" -> "true"),
+            0.0,
+            Some(ActionTaskTotals(0, 0, complete = true))))
+      case Prepared(pending, PaimonSnapshotPreparation.Ready(work)) =>
         seen.get(work.physicalKey) match {
           case Some(primary) =>
+            log.info(
+              "Skipping duplicate physical table: runId={}, workId={}, primaryWorkId={}, table={}",
+              runId,
+              pending.workId,
+              primary,
+              pending.target.raw)
             finish(
               pending,
               ActionResult(
@@ -174,6 +206,12 @@ final private[paimon] class PaimonSnapshotExecutor(
             })
         }
       case FailedPreparation(pending, message) =>
+        log.warn(
+          "Snapshot preparation failed: runId={}, workId={}, table={}, message={}",
+          runId,
+          pending.workId,
+          pending.target.raw,
+          message)
         finish(
           pending,
           PaimonSnapshotTask.failure(Map.empty, "preparation", message, unknown = false))
@@ -298,14 +336,27 @@ final private[paimon] class PaimonSnapshotExecutor(
       submittedAt: Long,
       cleanupSubmitted: Boolean = false)
   sealed private trait Event
-  private case class Prepared(pending: Pending, work: PaimonSnapshotWork) extends Event
+  private case class Prepared(pending: Pending, outcome: PaimonSnapshotPreparation) extends Event
   private case class FailedPreparation(pending: Pending, message: String) extends Event
   private case class Completed(pending: Pending, result: ActionResult) extends Event
+}
+
+sealed private[paimon] trait PaimonSnapshotPreparation
+
+private[paimon] object PaimonSnapshotPreparation {
+  final case class Ready(work: PaimonSnapshotWork) extends PaimonSnapshotPreparation
+  final case class Skipped(reason: String, metrics: Map[String, String] = Map.empty)
+    extends PaimonSnapshotPreparation
 }
 
 private[paimon] trait PaimonSnapshotBackend extends AutoCloseable {
   def sensitiveValues: Seq[String] = Seq.empty
   def prepare(target: TargetTable, runId: String, workId: String): PaimonSnapshotWork
+  def prepareOutcome(
+      target: TargetTable,
+      runId: String,
+      workId: String): PaimonSnapshotPreparation =
+    PaimonSnapshotPreparation.Ready(prepare(target, runId, workId))
   def execute(work: PaimonSnapshotWork): ActionResult
   def available: Boolean
   def cancel(workId: String): Unit

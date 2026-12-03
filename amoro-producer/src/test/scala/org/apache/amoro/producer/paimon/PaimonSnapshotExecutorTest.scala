@@ -238,6 +238,36 @@ class PaimonSnapshotExecutorTest {
     assertEquals(1, backend.closed.get())
   }
 
+  @Test def skippedPreparationDoesNotSubmitCleanupAndContinuesOtherTables(): Unit = {
+    val executed = new AtomicInteger()
+    val backend = new Backend {
+      override def prepareOutcome(
+          target: TargetTable,
+          runId: String,
+          workId: String): PaimonSnapshotPreparation = {
+        if (target.table == "t0") {
+          PaimonSnapshotPreparation.Skipped(
+            "non-paimon table",
+            Map("table" -> target.raw, "skippedReason" -> "non-paimon-table"))
+        } else {
+          PaimonSnapshotPreparation.Ready(prepare(target, runId, workId))
+        }
+      }
+      override def execute(work: PaimonSnapshotWork): ActionResult = {
+        executed.incrementAndGet()
+        success
+      }
+    }
+    val results = new PaimonSnapshotExecutor(2, false, backend).execute(targets(2), (_, _) => ())
+    assertEquals(1, executed.get())
+    val byTable = results.map { case (t, r) => t.table -> r }.toMap
+    assertEquals(ActionStatus.Skipped, byTable("t0").status)
+    assertEquals(Some("non-paimon table"), byTable("t0").message)
+    assertEquals("SKIPPED", byTable("t0").metrics("completionState"))
+    assertEquals("true", byTable("t0").metrics("countsComplete"))
+    assertEquals(ActionStatus.Success, byTable("t1").status)
+  }
+
   private def targets(count: Int): Seq[TargetTable] =
     (0 until count).map(i => TargetTable(s"db.t$i", "db", s"t$i"))
   private def success: ActionResult =

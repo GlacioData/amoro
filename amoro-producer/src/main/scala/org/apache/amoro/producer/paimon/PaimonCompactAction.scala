@@ -127,6 +127,16 @@ class PaimonCompactAction(
     metrics += "metadataAttempts" -> readAttempts.toString
     val properties = readResult match {
       case Right(value) => value
+      case Left(error: NonPaimonTableException) if context.common.tableName.isEmpty =>
+        log.warn(
+          "Skipping non-Paimon table in compact: catalog={}, table={}, reason={}",
+          context.common.catalogName,
+          table.raw,
+          error.reason)
+        return PaimonSqlRunner.skippedNonPaimonResult(
+          table,
+          error.reason,
+          (System.nanoTime() - startNs) / 1e6)
       case Left(error) => return failed("read-options", error, readAttempts)
     }
     val managed =
@@ -154,6 +164,16 @@ class PaimonCompactAction(
     metrics += "effectiveOptionsAttempts" -> metadataAttempts.toString
     val metadata = loaded match {
       case Right(value) => value
+      case Left(error: NonPaimonTableException) if context.common.tableName.isEmpty =>
+        log.warn(
+          "Skipping non-Paimon table in compact: catalog={}, table={}, reason={}",
+          context.common.catalogName,
+          table.raw,
+          error.reason)
+        return PaimonSqlRunner.skippedNonPaimonResult(
+          table,
+          error.reason,
+          (System.nanoTime() - startNs) / 1e6)
       case Left(error) => return failed("read-table-metadata", error, metadataAttempts)
     }
     metrics ++= Map(
@@ -276,7 +296,21 @@ class PaimonCompactAction(
     requireLiteralArguments(context, Seq(context.common.catalogName, table.database, table.table))
     val optionsTable = s"${quoteIdent(context.common.catalogName)}.${quoteIdent(table.database)}." +
       quoteIdent(table.table + "$options")
-    val rows = runner.run(context.spark, s"SELECT `key`, `value` FROM $optionsTable")
+    val rows =
+      try {
+        runner.run(context.spark, s"SELECT `key`, `value` FROM $optionsTable")
+      } catch {
+        case NonFatal(sqlError) =>
+          if (context.spark != null) {
+            try {
+              runner.loadFileStoreTable(context.spark, context.common.catalogName, table)
+            } catch {
+              case nonPaimon: NonPaimonTableException => throw nonPaimon
+              case NonFatal(_) =>
+            }
+          }
+          throw sqlError
+      }
     val pairs = rows.map { row =>
       require(
         row.size == 2 && !row.isNullAt(0) && !row.isNullAt(1),
@@ -379,6 +413,7 @@ class PaimonCompactAction(
       try {
         return (Right(operation), attempt)
       } catch {
+        case error: NonPaimonTableException => return (Left(error), attempt)
         case NonFatal(error) => lastError = error
       }
     }

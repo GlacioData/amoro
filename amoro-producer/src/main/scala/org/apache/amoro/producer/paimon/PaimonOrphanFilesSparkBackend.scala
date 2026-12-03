@@ -25,6 +25,7 @@ import scala.util.control.NonFatal
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.internal.SQLConf
+import org.slf4j.LoggerFactory
 
 import org.apache.amoro.producer.core.{ActionResult, ActionStatus, ProducerContext, TargetTable}
 
@@ -34,6 +35,7 @@ final private[paimon] class PaimonOrphanFilesSparkBackend(
     config: PaimonRemoveOrphanFilesConfig,
     runner: PaimonSqlRunner,
     action: PaimonRemoveOrphanFilesAction) extends PaimonOrphanFilesBackend {
+  private val log = LoggerFactory.getLogger(classOf[PaimonOrphanFilesSparkBackend])
   private val spark = context.spark
   private val sc = spark.sparkContext
   private val loader = Thread.currentThread().getContextClassLoader
@@ -92,7 +94,8 @@ final private[paimon] class PaimonOrphanFilesSparkBackend(
       withSession(slot, workId, pool, target) { session =>
         var attempt = 0
         var table: org.apache.paimon.table.FileStoreTable = null
-        while (table == null) {
+        var skippedNonPaimon: Option[ActionResult] = None
+        while (table == null && skippedNonPaimon.isEmpty) {
           if (Thread.currentThread().isInterrupted)
             throw new InterruptedException("Preparation interrupted")
           attempt += 1
@@ -100,45 +103,60 @@ final private[paimon] class PaimonOrphanFilesSparkBackend(
             val loaded = runner.loadFileStoreTable(session, context.common.catalogName, target)
             require(loaded != null, "Missing Paimon table")
             table = loaded
-          } catch { case NonFatal(error) => if (attempt >= context.common.retryTimes) throw error }
-        }
-        val physical = PaimonSnapshotWork.physicalKey(table)
-        fingerprint = PaimonSnapshotWork.digest(physical)
-        secrets =
-          (secrets ++ PaimonSnapshotErrors.sensitiveValues(table.options().asScala)).distinct
-        val primary = synchronized {
-          seen.get(physical) match {
-            case existing @ Some(_) => existing
-            case None => seen.put(physical, workId); None
+          } catch {
+            case error: NonPaimonTableException if context.common.tableName.isEmpty =>
+              log.warn(
+                "Skipping non-Paimon table in distributed remove-orphan-files: catalog={}, table={}, reason={}",
+                context.common.catalogName,
+                target.raw,
+                error.reason)
+              val skipped = PaimonSqlRunner.skippedNonPaimonResult(target, error.reason)
+              skippedNonPaimon = Some(skipped.copy(metrics = skipped.metrics ++ metrics))
+            case error: NonPaimonTableException =>
+              throw error
+            case NonFatal(error) =>
+              if (attempt >= context.common.retryTimes) throw error
           }
         }
-        primary match {
-          case Some(id) =>
-            ActionResult(
-              ActionStatus.Skipped,
-              Seq.empty,
-              Some("Duplicate physical table; no second cleanup submitted"),
-              metrics ++ Map(
-                "duplicateTarget" -> "true",
-                "primaryWorkId" -> id,
-                "completionState" -> "SKIPPED",
-                "countsComplete" -> "true"),
-              0)
-          case None =>
-            synchronized {
-              if (closing || cancelled(workId) || Thread.currentThread().isInterrupted)
-                throw new InterruptedException("Cleanup cancelled before procedure")
-              entry.entered = true
+        skippedNonPaimon.getOrElse {
+          val physical = PaimonSnapshotWork.physicalKey(table)
+          fingerprint = PaimonSnapshotWork.digest(physical)
+          secrets =
+            (secrets ++ PaimonSnapshotErrors.sensitiveValues(table.options().asScala)).distinct
+          val primary = synchronized {
+            seen.get(physical) match {
+              case existing @ Some(_) => existing
+              case None => seen.put(physical, workId); None
             }
-            // The native procedure can already delete files on the Driver before it submits jobs.
-            // Never retry the CALL, including failures while constructing its distributed plan.
-            val result =
-              action.executeOnce(context.copy(spark = session), target, config, strict = true)
-            result.copy(metrics = result.metrics ++ metrics ++ Map(
-              "completionState" -> "COMPLETED",
-              "countsComplete" -> "true",
-              "metricSemantics" -> "paimon-reported",
-              "preparationAttempts" -> attempt.toString))
+          }
+          primary match {
+            case Some(id) =>
+              ActionResult(
+                ActionStatus.Skipped,
+                Seq.empty,
+                Some("Duplicate physical table; no second cleanup submitted"),
+                metrics ++ Map(
+                  "duplicateTarget" -> "true",
+                  "primaryWorkId" -> id,
+                  "completionState" -> "SKIPPED",
+                  "countsComplete" -> "true"),
+                0)
+            case None =>
+              synchronized {
+                if (closing || cancelled(workId) || Thread.currentThread().isInterrupted)
+                  throw new InterruptedException("Cleanup cancelled before procedure")
+                entry.entered = true
+              }
+              // The native procedure can already delete files on the Driver before it submits jobs.
+              // Never retry the CALL, including failures while constructing its distributed plan.
+              val result =
+                action.executeOnce(context.copy(spark = session), target, config, strict = true)
+              result.copy(metrics = result.metrics ++ metrics ++ Map(
+                "completionState" -> "COMPLETED",
+                "countsComplete" -> "true",
+                "metricSemantics" -> "paimon-reported",
+                "preparationAttempts" -> attempt.toString))
+          }
         }
       }
     } catch {

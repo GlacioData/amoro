@@ -18,10 +18,11 @@
 
 package org.apache.amoro.producer.paimon
 
-import java.net.URLEncoder
+import java.net.{URI, URLEncoder}
 import java.util.{Collections, IdentityHashMap}
 
 import scala.collection.mutable.ArrayBuffer
+import scala.util.control.NonFatal
 
 import com.fasterxml.jackson.core.io.JsonStringEncoder
 
@@ -44,6 +45,34 @@ private[paimon] object PaimonSnapshotErrors {
           if key != null && value != null && value.nonEmpty &&
             SensitiveKey.findFirstIn(key).isDefined => value
     }.toSeq.distinct
+
+  def redactMessage(
+      text: String,
+      secrets: Seq[String] = Seq.empty,
+      maxLen: Int = 1024): String = {
+    if (text == null || text.isEmpty) ""
+    else limit(redact(text, secrets).replace("\r", " ").replace("\n", " "), maxLen)
+  }
+
+  def sanitizeLocation(raw: String, secrets: Seq[String] = Seq.empty): String = {
+    if (raw == null || raw.isEmpty) return "unknown"
+    val stripped =
+      try {
+        val uri = new URI(raw)
+        if (uri.getScheme != null) {
+          val authority = Option(uri.getHost)
+            .map(host => if (uri.getPort != -1) s"$host:${uri.getPort}" else host)
+            .orElse(Option(uri.getAuthority).map(_.replaceAll("^[^@]+@", "")))
+            .orNull
+          new URI(uri.getScheme, authority, uri.getPath, null, null).toString
+        } else {
+          raw
+        }
+      } catch {
+        case NonFatal(_) => raw
+      }
+    redactMessage(stripped, secrets, 512)
+  }
 
   def format(prefix: String, error: Throwable, secrets: Seq[String] = Seq.empty): String = {
     val chain = ArrayBuffer.empty[Throwable]
