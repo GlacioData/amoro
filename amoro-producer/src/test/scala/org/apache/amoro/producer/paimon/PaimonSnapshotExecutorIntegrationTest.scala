@@ -447,6 +447,233 @@ class PaimonSnapshotExecutorIntegrationTest {
       s"final=${finalIds.toSeq.sorted.mkString(",")} tables=${results.size}")
   }
 
+  @Test def executorModeSkipsNonPaimonTablesAndIsolatesWorkerSessions(): Unit = {
+    spark.stop()
+    SparkSession.clearActiveSession()
+    SparkSession.clearDefaultSession()
+    spark = sessionBuilder("local[2]")
+      .config("spark.sql.warehouse.dir", directory.resolve("spark").toUri.toString)
+      .config("spark.sql.catalog.spark_catalog", "org.apache.paimon.spark.SparkGenericCatalog")
+      .config("spark.sql.catalog.spark_catalog.type", "filesystem")
+      .config(
+        "spark.sql.catalog.spark_catalog.warehouse",
+        directory.resolve("generic").toUri.toString)
+      .getOrCreate()
+    spark.sparkContext.setLogLevel("WARN")
+    Files.createDirectories(directory.resolve("generic/db.db"))
+    spark.sql("CREATE DATABASE IF NOT EXISTS spark_catalog.db")
+    spark.sql("CREATE TABLE spark_catalog.db.paimon_exec (id INT) USING paimon " +
+      "TBLPROPERTIES ('bucket'='-1','write-only'='true','snapshot.num-retained.min'='1'," +
+      "'snapshot.num-retained.max'='2','snapshot.time-retained'='0 ms','snapshot.expire.limit'='10')")
+    (1 to 4).foreach(i => spark.sql(s"INSERT INTO spark_catalog.db.paimon_exec VALUES ($i)"))
+    spark.sql("CREATE TABLE spark_catalog.db.parquet_exec (id INT) USING parquet")
+    spark.sql("INSERT INTO spark_catalog.db.parquet_exec VALUES (1)")
+    spark.sql(
+      "CREATE VIEW spark_catalog.db.view_exec AS SELECT id FROM spark_catalog.db.parquet_exec")
+
+    val dbCommon = CommonProducerConfig(
+      "paimon",
+      "expire-snapshots",
+      "spark_catalog",
+      Some("db"),
+      None,
+      None,
+      2,
+      true)
+    val action = new PaimonExpireSnapshotsAction()
+    val config = action.parse(ProducerCliParser.parseMerged(
+      action.options,
+      Array("--executionMode", "executor", "--tableConcurrency", "2")))
+    val targets = PaimonFormatAdapter.listTables(spark, dbCommon, "db")
+    val results = ProducerApp.executeTables(
+      ProducerContext(spark, dbCommon, PaimonFormatAdapter),
+      action,
+      config,
+      targets)
+    val byName = results.map { case (t, r) => t.table -> r }.toMap
+    assertEquals(ActionStatus.Success, byName("paimon_exec").status)
+    assertEquals(ActionStatus.Skipped, byName("parquet_exec").status)
+    assertEquals("true", byName("parquet_exec").metrics("countsComplete"))
+    assertEquals(ActionStatus.Skipped, byName("view_exec").status)
+    assertEquals(
+      1,
+      spark.sql(
+        "SELECT snapshot_id FROM spark_catalog.db.`paimon_exec$snapshots`").collect().length)
+
+    // Explicit --tableName in executor mode must fail rather than skip non-Paimon tables.
+    val explicitContext = ProducerContext(
+      spark,
+      dbCommon.copy(tableName = Some("parquet_exec")),
+      PaimonFormatAdapter)
+    val explicitResult = ProducerApp.executeTables(
+      explicitContext,
+      action,
+      config,
+      Seq(TargetTable("db.parquet_exec", "db", "parquet_exec"))).head._2
+    assertEquals(ActionStatus.Failed, explicitResult.status)
+    assertEquals("preparation", explicitResult.metrics("failurePhase"))
+
+    // Whole-database scans in compact and compact-manifest also skip non-Paimon tables cleanly.
+    val compactAction = new PaimonCompactAction()
+    val compactCfg = compactAction.parse(
+      ProducerCliParser.parseMerged(compactAction.options, Array("--version", "1.3")))
+    val compactSkipped = compactAction.execute(
+      ProducerContext(spark, dbCommon.copy(action = "compact"), PaimonFormatAdapter),
+      TargetTable("db.parquet_exec", "db", "parquet_exec"),
+      compactCfg)
+    assertEquals(ActionStatus.Skipped, compactSkipped.status)
+    assertEquals("non-paimon-table", compactSkipped.metrics("skippedReason"))
+
+    val manifestAction = new PaimonCompactManifestAction()
+    val manifestCfg = manifestAction.parse(
+      ProducerCliParser.parseMerged(manifestAction.options, Array.empty[String]))
+    val manifestSkipped = manifestAction.execute(
+      ProducerContext(spark, dbCommon.copy(action = "compact-manifest"), PaimonFormatAdapter),
+      TargetTable("db.view_exec", "db", "view_exec"),
+      manifestCfg)
+    assertEquals(ActionStatus.Skipped, manifestSkipped.status)
+    assertEquals("non-paimon-table", manifestSkipped.metrics("skippedReason"))
+
+    val orphanAction = new PaimonRemoveOrphanFilesAction()
+    val orphanCfg = orphanAction.parse(
+      ProducerCliParser.parseMerged(orphanAction.options, Array("--mode", "local")))
+    val orphanSkipped = orphanAction.execute(
+      ProducerContext(spark, dbCommon.copy(action = "remove-orphan-files"), PaimonFormatAdapter),
+      TargetTable("db.parquet_exec", "db", "parquet_exec"),
+      orphanCfg)
+    assertEquals(ActionStatus.Skipped, orphanSkipped.status)
+    assertEquals("non-paimon-table", orphanSkipped.metrics("skippedReason"))
+
+    spark.conf.set("spark.sql.test.customMarker", "inherited-conf")
+    val backend = new PaimonSnapshotSparkBackend(
+      ProducerContext(spark, dbCommon, PaimonFormatAdapter),
+      config.asInstanceOf[PaimonExpireSnapshotsConfig],
+      SparkPaimonSqlRunner)
+    try {
+      val sMain = backend.sessionForCurrentThread()
+      val (s1First, s1Second, marker) = java.util.concurrent.CompletableFuture.supplyAsync(
+        new java.util.function.Supplier[(SparkSession, SparkSession, String)] {
+          override def get(): (SparkSession, SparkSession, String) = {
+            val first = backend.sessionForCurrentThread()
+            val second = backend.sessionForCurrentThread()
+            (first, second, first.conf.get("spark.sql.test.customMarker"))
+          }
+        }).get(5, TimeUnit.SECONDS)
+      assertNotSame(spark, sMain)
+      assertNotSame(spark, s1First)
+      assertNotSame(sMain, s1First)
+      assertSame(s1First, s1Second)
+      assertSame(spark.sparkContext, s1First.sparkContext)
+      assertEquals("inherited-conf", marker)
+
+      val work = backend.prepare(
+        TargetTable("db.paimon_exec", "db", "paimon_exec"),
+        "run-exec",
+        "work-exec")
+      val countBeforeExecute = backend.cachedSessionCount
+      val cleanupResult = java.util.concurrent.CompletableFuture.supplyAsync(
+        new java.util.function.Supplier[ActionResult] {
+          override def get(): ActionResult = backend.execute(work)
+        }).get(10, TimeUnit.SECONDS)
+      assertEquals(ActionStatus.Success, cleanupResult.status)
+      assertEquals(
+        countBeforeExecute,
+        backend.cachedSessionCount,
+        "execute(work) must not allocate a SparkSession on cleanup threads")
+    } finally backend.close()
+    assertEquals(0, backend.cachedSessionCount)
+    assertThrows(classOf[IllegalStateException], () => backend.sessionForCurrentThread())
+  }
+
+  @Test def tableLevelSecretsAreRedactedWhenPreparationFailsAfterLoadingTable(): Unit = {
+    spark.sql("CREATE TABLE paimon.db.secret_tbl (id INT) USING paimon " +
+      "TBLPROPERTIES ('bucket'='-1','write-only'='true','fs.s3a.secret.key'='table-secret-xyz')")
+    spark.sql("INSERT INTO paimon.db.secret_tbl VALUES (1)")
+    val failingRunner = new PaimonSqlRunner {
+      override def run(s: SparkSession, sqlText: String): Seq[org.apache.spark.sql.Row] =
+        SparkPaimonSqlRunner.run(s, sqlText)
+      override def readExplicitProperties(
+          s: SparkSession,
+          catalogName: String,
+          t: TargetTable): Map[String, String] =
+        throw new RuntimeException("Options query leaked table-secret-xyz")
+    }
+    val cfg = PaimonExpireSnapshotsConfig(
+      retainMax = 5,
+      retainMin = 1,
+      maxDeletes = 10,
+      procedureOptions = "",
+      executionMode = "executor",
+      tableConcurrency = 1)
+    val backend = new PaimonSnapshotSparkBackend(
+      ProducerContext(spark, common.copy(retryTimes = 1), PaimonFormatAdapter),
+      cfg,
+      failingRunner)
+    val result = new PaimonSnapshotExecutor(1, true, backend).execute(
+      Seq(target("secret_tbl")),
+      (_, _) => ()).head._2
+    assertEquals(ActionStatus.Failed, result.status)
+    assertEquals("preparation", result.metrics("failurePhase"))
+    assertFalse(result.message.get.contains("table-secret-xyz"), result.message.get)
+    assertTrue(result.message.get.contains("[REDACTED]"), result.message.get)
+  }
+
+  @Test def v1TableWithPaimonMetadataRaisesIllegalStateInsteadOfSkipping(): Unit = {
+    import org.apache.spark.sql.catalyst.TableIdentifier
+    import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
+    import org.apache.spark.sql.connector.catalog.Table
+    import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
+
+    val nonSparkTable = org.mockito.Mockito.mock(classOf[Table])
+    org.mockito.Mockito.when(nonSparkTable.properties()).thenReturn(
+      java.util.Collections.singletonMap("provider", "parquet"))
+
+    val brokenPaimon = CatalogTable(
+      identifier = TableIdentifier("broken_paimon", Some("db")),
+      tableType = CatalogTableType.EXTERNAL,
+      storage = CatalogStorageFormat.empty.copy(
+        locationUri = Some(java.net.URI.create(
+          "s3a://ak:secretKey123@my-bucket/warehouse/db.db/broken_paimon?token=tok456#frag")),
+        inputFormat = Some("org.apache.paimon.hive.mapred.PaimonInputFormat")),
+      schema = StructType(Seq(StructField("id", IntegerType))),
+      provider = Some("paimon"))
+    val paimonError = SparkPaimonSqlRunner.classifyNonSparkTable(
+      "spark_catalog",
+      target("broken_paimon"),
+      nonSparkTable,
+      Some(brokenPaimon))
+    assertTrue(paimonError.isInstanceOf[IllegalStateException])
+    assertFalse(paimonError.isInstanceOf[NonPaimonTableException])
+    assertTrue(
+      paimonError.getMessage.contains("s3a://my-bucket/warehouse/db.db/broken_paimon"),
+      paimonError.getMessage)
+    assertFalse(paimonError.getMessage.contains("secretKey123"), paimonError.getMessage)
+    assertFalse(paimonError.getMessage.contains("tok456"), paimonError.getMessage)
+
+    val storageHandlerTable = org.mockito.Mockito.mock(classOf[Table])
+    org.mockito.Mockito.when(storageHandlerTable.properties()).thenReturn(
+      java.util.Collections.singletonMap(
+        "storage_handler",
+        "org.apache.paimon.hive.PaimonStorageHandler"))
+    val handlerError = SparkPaimonSqlRunner.classifyNonSparkTable(
+      "spark_catalog",
+      target("handler_paimon"),
+      storageHandlerTable,
+      None)
+    assertTrue(handlerError.isInstanceOf[IllegalStateException])
+
+    val regularHive = brokenPaimon.copy(
+      identifier = TableIdentifier("hive_parquet", Some("db")),
+      storage = CatalogStorageFormat.empty,
+      provider = Some("parquet"))
+    val nonPaimonError = SparkPaimonSqlRunner.classifyNonSparkTable(
+      "spark_catalog",
+      target("hive_parquet"),
+      nonSparkTable,
+      Some(regularHive))
+    assertTrue(nonPaimonError.isInstanceOf[NonPaimonTableException])
+  }
+
   private def sessionBuilder(
       master: String,
       dynamicAllocation: Boolean = false): SparkSession.Builder = {

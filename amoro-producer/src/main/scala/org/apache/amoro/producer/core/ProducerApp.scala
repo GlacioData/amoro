@@ -22,12 +22,16 @@ import java.util.Locale
 
 import scala.util.control.NonFatal
 
-import org.apache.spark.SparkEnv
+import org.apache.spark.{SparkConf, SparkEnv}
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.internal.SQLConf
+import org.slf4j.LoggerFactory
 
 import org.apache.amoro.producer.spi.{ActionConfig, LakeFormatAdapter, ProducerAction, ProducerRuntimeValidationException}
 
 object ProducerApp {
+
+  private val log = LoggerFactory.getLogger("org.apache.amoro.producer.core.ProducerApp")
 
   def run(args: Array[String], adapters: Seq[LakeFormatAdapter]): Unit = {
     val code = runInternal(args, adapters)
@@ -94,11 +98,39 @@ object ProducerApp {
       stopSpark = overrides.isEmpty || previousEnv == null || (previousEnv ne SparkEnv.get)
       val context = ProducerContext(spark, common, adapter)
       action.validateRuntime(context, actionConfig)
+      logSparkCatalogContext(spark, common)
       val targets = TableResolver.resolveTargets(spark, adapter, common)
+      log.info(
+        "Resolved producer targets: format={}, action={}, catalog={}, database={}, table={}, regex={}, count={}",
+        common.format,
+        common.action,
+        common.catalogName,
+        common.databaseName.getOrElse(""),
+        common.tableName.getOrElse(""),
+        common.tableNameRegex.getOrElse(""),
+        Int.box(targets.size))
       printTargets(common, targets)
       val results = executeTables(context, action, actionConfig, targets)
       val summary = printSummary(common, results, targets.size)
-      if (summary.failedTables.nonEmpty) 1 else 0
+      if (summary.failedTables.nonEmpty) {
+        log.warn(
+          "Producer run finished with failed tables: catalog={}, action={}, success={}, failed={}, skipped={}",
+          common.catalogName,
+          common.action,
+          Int.box(summary.successTables.size),
+          Int.box(summary.failedTables.size),
+          Int.box(summary.skippedTables.size))
+        1
+      } else {
+        log.info(
+          "Producer run finished: catalog={}, action={}, success={}, failed={}, skipped={}",
+          common.catalogName,
+          common.action,
+          Int.box(summary.successTables.size),
+          Int.box(summary.failedTables.size),
+          Int.box(summary.skippedTables.size))
+        0
+      }
     } catch {
       case exception: ProducerRuntimeValidationException =>
         println(s"运行配置错误: ${exception.getMessage}")
@@ -115,8 +147,120 @@ object ProducerApp {
 
   private def createSparkSession(overrides: Map[String, String]): SparkSession = {
     val builder = SparkSession.builder()
+    val existingSession = SparkSession.getActiveSession
+      .orElse(SparkSession.getDefaultSession)
+      .filter(session => Option(session.sparkContext).exists(!_.isStopped))
+    if (existingSession.isEmpty) {
+      // Enable Hive metastore support automatically when Spark Hive classes are on the classpath,
+      // so SparkGenericCatalog (spark_catalog) delegates to Hive instead of InMemoryCatalog.
+      // https://spark.apache.org/docs/3.5.4/sql-data-sources-hive-tables.html
+      configureHiveSupport(
+        builder,
+        overrides = overrides,
+        activeContextConf = Option(SparkEnv.get).map(_.conf))
+    } else {
+      log.debug("Reusing existing SparkSession; skipping enableHiveSupport()")
+    }
     overrides.foreach { case (key, value) => builder.config(key, value) }
     builder.getOrCreate()
+  }
+
+  private[core] def configureHiveSupport(
+      builder: SparkSession.Builder,
+      conf: SparkConf = new SparkConf(),
+      enableHive: SparkSession.Builder => Unit = _.enableHiveSupport(),
+      overrides: Map[String, String] = Map.empty,
+      activeContextConf: Option[SparkConf] = None): Boolean = {
+    val key = "spark.sql.catalogImplementation"
+    val explicitImpl = overrides
+      .get(key)
+      .orElse(activeContextConf.flatMap(_.getOption(key)))
+      .orElse(conf.getOption(key))
+      .map(_.trim.toLowerCase(Locale.ROOT))
+    explicitImpl match {
+      case Some("hive") | None =>
+        try {
+          enableHive(builder)
+          log.info(
+            "Enabled Spark Hive support (explicit catalogImplementation={})",
+            explicitImpl.getOrElse("unset"))
+          true
+        } catch {
+          case error: IllegalArgumentException =>
+            log.warn(
+              "Could not enable Spark Hive support (explicit catalogImplementation={}, errorClass={}): {}",
+              explicitImpl.getOrElse("unset"),
+              error.getClass.getSimpleName,
+              Option(error.getMessage).getOrElse(""))
+            false
+        }
+      case Some(other) =>
+        log.info(
+          "Using explicit spark.sql.catalogImplementation={}; skipping enableHiveSupport()",
+          other)
+        false
+    }
+  }
+
+  private[producer] def withActiveSession[T](spark: SparkSession)(body: => T): T = {
+    if (spark == null) return body
+    val previous = SparkSession.getActiveSession
+    SparkSession.setActiveSession(spark)
+    try {
+      Option(spark.sessionState).flatMap(state => Option(state.conf)) match {
+        case Some(conf) => SQLConf.withExistingConf(conf)(body)
+        case None => body
+      }
+    } finally {
+      previous match {
+        case Some(session) => SparkSession.setActiveSession(session)
+        case None => SparkSession.clearActiveSession()
+      }
+    }
+  }
+
+  private[producer] def describeCatalogContext(
+      spark: SparkSession,
+      catalogName: String): (String, String, String) = {
+    if (spark == null) return ("unavailable", "unavailable", "unavailable")
+    withActiveSession(spark) {
+      val sessionConf = Option(spark.sessionState).flatMap(state => Option(state.conf))
+      val sparkConf = Option(spark.sparkContext).map(_.getConf)
+      val catalogImpl = sessionConf
+        .map(_.getConfString("spark.sql.catalogImplementation", "in-memory"))
+        .orElse(sparkConf.map(_.get("spark.sql.catalogImplementation", "in-memory")))
+        .getOrElse("unavailable")
+      val defaultCatalog = sessionConf
+        .map(_.getConfString("spark.sql.defaultCatalog", "spark_catalog"))
+        .orElse(sparkConf.map(_.get("spark.sql.defaultCatalog", "spark_catalog")))
+        .getOrElse("unavailable")
+      val catalogClass =
+        try {
+          Option(spark.sessionState)
+            .map(_.catalogManager.catalog(catalogName).getClass.getName)
+            .getOrElse("unavailable")
+        } catch {
+          case NonFatal(error) => s"unavailable(${error.getClass.getSimpleName})"
+        }
+      (catalogClass, catalogImpl, defaultCatalog)
+    }
+  }
+
+  private def logSparkCatalogContext(spark: SparkSession, common: CommonProducerConfig): Unit = {
+    if (spark == null) return
+    try {
+      val (catalogClass, catalogImpl, defaultCatalog) =
+        describeCatalogContext(spark, common.catalogName)
+      log.info(
+        "Spark catalog context: targetCatalog={}, catalogClass={}, catalogImplementation={}, defaultCatalog={}",
+        common.catalogName,
+        catalogClass,
+        catalogImpl,
+        defaultCatalog)
+    } catch {
+      case NonFatal(error) =>
+        log.debug("Failed to inspect Spark catalog context: {}", error.getClass.getSimpleName)
+    }
   }
 
   def resolveAdapter(format: String, adapters: Seq[LakeFormatAdapter]): LakeFormatAdapter = {

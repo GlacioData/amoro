@@ -168,4 +168,24 @@ class PaimonSnapshotErrorsTest {
       message,
       new com.fasterxml.jackson.databind.ObjectMapper().readTree(json).get("message").asText())
   }
+
+  @Test def redactMessageAndSanitizeLocationStripCredentialsAndSecrets(): Unit = {
+    val redacted = PaimonSnapshotErrors.redactMessage(
+      "Error opening s3a://ak:sk123@bucket/path?token=tok456 detail=table-secret\nline2",
+      Seq("table-secret"))
+    assertFalse(redacted.contains("sk123"), redacted)
+    assertFalse(redacted.contains("tok456"), redacted)
+    assertFalse(redacted.contains("table-secret"), redacted)
+    assertFalse(redacted.contains("\n"), redacted)
+
+    val sanitized = PaimonSnapshotErrors.sanitizeLocation(
+      "s3a://myUser:mySecret@my-bucket/warehouse/db.db/tbl?X-Amz-Signature=sig789#frag")
+    assertEquals("s3a://my-bucket/warehouse/db.db/tbl", sanitized)
+
+    val malformed = PaimonSnapshotErrors.sanitizeLocation(
+      "not a valid uri https://u:pass999@host/p secretVal",
+      Seq("secretVal"))
+    assertFalse(malformed.contains("pass999"), malformed)
+    assertFalse(malformed.contains("secretVal"), malformed)
+  }
 }

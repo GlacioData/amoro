@@ -263,6 +263,86 @@ class PaimonExpireSnapshotsIntegrationTest {
     assertEquals(before, data("native_policy"))
   }
 
+  @Test
+  def sparkGenericCatalogSkipsNonPaimonTablesInDatabaseModeAndRejectsExplicitTarget(): Unit = {
+    spark.stop()
+    SparkSession.clearActiveSession()
+    SparkSession.clearDefaultSession()
+    spark = SparkSession.builder().master("local[2]").appName("producer-generic-catalog-test")
+      .config("spark.ui.enabled", "false")
+      .config("spark.driver.host", "127.0.0.1")
+      .config("spark.driver.bindAddress", "127.0.0.1")
+      .config("spark.sql.shuffle.partitions", "2")
+      .config("spark.sql.warehouse.dir", directory.resolve("spark").toUri.toString)
+      .config("spark.sql.catalog.spark_catalog", "org.apache.paimon.spark.SparkGenericCatalog")
+      .config("spark.sql.catalog.spark_catalog.type", "filesystem")
+      .config(
+        "spark.sql.catalog.spark_catalog.warehouse",
+        directory.resolve("generic").toUri.toString)
+      .config(
+        "spark.sql.extensions",
+        "org.apache.paimon.spark.extensions.PaimonSparkSessionExtensions")
+      .getOrCreate()
+    spark.sparkContext.setLogLevel("WARN")
+    Files.createDirectories(directory.resolve("generic/db.db"))
+    spark.sql("CREATE DATABASE IF NOT EXISTS spark_catalog.db")
+    spark.sql("CREATE TABLE spark_catalog.db.paimon_tbl (id INT) USING paimon " +
+      "TBLPROPERTIES ('bucket'='-1','write-only'='true','snapshot.num-retained.min'='1'," +
+      "'snapshot.num-retained.max'='2','snapshot.time-retained'='0 ms','snapshot.expire.limit'='10')")
+    (1 to 4).foreach(i => spark.sql(s"INSERT INTO spark_catalog.db.paimon_tbl VALUES ($i)"))
+    spark.sql("CREATE TABLE spark_catalog.db.parquet_tbl (id INT) USING parquet")
+    spark.sql("INSERT INTO spark_catalog.db.parquet_tbl VALUES (1)")
+    spark.sql(
+      "CREATE VIEW spark_catalog.db.view_tbl AS SELECT id FROM spark_catalog.db.parquet_tbl")
+
+    val targets = PaimonFormatAdapter.listTables(
+      spark,
+      CommonProducerConfig(
+        "paimon",
+        "expire-snapshots",
+        "spark_catalog",
+        Some("db"),
+        None,
+        None,
+        2,
+        true),
+      "db")
+    assertEquals(Set("paimon_tbl", "parquet_tbl", "view_tbl"), targets.map(_.table).toSet)
+
+    val action = new PaimonExpireSnapshotsAction()
+    val config = action.parse(ProducerCliParser.parseMerged(action.options, Array.empty[String]))
+    val dbCommon = CommonProducerConfig(
+      "paimon",
+      "expire-snapshots",
+      "spark_catalog",
+      Some("db"),
+      None,
+      None,
+      2,
+      true)
+    val results = ProducerApp.executeTables(
+      ProducerContext(spark, dbCommon, PaimonFormatAdapter),
+      action,
+      config,
+      targets)
+    val byName = results.map { case (t, r) => t.table -> r }.toMap
+    assertEquals(ActionStatus.Success, byName("paimon_tbl").status)
+    assertEquals(ActionStatus.Skipped, byName("parquet_tbl").status)
+    assertEquals(ActionStatus.Skipped, byName("view_tbl").status)
+    assertEquals(
+      1,
+      spark.sql("SELECT snapshot_id FROM spark_catalog.db.`paimon_tbl$snapshots`").collect().length)
+
+    val singleCommon = dbCommon.copy(tableName = Some("parquet_tbl"))
+    assertThrows(
+      classOf[NonPaimonTableException],
+      () =>
+        action.execute(
+          ProducerContext(spark, singleCommon, PaimonFormatAdapter),
+          TargetTable("db.parquet_tbl", "db", "parquet_tbl"),
+          config))
+  }
+
   private def createTable(name: String, options: String): Unit = {
     spark.sql(s"CREATE TABLE paimon.db.$name (id INT) USING paimon " +
       s"TBLPROPERTIES ('bucket'='-1','write-only'='true'$options)")

@@ -151,6 +151,88 @@ class PaimonFormatAdapterTest {
     assertTrue(adapter.listTables(null, commonConfig, "db").isEmpty)
   }
 
+  @Test
+  def listTablesFallsBackToPaimonCatalogOnlyOnNoSuchNamespace(): Unit = {
+    import org.apache.spark.sql.catalyst.analysis.NoSuchNamespaceException
+
+    val failingNamespaceRunner = new PaimonSqlRunner {
+      override def run(spark: SparkSession, sqlText: String): Seq[Row] =
+        throw new NoSuchNamespaceException(Array("db"))
+    }
+    var observedFallback = false
+    val fallbackAdapter = new PaimonFormatAdapter(failingNamespaceRunner) {
+      override protected def listFromPaimonCatalog(
+          spark: SparkSession,
+          catalogName: String,
+          database: String,
+          fallbackForMissingNamespace: Boolean): Option[Seq[String]] = {
+        observedFallback = fallbackForMissingNamespace
+        Some(Seq("hms_only_1", "hms_only_2"))
+      }
+    }
+    assertEquals(
+      Seq(
+        TargetTable("db.hms_only_1", "db", "hms_only_1"),
+        TargetTable("db.hms_only_2", "db", "hms_only_2")),
+      fallbackAdapter.listTables(null, commonConfig, "db"))
+    assertTrue(observedFallback)
+
+    val emptyDbAdapter = new PaimonFormatAdapter(failingNamespaceRunner) {
+      override protected def listFromPaimonCatalog(
+          spark: SparkSession,
+          catalogName: String,
+          database: String,
+          fallbackForMissingNamespace: Boolean): Option[Seq[String]] = Some(Seq.empty)
+    }
+    assertTrue(emptyDbAdapter.listTables(null, commonConfig, "db").isEmpty)
+
+    val missingDbAdapter = new PaimonFormatAdapter(failingNamespaceRunner) {
+      override protected def listFromPaimonCatalog(
+          spark: SparkSession,
+          catalogName: String,
+          database: String,
+          fallbackForMissingNamespace: Boolean): Option[Seq[String]] = None
+    }
+    assertThrows(
+      classOf[NoSuchNamespaceException],
+      () => missingDbAdapter.listTables(null, commonConfig, "db"))
+  }
+
+  @Test
+  def listTablesPropagatesNonNamespaceFailuresWithoutSwallowing(): Unit = {
+    val brokenRunner = new PaimonSqlRunner {
+      override def run(spark: SparkSession, sqlText: String): Seq[Row] =
+        throw new IllegalStateException("HMS connection refused")
+    }
+    val adapter = new PaimonFormatAdapter(brokenRunner) {
+      override protected def listFromPaimonCatalog(
+          spark: SparkSession,
+          catalogName: String,
+          database: String,
+          fallbackForMissingNamespace: Boolean): Option[Seq[String]] = Some(Seq("stale_table"))
+    }
+    val error = assertThrows(
+      classOf[IllegalStateException],
+      () => adapter.listTables(null, commonConfig, "db"))
+    assertEquals("HMS connection refused", error.getMessage)
+  }
+
+  @Test
+  def listTablesDeduplicatesCaseInsensitivelyByDefault(): Unit = {
+    val runner = new FakeRunner(Seq(Row("db", "Orders", false)))
+    val adapter = new PaimonFormatAdapter(runner) {
+      override protected def listFromPaimonCatalog(
+          spark: SparkSession,
+          catalogName: String,
+          database: String,
+          fallbackForMissingNamespace: Boolean): Option[Seq[String]] =
+        Some(Seq("orders", "LineItems"))
+    }
+    assertEquals(
+      Seq(TargetTable("db.Orders", "db", "Orders"), TargetTable("db.LineItems", "db", "LineItems")),
+      adapter.listTables(null, commonConfig, "db"))
+  }
+
   private def commonConfig: CommonProducerConfig = {
     CommonProducerConfig(
       format = "paimon",

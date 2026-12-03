@@ -18,6 +18,8 @@
 
 package org.apache.amoro.producer.paimon
 
+import org.slf4j.LoggerFactory
+
 import org.apache.amoro.producer.core.{ActionOption, ActionResult, ActionStatus, ActionTaskResult, CommonProducerConfig, ProducerContext, ProducerParsedOptions, RetryMode, TargetTable}
 import org.apache.amoro.producer.paimon.PaimonSqlUtils.{fieldOpt, quoteIdent, sqlString, valueAt}
 import org.apache.amoro.producer.spi.{ActionConfig, ProducerAction}
@@ -26,6 +28,8 @@ final case class PaimonCompactManifestConfig(procedureOptions: String) extends A
 
 class PaimonCompactManifestAction(runner: PaimonSqlRunner = SparkPaimonSqlRunner)
   extends ProducerAction {
+
+  private val log = LoggerFactory.getLogger(classOf[PaimonCompactManifestAction])
 
   override def name: String = "compact-manifest"
 
@@ -50,6 +54,22 @@ class PaimonCompactManifestAction(runner: PaimonSqlRunner = SparkPaimonSqlRunner
       actionConfig: ActionConfig): ActionResult = {
     val config = asCompactManifestConfig(actionConfig)
     val startNs = System.nanoTime()
+    if (context.spark != null) {
+      try {
+        runner.loadFileStoreTable(context.spark, context.common.catalogName, table)
+      } catch {
+        case error: NonPaimonTableException if context.common.tableName.isEmpty =>
+          log.warn(
+            "Skipping non-Paimon table in compact-manifest: catalog={}, table={}, reason={}",
+            context.common.catalogName,
+            table.raw,
+            error.reason)
+          return PaimonSqlRunner.skippedNonPaimonResult(
+            table,
+            error.reason,
+            (System.nanoTime() - startNs) / 1e6)
+      }
+    }
     val sqlText =
       PaimonCompactManifestAction.buildCompactManifestSql(
         context.common.catalogName,

@@ -29,6 +29,7 @@ import org.apache.paimon.CoreOptions
 import org.apache.paimon.utils.ParameterUtils
 import org.apache.spark.SparkEnv
 import org.apache.spark.sql.Row
+import org.slf4j.LoggerFactory
 
 import org.apache.amoro.producer.core.{ActionOption, ActionResult, ActionStatus, ActionTaskResult, CommonProducerConfig, ProducerContext, ProducerParsedOptions, RetryMode, TargetTable}
 import org.apache.amoro.producer.paimon.PaimonSqlUtils.{fieldOpt, quoteIdent, sqlString, valueAt}
@@ -47,6 +48,8 @@ final case class PaimonExpireSnapshotsConfig(
 
 class PaimonExpireSnapshotsAction(runner: PaimonSqlRunner = SparkPaimonSqlRunner)
   extends ProducerAction {
+
+  private val log = LoggerFactory.getLogger(classOf[PaimonExpireSnapshotsAction])
 
   override def name: String = "expire-snapshots"
 
@@ -160,6 +163,24 @@ class PaimonExpireSnapshotsAction(runner: PaimonSqlRunner = SparkPaimonSqlRunner
     val startNs = System.nanoTime()
     val requested = asExpireSnapshotsConfig(actionConfig)
     require(requested.executionMode == "driver", "Executor mode requires the batch execution path")
+    if (context.spark != null) {
+      try {
+        withRetry(context, table, "校验 Paimon 表元数据") {
+          runner.loadFileStoreTable(context.spark, context.common.catalogName, table)
+        }
+      } catch {
+        case error: NonPaimonTableException if context.common.tableName.isEmpty =>
+          log.warn(
+            "Skipping non-Paimon table in driver expire-snapshots: catalog={}, table={}, reason={}",
+            context.common.catalogName,
+            table.raw,
+            error.reason)
+          return PaimonSqlRunner.skippedNonPaimonResult(
+            table,
+            error.reason,
+            (System.nanoTime() - startNs) / 1e6)
+      }
+    }
     val (properties, _) = withRetry(context, table, "读取 snapshot 配置") {
       runner.readExplicitProperties(context.spark, context.common.catalogName, table)
     }
@@ -167,6 +188,14 @@ class PaimonExpireSnapshotsAction(runner: PaimonSqlRunner = SparkPaimonSqlRunner
       runner.expireSnapshotsSupportsOptions(context.spark, context.common.catalogName)
     }
     val config = PaimonSnapshotRetention.resolveConfig(requested, properties, supportsOptions)
+    log.info(
+      "Starting driver expire-snapshots: catalog={}, table={}, retainMin={}, retainMax={}, maxDeletes={}, supportsOptions={}",
+      context.common.catalogName,
+      table.raw,
+      Int.box(config.retainMin),
+      Int.box(config.retainMax),
+      Long.box(config.maxDeletes),
+      Boolean.box(supportsOptions))
     if (!supportsOptions) {
       val options = ParameterUtils.parseCommaSeparatedKeyValues(config.procedureOptions).asScala
       val defaults = ParameterUtils.parseCommaSeparatedKeyValues(
@@ -258,6 +287,8 @@ class PaimonExpireSnapshotsAction(runner: PaimonSqlRunner = SparkPaimonSqlRunner
       try {
         return (body, attempt)
       } catch {
+        case error: NonPaimonTableException =>
+          throw error
         case NonFatal(t) =>
           lastError = t
           if (attempt == context.common.retryTimes) {

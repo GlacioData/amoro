@@ -18,6 +18,8 @@
 
 package org.apache.amoro.producer.paimon
 
+import org.slf4j.LoggerFactory
+
 import org.apache.amoro.producer.core.{ActionOption, ActionResult, ActionStatus, ActionTaskResult, CommonProducerConfig, ProducerContext, ProducerParsedOptions, RetryMode, TargetTable}
 import org.apache.amoro.producer.paimon.PaimonSqlUtils.{fieldOpt, quoteIdent, sqlString, valueAt}
 import org.apache.amoro.producer.spi.{ActionConfig, ProducerAction, ProducerBatchExecutor}
@@ -31,6 +33,8 @@ final case class PaimonRemoveOrphanFilesConfig(
 
 class PaimonRemoveOrphanFilesAction(runner: PaimonSqlRunner = SparkPaimonSqlRunner)
   extends ProducerAction {
+
+  private val log = LoggerFactory.getLogger(classOf[PaimonRemoveOrphanFilesAction])
 
   override def name: String = "remove-orphan-files"
 
@@ -106,7 +110,24 @@ class PaimonRemoveOrphanFilesAction(runner: PaimonSqlRunner = SparkPaimonSqlRunn
       context: ProducerContext,
       table: TargetTable,
       actionConfig: ActionConfig): ActionResult = {
+    val startNs = System.nanoTime()
     val config = asRemoveOrphanFilesConfig(actionConfig)
+    if (context.spark != null) {
+      try {
+        runner.loadFileStoreTable(context.spark, context.common.catalogName, table)
+      } catch {
+        case error: NonPaimonTableException if context.common.tableName.isEmpty =>
+          log.warn(
+            "Skipping non-Paimon table in remove-orphan-files: catalog={}, table={}, reason={}",
+            context.common.catalogName,
+            table.raw,
+            error.reason)
+          return PaimonSqlRunner.skippedNonPaimonResult(
+            table,
+            error.reason,
+            (System.nanoTime() - startNs) / 1e6)
+      }
+    }
     executeOnce(context, table, config, strict = false)
   }
 

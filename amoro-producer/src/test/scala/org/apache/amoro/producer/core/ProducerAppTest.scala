@@ -20,6 +20,7 @@ package org.apache.amoro.producer.core
 
 import java.io.{ByteArrayOutputStream, PrintStream}
 
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.SparkSession
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertThrows, assertTrue}
 import org.junit.jupiter.api.Test
@@ -98,6 +99,7 @@ class ProducerAppTest {
       Seq(adapter),
       () => spark)
     assertEquals(2, code)
+    org.mockito.Mockito.verify(spark, org.mockito.Mockito.never()).sessionState
     org.mockito.Mockito.verify(spark).stop()
   }
 
@@ -558,6 +560,54 @@ class ProducerAppTest {
               costMs = 2.0d)))
 
     assertEquals(Seq(FailedTableSummary(failedTable, "task failed")), summary.failedTableSummaries)
+  }
+
+  @Test
+  def configureHiveSupportEnablesHiveOnlyWhenClassesPresentAndNotOverridden(): Unit = {
+    val enabled = ProducerApp.configureHiveSupport(
+      SparkSession.builder(),
+      new SparkConf(false),
+      _ => ())
+    assertTrue(enabled)
+
+    val skippedMissingClasses = ProducerApp.configureHiveSupport(
+      SparkSession.builder(),
+      new SparkConf(false),
+      _ => throw new IllegalArgumentException("Hive classes not found"))
+    assertFalse(skippedMissingClasses)
+
+    var calledForInMemory = false
+    val skippedExplicitInMemory = ProducerApp.configureHiveSupport(
+      SparkSession.builder(),
+      new SparkConf(false).set("spark.sql.catalogImplementation", "in-memory"),
+      _ => calledForInMemory = true)
+    assertFalse(skippedExplicitInMemory)
+    assertFalse(calledForInMemory)
+
+    val explicitHiveWithClasses = ProducerApp.configureHiveSupport(
+      SparkSession.builder(),
+      new SparkConf(false).set("spark.sql.catalogImplementation", "hive"),
+      _ => ())
+    assertTrue(explicitHiveWithClasses)
+
+    var calledWhenOverridden = false
+    val overriddenToInMemory = ProducerApp.configureHiveSupport(
+      SparkSession.builder(),
+      new SparkConf(false).set("spark.sql.catalogImplementation", "hive"),
+      _ => calledWhenOverridden = true,
+      overrides = Map("spark.sql.catalogImplementation" -> "in-memory"))
+    assertFalse(overriddenToInMemory)
+    assertFalse(calledWhenOverridden)
+
+    var calledWhenActiveContextInMemory = false
+    val activeContextInMemory = ProducerApp.configureHiveSupport(
+      SparkSession.builder(),
+      new SparkConf(false).set("spark.sql.catalogImplementation", "hive"),
+      _ => calledWhenActiveContextInMemory = true,
+      activeContextConf =
+        Some(new SparkConf(false).set("spark.sql.catalogImplementation", "in-memory")))
+    assertFalse(activeContextInMemory)
+    assertFalse(calledWhenActiveContextInMemory)
   }
 
   private def captureStdout[T](block: => T): (String, T) = {
