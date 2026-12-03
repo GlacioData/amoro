@@ -28,6 +28,7 @@ import org.apache.amoro.table.health.TableHealthStructure;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.manifest.FileEntry.Identifier;
 import org.apache.paimon.table.source.DeletionFile;
 
 import javax.annotation.Nullable;
@@ -516,13 +517,9 @@ public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
     private final BinaryRow partition;
     private final int bucket;
     private final int totalBuckets;
-    private final int level;
     @Nullable private final DataFileMeta file;
     private final String fileName;
-    @Nullable private final String externalPath;
-    private final List<String> extraFiles;
-    private final int embeddedIndexLength;
-    private final int embeddedIndexHash;
+    @Nullable private final Identifier hydrationIdentifier;
     private final long fileSize;
     private final long rowCount;
     @Nullable private final Long deleteRowCount;
@@ -569,18 +566,14 @@ public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
           boolean keepMetadata) {
         Objects.requireNonNull(file, "Data file must not be null");
         java.util.Optional<Long> deleteRows = file.deleteRowCount();
-        byte[] embeddedIndex = file.embeddedIndex();
+        BinaryRow ownedPartition = ownPartition(partition);
         return new PlannerFile(
-            ownPartition(partition),
+            ownedPartition,
             bucket,
             totalBuckets,
-            file.level(),
             keepMetadata ? file : null,
             file.fileName(),
-            file.externalPath().orElse(null),
-            immutableExtraFiles(file.extraFiles()),
-            embeddedIndex == null ? -1 : embeddedIndex.length,
-            embeddedIndex == null ? 0 : Arrays.hashCode(embeddedIndex),
+            keepMetadata ? null : copyIdentifier(ownedPartition, bucket, file),
             file.fileSize(),
             file.rowCount(),
             deleteRows == null ? null : deleteRows.orElse(null),
@@ -590,24 +583,30 @@ public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
       }
     }
 
-    private static List<String> immutableExtraFiles(@Nullable List<String> extraFiles) {
-      if (extraFiles == null || extraFiles.isEmpty()) {
-        return Collections.emptyList();
-      }
-      return Collections.unmodifiableList(new ArrayList<>(extraFiles));
+    private static Identifier copyIdentifier(BinaryRow partition, int bucket, DataFileMeta file) {
+      List<String> extraFiles = file.extraFiles();
+      byte[] embeddedIndex = file.embeddedIndex();
+      // Paimon compares the full embedded index and preserves a null/empty distinction.
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/manifest/FileEntry.java#L92-L139
+      return new Identifier(
+          partition,
+          bucket,
+          file.level(),
+          file.fileName(),
+          extraFiles == null || extraFiles.isEmpty()
+              ? extraFiles
+              : Collections.unmodifiableList(new ArrayList<>(extraFiles)),
+          embeddedIndex == null ? null : embeddedIndex.clone(),
+          file.externalPath().orElse(null));
     }
 
     private PlannerFile(
         BinaryRow partition,
         int bucket,
         int totalBuckets,
-        int level,
         @Nullable DataFileMeta file,
         @Nullable String fileName,
-        @Nullable String externalPath,
-        List<String> extraFiles,
-        int embeddedIndexLength,
-        int embeddedIndexHash,
+        @Nullable Identifier hydrationIdentifier,
         long fileSize,
         long rowCount,
         @Nullable Long deleteRowCount,
@@ -617,16 +616,12 @@ public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
       this.partition = partition;
       this.bucket = bucket;
       this.totalBuckets = totalBuckets;
-      this.level = level;
       this.file = file;
       this.fileName =
           file == null
               ? Objects.requireNonNull(fileName, "fileName")
               : (fileName == null ? "" : fileName);
-      this.externalPath = externalPath;
-      this.extraFiles = extraFiles;
-      this.embeddedIndexLength = embeddedIndexLength;
-      this.embeddedIndexHash = embeddedIndexHash;
+      this.hydrationIdentifier = hydrationIdentifier;
       this.fileSize = fileSize;
       this.rowCount = rowCount;
       this.deleteRowCount = deleteRowCount;
@@ -654,13 +649,9 @@ public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
           partition.copy(),
           bucket,
           totalBuckets,
-          Objects.requireNonNull(file, "Data file must not be null").level(),
-          file,
+          Objects.requireNonNull(file, "Data file must not be null"),
           file.fileName(),
-          file.externalPath().orElse(null),
-          immutableExtraFiles(file.extraFiles()),
-          file.embeddedIndex() == null ? -1 : file.embeddedIndex().length,
-          file.embeddedIndex() == null ? 0 : Arrays.hashCode(file.embeddedIndex()),
+          null,
           file.fileSize(),
           file.rowCount(),
           file.deleteRowCount() == null ? null : file.deleteRowCount().orElse(null),
@@ -676,13 +667,9 @@ public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
               partition,
               bucket,
               totalBuckets,
-              level,
               null,
               fileName,
-              externalPath,
-              extraFiles,
-              embeddedIndexLength,
-              embeddedIndexHash,
+              copyIdentifier(partition, bucket, file),
               fileSize,
               rowCount,
               deleteRowCount,
@@ -708,10 +695,6 @@ public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
       return totalBuckets;
     }
 
-    public int level() {
-      return level;
-    }
-
     @Nullable
     public DataFileMeta file() {
       return file;
@@ -721,21 +704,10 @@ public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
       return fileName;
     }
 
+    /** Internal read-only identity for a scalar fact that may be hydrated by the planner. */
     @Nullable
-    public String externalPath() {
-      return externalPath;
-    }
-
-    public List<String> extraFiles() {
-      return extraFiles;
-    }
-
-    public int embeddedIndexLength() {
-      return embeddedIndexLength;
-    }
-
-    public int embeddedIndexHash() {
-      return embeddedIndexHash;
+    public Identifier hydrationIdentifier() {
+      return hydrationIdentifier;
     }
 
     public long fileSize() {

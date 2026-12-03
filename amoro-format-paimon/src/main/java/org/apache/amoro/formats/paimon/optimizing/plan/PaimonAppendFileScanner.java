@@ -43,6 +43,7 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMeta;
+import org.apache.paimon.manifest.FileEntry.Identifier;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
@@ -61,7 +62,6 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
@@ -71,7 +71,6 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
@@ -986,13 +985,28 @@ public final class PaimonAppendFileScanner {
   private Map<BinaryRow, List<PaimonFileCandidate>> hydrateCandidatesInPartitions(
       Snapshot snapshot, Map<BinaryRow, List<PaimonFileCandidate>> selectedByPartition) {
     Set<String> targetFileNames = new HashSet<>();
-    for (List<PaimonFileCandidate> files : selectedByPartition.values()) {
-      for (PaimonFileCandidate candidate : files) {
+    Map<Identifier, Deque<HydrationTarget>> targets = new HashMap<>();
+    Map<BinaryRow, List<PaimonFileCandidate>> hydrated = new LinkedHashMap<>();
+    int remaining = 0;
+    for (Map.Entry<BinaryRow, List<PaimonFileCandidate>> entry : selectedByPartition.entrySet()) {
+      List<PaimonFileCandidate> files = new ArrayList<>(entry.getValue());
+      hydrated.put(entry.getKey().copy(), files);
+      for (int i = 0; i < files.size(); i++) {
+        PaimonFileCandidate candidate = files.get(i);
         if (candidate.file() == null) {
           targetFileNames.add(candidate.fileName());
+          targets
+              .computeIfAbsent(candidate.hydrationIdentifier(), ignored -> new ArrayDeque<>(1))
+              .addLast(new HydrationTarget(files, i));
+          remaining++;
         }
       }
     }
+
+    // Paimon applies the entry filter to both ADD and DELETE reads before buffering the results.
+    // The lookup keys remain fixed during parallel reads. Only the consumer updates the slots.
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/AbstractFileStoreScan.java#L408-L429
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/AbstractFileStoreScan.java#L482-L509
     FileStoreScan scan =
         table
             .store()
@@ -1000,140 +1014,34 @@ public final class PaimonAppendFileScanner {
             .withSnapshot(snapshot)
             .withKind(ScanMode.ALL)
             .withPartitionFilter(new ArrayList<>(selectedByPartition.keySet()))
-            .withDataFileNameFilter(targetFileNames::contains);
+            .withDataFileNameFilter(targetFileNames::contains)
+            .withManifestEntryFilter(entry -> targets.containsKey(entry.identifier()));
     if (context.coreOptions().manifestDeleteFileDropStats()) {
       scan.dropStats();
     }
-    // Paimon 1.4.2 FileEntry.Identifier includes bucket, level, fileName, extraFiles,
-    // embeddedIndex, and externalPath:
-    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/manifest/FileEntry.java#L85-L159
-    // Key hydrated metadata by full native file identity so same-partition duplicate fileNames
-    // (such as distinct externalPaths) hydrate strictly 1-to-1 in original selection order without
-    // rescanning or expanding the fileNumLimit scope.
-    Map<BinaryRow, Map<HydrationFileKey, Deque<org.apache.paimon.io.DataFileMeta>>>
-        metasByPartition = new HashMap<>();
-    PlannerFile.Factory partitions = new PlannerFile.Factory();
     Iterator<ManifestEntry> iterator = scan.readFileIterator();
     while (iterator.hasNext()) {
       ManifestEntry entry = iterator.next();
       if (entry.kind() != FileKind.ADD) {
         continue;
       }
-      BinaryRow partition = partitions.ownPartition(entry.partition());
-      if (!selectedByPartition.containsKey(partition)) {
-        continue;
+      Deque<HydrationTarget> matching = targets.get(entry.identifier());
+      HydrationTarget target = matching == null ? null : matching.pollFirst();
+      if (target != null) {
+        target.files.set(target.index, target.files.get(target.index).withFile(entry.file()));
+        remaining--;
       }
-      HydrationFileKey key = HydrationFileKey.fromEntry(entry);
-      metasByPartition
-          .computeIfAbsent(partition, ignored -> new HashMap<>())
-          .computeIfAbsent(key, ignored -> new ArrayDeque<>(1))
-          .addLast(entry.file());
     }
-    Map<BinaryRow, List<PaimonFileCandidate>> hydrated = new LinkedHashMap<>();
-    for (Map.Entry<BinaryRow, List<PaimonFileCandidate>> entry : selectedByPartition.entrySet()) {
-      BinaryRow partition = entry.getKey();
-      Map<HydrationFileKey, Deque<org.apache.paimon.io.DataFileMeta>> metas =
-          metasByPartition.get(partition);
-      List<PaimonFileCandidate> resolved = new ArrayList<>(entry.getValue().size());
-      for (PaimonFileCandidate candidate : entry.getValue()) {
-        if (candidate.file() != null) {
-          resolved.add(candidate);
-          continue;
-        }
-        Deque<org.apache.paimon.io.DataFileMeta> matching =
-            metas == null ? null : metas.get(HydrationFileKey.fromCandidate(candidate));
-        org.apache.paimon.io.DataFileMeta meta = matching == null ? null : matching.pollFirst();
-        if (meta == null) {
-          return Collections.emptyMap();
-        }
-        resolved.add(candidate.withFile(meta));
-      }
-      hydrated.put(partition.copy(), resolved);
-    }
-    return hydrated;
+    return remaining == 0 ? hydrated : Collections.emptyMap();
   }
 
-  private static final class HydrationFileKey {
-    private final int bucket;
-    private final int level;
-    private final String fileName;
-    @Nullable private final String externalPath;
-    private final List<String> extraFiles;
-    private final int embeddedIndexLength;
-    private final int embeddedIndexHash;
-    private final int hashCode;
+  private static final class HydrationTarget {
+    private final List<PaimonFileCandidate> files;
+    private final int index;
 
-    private HydrationFileKey(
-        int bucket,
-        int level,
-        String fileName,
-        @Nullable String externalPath,
-        List<String> extraFiles,
-        int embeddedIndexLength,
-        int embeddedIndexHash) {
-      this.bucket = bucket;
-      this.level = level;
-      this.fileName = fileName;
-      this.externalPath = externalPath;
-      this.extraFiles = extraFiles;
-      this.embeddedIndexLength = embeddedIndexLength;
-      this.embeddedIndexHash = embeddedIndexHash;
-      this.hashCode =
-          Objects.hash(
-              bucket,
-              level,
-              fileName,
-              externalPath,
-              extraFiles,
-              embeddedIndexLength,
-              embeddedIndexHash);
-    }
-
-    private static HydrationFileKey fromEntry(ManifestEntry entry) {
-      org.apache.paimon.io.DataFileMeta file = entry.file();
-      byte[] embeddedIndex = file.embeddedIndex();
-      return new HydrationFileKey(
-          entry.bucket(),
-          file.level(),
-          file.fileName(),
-          file.externalPath().orElse(null),
-          file.extraFiles() == null ? Collections.emptyList() : file.extraFiles(),
-          embeddedIndex == null ? -1 : embeddedIndex.length,
-          embeddedIndex == null ? 0 : Arrays.hashCode(embeddedIndex));
-    }
-
-    private static HydrationFileKey fromCandidate(PaimonFileCandidate candidate) {
-      return new HydrationFileKey(
-          candidate.bucket(),
-          candidate.level(),
-          candidate.fileName(),
-          candidate.externalPath(),
-          candidate.extraFiles(),
-          candidate.embeddedIndexLength(),
-          candidate.embeddedIndexHash());
-    }
-
-    @Override
-    public boolean equals(Object o) {
-      if (this == o) {
-        return true;
-      }
-      if (!(o instanceof HydrationFileKey)) {
-        return false;
-      }
-      HydrationFileKey that = (HydrationFileKey) o;
-      return bucket == that.bucket
-          && level == that.level
-          && embeddedIndexLength == that.embeddedIndexLength
-          && embeddedIndexHash == that.embeddedIndexHash
-          && Objects.equals(fileName, that.fileName)
-          && Objects.equals(externalPath, that.externalPath)
-          && Objects.equals(extraFiles, that.extraFiles);
-    }
-
-    @Override
-    public int hashCode() {
-      return hashCode;
+    private HydrationTarget(List<PaimonFileCandidate> files, int index) {
+      this.files = files;
+      this.index = index;
     }
   }
 

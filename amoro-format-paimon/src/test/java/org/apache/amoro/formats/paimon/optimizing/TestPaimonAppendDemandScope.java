@@ -18,6 +18,7 @@
 
 package org.apache.amoro.formats.paimon.optimizing;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -54,6 +55,8 @@ import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -781,9 +784,10 @@ class TestPaimonAppendDemandScope {
         "Duplicate fileName hydration must preserve both distinct externalPath files without dragging in the large file");
   }
 
-  @Test
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
   void unawareDuplicateFileNameHydrationPreservesOriginalFileNumLimitScopeAndOrder(
-      @TempDir Path warehouse) throws Exception {
+      boolean indexCollision, @TempDir Path warehouse) throws Exception {
     org.apache.paimon.catalog.Catalog catalog =
         org.apache.paimon.catalog.CatalogFactory.createCatalog(
             org.apache.paimon.catalog.CatalogContext.create(
@@ -853,6 +857,7 @@ class TestPaimonAppendDemandScope {
     String extA = warehouse.resolve("ext-a/dup.parquet").toUri().toString();
     String extOther = warehouse.resolve("ext-a/other.parquet").toUri().toString();
     String extB = warehouse.resolve("ext-b/dup.parquet").toUri().toString();
+    byte[] selectedEmbeddedIndex = indexCollision ? new byte[] {1, 0} : null;
     DataFileMeta fileA =
         DataFileMeta.forAppend(
             "dup.parquet",
@@ -863,7 +868,7 @@ class TestPaimonAppendDemandScope {
             19L,
             0L,
             Collections.emptyList(),
-            null,
+            selectedEmbeddedIndex,
             null,
             null,
             extA,
@@ -901,6 +906,28 @@ class TestPaimonAppendDemandScope {
             extB,
             null,
             null);
+    List<DataFileMeta> partitionFiles = Arrays.asList(fileA, fileOther, fileB);
+    if (indexCollision) {
+      byte[] excludedEmbeddedIndex = {0, 31};
+      assertEquals(Arrays.hashCode(selectedEmbeddedIndex), Arrays.hashCode(excludedEmbeddedIndex));
+      DataFileMeta excluded =
+          DataFileMeta.forAppend(
+              "dup.parquet",
+              128L * 1024 * 1024,
+              10L,
+              SimpleStats.EMPTY_STATS,
+              0L,
+              9L,
+              0L,
+              Collections.emptyList(),
+              excludedEmbeddedIndex,
+              null,
+              null,
+              extA,
+              null,
+              null);
+      partitionFiles = Arrays.asList(excluded, fileA, fileOther, fileB);
+    }
     try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
       commit.commit(
           Collections.singletonList(
@@ -909,9 +936,7 @@ class TestPaimonAppendDemandScope {
                   0,
                   -1,
                   new org.apache.paimon.io.DataIncrement(
-                      Arrays.asList(fileA, fileOther, fileB),
-                      Collections.emptyList(),
-                      Collections.emptyList()),
+                      partitionFiles, Collections.emptyList(), Collections.emptyList()),
                   org.apache.paimon.io.CompactIncrement.emptyIncrement())));
     }
 
@@ -968,6 +993,8 @@ class TestPaimonAppendDemandScope {
             .map(f -> f.externalPath().orElse(null))
             .collect(java.util.stream.Collectors.toList()),
         "Hydration must match exact externalPath identity and preserve selected order");
+    assertEquals(fileA.fileSize(), compactTask.compactBefore().get(0).fileSize());
+    assertArrayEquals(selectedEmbeddedIndex, compactTask.compactBefore().get(0).embeddedIndex());
   }
 
   @Test

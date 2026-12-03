@@ -21,27 +21,19 @@ package org.apache.amoro.formats.paimon.optimizing.plan;
 import org.apache.amoro.formats.paimon.optimizing.health.PaimonAppendSnapshotAnalysis.PlannerFile;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.manifest.FileEntry.Identifier;
 import org.apache.paimon.table.source.DeletionFile;
 
 import javax.annotation.Nullable;
 
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.List;
 import java.util.Objects;
 
 final class PaimonFileCandidate {
 
   private final BinaryRow partition;
-  private final int bucket;
-  private final int level;
   @Nullable private final DataFileMeta file;
   private final String fileName;
-  @Nullable private final String externalPath;
-  private final List<String> extraFiles;
-  private final int embeddedIndexLength;
-  private final int embeddedIndexHash;
+  @Nullable private final Identifier hydrationIdentifier;
   private final long fileSize;
   private final long rowCount;
   private final String dvGroupKey;
@@ -52,14 +44,9 @@ final class PaimonFileCandidate {
 
   private PaimonFileCandidate(
       BinaryRow partition,
-      int bucket,
-      int level,
       @Nullable DataFileMeta file,
       String fileName,
-      @Nullable String externalPath,
-      List<String> extraFiles,
-      int embeddedIndexLength,
-      int embeddedIndexHash,
+      @Nullable Identifier hydrationIdentifier,
       long fileSize,
       long rowCount,
       String dvGroupKey,
@@ -68,14 +55,9 @@ final class PaimonFileCandidate {
       boolean undersizedFile,
       boolean highDeleteRatio) {
     this.partition = partition;
-    this.bucket = bucket;
-    this.level = level;
     this.file = file;
     this.fileName = Objects.requireNonNull(fileName, "fileName");
-    this.externalPath = externalPath;
-    this.extraFiles = extraFiles;
-    this.embeddedIndexLength = embeddedIndexLength;
-    this.embeddedIndexHash = embeddedIndexHash;
+    this.hydrationIdentifier = hydrationIdentifier;
     this.fileSize = fileSize;
     this.rowCount = rowCount;
     this.dvGroupKey = dvGroupKey;
@@ -91,17 +73,11 @@ final class PaimonFileCandidate {
       PaimonPlanContext context,
       @Nullable DeletionFile deletionFile,
       @Nullable String dvGroupKey) {
-    byte[] embeddedIndex = file.embeddedIndex();
     return create(
         partition,
-        0,
-        file.level(),
         file,
         file.fileName(),
-        file.externalPath().orElse(null),
-        immutableExtraFiles(file.extraFiles()),
-        embeddedIndex == null ? -1 : embeddedIndex.length,
-        embeddedIndex == null ? 0 : Arrays.hashCode(embeddedIndex),
+        null,
         file.fileSize(),
         file.rowCount(),
         file.deleteRowCount().orElse(null),
@@ -116,17 +92,11 @@ final class PaimonFileCandidate {
       PaimonPlanContext context,
       @Nullable DeletionFile deletionFile,
       @Nullable String dvGroupKey) {
-    byte[] embeddedIndex = file.embeddedIndex();
     return create(
         partition,
-        0,
-        file.level(),
         null,
         file.fileName(),
-        file.externalPath().orElse(null),
-        immutableExtraFiles(file.extraFiles()),
-        embeddedIndex == null ? -1 : embeddedIndex.length,
-        embeddedIndex == null ? 0 : Arrays.hashCode(embeddedIndex),
+        null,
         file.fileSize(),
         file.rowCount(),
         file.deleteRowCount().orElse(null),
@@ -139,14 +109,9 @@ final class PaimonFileCandidate {
       BinaryRow partition, PlannerFile fact, PaimonPlanContext context) {
     return create(
         partition,
-        fact.bucket(),
-        fact.level(),
         fact.file(),
         fact.fileName(),
-        fact.externalPath(),
-        fact.extraFiles(),
-        fact.embeddedIndexLength(),
-        fact.embeddedIndexHash(),
+        fact.hydrationIdentifier(),
         fact.fileSize(),
         fact.rowCount(),
         fact.deleteRowCount(),
@@ -155,23 +120,11 @@ final class PaimonFileCandidate {
         fact.dvGroupKey());
   }
 
-  private static List<String> immutableExtraFiles(@Nullable List<String> extraFiles) {
-    if (extraFiles == null || extraFiles.isEmpty()) {
-      return Collections.emptyList();
-    }
-    return Collections.unmodifiableList(new ArrayList<>(extraFiles));
-  }
-
   private static PaimonFileCandidate create(
       BinaryRow partition,
-      int bucket,
-      int level,
       @Nullable DataFileMeta file,
       String fileName,
-      @Nullable String externalPath,
-      List<String> extraFiles,
-      int embeddedIndexLength,
-      int embeddedIndexHash,
+      @Nullable Identifier hydrationIdentifier,
       long fileSize,
       long rowCount,
       @Nullable Long deleteRowCount,
@@ -185,14 +138,9 @@ final class PaimonFileCandidate {
         deletionFile == null ? null : dvGroupKey == null ? deletionFile.path() : dvGroupKey;
     return new PaimonFileCandidate(
         partition,
-        bucket,
-        level,
         file,
         fileName,
-        externalPath,
-        extraFiles,
-        embeddedIndexLength,
-        embeddedIndexHash,
+        hydrationIdentifier,
         fileSize,
         rowCount,
         groupKey,
@@ -226,17 +174,11 @@ final class PaimonFileCandidate {
 
   PaimonFileCandidate withFile(DataFileMeta hydratedFile) {
     Objects.requireNonNull(hydratedFile, "hydratedFile");
-    byte[] embeddedIndex = hydratedFile.embeddedIndex();
     return new PaimonFileCandidate(
         partition,
-        bucket,
-        hydratedFile.level(),
         hydratedFile,
         hydratedFile.fileName(),
-        hydratedFile.externalPath().orElse(null),
-        immutableExtraFiles(hydratedFile.extraFiles()),
-        embeddedIndex == null ? -1 : embeddedIndex.length,
-        embeddedIndex == null ? 0 : Arrays.hashCode(embeddedIndex),
+        null,
         hydratedFile.fileSize(),
         hydratedFile.rowCount(),
         dvGroupKey,
@@ -250,14 +192,6 @@ final class PaimonFileCandidate {
     return partition.copy();
   }
 
-  int bucket() {
-    return bucket;
-  }
-
-  int level() {
-    return level;
-  }
-
   @Nullable
   DataFileMeta file() {
     return file;
@@ -267,21 +201,8 @@ final class PaimonFileCandidate {
     return fileName;
   }
 
-  @Nullable
-  String externalPath() {
-    return externalPath;
-  }
-
-  List<String> extraFiles() {
-    return extraFiles;
-  }
-
-  int embeddedIndexLength() {
-    return embeddedIndexLength;
-  }
-
-  int embeddedIndexHash() {
-    return embeddedIndexHash;
+  Identifier hydrationIdentifier() {
+    return Objects.requireNonNull(hydrationIdentifier, "Missing identity for scalar planner fact");
   }
 
   long fileSize() {
