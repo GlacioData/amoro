@@ -18,9 +18,11 @@
 
 package org.apache.amoro.formats.paimon.optimizing;
 
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.fs.ExternalPathProvider;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.sink.CommitMessageImpl;
@@ -39,6 +41,20 @@ final class PaimonFixedBucketOutputValidator {
       PaimonFixedBucketTask payload,
       PaimonCompactionOutput output,
       CommitMessageImpl message) {
+    validate(
+        table,
+        payload,
+        output,
+        message,
+        new PaimonFixedBucketCommitGuard.AliasPathFactories(table));
+  }
+
+  static void validate(
+      AppendOnlyFileStoreTable table,
+      PaimonFixedBucketTask payload,
+      PaimonCompactionOutput output,
+      CommitMessageImpl message,
+      PaimonFixedBucketCommitGuard.AliasPathFactories pathFactories) {
     require(output != null, "Missing fixed rewrite output");
     PaimonRewriteMetrics metrics = PaimonRewriteMetrics.collect(Collections.singletonList(message));
     require(
@@ -56,12 +72,12 @@ final class PaimonFixedBucketOutputValidator {
     long outputSchema = message.compactIncrement().compactAfter().get(0).schemaId();
     PaimonCompactionSchema.validateRewriteSchema(
         table, PaimonCompactionSchema.fileSchemaIds(payload.files()), outputSchema);
-    boolean external =
-        table
-            .store()
-            .pathFactory()
-            .createDataFilePathFactory(payload.partition(), payload.bucket())
-            .isExternalPath();
+    BinaryRow partition = payload.partition();
+    DataFilePathFactory bucketPaths = pathFactories.forBucket(partition, payload.bucket());
+    boolean external = bucketPaths.isExternalPath();
+    FileStorePathFactory paths = external ? pathFactories.tablePaths() : null;
+    Path relativeBucketPath =
+        external ? paths.relativeBucketPath(partition, payload.bucket()) : null;
     long nextSequence = payload.files().get(0).minSequenceNumber();
     Set<String> names = new HashSet<>();
     // Paimon ac223f47, BaseAppendFileStoreWrite.java:198-201 and
@@ -82,7 +98,7 @@ final class PaimonFixedBucketOutputValidator {
           "Invalid fixed rewrite output metadata");
       require(
           file.externalPath().isPresent() == external
-              && (!external || validExternalPath(table, payload, file)),
+              && (!external || validExternalPath(table, paths, relativeBucketPath, file)),
           "Fixed output path differs from the bound writer layout");
       for (String extra : file.extraFiles()) {
         require(
@@ -100,8 +116,10 @@ final class PaimonFixedBucketOutputValidator {
   }
 
   private static boolean validExternalPath(
-      AppendOnlyFileStoreTable table, PaimonFixedBucketTask payload, DataFileMeta file) {
-    FileStorePathFactory paths = table.store().pathFactory();
+      AppendOnlyFileStoreTable table,
+      FileStorePathFactory paths,
+      Path relativeBucketPath,
+      DataFileMeta file) {
     Path actual = new Path(file.externalPath().get());
     // Paimon ac223f47, FileStorePathFactory.java:216-224 and fs/ExternalPathProvider.java:37-62.
     // Reuse native layout generation per allowed root, including entropy directories. A singleton
@@ -111,7 +129,7 @@ final class PaimonFixedBucketOutputValidator {
           ExternalPathProvider.create(
               table.coreOptions().externalPathStrategy(),
               Collections.singletonList(root),
-              paths.relativeBucketPath(payload.partition(), payload.bucket()),
+              relativeBucketPath,
               null);
       if (provider != null && actual.equals(provider.getNextExternalDataPath(file.fileName()))) {
         return true;

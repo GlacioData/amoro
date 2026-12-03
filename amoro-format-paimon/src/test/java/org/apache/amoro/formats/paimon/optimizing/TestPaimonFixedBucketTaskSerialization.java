@@ -309,6 +309,29 @@ class TestPaimonFixedBucketTaskSerialization {
     }
   }
 
+  @Test
+  void bindingReadsWrapperPropertiesOnceAcrossMultiTaskValidation(@TempDir Path warehouse)
+      throws Exception {
+    try (PaimonFixedBucketTestSupport fixture =
+        new PaimonFixedBucketTestSupport(warehouse, true, false)) {
+      fixture.append(0, 1);
+      fixture.append(1, 1);
+      List<ManifestEntry> files = fixture.units().values().iterator().next();
+      PaimonTable realWrapper =
+          new PaimonTable(TableIdentifier.of("test", "db", "fixed_append"), fixture.table);
+      PaimonTable spiedWrapper = org.mockito.Mockito.spy(realWrapper);
+
+      PaimonFixedBucketTask.Binding sharedBinding = PaimonFixedBucketTask.binding(spiedWrapper);
+      org.mockito.Mockito.verify(spiedWrapper, org.mockito.Mockito.times(1)).properties();
+
+      PaimonFixedBucketTask first = task(fixture, files);
+      PaimonFixedBucketTask second = task(fixture, files);
+      first.validateBinding(sharedBinding);
+      second.validateBinding(sharedBinding);
+      org.mockito.Mockito.verify(spiedWrapper, org.mockito.Mockito.times(1)).properties();
+    }
+  }
+
   static PaimonFixedBucketTask task(
       PaimonFixedBucketTestSupport fixture, List<ManifestEntry> files) {
     PaimonTable table =

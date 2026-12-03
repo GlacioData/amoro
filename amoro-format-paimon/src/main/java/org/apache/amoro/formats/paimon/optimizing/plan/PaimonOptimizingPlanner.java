@@ -47,11 +47,10 @@ import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.AppendCompactTaskSerializer;
-import org.apache.paimon.types.RowType;
-import org.apache.paimon.utils.InternalRowPartitionComputer;
-import org.apache.paimon.utils.PartitionPathUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -313,6 +312,7 @@ public class PaimonOptimizingPlanner implements TableOptimizingPlanner {
         context = context.withFixedRewriteOptions(rewriteOptions);
       }
       PaimonAppendFileScanner scanner;
+      PaimonPreparedAppendScope consumedPreparedScope = null;
       Map<BinaryRow, List<PaimonFileCandidate>> filesByPartition;
       if (suppliedAnalysis instanceof PaimonAppendSnapshotAnalysis
           && matchesCurrentContext(
@@ -320,8 +320,29 @@ public class PaimonOptimizingPlanner implements TableOptimizingPlanner {
         usedAnalysis = (PaimonAppendSnapshotAnalysis) suppliedAnalysis;
         targetSnapshotId = usedAnalysis.key().getSnapshotId();
         scanner = new PaimonAppendFileScanner(table, healthContext, context, partitionFilter);
+        if (partitionFilter == null) {
+          PaimonPreparedAppendScope candidateScope = usedAnalysis.consumePreparedScope();
+          String expectedFingerprint =
+              fixed ? PaimonAppendCapabilities.rewriteFingerprint(table) : null;
+          if (candidateScope != null
+              && candidateScope.matches(
+                  targetSnapshotId,
+                  table.bucketMode(),
+                  context.effectiveTaskInputLimit(),
+                  expectedFingerprint,
+                  context.reachMinorInterval(),
+                  context.reachFullInterval(),
+                  context.fullRewriteAllFiles())) {
+            consumedPreparedScope = candidateScope;
+          }
+        }
         filesByPartition =
-            fixed ? Collections.emptyMap() : scanner.candidatesFromAnalysis(usedAnalysis);
+            fixed
+                ? Collections.emptyMap()
+                : (consumedPreparedScope != null
+                        && consumedPreparedScope.unawareCandidates() != null
+                    ? consumedPreparedScope.unawareCandidates()
+                    : scanner.planReadyCandidatesFromAnalysis(usedAnalysis));
       } else {
         fallbackScanCount++;
         scanner = new PaimonAppendFileScanner(table, healthContext, context, partitionFilter);
@@ -332,7 +353,7 @@ public class PaimonOptimizingPlanner implements TableOptimizingPlanner {
       }
       List<PlannedAppendTask> tasks = new ArrayList<>();
       if (fixed) {
-        tasks.addAll(planFixedBuckets(scanner, context, rewriteOptions));
+        tasks.addAll(planFixedBuckets(scanner, context, rewriteOptions, consumedPreparedScope));
       }
       PaimonPartitionEvaluator evaluator = new PaimonPartitionEvaluator(context);
       PaimonAppendTaskPacker packer = new PaimonAppendTaskPacker(context);
@@ -416,10 +437,11 @@ public class PaimonOptimizingPlanner implements TableOptimizingPlanner {
       }
       optimizingType = highestType(eligible);
 
+      PaimonPartitionPathResolver partitionPaths = new PaimonPartitionPathResolver(table);
       List<PaimonCompactionTask> wrapped = new ArrayList<>(eligible.size());
       for (PlannedAppendTask plannedTask : eligible) {
         PaimonCompactionInput input =
-            plannedTask.input(paimonTable, commitUser, targetSnapshotId, processId);
+            plannedTask.input(paimonTable, commitUser, targetSnapshotId, processId, partitionPaths);
         Map<String, String> props = Maps.newHashMap();
         props.put(
             TaskProperties.TASK_EXECUTOR_FACTORY_IMPL,
@@ -476,11 +498,17 @@ public class PaimonOptimizingPlanner implements TableOptimizingPlanner {
   private List<PlannedAppendTask> planFixedBuckets(
       PaimonAppendFileScanner scanner,
       PaimonPlanContext context,
-      PaimonAppendRewriteOptions rewriteOptions) {
+      PaimonAppendRewriteOptions rewriteOptions,
+      @Nullable PaimonPreparedAppendScope consumedPreparedScope) {
     List<PlannedAppendTask> tasks = new ArrayList<>();
     PaimonPartitionEvaluator evaluator = new PaimonPartitionEvaluator(context);
     PaimonFixedBucketTaskPacker packer = new PaimonFixedBucketTaskPacker(context);
-    for (PaimonFixedBucketFileWindow window : scanner.fixedBucketWindows(usedAnalysis).values()) {
+    PaimonFixedBucketTask.Binding binding = PaimonFixedBucketTask.binding(paimonTable);
+    Map<PaimonAppendUnitKey, PaimonFixedBucketFileWindow> windows =
+        consumedPreparedScope != null && consumedPreparedScope.fixedWindows() != null
+            ? consumedPreparedScope.fixedWindows()
+            : scanner.fixedBucketWindows(usedAnalysis);
+    for (PaimonFixedBucketFileWindow window : windows.values()) {
       if (!window.safe()) {
         LOG.warn(
             "Skip unsafe Paimon unit partition={},bucket={},snapshot={},reason={}",
@@ -493,7 +521,8 @@ public class PaimonOptimizingPlanner implements TableOptimizingPlanner {
       PaimonPartitionEvaluation evaluation = evaluator.evaluate(window);
       List<PaimonFixedBucketTask> published =
           packer
-              .publishableTasks(paimonTable, window, evaluation, targetSnapshotId, rewriteOptions)
+              .publishableTasks(
+                  paimonTable, window, evaluation, targetSnapshotId, rewriteOptions, binding)
               .collect(Collectors.toList());
       long packedFiles = 0L;
       for (PaimonFixedBucketTask bounded : published) {
@@ -692,24 +721,7 @@ public class PaimonOptimizingPlanner implements TableOptimizingPlanner {
    * https://paimon.apache.org/docs/1.4/concepts/spec/datafile/.
    */
   static String partitionPath(FileStoreTable table, BinaryRow partition) {
-    if (partition == null) {
-      return "";
-    }
-
-    RowType partitionType = table.schema().logicalPartitionType();
-    if (partitionType.getFieldCount() == 0) {
-      return "";
-    }
-
-    CoreOptions options = new CoreOptions(table.options());
-    InternalRowPartitionComputer partitionComputer =
-        new InternalRowPartitionComputer(
-            options.partitionDefaultName(),
-            partitionType,
-            partitionType.getFieldNames().toArray(new String[0]),
-            options.legacyPartitionName());
-    return PartitionPathUtils.generatePartitionPath(
-        partitionComputer.generatePartValues(partition));
+    return new PaimonPartitionPathResolver(table).resolve(partition);
   }
 
   private boolean matchesCurrentContext(
@@ -923,15 +935,14 @@ public class PaimonOptimizingPlanner implements TableOptimizingPlanner {
     }
 
     private PaimonCompactionInput input(
-        PaimonTable table, String commitUser, long snapshotId, long processId) {
-      AppendOnlyFileStoreTable nativeTable = (AppendOnlyFileStoreTable) table.originalTable();
+        PaimonTable table,
+        String commitUser,
+        long snapshotId,
+        long processId,
+        PaimonPartitionPathResolver partitionPaths) {
       if (fixedTask != null) {
         return PaimonCompactionInput.forFixedBucket(
-            table,
-            fixedTask,
-            commitUser,
-            partitionPath(nativeTable, fixedTask.partition()),
-            processId);
+            table, fixedTask, commitUser, partitionPaths.resolve(fixedTask.partition()), processId);
       }
       AppendCompactTaskSerializer serializer = new AppendCompactTaskSerializer();
       try {
@@ -940,7 +951,7 @@ public class PaimonOptimizingPlanner implements TableOptimizingPlanner {
             serializer.serialize(task),
             serializer.getVersion(),
             commitUser,
-            partitionPath(nativeTable, task.partition()),
+            partitionPaths.resolve(task.partition()),
             snapshotId,
             processId);
       } catch (IOException e) {

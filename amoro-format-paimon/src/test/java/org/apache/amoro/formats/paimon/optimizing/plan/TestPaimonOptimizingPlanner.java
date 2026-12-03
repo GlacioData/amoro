@@ -1226,6 +1226,47 @@ public class TestPaimonOptimizingPlanner {
     assertEquals(1, result.getTasks().size());
   }
 
+  @Test
+  void partitionPathResolverHonorsLegacyPartitionNameAndCachesPartitions(@TempDir Path dir)
+      throws Exception {
+    Catalog catalog =
+        org.apache.paimon.catalog.CatalogFactory.createCatalog(
+            org.apache.paimon.catalog.CatalogContext.create(
+                new org.apache.paimon.fs.Path(dir.toUri())));
+    catalog.createDatabase("db", true);
+
+    for (boolean legacy : new boolean[] {true, false}) {
+      Identifier id = Identifier.create("db", "date_part_" + legacy);
+      Schema schema =
+          Schema.newBuilder()
+              .column("dt", DataTypes.DATE())
+              .column("id", DataTypes.INT())
+              .partitionKeys("dt")
+              .option(
+                  org.apache.paimon.CoreOptions.PARTITION_GENERATE_LEGACY_NAME.key(),
+                  String.valueOf(legacy))
+              .build();
+      catalog.createTable(id, schema, false);
+      org.apache.paimon.table.FileStoreTable table =
+          (org.apache.paimon.table.FileStoreTable) catalog.getTable(id);
+
+      BinaryRow partRow = new BinaryRow(1);
+      org.apache.paimon.data.BinaryRowWriter writer =
+          new org.apache.paimon.data.BinaryRowWriter(partRow);
+      writer.writeInt(0, 20000);
+      writer.complete();
+      byte[] encoded = org.apache.paimon.utils.SerializationUtils.serializeBinaryRow(partRow);
+
+      PaimonPartitionPathResolver resolver = new PaimonPartitionPathResolver(table);
+      String expected = PaimonOptimizingPlanner.partitionPath(table, partRow);
+      assertEquals(legacy ? "dt=20000/" : "dt=2024-10-04/", expected);
+      assertEquals(expected, resolver.resolve(partRow));
+      assertEquals(expected, resolver.resolve(partRow));
+      assertEquals(expected, resolver.resolve(encoded));
+      assertEquals(expected, resolver.resolve(encoded));
+    }
+  }
+
   private static OptimizingConfig defaultOptimizingConfig() {
     return new OptimizingConfig()
         .setEnabled(true)

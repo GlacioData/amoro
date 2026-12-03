@@ -111,6 +111,22 @@ public final class PaimonFixedBucketTaskSerializer {
       long snapshotId,
       OptimizingType optimizingType,
       PaimonAppendRewriteOptions rewriteOptions) {
+    return splitForPublication(
+        table,
+        entries,
+        snapshotId,
+        optimizingType,
+        rewriteOptions,
+        PaimonFixedBucketTask.binding(table));
+  }
+
+  public List<PaimonFixedBucketTask> splitForPublication(
+      PaimonTable table,
+      List<ManifestEntry> entries,
+      long snapshotId,
+      OptimizingType optimizingType,
+      PaimonAppendRewriteOptions rewriteOptions,
+      PaimonFixedBucketTask.Binding binding) {
     require(entries != null && !entries.isEmpty(), "Fixed task requires manifest inputs");
     PaimonFixedBucketTask template = null;
     // Source:
@@ -126,7 +142,8 @@ public final class PaimonFixedBucketTaskSerializer {
               entries.subList(start, start + count),
               snapshotId,
               optimizingType,
-              rewriteOptions);
+              rewriteOptions,
+              binding);
       if (template == null) {
         template = task;
       } else {

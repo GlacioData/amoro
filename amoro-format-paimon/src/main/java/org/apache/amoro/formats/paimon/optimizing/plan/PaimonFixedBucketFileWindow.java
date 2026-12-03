@@ -125,7 +125,7 @@ final class PaimonFixedBucketFileWindow {
 
   private void validateEntry(ManifestEntry entry) {
     if (entry.kind() != FileKind.ADD
-        || !unit.equals(new PaimonAppendUnitKey(entry.partition(), entry.bucket()))
+        || !unit.equals(PaimonAppendUnitKey.lookupView(entry.partition(), entry.bucket()))
         || entry.bucket() < 0
         || entry.bucket() >= totalBuckets
         || entry.totalBuckets() != totalBuckets) {

@@ -149,7 +149,8 @@ public final class PaimonAppendHealthEvaluator {
     private long undersizedFileSize;
     private long totalRecordCount;
     private long deleteRecordCount;
-    private BigDecimal deleteHealthyRowWeight = BigDecimal.ZERO;
+    private long intactRecordCount;
+    private BigDecimal legacyHealthyWeight = BigDecimal.ZERO;
     private boolean deleteMetadataIncomplete;
     private boolean scanMetadataInvalid;
 
@@ -184,6 +185,13 @@ public final class PaimonAppendHealthEvaluator {
         return;
       }
 
+      // Every integer in [0, 2^53] converts losslessly to IEEE-754 double and pow(1.0, 2.3) == 1.0,
+      // so intact files can accumulate in a primitive long and fold into BigDecimal once per unit.
+      if (materializedDeleteCount == 0L && rowCount <= (1L << 53)) {
+        intactRecordCount += rowCount;
+        return;
+      }
+
       double healthyRatio =
           rowCount == 0 ? 1.0D : 1.0D - (double) materializedDeleteCount / rowCount;
       double perFileContribution = rowCount * StrictMath.pow(healthyRatio, DELETE_EXPONENT);
@@ -191,7 +199,7 @@ public final class PaimonAppendHealthEvaluator {
         scanMetadataInvalid = true;
         return;
       }
-      deleteHealthyRowWeight = deleteHealthyRowWeight.add(BigDecimal.valueOf(perFileContribution));
+      legacyHealthyWeight = legacyHealthyWeight.add(BigDecimal.valueOf(perFileContribution));
     }
 
     public UnitStatistics snapshot() {
@@ -206,7 +214,7 @@ public final class PaimonAppendHealthEvaluator {
           undersizedFileSize,
           totalRecordCount,
           deleteRecordCount,
-          deleteHealthyRowWeight,
+          legacyHealthyWeight.add(BigDecimal.valueOf(intactRecordCount)),
           deleteMetadataIncomplete,
           scanMetadataInvalid);
     }

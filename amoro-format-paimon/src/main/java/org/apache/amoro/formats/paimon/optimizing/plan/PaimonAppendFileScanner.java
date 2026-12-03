@@ -24,6 +24,7 @@ import org.apache.amoro.config.OptimizingConfig;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.optimizing.PaimonAppendCapabilities;
 import org.apache.amoro.formats.paimon.optimizing.PaimonAppendRewriteOptions;
+import org.apache.amoro.formats.paimon.optimizing.PaimonFixedBucketTask;
 import org.apache.amoro.formats.paimon.optimizing.PaimonPartitionIndexFileHandler;
 import org.apache.amoro.formats.paimon.optimizing.health.PaimonAppendHealthEvaluator;
 import org.apache.amoro.formats.paimon.optimizing.health.PaimonAppendHealthEvaluator.UnitAccumulator;
@@ -35,6 +36,7 @@ import org.apache.amoro.formats.paimon.optimizing.health.PaimonDeletionVectorCou
 import org.apache.amoro.formats.paimon.optimizing.health.PaimonHealthEvaluationContext;
 import org.apache.amoro.formats.paimon.optimizing.health.PaimonHealthStructureCollector;
 import org.apache.amoro.optimizing.OptimizationContext;
+import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
@@ -57,15 +59,19 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
@@ -90,6 +96,7 @@ public final class PaimonAppendFileScanner {
   private int fixedScopeScanCount;
   private int lastTargetedDvSkippedRowCount;
   private int lastTargetedDvDeserializedEntryCount;
+  private int unawareDemandPackCheckCount;
 
   PaimonAppendFileScanner(
       AppendOnlyFileStoreTable table,
@@ -270,11 +277,14 @@ public final class PaimonAppendFileScanner {
     }
 
     try {
-      if (hasDemandAt(paimonTable, table, healthContext, analysis, planContext, rewriteOptions)) {
-        return new AppendDemandEvaluation(true, 0L, false);
+      DemandCheck immediate =
+          hasDemandAt(
+              paimonTable, table, healthContext, analysis, planContext, rewriteOptions, true);
+      if (immediate.necessary) {
+        return new AppendDemandEvaluation(true, 0L, false, immediate.packChecks);
       }
       if (planContext.reachFullInterval()) {
-        return AppendDemandEvaluation.none();
+        return new AppendDemandEvaluation(false, 0L, false, immediate.packChecks);
       }
       long minorDueAt =
           planContext.reachMinorInterval()
@@ -282,30 +292,40 @@ public final class PaimonAppendFileScanner {
               : saturatedDeadline(lastMinor, config.getMinorLeastInterval());
       long fullDueAt = saturatedDeadline(lastFull, config.getFullTriggerInterval());
 
+      int totalChecks = immediate.packChecks;
       // FULL takes precedence in every unit with problem files. Once FULL is due, a later
       // MINOR deadline cannot change its file selection, so probe that scope only once.
-      if (minorDueAt > 0L
-          && (fullDueAt == 0L || minorDueAt < fullDueAt)
-          && hasDemandAt(
-              paimonTable,
-              table,
-              healthContext,
-              analysis,
-              planContext.atTime(minorDueAt, 0L, lastFull),
-              rewriteOptions)) {
-        return new AppendDemandEvaluation(false, minorDueAt, false);
+      if (minorDueAt > 0L && (fullDueAt == 0L || minorDueAt < fullDueAt)) {
+        DemandCheck minorCheck =
+            hasDemandAt(
+                paimonTable,
+                table,
+                healthContext,
+                analysis,
+                planContext.atTime(minorDueAt, 0L, lastFull),
+                rewriteOptions,
+                false);
+        totalChecks += minorCheck.packChecks;
+        if (minorCheck.necessary) {
+          return new AppendDemandEvaluation(false, minorDueAt, false, totalChecks);
+        }
       }
-      if (fullDueAt > 0L
-          && hasDemandAt(
-              paimonTable,
-              table,
-              healthContext,
-              analysis,
-              planContext.atTime(fullDueAt, lastMinor, 0L),
-              rewriteOptions)) {
-        return new AppendDemandEvaluation(false, fullDueAt, false);
+      if (fullDueAt > 0L) {
+        DemandCheck fullCheck =
+            hasDemandAt(
+                paimonTable,
+                table,
+                healthContext,
+                analysis,
+                planContext.atTime(fullDueAt, lastMinor, 0L),
+                rewriteOptions,
+                false);
+        totalChecks += fullCheck.packChecks;
+        if (fullCheck.necessary) {
+          return new AppendDemandEvaluation(false, fullDueAt, false, totalChecks);
+        }
       }
-      return AppendDemandEvaluation.none();
+      return new AppendDemandEvaluation(false, 0L, false, totalChecks);
     } catch (RuntimeException failure) {
       if (!(failure instanceof IncompleteScopeException) && !causedByIo(failure)) {
         throw failure;
@@ -319,7 +339,7 @@ public final class PaimonAppendFileScanner {
           analysis.snapshot().id(),
           failure);
       return new AppendDemandEvaluation(
-          false, saturatedDeadline(now, PLANNING_RETRY_DELAY_MS - 1), true);
+          false, saturatedDeadline(now, PLANNING_RETRY_DELAY_MS - 1), true, 0);
     }
   }
 
@@ -332,42 +352,94 @@ public final class PaimonAppendFileScanner {
     return false;
   }
 
-  private static boolean hasDemandAt(
+  private static final class DemandCheck {
+    private final boolean necessary;
+    private final int packChecks;
+
+    private DemandCheck(boolean necessary, int packChecks) {
+      this.necessary = necessary;
+      this.packChecks = packChecks;
+    }
+  }
+
+  private static DemandCheck hasDemandAt(
       PaimonTable paimonTable,
       AppendOnlyFileStoreTable table,
       PaimonHealthEvaluationContext healthContext,
       PaimonAppendSnapshotAnalysis analysis,
       PaimonPlanContext planContext,
-      @Nullable PaimonAppendRewriteOptions rewriteOptions) {
+      @Nullable PaimonAppendRewriteOptions rewriteOptions,
+      boolean capturePreparedScope) {
     PaimonAppendFileScanner scanner =
         new PaimonAppendFileScanner(table, healthContext, planContext, null);
     PaimonPartitionEvaluator evaluator = new PaimonPartitionEvaluator(planContext);
     if (rewriteOptions != null) {
       if (!hasFixedTrigger(analysis, planContext, evaluator)) {
-        return false;
+        return new DemandCheck(false, 0);
       }
       // Paimon 1.4.2 starts the output sequence at the first input, so an unselected active
       // file can split two candidates. Prove the same exact scope used by fixed planning.
       // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/BaseAppendFileStoreWrite.java#L187-L211
       PaimonFixedBucketTaskPacker packer = new PaimonFixedBucketTaskPacker(planContext);
-      return scanner.fixedBucketWindows(analysis).values().stream()
-          .filter(PaimonFixedBucketFileWindow::safe)
-          .anyMatch(
-              window ->
-                  packer
-                      .publishableTasks(
-                          paimonTable,
-                          window,
-                          evaluator.evaluate(window),
-                          analysis.snapshot().id(),
-                          rewriteOptions)
-                      .findFirst()
-                      .isPresent());
+      PaimonFixedBucketTask.Binding binding = PaimonFixedBucketTask.binding(paimonTable);
+      FixedWindowScope windowScope = scanner.fixedBucketWindowScope(analysis);
+      Map<PaimonAppendUnitKey, PaimonFixedBucketFileWindow> windows = windowScope.windows;
+      boolean hasPublishable =
+          windows.values().stream()
+              .filter(PaimonFixedBucketFileWindow::safe)
+              .anyMatch(
+                  window ->
+                      packer
+                          .publishableTasks(
+                              paimonTable,
+                              window,
+                              evaluator.evaluate(window),
+                              analysis.snapshot().id(),
+                              rewriteOptions,
+                              binding)
+                          .findFirst()
+                          .isPresent());
+      if (hasPublishable && capturePreparedScope) {
+        analysis.offerPreparedScope(
+            PaimonPreparedAppendScope.forFixedBuckets(
+                analysis.snapshot().id(),
+                planContext.effectiveTaskInputLimit(),
+                windowScope.limitSensitive,
+                binding.fingerprint(),
+                planContext.reachMinorInterval(),
+                planContext.reachFullInterval(),
+                planContext.fullRewriteAllFiles(),
+                windows));
+      }
+      return new DemandCheck(hasPublishable, 0);
     }
-    PaimonAppendTaskPacker packer = new PaimonAppendTaskPacker(planContext);
-    return scanner.candidatesFromAnalysis(analysis, true).entrySet().stream()
-        .anyMatch(
-            entry -> !packer.pack(evaluator.evaluate(entry.getKey(), entry.getValue())).isEmpty());
+    Map<BinaryRow, List<PaimonFileCandidate>> demandCandidates =
+        scanner.demandCandidatesFromAnalysis(analysis, true, capturePreparedScope);
+    if (demandCandidates.isEmpty()) {
+      return new DemandCheck(false, 0);
+    }
+    // Only hydrated scopes can be offered to the subsequent planner. When capturing is disabled
+    // (deadline probes) or candidates are scalar facts (normal MINOR/MAJOR), short-circuit on the
+    // first packable partition instead of packing every candidate partition.
+    if (!capturePreparedScope || !allCandidatesHydrated(demandCandidates)) {
+      boolean hasDemand = scanner.hasAnyPackableUnawarePartition(demandCandidates);
+      return new DemandCheck(hasDemand, scanner.unawareDemandPackCheckCount);
+    }
+    UnawareSelection selection = scanner.selectUnawareTargetPartitions(demandCandidates);
+    Map<BinaryRow, List<PaimonFileCandidate>> packablePartitions = selection.partitions;
+    boolean hasUnawareDemand = !packablePartitions.isEmpty();
+    if (hasUnawareDemand && totalCandidateCount(packablePartitions) <= planContext.fileNumLimit()) {
+      analysis.offerPreparedScope(
+          PaimonPreparedAppendScope.forUnawarePartitions(
+              analysis.snapshot().id(),
+              planContext.effectiveTaskInputLimit(),
+              selection.limitSensitive,
+              planContext.reachMinorInterval(),
+              planContext.reachFullInterval(),
+              planContext.fullRewriteAllFiles(),
+              packablePartitions));
+    }
+    return new DemandCheck(hasUnawareDemand, scanner.unawareDemandPackCheckCount);
   }
 
   private static boolean hasFixedTrigger(
@@ -376,15 +448,16 @@ public final class PaimonAppendFileScanner {
       PaimonPartitionEvaluator evaluator) {
     Map<PaimonAppendUnitKey, List<PaimonFileCandidate>> candidatesByUnit = new HashMap<>();
     for (PlannerFile fact : analysis.plannerFiles()) {
-      BinaryRow partition = fact.partition();
-      PaimonAppendUnitKey unit = new PaimonAppendUnitKey(partition, fact.bucket());
+      BinaryRow partition = fact.partitionView();
+      PaimonAppendUnitKey unit = PaimonAppendUnitKey.ofCanonical(partition, fact.bucket());
       candidatesByUnit
           .computeIfAbsent(unit, ignored -> new ArrayList<>())
-          .add(PaimonFileCandidate.from(partition, fact.file(), planContext, null, null));
+          .add(PaimonFileCandidate.fromFact(partition, fact, planContext));
     }
     return candidatesByUnit.entrySet().stream()
         .anyMatch(
-            entry -> evaluator.evaluate(entry.getKey().partition(), entry.getValue()).necessary());
+            entry ->
+                evaluator.evaluate(entry.getKey().partitionView(), entry.getValue()).necessary());
   }
 
   static long saturatedDeadline(long lastOptimizingTime, long interval) {
@@ -405,18 +478,23 @@ public final class PaimonAppendFileScanner {
   }
 
   public static final class AppendDemandEvaluation {
-    private static final AppendDemandEvaluation NONE = new AppendDemandEvaluation(false, 0L, false);
+    private static final AppendDemandEvaluation NONE =
+        new AppendDemandEvaluation(false, 0L, false, 0);
 
     private final boolean necessary;
     private final long nextEvaluationTime;
-
     private final boolean retryPlanning;
+    private final int unawarePackCheckCount;
 
     private AppendDemandEvaluation(
-        boolean necessary, long nextEvaluationTime, boolean retryPlanning) {
+        boolean necessary,
+        long nextEvaluationTime,
+        boolean retryPlanning,
+        int unawarePackCheckCount) {
       this.necessary = necessary;
       this.nextEvaluationTime = nextEvaluationTime;
       this.retryPlanning = retryPlanning;
+      this.unawarePackCheckCount = unawarePackCheckCount;
     }
 
     public boolean retryPlanning() {
@@ -433,6 +511,10 @@ public final class PaimonAppendFileScanner {
 
     public long nextEvaluationTime() {
       return nextEvaluationTime;
+    }
+
+    public int unawarePackCheckCount() {
+      return unawarePackCheckCount;
     }
   }
 
@@ -485,7 +567,7 @@ public final class PaimonAppendFileScanner {
           && !result.files().isEmpty()) {
         return new ScanResult(
             result.snapshotId(),
-            scanAllFilesInPartitions(snapshot, result.files(), deletionMetadataLookup, false),
+            scanAllFilesInPartitions(snapshot, result.files(), deletionMetadataLookup, false, true),
             result.analysis());
       }
       return result;
@@ -533,9 +615,7 @@ public final class PaimonAppendFileScanner {
       boolean collectPlannerFacts,
       ScanPurpose purpose) {
     PaimonAppendHealthEvaluator evaluator = evaluator();
-    Map<PaimonAppendUnitKey, UnitAccumulator> units = new LinkedHashMap<>();
-    Map<PaimonAppendUnitKey, UnitAccumulator> structuralUnits = new LinkedHashMap<>();
-    Set<BinaryRow> partitions = new HashSet<>();
+    Map<PaimonAppendUnitKey, DualUnitAccumulator> units = new LinkedHashMap<>();
     Map<PaimonAppendUnitKey, Map<String, Long>> bucketedCounts = new HashMap<>();
     Set<PaimonAppendUnitKey> failedDvUnits = new HashSet<>();
     // Refresh consumes only analysis; its planner facts are rebuilt into candidates at plan time.
@@ -553,25 +633,30 @@ public final class PaimonAppendFileScanner {
     boolean supported = planningShapeSupported();
     boolean fixed = table.bucketMode() == BucketMode.HASH_FIXED;
     boolean layoutValid = true;
+    boolean keepFixedMetadata =
+        fixed && partitionFilter == null && !context.coreOptions().manifestDeleteFileDropStats();
+    boolean dropScanStats =
+        context.coreOptions().manifestDeleteFileDropStats()
+            || !collectPlannerFacts
+            || (purpose == ScanPurpose.ANALYSIS && !keepFixedMetadata);
 
-    Iterator<ManifestEntry> iterator = addFileIterator(snapshot, null, false);
+    Iterator<ManifestEntry> iterator = addFileIterator(snapshot, null, false, dropScanStats);
     while (iterator.hasNext()) {
       ManifestEntry entry = iterator.next();
       if (entry.kind() != FileKind.ADD) {
         continue;
       }
-      BinaryRow partition = entry.partition().copy();
-      partitions.add(partition);
-      PaimonAppendUnitKey unitKey = new PaimonAppendUnitKey(partition, entry.bucket());
+      BinaryRow partition = plannerFileFactory.ownPartition(entry.partition());
+      PaimonAppendUnitKey unitKey = PaimonAppendUnitKey.ofCanonical(partition, entry.bucket());
       DeleteLookup delete =
           deletionMetadata(entry, unitKey, deletionMetadataLookup, bucketedCounts, failedDvUnits);
       collector.addFile(partition, entry.bucket(), entry.file(), delete.healthCount);
-      UnitAccumulator accumulator =
-          units.computeIfAbsent(unitKey, ignored -> evaluator.newUnitAccumulator());
-      accumulator.addFile(entry.file().fileSize(), entry.file().rowCount(), delete.healthCount);
-      structuralUnits
-          .computeIfAbsent(unitKey, ignored -> evaluator.newUnitAccumulator())
-          .addFile(entry.file().fileSize(), entry.file().rowCount(), 0L);
+      DualUnitAccumulator accumulator =
+          units.computeIfAbsent(unitKey, ignored -> new DualUnitAccumulator(evaluator));
+      long size = entry.file().fileSize();
+      long rows = entry.file().rowCount();
+      accumulator.health.addFile(size, rows, delete.healthCount);
+      accumulator.structural.addFile(size, rows, 0L);
       totals.addFile(
           entry.file(),
           healthContext.smallFileBoundary(),
@@ -591,20 +676,34 @@ public final class PaimonAppendFileScanner {
           || (plannerPartitionPredicate != null && !plannerPartitionPredicate.test(partition))) {
         continue;
       }
-      PaimonFileCandidate candidate =
-          PaimonFileCandidate.from(
-              partition, entry.file(), context, delete.deletionFile, delete.dvGroupKey);
-      if (!candidate.isProblemFile()) {
-        continue;
+      PaimonFileCandidate candidate = null;
+      boolean problem;
+      if (!fixed && collectCandidates) {
+        candidate =
+            PaimonFileCandidate.from(
+                partition, entry.file(), context, delete.deletionFile, delete.dvGroupKey);
+        problem = candidate.isProblemFile();
+      } else {
+        problem = PaimonFileCandidate.isProblemFile(entry.file(), context, delete.deletionFile);
       }
-      eligibleFileCount++;
-      if (candidateCount >= context.fileNumLimit()) {
+      if (problem) {
+        eligibleFileCount++;
+      }
+      if (!problem || candidateCount >= context.fileNumLimit()) {
+        // At the limit there is still complete coverage until an actual file is omitted.
+        if (keepFixedMetadata) {
+          keepFixedMetadata = false;
+          plannerFiles.replaceAll(PlannerFile::toScalarFact);
+        }
         continue;
       }
       candidateCount++;
       if (!fixed && collectCandidates) {
         candidates.computeIfAbsent(partition, ignored -> new ArrayList<>()).add(candidate);
       }
+      // During ScanPurpose.ANALYSIS, BUCKET_UNAWARE always stores scalar facts (file == null),
+      // while HASH_FIXED keeps DataFileMeta only when full-snapshot coverage remains intact.
+      boolean keepFileMetadata = fixed ? keepFixedMetadata : purpose == ScanPurpose.PLANNING;
       plannerFiles.add(
           plannerFileFactory.create(
               partition,
@@ -612,18 +711,17 @@ public final class PaimonAppendFileScanner {
               entry.totalBuckets(),
               entry.file(),
               delete.deletionFile,
-              delete.dvGroupKey));
+              delete.dvGroupKey,
+              keepFileMetadata));
     }
 
-    totals.setPartitionCount(partitions.size());
+    totals.setPartitionCount(plannerFileFactory.partitionCount());
     totals.setUnitCount(units.size());
     List<UnitStatistics> statistics = new ArrayList<>(units.size());
-    List<UnitStatistics> structuralStatistics = new ArrayList<>(structuralUnits.size());
-    for (UnitAccumulator accumulator : units.values()) {
-      statistics.add(accumulator.snapshot());
-    }
-    for (UnitAccumulator accumulator : structuralUnits.values()) {
-      structuralStatistics.add(accumulator.snapshot());
+    List<UnitStatistics> structuralStatistics = new ArrayList<>(units.size());
+    for (DualUnitAccumulator accumulator : units.values()) {
+      statistics.add(accumulator.health.snapshot());
+      structuralStatistics.add(accumulator.structural.snapshot());
     }
     PaimonAppendHealthEvaluator.Result health =
         deletionMetadataLookup.readFailed
@@ -653,6 +751,16 @@ public final class PaimonAppendFileScanner {
             .withPlannerFilesTruncated(plannerFactsAvailable && eligibleFileCount > candidateCount)
             .withStructure(collector.finish(health.healthScore() >= 0));
     return new ScanResult(snapshot.id(), candidates, analysis);
+  }
+
+  private static final class DualUnitAccumulator {
+    private final UnitAccumulator health;
+    private final UnitAccumulator structural;
+
+    private DualUnitAccumulator(PaimonAppendHealthEvaluator evaluator) {
+      this.health = evaluator.newUnitAccumulator();
+      this.structural = evaluator.newUnitAccumulator();
+    }
   }
 
   private PaimonAppendHealthEvaluator evaluator() {
@@ -685,14 +793,14 @@ public final class PaimonAppendFileScanner {
     }
 
     try {
-      if (deletionMetadataLookup.incomplete(unitKey.partition())) {
+      if (deletionMetadataLookup.incomplete(unitKey.partitionView())) {
         failedDvUnits.add(unitKey);
         return DeleteLookup.incomplete();
       }
       if (table.bucketMode() == BucketMode.BUCKET_UNAWARE) {
         DeletionFile deletionFile =
             deletionMetadataLookup.unawareDeletionFile(
-                unitKey.partition(), entry.file().fileName());
+                unitKey.partitionView(), entry.file().fileName());
         if (deletionFile == null) {
           return DeleteLookup.withDeletionFile(null, 0L);
         }
@@ -704,9 +812,10 @@ public final class PaimonAppendFileScanner {
         counts =
             PaimonDeletionVectorCounts.read(
                 indexFileHandler,
-                unitKey.partition(),
+                unitKey.partitionView(),
                 unitKey.bucket(),
-                deletionMetadataLookup.bucketedIndexFiles(unitKey.partition(), unitKey.bucket()));
+                deletionMetadataLookup.bucketedIndexFiles(
+                    unitKey.partitionView(), unitKey.bucket()));
         bucketedCounts.put(unitKey, counts);
       }
       return DeleteLookup.withoutDeletionFile(counts.getOrDefault(entry.file().fileName(), 0L));
@@ -735,12 +844,61 @@ public final class PaimonAppendFileScanner {
     return candidatesFromAnalysis(analysis, false);
   }
 
-  private Map<BinaryRow, List<PaimonFileCandidate>> candidatesFromAnalysis(
-      PaimonAppendSnapshotAnalysis analysis, boolean retryIncompleteScope) {
+  Map<BinaryRow, List<PaimonFileCandidate>> planReadyCandidatesFromAnalysis(
+      PaimonAppendSnapshotAnalysis analysis) {
+    return candidatesFromAnalysis(analysis, true);
+  }
+
+  private Map<BinaryRow, List<PaimonFileCandidate>> demandCandidatesFromAnalysis(
+      PaimonAppendSnapshotAnalysis analysis,
+      boolean retryIncompleteScope,
+      boolean retainHydratedFiles) {
     if (table.bucketMode() != BucketMode.BUCKET_UNAWARE) {
-      // Fixed buckets require their own range proof; never mix them into partition-only inputs.
       return Collections.emptyMap();
     }
+    Map<BinaryRow, List<PaimonFileCandidate>> candidates = scalarCandidatesFromAnalysis(analysis);
+    if (candidates.isEmpty()) {
+      return Collections.emptyMap();
+    }
+    if (context.reachFullInterval()
+        && context.fullRewriteAllFiles()
+        && !(totalCandidateCount(candidates) == analysis.plannerFiles().size()
+            && coversAllActiveFiles(analysis)
+            && analysis.hasCompleteFileMetadata())) {
+      Snapshot snapshot = analysis.snapshot();
+      if (snapshot != null) {
+        return scanAllFilesInPartitions(
+            snapshot,
+            candidates,
+            deletionMetadataLookupForPartitions(snapshot, candidates.keySet()),
+            retryIncompleteScope,
+            retainHydratedFiles);
+      }
+    }
+    return candidates;
+  }
+
+  private Map<BinaryRow, List<PaimonFileCandidate>> candidatesFromAnalysis(
+      PaimonAppendSnapshotAnalysis analysis, boolean onlyPackablePartitions) {
+    Map<BinaryRow, List<PaimonFileCandidate>> candidates =
+        demandCandidatesFromAnalysis(analysis, false, true);
+    if (candidates.isEmpty()) {
+      return Collections.emptyMap();
+    }
+    Map<BinaryRow, List<PaimonFileCandidate>> target =
+        onlyPackablePartitions ? selectUnawareTargetPartitions(candidates).partitions : candidates;
+    if (target.isEmpty() || allCandidatesHydrated(target)) {
+      return target;
+    }
+    Snapshot snapshot = analysis.snapshot();
+    if (snapshot == null) {
+      return Collections.emptyMap();
+    }
+    return hydrateCandidatesInPartitions(snapshot, target);
+  }
+
+  private Map<BinaryRow, List<PaimonFileCandidate>> scalarCandidatesFromAnalysis(
+      PaimonAppendSnapshotAnalysis analysis) {
     Map<BinaryRow, List<PaimonFileCandidate>> candidates = new LinkedHashMap<>();
     PartitionPredicate plannerPartitionPredicate = plannerPartitionPredicate();
     int count = 0;
@@ -748,55 +906,260 @@ public final class PaimonAppendFileScanner {
       if (count >= context.fileNumLimit()) {
         break;
       }
-      BinaryRow partition = fact.partition();
+      BinaryRow partition = fact.partitionView();
       if (plannerPartitionPredicate != null && !plannerPartitionPredicate.test(partition)) {
         continue;
       }
-      PaimonFileCandidate candidate =
-          PaimonFileCandidate.from(
-              partition, fact.file(), context, fact.deletionFile(), fact.dvGroupKey());
+      PaimonFileCandidate candidate = PaimonFileCandidate.fromFact(partition, fact, context);
       if (!candidate.isProblemFile()) {
         continue;
       }
       count++;
       candidates.computeIfAbsent(partition, ignored -> new ArrayList<>()).add(candidate);
     }
-    if (context.reachFullInterval()
-        && context.fullRewriteAllFiles()
-        && !candidates.isEmpty()
-        && !(count == analysis.plannerFiles().size() && coversAllActiveFiles(analysis))) {
-      Snapshot snapshot = analysis.snapshot();
-      if (snapshot != null) {
-        return scanAllFilesInPartitions(
-            snapshot,
-            candidates,
-            deletionMetadataLookupForPartitions(snapshot, candidates.keySet()),
-            retryIncompleteScope);
+    return candidates;
+  }
+
+  private boolean hasAnyPackableUnawarePartition(
+      Map<BinaryRow, List<PaimonFileCandidate>> candidates) {
+    PaimonPartitionEvaluator evaluator = new PaimonPartitionEvaluator(context);
+    PaimonAppendTaskPacker packer = new PaimonAppendTaskPacker(context);
+    for (Map.Entry<BinaryRow, List<PaimonFileCandidate>> entry : candidates.entrySet()) {
+      unawareDemandPackCheckCount++;
+      if (packer.hasPackableTask(evaluator.evaluate(entry.getKey(), entry.getValue()))) {
+        return true;
       }
     }
-    return candidates;
+    return false;
+  }
+
+  private UnawareSelection selectUnawareTargetPartitions(
+      Map<BinaryRow, List<PaimonFileCandidate>> candidates) {
+    PaimonPartitionEvaluator evaluator = new PaimonPartitionEvaluator(context);
+    PaimonAppendTaskPacker packer = new PaimonAppendTaskPacker(context);
+    Map<BinaryRow, List<PaimonFileCandidate>> selected = new LinkedHashMap<>();
+    boolean limitSensitive = false;
+    for (Map.Entry<BinaryRow, List<PaimonFileCandidate>> entry : candidates.entrySet()) {
+      unawareDemandPackCheckCount++;
+      PaimonPartitionEvaluation evaluation = evaluator.evaluate(entry.getKey(), entry.getValue());
+      if (evaluation.necessary() && evaluation.optimizingType() != OptimizingType.MINOR) {
+        limitSensitive = true;
+      }
+      if (packer.hasPackableTask(evaluation)) {
+        selected.put(entry.getKey(), entry.getValue());
+      }
+    }
+    return new UnawareSelection(selected, limitSensitive);
+  }
+
+  private static final class UnawareSelection {
+    private final Map<BinaryRow, List<PaimonFileCandidate>> partitions;
+    private final boolean limitSensitive;
+
+    private UnawareSelection(
+        Map<BinaryRow, List<PaimonFileCandidate>> partitions, boolean limitSensitive) {
+      this.partitions = partitions;
+      this.limitSensitive = limitSensitive;
+    }
+  }
+
+  private static boolean allCandidatesHydrated(
+      Map<BinaryRow, List<PaimonFileCandidate>> candidates) {
+    for (List<PaimonFileCandidate> partitionFiles : candidates.values()) {
+      for (PaimonFileCandidate candidate : partitionFiles) {
+        if (candidate.file() == null) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  private static int totalCandidateCount(Map<BinaryRow, List<PaimonFileCandidate>> candidates) {
+    int total = 0;
+    for (List<PaimonFileCandidate> partitionFiles : candidates.values()) {
+      total += partitionFiles.size();
+    }
+    return total;
+  }
+
+  private Map<BinaryRow, List<PaimonFileCandidate>> hydrateCandidatesInPartitions(
+      Snapshot snapshot, Map<BinaryRow, List<PaimonFileCandidate>> selectedByPartition) {
+    Set<String> targetFileNames = new HashSet<>();
+    for (List<PaimonFileCandidate> files : selectedByPartition.values()) {
+      for (PaimonFileCandidate candidate : files) {
+        if (candidate.file() == null) {
+          targetFileNames.add(candidate.fileName());
+        }
+      }
+    }
+    FileStoreScan scan =
+        table
+            .store()
+            .newScan()
+            .withSnapshot(snapshot)
+            .withKind(ScanMode.ALL)
+            .withPartitionFilter(new ArrayList<>(selectedByPartition.keySet()))
+            .withDataFileNameFilter(targetFileNames::contains);
+    if (context.coreOptions().manifestDeleteFileDropStats()) {
+      scan.dropStats();
+    }
+    // Paimon 1.4.2 FileEntry.Identifier includes bucket, level, fileName, extraFiles,
+    // embeddedIndex, and externalPath:
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/manifest/FileEntry.java#L85-L159
+    // Key hydrated metadata by full native file identity so same-partition duplicate fileNames
+    // (such as distinct externalPaths) hydrate strictly 1-to-1 in original selection order without
+    // rescanning or expanding the fileNumLimit scope.
+    Map<BinaryRow, Map<HydrationFileKey, Deque<org.apache.paimon.io.DataFileMeta>>>
+        metasByPartition = new HashMap<>();
+    PlannerFile.Factory partitions = new PlannerFile.Factory();
+    Iterator<ManifestEntry> iterator = scan.readFileIterator();
+    while (iterator.hasNext()) {
+      ManifestEntry entry = iterator.next();
+      if (entry.kind() != FileKind.ADD) {
+        continue;
+      }
+      BinaryRow partition = partitions.ownPartition(entry.partition());
+      if (!selectedByPartition.containsKey(partition)) {
+        continue;
+      }
+      HydrationFileKey key = HydrationFileKey.fromEntry(entry);
+      metasByPartition
+          .computeIfAbsent(partition, ignored -> new HashMap<>())
+          .computeIfAbsent(key, ignored -> new ArrayDeque<>(1))
+          .addLast(entry.file());
+    }
+    Map<BinaryRow, List<PaimonFileCandidate>> hydrated = new LinkedHashMap<>();
+    for (Map.Entry<BinaryRow, List<PaimonFileCandidate>> entry : selectedByPartition.entrySet()) {
+      BinaryRow partition = entry.getKey();
+      Map<HydrationFileKey, Deque<org.apache.paimon.io.DataFileMeta>> metas =
+          metasByPartition.get(partition);
+      List<PaimonFileCandidate> resolved = new ArrayList<>(entry.getValue().size());
+      for (PaimonFileCandidate candidate : entry.getValue()) {
+        if (candidate.file() != null) {
+          resolved.add(candidate);
+          continue;
+        }
+        Deque<org.apache.paimon.io.DataFileMeta> matching =
+            metas == null ? null : metas.get(HydrationFileKey.fromCandidate(candidate));
+        org.apache.paimon.io.DataFileMeta meta = matching == null ? null : matching.pollFirst();
+        if (meta == null) {
+          return Collections.emptyMap();
+        }
+        resolved.add(candidate.withFile(meta));
+      }
+      hydrated.put(partition.copy(), resolved);
+    }
+    return hydrated;
+  }
+
+  private static final class HydrationFileKey {
+    private final int bucket;
+    private final int level;
+    private final String fileName;
+    @Nullable private final String externalPath;
+    private final List<String> extraFiles;
+    private final int embeddedIndexLength;
+    private final int embeddedIndexHash;
+    private final int hashCode;
+
+    private HydrationFileKey(
+        int bucket,
+        int level,
+        String fileName,
+        @Nullable String externalPath,
+        List<String> extraFiles,
+        int embeddedIndexLength,
+        int embeddedIndexHash) {
+      this.bucket = bucket;
+      this.level = level;
+      this.fileName = fileName;
+      this.externalPath = externalPath;
+      this.extraFiles = extraFiles;
+      this.embeddedIndexLength = embeddedIndexLength;
+      this.embeddedIndexHash = embeddedIndexHash;
+      this.hashCode =
+          Objects.hash(
+              bucket,
+              level,
+              fileName,
+              externalPath,
+              extraFiles,
+              embeddedIndexLength,
+              embeddedIndexHash);
+    }
+
+    private static HydrationFileKey fromEntry(ManifestEntry entry) {
+      org.apache.paimon.io.DataFileMeta file = entry.file();
+      byte[] embeddedIndex = file.embeddedIndex();
+      return new HydrationFileKey(
+          entry.bucket(),
+          file.level(),
+          file.fileName(),
+          file.externalPath().orElse(null),
+          file.extraFiles() == null ? Collections.emptyList() : file.extraFiles(),
+          embeddedIndex == null ? -1 : embeddedIndex.length,
+          embeddedIndex == null ? 0 : Arrays.hashCode(embeddedIndex));
+    }
+
+    private static HydrationFileKey fromCandidate(PaimonFileCandidate candidate) {
+      return new HydrationFileKey(
+          candidate.bucket(),
+          candidate.level(),
+          candidate.fileName(),
+          candidate.externalPath(),
+          candidate.extraFiles(),
+          candidate.embeddedIndexLength(),
+          candidate.embeddedIndexHash());
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof HydrationFileKey)) {
+        return false;
+      }
+      HydrationFileKey that = (HydrationFileKey) o;
+      return bucket == that.bucket
+          && level == that.level
+          && embeddedIndexLength == that.embeddedIndexLength
+          && embeddedIndexHash == that.embeddedIndexHash
+          && Objects.equals(fileName, that.fileName)
+          && Objects.equals(externalPath, that.externalPath)
+          && Objects.equals(extraFiles, that.extraFiles);
+    }
+
+    @Override
+    public int hashCode() {
+      return hashCode;
+    }
   }
 
   private Map<BinaryRow, List<PaimonFileCandidate>> scanAllFilesInPartitions(
       Snapshot snapshot,
       Map<BinaryRow, List<PaimonFileCandidate>> candidateFiles,
       DeletionMetadataLookup deletionMetadataLookup,
-      boolean retryIncompleteScope) {
+      boolean retryIncompleteScope,
+      boolean retainHydratedFiles) {
     if (retryIncompleteScope && deletionMetadataLookup.manifestScanFailed) {
       throw new IncompleteScopeException();
     }
     Map<PaimonAppendUnitKey, Map<String, Long>> bucketedCounts = new HashMap<>();
     Set<PaimonAppendUnitKey> failedDvUnits = new HashSet<>();
     Map<BinaryRow, List<PaimonFileCandidate>> allFiles = new LinkedHashMap<>();
+    PlannerFile.Factory partitions = new PlannerFile.Factory();
+    boolean dropStats = !retainHydratedFiles || context.coreOptions().manifestDeleteFileDropStats();
     Iterator<ManifestEntry> iterator =
-        addFileIterator(snapshot, new ArrayList<>(candidateFiles.keySet()), true);
+        addFileIterator(snapshot, new ArrayList<>(candidateFiles.keySet()), true, dropStats);
     while (iterator.hasNext()) {
       ManifestEntry entry = iterator.next();
       if (entry.kind() != FileKind.ADD) {
         continue;
       }
-      BinaryRow partition = entry.partition().copy();
-      PaimonAppendUnitKey unitKey = new PaimonAppendUnitKey(partition, entry.bucket());
+      BinaryRow partition = partitions.ownPartition(entry.partition());
+      PaimonAppendUnitKey unitKey = PaimonAppendUnitKey.ofCanonical(partition, entry.bucket());
       DeleteLookup delete =
           deletionMetadata(entry, unitKey, deletionMetadataLookup, bucketedCounts, failedDvUnits);
       if (delete.healthCount == null) {
@@ -806,8 +1169,11 @@ public final class PaimonAppendFileScanner {
         return Collections.emptyMap();
       }
       PaimonFileCandidate candidate =
-          PaimonFileCandidate.from(
-              partition, entry.file(), context, delete.deletionFile, delete.dvGroupKey);
+          retainHydratedFiles
+              ? PaimonFileCandidate.from(
+                  partition, entry.file(), context, delete.deletionFile, delete.dvGroupKey)
+              : PaimonFileCandidate.fromScalar(
+                  partition, entry.file(), context, delete.deletionFile, delete.dvGroupKey);
       allFiles.computeIfAbsent(partition, ignored -> new ArrayList<>()).add(candidate);
     }
     return allFiles;
@@ -815,11 +1181,15 @@ public final class PaimonAppendFileScanner {
 
   Map<PaimonAppendUnitKey, PaimonFixedBucketFileWindow> fixedBucketWindows(
       PaimonAppendSnapshotAnalysis analysis) {
+    return fixedBucketWindowScope(analysis).windows;
+  }
+
+  private FixedWindowScope fixedBucketWindowScope(PaimonAppendSnapshotAnalysis analysis) {
     if (PaimonAppendCapabilities.fixedBucketRejection(table).isPresent()
         || !analysis.plannerFactsAvailable()
         || analysis.snapshot() == null
         || !healthContext.key().equals(analysis.key())) {
-      return Collections.emptyMap();
+      return FixedWindowScope.EMPTY;
     }
     Map<PaimonAppendUnitKey, Integer> budgets = new LinkedHashMap<>();
     PartitionPredicate filter = plannerPartitionPredicate();
@@ -828,15 +1198,16 @@ public final class PaimonAppendFileScanner {
       if (remaining <= 0) {
         break;
       }
-      if (filter != null && !filter.test(file.partition())) {
+      BinaryRow partition = file.partitionView();
+      if (filter != null && !filter.test(partition)) {
         continue;
       }
-      PaimonAppendUnitKey unit = new PaimonAppendUnitKey(file.partition(), file.bucket());
+      PaimonAppendUnitKey unit = PaimonAppendUnitKey.ofCanonical(partition, file.bucket());
       budgets.merge(unit, 1, Integer::sum);
       remaining--;
     }
     if (budgets.isEmpty()) {
-      return Collections.emptyMap();
+      return FixedWindowScope.EMPTY;
     }
     // Candidate count only selects units. Spend the remaining existing file-count budget on
     // their active files too, so FULL can include large files instead of capping each bucket
@@ -856,13 +1227,12 @@ public final class PaimonAppendFileScanner {
                   table.coreOptions().bucket(),
                   budget,
                   table.coreOptions().bucketAppendOrdered(),
-                  entry ->
-                      PaimonFileCandidate.from(entry.partition(), entry.file(), context, null, null)
-                          .isProblemFile()));
+                  entry -> PaimonFileCandidate.isProblemFile(entry.file(), context, null)));
         });
     Map<PaimonAppendUnitKey, PaimonFixedBucketFileWindow> pending = windows;
     PaimonPartitionEvaluator evaluator = new PaimonPartitionEvaluator(context);
     PaimonFixedBucketTaskPacker packer = new PaimonFixedBucketTaskPacker(context);
+    boolean limitSensitive = false;
     for (int round = 0; round < MAX_FIXED_WINDOW_ROUNDS && !pending.isEmpty(); round++) {
       scanFixedWindows(analysis, pending);
       Map<PaimonAppendUnitKey, PaimonFixedBucketFileWindow> next = new LinkedHashMap<>();
@@ -870,11 +1240,17 @@ public final class PaimonAppendFileScanner {
       int exhaustedUnits = 0;
       for (Map.Entry<PaimonAppendUnitKey, PaimonFixedBucketFileWindow> entry : pending.entrySet()) {
         PaimonFixedBucketFileWindow window = entry.getValue();
-        if (window.canAdvance() && packer.pack(window, evaluator.evaluate(window)).isEmpty()) {
-          if (lastRound) {
-            exhaustedUnits++;
-          } else {
-            next.put(entry.getKey(), window.advance());
+        if (window.canAdvance()) {
+          PaimonPartitionEvaluation evaluation = evaluator.evaluate(window);
+          if (evaluation.optimizingType() != OptimizingType.MINOR) {
+            limitSensitive = true;
+          }
+          if (packer.pack(window, evaluation).isEmpty()) {
+            if (lastRound) {
+              exhaustedUnits++;
+            } else {
+              next.put(entry.getKey(), window.advance());
+            }
           }
         }
       }
@@ -890,7 +1266,21 @@ public final class PaimonAppendFileScanner {
       windows.putAll(next);
       pending = next;
     }
-    return Collections.unmodifiableMap(windows);
+    return new FixedWindowScope(Collections.unmodifiableMap(windows), limitSensitive);
+  }
+
+  private static final class FixedWindowScope {
+    private static final FixedWindowScope EMPTY =
+        new FixedWindowScope(Collections.emptyMap(), false);
+
+    private final Map<PaimonAppendUnitKey, PaimonFixedBucketFileWindow> windows;
+    private final boolean limitSensitive;
+
+    private FixedWindowScope(
+        Map<PaimonAppendUnitKey, PaimonFixedBucketFileWindow> windows, boolean limitSensitive) {
+      this.windows = windows;
+      this.limitSensitive = limitSensitive;
+    }
   }
 
   private void scanFixedWindows(
@@ -904,7 +1294,7 @@ public final class PaimonAppendFileScanner {
     while (entries.hasNext()) {
       ManifestEntry entry = entries.next();
       PaimonFixedBucketFileWindow window =
-          windows.get(new PaimonAppendUnitKey(entry.partition(), entry.bucket()));
+          windows.get(PaimonAppendUnitKey.lookupView(entry.partition(), entry.bucket()));
       if (window != null) {
         window.add(entry);
       }
@@ -924,7 +1314,7 @@ public final class PaimonAppendFileScanner {
       while (entries.hasNext()) {
         ManifestEntry entry = entries.next();
         PaimonFixedBucketFileWindow window =
-            proofWindows.get(new PaimonAppendUnitKey(entry.partition(), entry.bucket()));
+            proofWindows.get(PaimonAppendUnitKey.lookupView(entry.partition(), entry.bucket()));
         if (window != null) {
           window.verifyScopeEntry(entry);
         }
@@ -937,7 +1327,9 @@ public final class PaimonAppendFileScanner {
       PaimonAppendSnapshotAnalysis analysis,
       Map<PaimonAppendUnitKey, PaimonFixedBucketFileWindow> windows) {
     // Fixed rewrite payloads require the exact manifest metadata, including retained stats.
-    if (!context.coreOptions().manifestDeleteFileDropStats() && coversAllActiveFiles(analysis)) {
+    if (!context.coreOptions().manifestDeleteFileDropStats()
+        && coversAllActiveFiles(analysis)
+        && analysis.hasCompleteFileMetadata()) {
       return analysis.plannerFiles().stream()
           .map(
               file ->
@@ -963,7 +1355,7 @@ public final class PaimonAppendFileScanner {
         .withPartitionFilter(new ArrayList<>(partitions))
         .withTotalAwareBucketFilter(
             (partition, bucket, total) ->
-                windows.containsKey(new PaimonAppendUnitKey(partition, bucket)))
+                windows.containsKey(PaimonAppendUnitKey.lookupView(partition, bucket)))
         .readFileIterator();
   }
 
@@ -985,14 +1377,17 @@ public final class PaimonAppendFileScanner {
   }
 
   private Iterator<ManifestEntry> addFileIterator(
-      Snapshot snapshot, @Nullable List<BinaryRow> partitions, boolean targetedPlannerScan) {
+      Snapshot snapshot,
+      @Nullable List<BinaryRow> partitions,
+      boolean targetedPlannerScan,
+      boolean dropStats) {
     FileStoreScan scan = table.store().newScan().withSnapshot(snapshot).withKind(ScanMode.ALL);
     if (partitions != null) {
       scan.withPartitionFilter(partitions);
     } else if (targetedPlannerScan && partitionFilter != null) {
       scan.withPartitionFilter(plannerPartitionPredicate());
     }
-    if (context.coreOptions().manifestDeleteFileDropStats()) {
+    if (dropStats) {
       scan.dropStats();
     }
     return scan.readFileIterator();
@@ -1042,16 +1437,18 @@ public final class PaimonAppendFileScanner {
       Set<BinaryRow> incompletePartitions = new HashSet<>();
       boolean readFailed = false;
       Map<BinaryRow, Set<String>> resolvedFiles = new HashMap<>();
+      PlannerFile.Factory partitions = new PlannerFile.Factory();
       for (int i = 0; i < entries.size(); i++) {
         // Match SnapshotReaderImpl: the last range for a data file wins.
         // Keep bucketed index files in native order for PaimonDeletionVectorCounts.
         IndexManifestEntry entry =
             entries.get(bucketMode == BucketMode.BUCKET_UNAWARE ? entries.size() - 1 - i : i);
-        BinaryRow partition = entry.partition().copy();
+        BinaryRow partition = partitions.ownPartition(entry.partition());
         if (bucketMode != BucketMode.BUCKET_UNAWARE) {
           bucketedIndexFiles
               .computeIfAbsent(
-                  new PaimonAppendUnitKey(partition, entry.bucket()), ignored -> new ArrayList<>())
+                  PaimonAppendUnitKey.ofCanonical(partition, entry.bucket()),
+                  ignored -> new ArrayList<>())
               .add(entry.indexFile());
           continue;
         }
@@ -1121,7 +1518,7 @@ public final class PaimonAppendFileScanner {
 
     List<IndexFileMeta> bucketedIndexFiles(BinaryRow partition, int bucket) {
       return bucketedIndexFiles.getOrDefault(
-          new PaimonAppendUnitKey(partition, bucket), Collections.emptyList());
+          PaimonAppendUnitKey.lookupView(partition, bucket), Collections.emptyList());
     }
   }
 

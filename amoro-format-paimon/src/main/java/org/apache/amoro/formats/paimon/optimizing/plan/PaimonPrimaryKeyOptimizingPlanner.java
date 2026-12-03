@@ -42,7 +42,6 @@ import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.PrimaryKeyFileStoreTable;
-import org.apache.paimon.utils.SerializationUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -305,6 +304,8 @@ public class PaimonPrimaryKeyOptimizingPlanner implements TableOptimizingPlanner
   }
 
   private List<PaimonPrimaryKeyCompactionTask> packTasks(List<PaimonBucketCompactionUnit> units) {
+    PaimonPartitionPathResolver partitionPaths =
+        new PaimonPartitionPathResolver((FileStoreTable) paimonTable.originalTable());
     List<PaimonPrimaryKeyCompactionTask> tasks = new ArrayList<>();
     for (PaimonBucketCompactionUnit unit : units) {
       List<PaimonBucketCompactionUnit> taskUnits = new ArrayList<>();
@@ -322,10 +323,7 @@ public class PaimonPrimaryKeyOptimizingPlanner implements TableOptimizingPlanner
       props.put(
           TaskProperties.TASK_EXECUTOR_FACTORY_IMPL,
           PaimonPrimaryKeyCompactionExecutorFactory.class.getName());
-      String partition =
-          PaimonOptimizingPlanner.partitionPath(
-              (FileStoreTable) paimonTable.originalTable(),
-              SerializationUtils.deserializeBinaryRow(unit.getPartitionBytes()));
+      String partition = partitionPaths.resolve(unit.getPartitionBytes());
       String display =
           (partition.isEmpty() ? "Unpartitioned" : partition)
               + " [bucket="

@@ -19,6 +19,7 @@
 package org.apache.amoro.formats.paimon.optimizing.health;
 
 import org.apache.amoro.formats.paimon.optimizing.PaimonPendingInput;
+import org.apache.amoro.formats.paimon.optimizing.plan.PaimonPreparedAppendScope;
 import org.apache.amoro.optimizing.FormatTableAnalysis;
 import org.apache.amoro.table.health.TableAnalysisKey;
 import org.apache.amoro.table.health.TableHealthComponent;
@@ -31,6 +32,7 @@ import org.apache.paimon.table.source.DeletionFile;
 
 import javax.annotation.Nullable;
 
+import java.lang.ref.SoftReference;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -40,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Immutable result of one complete scan of a fixed APPEND snapshot. */
 public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
@@ -54,6 +57,10 @@ public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
   @Nullable private final Snapshot snapshot;
   private final long fullSnapshotFileCount;
   private final int fullSnapshotScanCount;
+  // Softly retain the one-shot prepared scope so immediate refresh->plan handoffs skip a second
+  // manifest scan while prolonged PENDING queue backlogs release DataFileMeta/SimpleStats before
+  // heap exhaustion.
+  private final AtomicReference<SoftReference<PaimonPreparedAppendScope>> preparedDemandScope;
 
   private PaimonAppendSnapshotAnalysis(
       TableAnalysisKey key,
@@ -99,12 +106,14 @@ public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
     this.snapshot = snapshot;
     this.fullSnapshotFileCount = fullSnapshotFileCount;
     this.fullSnapshotScanCount = fullSnapshotScanCount;
+    this.preparedDemandScope = new AtomicReference<>();
   }
 
   private PaimonAppendSnapshotAnalysis(
       PaimonAppendSnapshotAnalysis source,
       TableHealthDetails healthDetails,
-      boolean plannerFilesTruncated) {
+      boolean plannerFilesTruncated,
+      AtomicReference<SoftReference<PaimonPreparedAppendScope>> preparedDemandScope) {
     this.key = source.key;
     this.pendingInput = source.pendingInput;
     this.healthDetails = healthDetails;
@@ -116,6 +125,7 @@ public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
     this.snapshot = source.snapshot;
     this.fullSnapshotFileCount = source.fullSnapshotFileCount;
     this.fullSnapshotScanCount = source.fullSnapshotScanCount;
+    this.preparedDemandScope = preparedDemandScope;
   }
 
   /** Historical diagnostics must not retain a snapshot or files for planner reuse. */
@@ -134,11 +144,18 @@ public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
 
   public PaimonAppendSnapshotAnalysis withStructure(TableHealthStructure structure) {
     return new PaimonAppendSnapshotAnalysis(
-        this, healthDetails.withStructure(structure), plannerFilesTruncated);
+        this,
+        healthDetails.withStructure(structure),
+        plannerFilesTruncated,
+        this.preparedDemandScope);
   }
 
   public PaimonAppendSnapshotAnalysis withPlannerFilesTruncated(boolean truncated) {
-    return new PaimonAppendSnapshotAnalysis(this, healthDetails, truncated);
+    return new PaimonAppendSnapshotAnalysis(
+        this,
+        healthDetails,
+        truncated,
+        truncated == plannerFilesTruncated ? this.preparedDemandScope : new AtomicReference<>());
   }
 
   /** Create facts without a partition-coverage guarantee; cross-call reuse requires one. */
@@ -378,6 +395,23 @@ public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
     return plannerFiles;
   }
 
+  /** Only the fixed-bucket exact-window shortcut requires every fact to carry native metadata. */
+  public boolean hasCompleteFileMetadata() {
+    return plannerFiles.stream().allMatch(fact -> fact.file() != null);
+  }
+
+  public void offerPreparedScope(@Nullable PaimonPreparedAppendScope scope) {
+    if (plannerFactsAvailable && snapshot != null) {
+      preparedDemandScope.set(scope == null ? null : new SoftReference<>(scope));
+    }
+  }
+
+  @Nullable
+  public PaimonPreparedAppendScope consumePreparedScope() {
+    SoftReference<PaimonPreparedAppendScope> ref = preparedDemandScope.getAndSet(null);
+    return ref == null ? null : ref.get();
+  }
+
   public boolean plannerFactsAvailable() {
     return plannerFactsAvailable;
   }
@@ -482,13 +516,38 @@ public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
     private final BinaryRow partition;
     private final int bucket;
     private final int totalBuckets;
-    private final DataFileMeta file;
+    private final int level;
+    @Nullable private final DataFileMeta file;
+    private final String fileName;
+    @Nullable private final String externalPath;
+    private final List<String> extraFiles;
+    private final int embeddedIndexLength;
+    private final int embeddedIndexHash;
+    private final long fileSize;
+    private final long rowCount;
+    @Nullable private final Long deleteRowCount;
+    private final long creationTimeEpochMillis;
     @Nullable private final DeletionFile deletionFile;
     @Nullable private final String dvGroupKey;
 
-    /** One factory belongs to one scan; its partition index must not escape into the analysis. */
+    /** One factory owns all deduplicated partition copies for one scan. */
     public static final class Factory {
-      private final Map<BinaryRow, PlannerFile> partitions = new HashMap<>();
+      private final Map<BinaryRow, BinaryRow> partitions = new HashMap<>();
+
+      /** Returns a scan-owned immutable row that internal callers must treat as read-only. */
+      public BinaryRow ownPartition(BinaryRow partition) {
+        BinaryRow existing = partitions.get(partition);
+        if (existing != null) {
+          return existing;
+        }
+        BinaryRow owned = partition.copy();
+        partitions.put(owned, owned);
+        return owned;
+      }
+
+      public int partitionCount() {
+        return partitions.size();
+      }
 
       public PlannerFile create(
           BinaryRow partition,
@@ -497,29 +556,81 @@ public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
           DataFileMeta file,
           @Nullable DeletionFile deletionFile,
           @Nullable String dvGroupKey) {
-        PlannerFile owner = partitions.get(partition);
-        if (owner != null) {
-          return new PlannerFile(owner, bucket, totalBuckets, file, deletionFile, dvGroupKey);
-        }
-        PlannerFile created =
-            new PlannerFile(partition, bucket, totalBuckets, file, deletionFile, dvGroupKey);
-        // Index only the private defensive copy; public accessors return independent rows.
-        partitions.put(created.partition, created);
-        return created;
+        return create(partition, bucket, totalBuckets, file, deletionFile, dvGroupKey, true);
+      }
+
+      public PlannerFile create(
+          BinaryRow partition,
+          int bucket,
+          int totalBuckets,
+          DataFileMeta file,
+          @Nullable DeletionFile deletionFile,
+          @Nullable String dvGroupKey,
+          boolean keepMetadata) {
+        Objects.requireNonNull(file, "Data file must not be null");
+        java.util.Optional<Long> deleteRows = file.deleteRowCount();
+        byte[] embeddedIndex = file.embeddedIndex();
+        return new PlannerFile(
+            ownPartition(partition),
+            bucket,
+            totalBuckets,
+            file.level(),
+            keepMetadata ? file : null,
+            file.fileName(),
+            file.externalPath().orElse(null),
+            immutableExtraFiles(file.extraFiles()),
+            embeddedIndex == null ? -1 : embeddedIndex.length,
+            embeddedIndex == null ? 0 : Arrays.hashCode(embeddedIndex),
+            file.fileSize(),
+            file.rowCount(),
+            deleteRows == null ? null : deleteRows.orElse(null),
+            file.creationTimeEpochMillis(),
+            deletionFile,
+            dvGroupKey);
       }
     }
 
+    private static List<String> immutableExtraFiles(@Nullable List<String> extraFiles) {
+      if (extraFiles == null || extraFiles.isEmpty()) {
+        return Collections.emptyList();
+      }
+      return Collections.unmodifiableList(new ArrayList<>(extraFiles));
+    }
+
     private PlannerFile(
-        PlannerFile partitionOwner,
+        BinaryRow partition,
         int bucket,
         int totalBuckets,
-        DataFileMeta file,
+        int level,
+        @Nullable DataFileMeta file,
+        @Nullable String fileName,
+        @Nullable String externalPath,
+        List<String> extraFiles,
+        int embeddedIndexLength,
+        int embeddedIndexHash,
+        long fileSize,
+        long rowCount,
+        @Nullable Long deleteRowCount,
+        long creationTimeEpochMillis,
         @Nullable DeletionFile deletionFile,
         @Nullable String dvGroupKey) {
-      this.partition = partitionOwner.partition;
+      this.partition = partition;
       this.bucket = bucket;
       this.totalBuckets = totalBuckets;
-      this.file = Objects.requireNonNull(file, "Data file must not be null");
+      this.level = level;
+      this.file = file;
+      this.fileName =
+          file == null
+              ? Objects.requireNonNull(fileName, "fileName")
+              : (fileName == null ? "" : fileName);
+      this.externalPath = externalPath;
+      this.extraFiles = extraFiles;
+      this.embeddedIndexLength = embeddedIndexLength;
+      this.embeddedIndexHash = embeddedIndexHash;
+      this.fileSize = fileSize;
+      this.rowCount = rowCount;
+      this.deleteRowCount = deleteRowCount;
+      this.creationTimeEpochMillis = creationTimeEpochMillis;
       this.deletionFile = deletionFile;
       this.dvGroupKey = dvGroupKey;
     }
@@ -539,16 +650,54 @@ public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
         DataFileMeta file,
         @Nullable DeletionFile deletionFile,
         @Nullable String dvGroupKey) {
-      this.partition = partition.copy();
-      this.bucket = bucket;
-      this.totalBuckets = totalBuckets;
-      this.file = Objects.requireNonNull(file, "Data file must not be null");
-      this.deletionFile = deletionFile;
-      this.dvGroupKey = dvGroupKey;
+      this(
+          partition.copy(),
+          bucket,
+          totalBuckets,
+          Objects.requireNonNull(file, "Data file must not be null").level(),
+          file,
+          file.fileName(),
+          file.externalPath().orElse(null),
+          immutableExtraFiles(file.extraFiles()),
+          file.embeddedIndex() == null ? -1 : file.embeddedIndex().length,
+          file.embeddedIndex() == null ? 0 : Arrays.hashCode(file.embeddedIndex()),
+          file.fileSize(),
+          file.rowCount(),
+          file.deleteRowCount() == null ? null : file.deleteRowCount().orElse(null),
+          file.creationTimeEpochMillis(),
+          deletionFile,
+          dvGroupKey);
+    }
+
+    public PlannerFile toScalarFact() {
+      return file == null
+          ? this
+          : new PlannerFile(
+              partition,
+              bucket,
+              totalBuckets,
+              level,
+              null,
+              fileName,
+              externalPath,
+              extraFiles,
+              embeddedIndexLength,
+              embeddedIndexHash,
+              fileSize,
+              rowCount,
+              deleteRowCount,
+              creationTimeEpochMillis,
+              deletionFile,
+              dvGroupKey);
     }
 
     public BinaryRow partition() {
       return partition.copy();
+    }
+
+    /** Internal read-only view of the immutable partition row owned by this fact. */
+    public BinaryRow partitionView() {
+      return partition;
     }
 
     public int bucket() {
@@ -559,8 +708,51 @@ public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
       return totalBuckets;
     }
 
+    public int level() {
+      return level;
+    }
+
+    @Nullable
     public DataFileMeta file() {
       return file;
+    }
+
+    public String fileName() {
+      return fileName;
+    }
+
+    @Nullable
+    public String externalPath() {
+      return externalPath;
+    }
+
+    public List<String> extraFiles() {
+      return extraFiles;
+    }
+
+    public int embeddedIndexLength() {
+      return embeddedIndexLength;
+    }
+
+    public int embeddedIndexHash() {
+      return embeddedIndexHash;
+    }
+
+    public long fileSize() {
+      return fileSize;
+    }
+
+    public long rowCount() {
+      return rowCount;
+    }
+
+    @Nullable
+    public Long deleteRowCount() {
+      return deleteRowCount;
+    }
+
+    public long creationTimeEpochMillis() {
+      return creationTimeEpochMillis;
     }
 
     public DeletionFile deletionFile() {
