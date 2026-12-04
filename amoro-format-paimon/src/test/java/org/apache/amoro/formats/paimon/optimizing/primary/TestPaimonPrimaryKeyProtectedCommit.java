@@ -381,6 +381,58 @@ class TestPaimonPrimaryKeyProtectedCommit {
     }
   }
 
+  @Test
+  void protectedFullReconcileHandlesMissingOutputLegacyOutputStaleSkipAndEmptyMessages(
+      @TempDir Path warehouse) throws Exception {
+    try (Catalog catalog = catalog(warehouse)) {
+      FileStoreTable t = fixture(catalog, "none");
+      PaimonPrimaryKeyCompactionTask prepared = prepare(t, OptimizingType.FULL);
+
+      // 1. Missing output before publication keeps publication UNKNOWN (never NPE, never REPLAN).
+      PaimonPrimaryKeyCompactionTask missingOutput =
+          new PaimonPrimaryKeyCompactionTask(1L, "bucket", prepared.getInput(), new HashMap<>());
+      OptimizingCommitException missingFailure =
+          assertThrows(
+              OptimizingCommitException.class, () -> committer(t, missingOutput).reconcile());
+      assertTrue(missingFailure.getMessage().contains("UNKNOWN"));
+
+      // 2. Legacy task output without readDependency before publication keeps publication UNKNOWN.
+      PaimonPrimaryKeyCompactionTask legacyTask =
+          new PaimonPrimaryKeyCompactionTask(1L, "bucket", prepared.getInput(), new HashMap<>());
+      legacyTask.setOutput(
+          new PaimonPrimaryKeyCompactionOutput(
+              prepared.getOutput().getCommitMessageBytesList(), 1, 2, 3, 4, 1, 2));
+      OptimizingCommitException legacyFailure =
+          assertThrows(OptimizingCommitException.class, () -> committer(t, legacyTask).reconcile());
+      assertTrue(legacyFailure.getMessage().contains("UNKNOWN"));
+
+      // 3. Explicit pre-execution stale FULL skip output reconciles as REPLAN when unpublished.
+      PaimonPrimaryKeyCompactionTask skippedTask =
+          new PaimonPrimaryKeyCompactionTask(1L, "bucket", prepared.getInput(), new HashMap<>());
+      skippedTask.setOutput(PaimonPrimaryKeyCompactionOutput.staleFull());
+      assertEquals(ReconciliationResult.REPLAN, committer(t, skippedTask).reconcile());
+
+      // 4. Normal empty-message DV FULL task with readDependency commits and reconciles cleanly.
+      PaimonPrimaryKeyCompactionTask emptyMessageTask =
+          new PaimonPrimaryKeyCompactionTask(1L, "bucket", prepared.getInput(), new HashMap<>());
+      PaimonPrimaryKeyCompactionOutput emptyOutput =
+          new PaimonPrimaryKeyCompactionOutput(Collections.emptyList(), 0, 0, 0, 0, 0, 0);
+      emptyOutput.setReadDependency(prepared.getOutput().getReadDependency());
+      emptyMessageTask.setOutput(emptyOutput);
+      assertEquals(ReconciliationResult.REPLAN, committer(t, emptyMessageTask).reconcile());
+      committer(t, emptyMessageTask).commit();
+      assertEquals(4L, t.snapshotManager().latestSnapshotId());
+
+      // 5. Once exact COMPACT publication exists on storage, both missing-output and legacy-output
+      // reconcile as PUBLISHED, while a conflicting stale-skip output fails closed.
+      committer(t, prepared).commit();
+      assertEquals(5L, t.snapshotManager().latestSnapshotId());
+      assertEquals(ReconciliationResult.PUBLISHED, committer(t, missingOutput).reconcile());
+      assertEquals(ReconciliationResult.PUBLISHED, committer(t, legacyTask).reconcile());
+      assertThrows(OptimizingCommitException.class, () -> committer(t, skippedTask).reconcile());
+    }
+  }
+
   static PaimonPrimaryKeyCompactionTask prepare(FileStoreTable table, OptimizingType type)
       throws Exception {
     PaimonPrimaryKeyCompactionInput input = input(table, type, 9901L);

@@ -1811,9 +1811,14 @@ public class OptimizingQueue extends PersistentBase {
               ? null
               : new HashMap<>(processMeta.getSummary());
       if (loadPayloads) {
-        // Materialize without callbacks, retries, or queue publication. Only the candidate that
-        // becomes the runtime's canonical process may activate these side effects.
-        loadTaskRuntimes(false);
+        // Only the canonical process can activate callbacks, retries and queue publication.
+        // A sealed Paimon FULL process can recover exact publication evidence without task output.
+        boolean reconcileFull =
+            !resume
+                && format == TableFormat.PAIMON
+                && replanOnRecovery
+                && recoveredOptimizingStatus == OptimizingStatus.COMMITTING;
+        loadTaskRuntimes(reconcileFull);
         commitMode =
             resolveRecoveryCommitMode(
                 format, recoveredOptimizingStatus, status, allTasksPrepared());
@@ -2870,7 +2875,7 @@ public class OptimizingQueue extends PersistentBase {
       }
     }
 
-    private void loadTaskRuntimes(boolean resume) {
+    private void loadTaskRuntimes(boolean reconcileFull) {
       // Recovery is format-agnostic: descriptor and payload runtime types are restored first, and
       // no process is published until every row has passed validation.
       List<TaskRuntime<? extends StagedTaskDescriptor<? extends BaseOptimizingInput, ?, ?>>>
@@ -2880,8 +2885,10 @@ public class OptimizingQueue extends PersistentBase {
             getAs(
                 OptimizingProcessMapper.class,
                 mapper ->
-                    mapper.selectTaskRuntimes(
-                        tableRuntime.getTableIdentifier().getId(), processId));
+                    reconcileFull
+                        ? mapper.selectTaskRuntimesForFullReconciliation(
+                            tableId(tableRuntime), processId)
+                        : mapper.selectTaskRuntimes(tableId(tableRuntime), processId));
       } catch (RuntimeException failure) {
         if (findCause(failure, OptimizingPayloadException.class) != null) {
           throw failure;
@@ -2905,7 +2912,10 @@ public class OptimizingQueue extends PersistentBase {
         BaseOptimizingInput input = inputs.get(taskRuntime.getTaskId().getTaskId());
         try {
           TaskDescriptorRecoveryTypes.validateRecoveredTask(
-              taskRuntime.getTaskDescriptor(), input, tableRuntime.getFormat());
+              taskRuntime.getTaskDescriptor(),
+              input,
+              tableRuntime.getFormat(),
+              reconcileFull ? null : taskRuntime.getStatus());
           bindLoadedInput(taskRuntime.getTaskDescriptor(), input);
         } catch (IllegalArgumentException | ClassCastException failure) {
           throw new CorruptedRecoveryDataException(
@@ -2917,25 +2927,7 @@ public class OptimizingQueue extends PersistentBase {
         }
       }
 
-      for (TaskRuntime<? extends StagedTaskDescriptor<? extends BaseOptimizingInput, ?, ?>>
-          taskRuntime : taskRuntimes) {
-        taskMap.put(taskRuntime.getTaskId(), taskRuntime);
-        if (!resume) {
-          continue;
-        }
-        taskRuntime.getCompletedFuture().whenCompleted(() -> acceptResult(taskRuntime));
-        if (taskRuntime.getStatus() == TaskRuntime.Status.PLANNED) {
-          taskQueue.offer(taskRuntime);
-        } else if (taskRuntime.getStatus() == TaskRuntime.Status.SCHEDULED
-            || taskRuntime.getStatus() == TaskRuntime.Status.ACKED) {
-          LOG.debug(
-              "Keeping task {} in {} during recovery, waiting for optimizer to complete",
-              taskRuntime.getTaskId(),
-              taskRuntime.getStatus());
-        } else if (taskRuntime.getStatus() == TaskRuntime.Status.FAILED) {
-          resetTask(taskRuntime);
-        }
-      }
+      taskRuntimes.forEach(taskRuntime -> taskMap.put(taskRuntime.getTaskId(), taskRuntime));
     }
 
     private void loadTaskRuntimesWithoutPayload() {

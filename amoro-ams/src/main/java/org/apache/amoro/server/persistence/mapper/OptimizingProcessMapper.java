@@ -28,6 +28,7 @@ import org.apache.amoro.server.persistence.converter.Map2StringConverter;
 import org.apache.amoro.server.persistence.converter.MapLong2StringConverter;
 import org.apache.amoro.server.persistence.converter.Object2ByteArrayConvert;
 import org.apache.amoro.server.persistence.converter.OptimizingTaskSummaryConverter;
+import org.apache.amoro.server.persistence.converter.PaimonFullReconciliationOutputConverter;
 import org.apache.amoro.server.persistence.converter.TaskDescriptorSummaryConverter;
 import org.apache.amoro.server.persistence.converter.TaskDescriptorTypeConverter;
 import org.apache.amoro.server.persistence.extension.InListExtendedLanguageDriver;
@@ -159,6 +160,10 @@ public interface OptimizingProcessMapper {
             column = "rewrite_output",
             typeHandler = Object2ByteArrayConvert.class),
         @Result(
+            property = "taskDescriptor.output",
+            column = "reconciliation_output",
+            typeHandler = PaimonFullReconciliationOutputConverter.class),
+        @Result(
             property = "taskDescriptor.summary",
             column = "metrics_summary",
             typeHandler = TaskDescriptorSummaryConverter.class),
@@ -169,6 +174,17 @@ public interface OptimizingProcessMapper {
       })
   List<TaskRuntime<? extends StagedTaskDescriptor<? extends BaseOptimizingInput, ?, ?>>>
       selectTaskRuntimes(@Param("table_id") long tableId, @Param("process_id") long processId);
+
+  /** Loads outputs with per-task corruption handling for sealed, read-only Paimon FULL recovery. */
+  @Select(
+      "SELECT process_id, task_id, 'executing' as stage, retry_num, table_id, partition_data, "
+          + "create_time, start_time, end_time, status, fail_reason, optimizer_token, thread_id, "
+          + "rewrite_output AS reconciliation_output, metrics_summary, properties FROM task_runtime "
+          + "WHERE table_id = #{table_id} AND process_id = #{process_id}")
+  @ResultMap("taskRuntimeDescriptorMap")
+  List<TaskRuntime<? extends StagedTaskDescriptor<? extends BaseOptimizingInput, ?, ?>>>
+      selectTaskRuntimesForFullReconciliation(
+          @Param("table_id") long tableId, @Param("process_id") long processId);
 
   /**
    * Loads task state without materializing {@code rewrite_output}. This is only used to close an

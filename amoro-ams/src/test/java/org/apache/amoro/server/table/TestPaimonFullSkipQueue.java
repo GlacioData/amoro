@@ -585,4 +585,130 @@ class TestPaimonFullSkipQueue extends PersistentBase {
         ProcessStatus.SUCCESS,
         getAs(TableProcessMapper.class, m -> m.getProcessMeta(processId)).getStatus());
   }
+
+  @Test
+  void completeTaskRejectsMissingEmptyNullAndCorruptedOutputsAsFailedInsteadOfSuccess()
+      throws Exception {
+    prepare(false, false);
+    doReturn(runtime.getOptimizingConfig().setMaxExecuteRetryCount(10))
+        .when(runtime)
+        .getOptimizingConfig();
+
+    // 1. Missing taskOutput without errorMessage transitions to FAILED and retries cleanly.
+    queue.completeTask(assignedThread, new OptimizingTaskResult(assignedTask.getTaskId(), 1));
+    assertEquals(
+        TaskRuntime.Status.PLANNED,
+        getAs(
+                OptimizingProcessMapper.class,
+                m ->
+                    m.selectOptimizeTaskMeta(
+                        id.getId(), processId, assignedTask.getTaskId().getTaskId()))
+            .getStatus());
+
+    // 2. Empty taskOutput byte array transitions to FAILED.
+    TaskRuntime<?> emptyAttempt = queue.pollTask(assignedThread, 5000);
+    assertNotNull(emptyAttempt);
+    queue.ackTask(emptyAttempt.getTaskId(), assignedThread);
+    queue.completeTask(
+        assignedThread,
+        new OptimizingTaskResult(emptyAttempt.getTaskId(), 1).setTaskOutput(new byte[0]));
+    assertEquals(TaskRuntime.Status.PLANNED, emptyAttempt.getStatus());
+
+    // 3. Corrupted serialized bytes transition to FAILED instead of throwing or persisting SUCCESS.
+    TaskRuntime<?> corruptAttempt = queue.pollTask(assignedThread, 5000);
+    assertNotNull(corruptAttempt);
+    queue.ackTask(corruptAttempt.getTaskId(), assignedThread);
+    queue.completeTask(
+        assignedThread,
+        new OptimizingTaskResult(corruptAttempt.getTaskId(), 1)
+            .setTaskOutput(new byte[] {1, 2, 3}));
+    assertEquals(TaskRuntime.Status.PLANNED, corruptAttempt.getStatus());
+
+    // 4. Incompatible serialized class transitions to FAILED instead of throwing
+    // ClassCastException.
+    TaskRuntime<?> wrongClassAttempt = queue.pollTask(assignedThread, 5000);
+    assertNotNull(wrongClassAttempt);
+    queue.ackTask(wrongClassAttempt.getTaskId(), assignedThread);
+    queue.completeTask(
+        assignedThread,
+        new OptimizingTaskResult(wrongClassAttempt.getTaskId(), 1)
+            .setTaskOutput(SerializationUtil.simpleSerialize("wrong-output-type")));
+    assertEquals(TaskRuntime.Status.PLANNED, wrongClassAttempt.getStatus());
+
+    // 5. Serialized null object transitions to FAILED.
+    TaskRuntime<?> nullObjectAttempt = queue.pollTask(assignedThread, 5000);
+    assertNotNull(nullObjectAttempt);
+    queue.ackTask(nullObjectAttempt.getTaskId(), assignedThread);
+    doReturn(runtime.getOptimizingConfig().setMaxExecuteRetryCount(0))
+        .when(runtime)
+        .getOptimizingConfig();
+    queue.completeTask(
+        assignedThread,
+        new OptimizingTaskResult(nullObjectAttempt.getTaskId(), 1)
+            .setTaskOutput(SerializationUtil.simpleSerialize(null)));
+    String failReason =
+        getAs(
+                OptimizingProcessMapper.class,
+                m ->
+                    m.selectOptimizeTaskMeta(
+                        id.getId(), processId, nullObjectAttempt.getTaskId().getTaskId()))
+            .getFailReason();
+    assertNotNull(failReason);
+    assertTrue(failReason.contains("null deserialized taskOutput"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void persistedCommittingFullWithMissingOutputKeepsUnknownUnlessPublished(boolean published)
+      throws Exception {
+    prepare(published);
+    // Simulate a legacy persisted SUCCESS row whose rewrite_output BLOB is NULL.
+    try (org.apache.ibatis.session.SqlSession session =
+            org.apache.amoro.server.persistence.SqlSessionFactoryProvider.getInstance()
+                .get()
+                .openSession(true);
+        java.sql.PreparedStatement ps =
+            session
+                .getConnection()
+                .prepareStatement(
+                    "UPDATE task_runtime SET rewrite_output = NULL WHERE process_id = ? AND task_id = 1")) {
+      ps.setLong(1, processId);
+      assertEquals(1, ps.executeUpdate());
+    }
+    TableOptimizingCommitter reconcileCommitter =
+        new TableOptimizingCommitter() {
+          @Override
+          public void commit() throws OptimizingCommitException {
+            throw new AssertionError("Takeover of FULL process must not call commit()");
+          }
+
+          @Override
+          public ReconciliationResult reconcile() throws OptimizingCommitException {
+            if (published) {
+              return ReconciliationResult.PUBLISHED;
+            }
+            throw new OptimizingCommitException(
+                "task output is missing so publication remains UNKNOWN", false);
+          }
+        };
+    when(processFactory.createCommitter(any(), anyLong(), anyLong(), any(), any(), any()))
+        .thenReturn(reconcileCommitter);
+
+    queue.detachTable(runtime);
+    queue.recoverOwnedTable(runtime);
+    if (published) {
+      assertEquals(0L, runtime.getProcessId());
+      assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
+      TableProcessMeta meta = getAs(TableProcessMapper.class, m -> m.getProcessMeta(processId));
+      assertEquals(ProcessStatus.CLOSED, meta.getStatus());
+      assertEquals(
+          "REPLAN_PUBLISHED", meta.getProcessParameters().get(FullCompactionCompletion.REASON_KEY));
+    } else {
+      assertEquals(processId, runtime.getProcessId());
+      assertEquals(OptimizingStatus.COMMITTING, runtime.getOptimizingStatus());
+      assertEquals(
+          ProcessStatus.RUNNING,
+          getAs(TableProcessMapper.class, m -> m.getProcessMeta(processId)).getStatus());
+    }
+  }
 }

@@ -367,6 +367,59 @@ class TestPaimonPrimaryKeyCommitGuard {
         PaimonPrimaryKeyCommitGuard.Publication.PUBLISHED, published.guard.inspectPublication());
   }
 
+  @Test
+  void appliesAndInspectionHandleNullTasksAndMissingOutputSafely() throws Exception {
+    Harness nonDv = new Harness(1, false);
+    when(nonDv.table.options()).thenReturn(Collections.emptyMap());
+    PaimonPrimaryKeyCompactionTask missingOutput =
+        new PaimonPrimaryKeyCompactionTask(
+            1L, "bucket-missing", nonDv.task.getInput(), new HashMap<>());
+    assertFalse(PaimonPrimaryKeyCommitGuard.applies(nonDv.table, null));
+    assertFalse(PaimonPrimaryKeyCommitGuard.applies(nonDv.table, Collections.singletonList(null)));
+    assertFalse(
+        PaimonPrimaryKeyCommitGuard.applies(nonDv.table, Collections.singletonList(missingOutput)));
+    assertTrue(
+        PaimonPrimaryKeyCommitGuard.applies(
+            nonDv.table, Arrays.asList(null, missingOutput, nonDv.task)));
+
+    Harness unpublished = new Harness(1, false);
+    unpublished.task.setOutput((PaimonPrimaryKeyCompactionOutput) null);
+    assertEquals(
+        PaimonPrimaryKeyCommitGuard.Publication.UNKNOWN, unpublished.guard.inspectPublication());
+    PaimonPrimaryKeyCommitGuard.ReadConflict rejected =
+        assertThrows(
+            PaimonPrimaryKeyCommitGuard.ReadConflict.class,
+            () -> unpublished.guard.prepare(unpublished.messages));
+    assertTrue(rejected.getMessage().contains("executionSnapshots=missing"));
+
+    Harness nullTaskGuard = new Harness(1, false);
+    PaimonPrimaryKeyCommitGuard guardWithNullTask =
+        new PaimonPrimaryKeyCommitGuard(
+            nullTaskGuard.table, Collections.singletonList(null), "user", 99L, 10L);
+    assertEquals(
+        PaimonPrimaryKeyCommitGuard.Publication.UNKNOWN, guardWithNullTask.inspectPublication());
+
+    Harness published = new Harness(1, false);
+    published.task.setOutput((PaimonPrimaryKeyCompactionOutput) null);
+    doReturn(published.candidate(11)).when(published.manager).latestSnapshot();
+    assertEquals(
+        PaimonPrimaryKeyCommitGuard.Publication.PUBLISHED, published.guard.inspectPublication());
+
+    Harness corruptedSibling = new Harness(1, false);
+    Field uuidField = PaimonPrimaryKeyReadDependency.class.getDeclaredField("uuid");
+    uuidField.setAccessible(true);
+    uuidField.set(corruptedSibling.task.getOutput().getReadDependency(), "wrong-uuid");
+    doReturn(corruptedSibling.candidate(11)).when(corruptedSibling.manager).latestSnapshot();
+    PaimonPrimaryKeyCommitGuard mixedGuard =
+        new PaimonPrimaryKeyCommitGuard(
+            corruptedSibling.table,
+            Arrays.asList(missingOutput, corruptedSibling.task),
+            "user",
+            99L,
+            10L);
+    assertThrows(PaimonPrimaryKeyCommitGuard.ReadConflict.class, mixedGuard::inspectPublication);
+  }
+
   static Pair<BinaryRow, Integer> key(int bucket) {
     return Pair.of(BinaryRow.EMPTY_ROW, bucket);
   }

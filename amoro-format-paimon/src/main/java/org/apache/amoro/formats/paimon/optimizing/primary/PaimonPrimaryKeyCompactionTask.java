@@ -108,6 +108,10 @@ public class PaimonPrimaryKeyCompactionTask
   }
 
   public void setOutput(ByteBuffer outputBuffer) {
+    if (outputBuffer == null) {
+      setOutputBytes(null);
+      return;
+    }
     ByteBuffer bytes = outputBuffer.slice();
     byte[] outputBytes = new byte[bytes.remaining()];
     bytes.get(outputBytes);
