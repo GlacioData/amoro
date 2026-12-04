@@ -349,4 +349,233 @@ class TestPaimonFixedBucketTaskSerialization {
     digest.update(payload, 0, payload.length - 32);
     System.arraycopy(digest.digest(), 0, payload, payload.length - 32, 32);
   }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({
+    "zeroRows,EMPTY_OR_NEGATIVE_ROW_COUNT",
+    "negativeRows,EMPTY_OR_NEGATIVE_ROW_COUNT",
+    "negativeSize,NEGATIVE_FILE_SIZE",
+    "negativeSchema,INVALID_FILE_SCHEMA_ID",
+    "deleteRows,UNSUPPORTED_DELETE_ROW_COUNT",
+    "firstRowId,UNSUPPORTED_ROW_TRACKING_FILE",
+    "writeCols,UNSUPPORTED_PARTIAL_WRITE_COLS",
+    "dotName,INVALID_FILE_NAME",
+    "dotDotName,INVALID_FILE_NAME",
+    "slashName,INVALID_FILE_NAME",
+    "colonName,INVALID_FILE_NAME",
+    "unsafeExtra,INVALID_EXTRA_FILE_NAME",
+    "emptyExternal,INVALID_EXTERNAL_PATH"
+  })
+  void rejectsInvalidSingleFileMetadataInConstructorAndResealedLegacyPayload(
+      String defect, String expectedReason, @TempDir Path warehouse) throws Exception {
+    try (PaimonFixedBucketTestSupport fixture =
+        new PaimonFixedBucketTestSupport(warehouse, true, true)) {
+      fixture.append(0, 1);
+      List<ManifestEntry> unitEntries = fixture.units().values().iterator().next();
+      ManifestEntry templateEntry = unitEntries.get(0);
+      DataFileMeta invalidFile = mutateInvalidFile(templateEntry.file(), defect);
+      List<ManifestEntry> tamperedEntries =
+          Collections.singletonList(
+              ManifestEntry.create(
+                  org.apache.paimon.manifest.FileKind.ADD,
+                  templateEntry.partition(),
+                  templateEntry.bucket(),
+                  templateEntry.totalBuckets(),
+                  invalidFile));
+
+      IllegalArgumentException ctorError =
+          assertThrows(IllegalArgumentException.class, () -> task(fixture, tamperedEntries));
+      assertTrue(ctorError.getMessage().contains(expectedReason), ctorError.getMessage());
+
+      // Craft a persisted/legacy wire payload with valid header & SHA-256 checksum carrying
+      // invalidFile, and verify deserialize rejects it via the shared per-file rule.
+      PaimonFixedBucketTask validTask = task(fixture, Collections.singletonList(templateEntry));
+      byte[] legacyPayload = rawEncodeSingleFileTask(validTask, invalidFile);
+      PaimonFixedBucketTaskSerializer serializer = new PaimonFixedBucketTaskSerializer();
+      IllegalArgumentException decodeError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> serializer.deserialize(serializer.getVersion(), legacyPayload));
+      assertNotNull(decodeError.getCause());
+      assertTrue(
+          decodeError.getCause().getMessage().contains(expectedReason),
+          decodeError.getCause().getMessage());
+    }
+  }
+
+  private static DataFileMeta mutateInvalidFile(DataFileMeta base, String defect) {
+    String name = base.fileName();
+    long size = base.fileSize();
+    long rows = base.rowCount();
+    long schemaId = base.schemaId();
+    List<String> extraFiles = base.extraFiles();
+    Long deleteRows = base.deleteRowCount().orElse(null);
+    String external = base.externalPath().orElse(null);
+    Long firstRowId = base.firstRowId();
+    List<String> writeCols = base.writeCols();
+    switch (defect) {
+      case "zeroRows":
+        rows = 0L;
+        break;
+      case "negativeRows":
+        rows = -5L;
+        break;
+      case "negativeSize":
+        size = -1L;
+        break;
+      case "negativeSchema":
+        schemaId = -1L;
+        break;
+      case "deleteRows":
+        deleteRows = 1L;
+        break;
+      case "firstRowId":
+        firstRowId = 0L;
+        break;
+      case "writeCols":
+        writeCols = Collections.singletonList("hm");
+        break;
+      case "dotName":
+        name = ".";
+        break;
+      case "dotDotName":
+        name = "..";
+        break;
+      case "slashName":
+        name = "sub/" + name;
+        break;
+      case "colonName":
+        name = "s3:" + name;
+        break;
+      case "unsafeExtra":
+        extraFiles = Collections.singletonList("../escape.index");
+        break;
+      case "emptyExternal":
+        external = "";
+        break;
+      default:
+        throw new IllegalArgumentException("Unknown defect: " + defect);
+    }
+    return DataFileMeta.create(
+        name,
+        size,
+        rows,
+        base.minKey(),
+        base.maxKey(),
+        base.keyStats(),
+        base.valueStats(),
+        base.minSequenceNumber(),
+        base.maxSequenceNumber(),
+        schemaId,
+        base.level(),
+        extraFiles,
+        base.creationTime(),
+        deleteRows,
+        base.embeddedIndex(),
+        base.fileSource().orElse(null),
+        base.valueStatsCols(),
+        external,
+        firstRowId,
+        writeCols);
+  }
+
+  private static byte[] rawEncodeSingleFileTask(PaimonFixedBucketTask validTask, DataFileMeta file)
+      throws Exception {
+    java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+    java.io.DataOutputStream out = new java.io.DataOutputStream(bytes);
+    out.writeInt(0x41464254); // MAGIC
+    out.writeInt(1); // ENVELOPE_VERSION
+    out.writeInt(1); // META_CODEC_VERSION
+    out.writeInt(1); // file count
+    out.writeInt(validTask.bucket());
+    out.writeInt(validTask.totalBuckets());
+    out.writeLong(validTask.snapshotId());
+    out.writeLong(validTask.schemaId());
+    out.writeByte((validTask.ordered() ? 1 : 0) | (validTask.rewriteAll() ? 2 : 0));
+    out.writeByte(validTask.optimizingType().ordinal());
+    out.writeByte(validTask.rewriteSource().ordinal());
+    writeRawString(out, validTask.tableId());
+    writeRawString(out, validTask.tablePath());
+    writeRawString(out, validTask.rewriteFingerprint());
+    writeRawRow(out, validTask.partition());
+    writeRawString(out, file.fileName());
+    out.writeLong(file.fileSize());
+    out.writeLong(file.rowCount());
+    writeRawRow(out, file.minKey());
+    writeRawRow(out, file.maxKey());
+    writeRawStats(out, file.keyStats());
+    writeRawStats(out, file.valueStats());
+    out.writeLong(file.minSequenceNumber());
+    out.writeLong(file.maxSequenceNumber());
+    out.writeLong(file.schemaId());
+    out.writeInt(file.level());
+    writeRawStrings(out, file.extraFiles());
+    out.writeLong(file.creationTime().getMillisecond());
+    out.writeInt(file.creationTime().getNanoOfMillisecond());
+    writeRawNullableLong(out, file.deleteRowCount().orElse(null));
+    writeRawBytes(out, file.embeddedIndex());
+    out.writeByte(
+        file.fileSource()
+            .map(org.apache.paimon.manifest.FileSource::toByteValue)
+            .orElse((byte) -1));
+    writeRawStrings(out, file.valueStatsCols());
+    writeRawString(out, file.externalPath().orElse(null));
+    writeRawNullableLong(out, file.firstRowId());
+    writeRawStrings(out, file.writeCols());
+    out.flush();
+    byte[] body = bytes.toByteArray();
+    byte[] sealed = java.util.Arrays.copyOf(body, body.length + 32);
+    reseal(sealed);
+    return sealed;
+  }
+
+  private static void writeRawStats(
+      java.io.DataOutputStream out, org.apache.paimon.stats.SimpleStats stats) throws Exception {
+    writeRawRow(out, stats.minValues());
+    writeRawRow(out, stats.maxValues());
+    int size = stats.nullCounts().size();
+    out.writeInt(size);
+    for (int i = 0; i < size; i++) {
+      writeRawNullableLong(
+          out, stats.nullCounts().isNullAt(i) ? null : stats.nullCounts().getLong(i));
+    }
+  }
+
+  private static void writeRawRow(
+      java.io.DataOutputStream out, org.apache.paimon.data.BinaryRow row) throws Exception {
+    writeRawBytes(out, org.apache.paimon.utils.SerializationUtils.serializeBinaryRow(row));
+  }
+
+  private static void writeRawStrings(java.io.DataOutputStream out, List<String> values)
+      throws Exception {
+    if (values == null) {
+      out.writeInt(-1);
+      return;
+    }
+    out.writeInt(values.size());
+    for (String value : values) {
+      writeRawString(out, value);
+    }
+  }
+
+  private static void writeRawString(java.io.DataOutputStream out, String value) throws Exception {
+    writeRawBytes(out, value == null ? null : value.getBytes(StandardCharsets.UTF_8));
+  }
+
+  private static void writeRawBytes(java.io.DataOutputStream out, byte[] value) throws Exception {
+    if (value == null) {
+      out.writeInt(-1);
+      return;
+    }
+    out.writeInt(value.length);
+    out.write(value);
+  }
+
+  private static void writeRawNullableLong(java.io.DataOutputStream out, Long value)
+      throws Exception {
+    out.writeBoolean(value != null);
+    if (value != null) {
+      out.writeLong(value);
+    }
+  }
 }

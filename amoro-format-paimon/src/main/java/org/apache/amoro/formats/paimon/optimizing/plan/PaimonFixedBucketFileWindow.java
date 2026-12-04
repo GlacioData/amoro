@@ -18,6 +18,7 @@
 
 package org.apache.amoro.formats.paimon.optimizing.plan;
 
+import org.apache.amoro.formats.paimon.optimizing.PaimonFixedBucketTask;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
 
@@ -106,7 +107,9 @@ final class PaimonFixedBucketFileWindow {
       throw new IllegalStateException("Fixed window is already finished");
     }
     totalFileCount++;
-    validateEntry(entry);
+    if (!validateEntry(entry)) {
+      return;
+    }
     if (lowerExclusive != null && ORDER.compare(entry, lowerExclusive) <= 0) {
       minDiscardedSequence = Math.min(minDiscardedSequence, entry.file().minSequenceNumber());
       return;
@@ -123,18 +126,25 @@ final class PaimonFixedBucketFileWindow {
     }
   }
 
-  private void validateEntry(ManifestEntry entry) {
-    if (entry.kind() != FileKind.ADD
+  private boolean validateEntry(ManifestEntry entry) {
+    if (entry == null
+        || entry.kind() != FileKind.ADD
+        || entry.partition() == null
         || !unit.equals(PaimonAppendUnitKey.lookupView(entry.partition(), entry.bucket()))
         || entry.bucket() < 0
         || entry.bucket() >= totalBuckets
         || entry.totalBuckets() != totalBuckets) {
       invalidate("INVALID_BUCKET_LAYOUT");
     }
-    if (entry.file().minSequenceNumber() < 0
-        || entry.file().maxSequenceNumber() < entry.file().minSequenceNumber()) {
-      invalidate("INVALID_FILE_SEQUENCE");
-    }
+    // Enforce the exact single-file metadata contract at window-scan time so any unsupported or
+    // malformed file marks only this (partition, bucket) unit unsafe with a diagnostic reason,
+    // preserving per-bucket compaction independence (BucketedAppendFileStoreWrite.java:94-130,
+    // BucketedAppendCompactManager.java:80-91) instead of failing whole-table publication later.
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/BucketedAppendFileStoreWrite.java#L94-L130
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/append/BucketedAppendCompactManager.java#L80-L91
+    PaimonFixedBucketTask.validateFileMetadata(entry == null ? null : entry.file())
+        .ifPresent(this::invalidate);
+    return entry != null && entry.file() != null && entry.fileName() != null;
   }
 
   void finish() {
@@ -188,7 +198,9 @@ final class PaimonFixedBucketFileWindow {
       throw new IllegalStateException("Scope proof is not required for this window");
     }
     verifiedFileCount++;
-    validateEntry(entry);
+    if (!validateEntry(entry)) {
+      return;
+    }
     ManifestEntry selected = retainedByName.get(entry.fileName());
     if (selected != null) {
       if (!selected.file().equals(entry.file()) || !verifiedNames.add(entry.fileName())) {

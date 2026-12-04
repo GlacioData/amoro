@@ -24,18 +24,35 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
+
+import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 /** Exact single-bucket rewrite scope. Commit identity remains solely on PaimonCompactionInput. */
 public final class PaimonFixedBucketTask {
+  public static final String MISSING_FILE_METADATA = "MISSING_FILE_METADATA";
+  public static final String INVALID_FILE_NAME = "INVALID_FILE_NAME";
+  public static final String NEGATIVE_FILE_SIZE = "NEGATIVE_FILE_SIZE";
+  public static final String EMPTY_OR_NEGATIVE_ROW_COUNT = "EMPTY_OR_NEGATIVE_ROW_COUNT";
+  public static final String INVALID_FILE_SCHEMA_ID = "INVALID_FILE_SCHEMA_ID";
+  public static final String INVALID_FILE_SEQUENCE = "INVALID_FILE_SEQUENCE";
+  public static final String UNSUPPORTED_DELETE_ROW_COUNT = "UNSUPPORTED_DELETE_ROW_COUNT";
+  public static final String UNSUPPORTED_ROW_TRACKING_FILE = "UNSUPPORTED_ROW_TRACKING_FILE";
+  public static final String UNSUPPORTED_PARTIAL_WRITE_COLS = "UNSUPPORTED_PARTIAL_WRITE_COLS";
+  public static final String INVALID_EXTRA_FILE_NAME = "INVALID_EXTRA_FILE_NAME";
+  public static final String INVALID_EXTERNAL_PATH = "INVALID_EXTERNAL_PATH";
+  public static final String INVALID_FILE_METADATA = "INVALID_FILE_METADATA";
+
   private final String tableId;
   private final String tablePath;
   private final BinaryRow partition;
@@ -88,22 +105,11 @@ public final class PaimonFixedBucketTask {
     Set<String> names = new HashSet<>();
     long previousMax = -1;
     for (DataFileMeta file : files) {
-      if (file == null
-          || file.fileName() == null
-          || file.fileName().isEmpty()
-          || file.fileName().contains("/")
-          || file.fileName().contains("\\")
-          || file.fileName().equals("..")
-          || !names.add(file.fileName())
-          || file.fileSize() < 0
-          || file.rowCount() <= 0
-          || file.schemaId() < 0
-          || file.minSequenceNumber() < 0
-          || file.maxSequenceNumber() < file.minSequenceNumber()
-          || file.deleteRowCount().orElse(0L) != 0
-          || file.firstRowId() != null
-          || file.writeCols() != null) {
-        throw new IllegalArgumentException("Invalid or duplicate fixed-bucket input file");
+      Optional<String> fileIssue = validateFileMetadata(file);
+      if (fileIssue.isPresent() || !names.add(file.fileName())) {
+        throw new IllegalArgumentException(
+            "Invalid or duplicate fixed-bucket input file: "
+                + fileIssue.orElse("DUPLICATE_INPUT_FILE"));
       }
       // Source:
       // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/BucketedAppendFileStoreWrite.java#L75-L85
@@ -114,6 +120,116 @@ public final class PaimonFixedBucketTask {
       previousMax = file.maxSequenceNumber();
     }
     this.files = Collections.unmodifiableList(new ArrayList<>(files));
+  }
+
+  /**
+   * Validates single-file metadata invariants shared by {@code PaimonFixedBucketFileWindow}, {@link
+   * PaimonFixedBucketTask}, {@link PaimonFixedBucketTaskSerializer}, {@link
+   * PaimonFixedBucketOutputValidator}, and {@link PaimonFixedBucketCommitGuard}.
+   *
+   * <ul>
+   *   <li>Leaf filenames and aligned extra index filenames must stay within the bucket directory:
+   *       <a
+   *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/io/DataFilePathFactory.java#L139-L155">DataFilePathFactory.java#L139-L155</a>,
+   *       <a
+   *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/io/DataFileMeta.java#L332-L337">DataFileMeta.java#L332-L337</a>,
+   *       <a
+   *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-api/src/main/java/org/apache/paimon/fs/Path.java#L114-L167">Path.java#L114-L167</a>.
+   *   <li>Non-negative {@code fileSize}, positive {@code rowCount}, non-negative {@code schemaId},
+   *       and ordered {@code [minSequenceNumber, maxSequenceNumber]} match Paimon append metadata
+   *       and {@code compactRewrite} sequence allocation: <a
+   *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/io/DataFileMeta.java#L96-L132">DataFileMeta.java#L96-L132</a>,
+   *       <a
+   *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/io/RowDataFileWriter.java#L100-L126">RowDataFileWriter.java#L100-L126</a>,
+   *       <a
+   *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/schema/SchemaManager.java#L199">SchemaManager.java#L199</a>,
+   *       <a
+   *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/BaseAppendFileStoreWrite.java#L187-L224">BaseAppendFileStoreWrite.java#L187-L224</a>.
+   *   <li>Zero {@code deleteRowCount}, null {@code firstRowId}, and null {@code writeCols} are
+   *       required because fixed-bucket append rewrite runs without DV, row-tracking, or
+   *       data-evolution partial-column readers: <a
+   *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/BaseAppendFileStoreWrite.java#L160-L224">BaseAppendFileStoreWrite.java#L160-L224</a>,
+   *       <a
+   *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/schema/SchemaValidation.java#L647-L670">SchemaValidation.java#L647-L670</a>.
+   * </ul>
+   */
+  public static Optional<String> validateFileMetadata(@Nullable DataFileMeta file) {
+    if (file == null) {
+      return Optional.of(MISSING_FILE_METADATA);
+    }
+    if (!isSafeFileName(file.fileName())) {
+      return Optional.of(INVALID_FILE_NAME);
+    }
+    if (file.fileSize() < 0) {
+      return Optional.of(NEGATIVE_FILE_SIZE);
+    }
+    if (file.rowCount() <= 0) {
+      return Optional.of(EMPTY_OR_NEGATIVE_ROW_COUNT);
+    }
+    if (file.schemaId() < 0) {
+      return Optional.of(INVALID_FILE_SCHEMA_ID);
+    }
+    if (file.minSequenceNumber() < 0 || file.maxSequenceNumber() < file.minSequenceNumber()) {
+      return Optional.of(INVALID_FILE_SEQUENCE);
+    }
+    if (file.deleteRowCount() == null || file.deleteRowCount().orElse(0L) != 0L) {
+      return Optional.of(UNSUPPORTED_DELETE_ROW_COUNT);
+    }
+    if (file.firstRowId() != null) {
+      return Optional.of(UNSUPPORTED_ROW_TRACKING_FILE);
+    }
+    if (file.writeCols() != null) {
+      return Optional.of(UNSUPPORTED_PARTIAL_WRITE_COLS);
+    }
+    if (file.extraFiles() == null || !allSafeFileNames(file.extraFiles())) {
+      return Optional.of(INVALID_EXTRA_FILE_NAME);
+    }
+    if (file.externalPath() == null
+        || (file.externalPath().isPresent() && file.externalPath().get().isEmpty())) {
+      return Optional.of(INVALID_EXTERNAL_PATH);
+    }
+    if (!hasCompleteStructuralMetadata(file)) {
+      return Optional.of(INVALID_FILE_METADATA);
+    }
+    return Optional.empty();
+  }
+
+  public static boolean isSafeFileName(@Nullable String name) {
+    return name != null
+        && !name.isEmpty()
+        && !name.equals(".")
+        && !name.equals("..")
+        && !name.contains("/")
+        && !name.contains("\\")
+        && !name.contains(":")
+        && name.indexOf(0) < 0;
+  }
+
+  private static boolean allSafeFileNames(List<String> names) {
+    for (String name : names) {
+      if (!isSafeFileName(name)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean hasCompleteStructuralMetadata(DataFileMeta file) {
+    return file.minKey() != null
+        && file.maxKey() != null
+        && hasCompleteStats(file.keyStats())
+        && hasCompleteStats(file.valueStats())
+        && file.creationTime() != null
+        && file.fileSource() != null
+        && (file.valueStatsCols() == null
+            || file.valueStatsCols().stream().allMatch(Objects::nonNull));
+  }
+
+  private static boolean hasCompleteStats(@Nullable SimpleStats stats) {
+    return stats != null
+        && stats.minValues() != null
+        && stats.maxValues() != null
+        && stats.nullCounts() != null;
   }
 
   public static PaimonFixedBucketTask from(

@@ -409,27 +409,35 @@ public final class PaimonFixedBucketTaskSerializer {
     Long firstRowId = nullableLong(in);
     List<String> writeCols = strings(in);
     require(extraFiles != null, "Missing extra-files list");
-    return DataFileMeta.create(
-        name,
-        size,
-        rows,
-        minKey,
-        maxKey,
-        keyStats,
-        valueStats,
-        minSequence,
-        maxSequence,
-        schema,
-        level,
-        extraFiles,
-        creation,
-        deletes,
-        index,
-        fileSource,
-        statsCols,
-        external,
-        firstRowId,
-        writeCols);
+    DataFileMeta decoded =
+        DataFileMeta.create(
+            name,
+            size,
+            rows,
+            minKey,
+            maxKey,
+            keyStats,
+            valueStats,
+            minSequence,
+            maxSequence,
+            schema,
+            level,
+            extraFiles,
+            creation,
+            deletes,
+            index,
+            fileSource,
+            statsCols,
+            external,
+            firstRowId,
+            writeCols);
+    // Defense-in-depth for persisted/legacy payloads: enforce the shared single-file contract
+    // (DataFileMeta.java:96-132, BaseAppendFileStoreWrite.java:160-223) during deserialization.
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/io/DataFileMeta.java#L96-L132
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/BaseAppendFileStoreWrite.java#L160-L223
+    java.util.Optional<String> fileIssue = PaimonFixedBucketTask.validateFileMetadata(decoded);
+    require(!fileIssue.isPresent(), "Invalid fixed-bucket file metadata: " + fileIssue.orElse(""));
+    return decoded;
   }
 
   private static void stats(DataOutputStream out, SimpleStats stats) throws IOException {

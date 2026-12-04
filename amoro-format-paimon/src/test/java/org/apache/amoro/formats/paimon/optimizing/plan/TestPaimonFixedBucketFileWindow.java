@@ -422,6 +422,181 @@ class TestPaimonFixedBucketFileWindow {
     assertEquals(512L * 1024 * 1024, window.files().get(0).file().fileSize());
   }
 
+  @ParameterizedTest
+  @CsvSource({
+    "zeroRows,EMPTY_OR_NEGATIVE_ROW_COUNT",
+    "negativeRows,EMPTY_OR_NEGATIVE_ROW_COUNT",
+    "negativeSize,NEGATIVE_FILE_SIZE",
+    "negativeSchema,INVALID_FILE_SCHEMA_ID",
+    "deleteRows,UNSUPPORTED_DELETE_ROW_COUNT",
+    "firstRowId,UNSUPPORTED_ROW_TRACKING_FILE",
+    "writeCols,UNSUPPORTED_PARTIAL_WRITE_COLS",
+    "emptyName,INVALID_FILE_NAME",
+    "dotName,INVALID_FILE_NAME",
+    "dotDotName,INVALID_FILE_NAME",
+    "slashName,INVALID_FILE_NAME",
+    "backslashName,INVALID_FILE_NAME",
+    "colonName,INVALID_FILE_NAME",
+    "nulName,INVALID_FILE_NAME",
+    "unsafeExtra,INVALID_EXTRA_FILE_NAME",
+    "emptyExternal,INVALID_EXTERNAL_PATH"
+  })
+  void invalidatesBucketWithSpecificReasonEvenWhenEvictedOrBelowAdvanceCursor(
+      String kind, String expectedReason) {
+    DataFileMeta bad = invalidMetadata(kind, 10L, 19L);
+    ManifestEntry badEntry =
+        ManifestEntry.create(FileKind.ADD, unit().partition(), unit().bucket(), 2, bad);
+
+    // 1. Complete window retains the invalid file and exposes its exact reason.
+    PaimonFixedBucketFileWindow complete = window(4, true);
+    complete.add(file("h0.orc", 0, 9));
+    complete.add(badEntry);
+    complete.finish();
+    assertFalse(complete.safe());
+    assertFalse(complete.needsScopeProof());
+    assertFalse(complete.canAdvance());
+    assertEquals(expectedReason, complete.reason());
+
+    // 2. Bounded window where two problem files evict a non-problem invalid file still marks
+    // the bucket unsafe so sibling files in the corrupt bucket cannot be compacted.
+    PaimonFixedBucketFileWindow evicted =
+        new PaimonFixedBucketFileWindow(
+            unit(), 2, 2, true, entry -> entry.fileName().startsWith("small"));
+    evicted.add(badEntry);
+    evicted.add(file("small0.orc", 20, 29));
+    evicted.add(file("small1.orc", 30, 39));
+    evicted.finish();
+    assertFalse(evicted.safe());
+    assertFalse(evicted.needsScopeProof());
+    assertFalse(evicted.canAdvance());
+    assertEquals(expectedReason, evicted.reason());
+
+    // 3. Advanced window where the invalid file falls at or below lowerExclusive still marks
+    // the bucket unsafe because validateEntry runs before cursor filtering.
+    PaimonFixedBucketFileWindow initial =
+        new PaimonFixedBucketFileWindow(
+            unit(), 2, 2, true, entry -> entry.fileName().startsWith("small"));
+    List<ManifestEntry> sameSnapshot =
+        Arrays.asList(
+            file("small0.orc", 0, 9), file("healthy.orc", 10, 19),
+            file("small1.orc", 20, 29), file("small2.orc", 30, 39));
+    sameSnapshot.forEach(initial::add);
+    initial.finish();
+    sameSnapshot.forEach(initial::verifyScopeEntry);
+    initial.finishScopeProof();
+    PaimonFixedBucketFileWindow advanced = initial.advance();
+    advanced.add(
+        ManifestEntry.create(
+            FileKind.ADD, unit().partition(), unit().bucket(), 2, invalidMetadata(kind, 0L, 9L)));
+    advanced.add(file("small1.orc", 20, 29));
+    advanced.add(file("small2.orc", 30, 39));
+    advanced.finish();
+    assertFalse(advanced.safe());
+    assertEquals(expectedReason, advanced.reason());
+  }
+
+  @Test
+  void handlesNullEntryOrNullFileNameWithoutNullPointerException() {
+    PaimonFixedBucketFileWindow nullEntryWindow = window(2, true);
+    nullEntryWindow.add(null);
+    nullEntryWindow.finish();
+    assertFalse(nullEntryWindow.safe());
+    assertEquals("INVALID_BUCKET_LAYOUT", nullEntryWindow.reason());
+
+    PaimonFixedBucketFileWindow nullNameWindow = window(2, true);
+    nullNameWindow.add(
+        ManifestEntry.create(
+            FileKind.ADD, unit().partition(), unit().bucket(), 2, metadata(null, 0, 9, 128)));
+    nullNameWindow.finish();
+    assertFalse(nullNameWindow.safe());
+    assertEquals("INVALID_FILE_NAME", nullNameWindow.reason());
+  }
+
+  private static DataFileMeta invalidMetadata(String kind, long minSeq, long maxSeq) {
+    String name = "bad.orc";
+    long size = 512L * 1024 * 1024;
+    long rows = 10L;
+    long schemaId = 0L;
+    List<String> extraFiles = Collections.emptyList();
+    Long deleteRowCount = 0L;
+    String externalPath = null;
+    Long firstRowId = null;
+    List<String> writeCols = null;
+    switch (kind) {
+      case "zeroRows":
+        rows = 0L;
+        break;
+      case "negativeRows":
+        rows = -1L;
+        break;
+      case "negativeSize":
+        size = -1L;
+        break;
+      case "negativeSchema":
+        schemaId = -1L;
+        break;
+      case "deleteRows":
+        deleteRowCount = 1L;
+        break;
+      case "firstRowId":
+        firstRowId = 0L;
+        break;
+      case "writeCols":
+        writeCols = Collections.singletonList("id");
+        break;
+      case "emptyName":
+        name = "";
+        break;
+      case "dotName":
+        name = ".";
+        break;
+      case "dotDotName":
+        name = "..";
+        break;
+      case "slashName":
+        name = "sub/bad.orc";
+        break;
+      case "backslashName":
+        name = "sub\\bad.orc";
+        break;
+      case "colonName":
+        name = "s3:bad.orc";
+        break;
+      case "nulName":
+        name = "bad\0.orc";
+        break;
+      case "unsafeExtra":
+        extraFiles = Collections.singletonList("../bad.index");
+        break;
+      case "emptyExternal":
+        externalPath = "";
+        break;
+      default:
+        throw new IllegalArgumentException("Unknown invalid kind: " + kind);
+    }
+    return DataFileMeta.create(
+        name,
+        size,
+        rows,
+        DataFileMeta.EMPTY_MIN_KEY,
+        DataFileMeta.EMPTY_MAX_KEY,
+        SimpleStats.EMPTY_STATS,
+        SimpleStats.EMPTY_STATS,
+        minSeq,
+        maxSeq,
+        schemaId,
+        DataFileMeta.DUMMY_LEVEL,
+        extraFiles,
+        org.apache.paimon.data.Timestamp.fromEpochMillis(1000L),
+        deleteRowCount,
+        null,
+        null,
+        null,
+        externalPath,
+        firstRowId,
+        writeCols);
+  }
+
   private static PaimonAppendUnitKey unit() {
     return new PaimonAppendUnitKey(BinaryRow.singleColumn(7), 1);
   }

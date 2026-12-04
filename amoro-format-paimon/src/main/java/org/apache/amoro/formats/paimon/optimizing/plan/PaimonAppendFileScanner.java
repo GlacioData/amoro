@@ -410,6 +410,21 @@ public final class PaimonAppendFileScanner {
                 planContext.reachFullInterval(),
                 planContext.fullRewriteAllFiles(),
                 windows));
+      } else if (capturePreparedScope) {
+        // When no healthy bucket triggers planning, PaimonOptimizingPlanner will not run.
+        // Log unsafe bucket windows here so per-bucket rejection reasons remain observable
+        // while keeping bucket isolation (BucketedAppendFileStoreWrite.java:94-130).
+        // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/BucketedAppendFileStoreWrite.java#L94-L130
+        for (PaimonFixedBucketFileWindow window : windows.values()) {
+          if (!window.safe()) {
+            LOG.warn(
+                "Skip unsafe Paimon unit partition={},bucket={},snapshot={},reason={}",
+                window.unit().partition(),
+                window.unit().bucket(),
+                analysis.snapshot().id(),
+                window.reason());
+          }
+        }
       }
       return new DemandCheck(hasPublishable, 0);
     }
@@ -633,12 +648,17 @@ public final class PaimonAppendFileScanner {
     boolean supported = planningShapeSupported();
     boolean fixed = table.bucketMode() == BucketMode.HASH_FIXED;
     boolean layoutValid = true;
+    boolean structuralMetadataValid = true;
+    boolean rejectedFixedUnit = false;
     boolean keepFixedMetadata =
         fixed && partitionFilter == null && !context.coreOptions().manifestDeleteFileDropStats();
+    // Paimon dropStats replaces value statistics and their column list after reading a manifest.
+    // Inspect the actual metadata for fixed planning, even when we only retain scalar facts.
     boolean dropScanStats =
-        context.coreOptions().manifestDeleteFileDropStats()
-            || !collectPlannerFacts
-            || (purpose == ScanPurpose.ANALYSIS && !keepFixedMetadata);
+        !(fixed && supported && collectPlannerFacts)
+            && (context.coreOptions().manifestDeleteFileDropStats()
+                || !collectPlannerFacts
+                || (purpose == ScanPurpose.ANALYSIS && !keepFixedMetadata));
 
     Iterator<ManifestEntry> iterator = addFileIterator(snapshot, null, false, dropScanStats);
     while (iterator.hasNext()) {
@@ -650,18 +670,26 @@ public final class PaimonAppendFileScanner {
       PaimonAppendUnitKey unitKey = PaimonAppendUnitKey.ofCanonical(partition, entry.bucket());
       DeleteLookup delete =
           deletionMetadata(entry, unitKey, deletionMetadataLookup, bucketedCounts, failedDvUnits);
-      collector.addFile(partition, entry.bucket(), entry.file(), delete.healthCount);
       DualUnitAccumulator accumulator =
           units.computeIfAbsent(unitKey, ignored -> new DualUnitAccumulator(evaluator));
       long size = entry.file().fileSize();
       long rows = entry.file().rowCount();
       accumulator.health.addFile(size, rows, delete.healthCount);
       accumulator.structural.addFile(size, rows, 0L);
-      totals.addFile(
-          entry.file(),
-          healthContext.smallFileBoundary(),
-          healthContext.targetFileSize(),
-          delete.healthCount);
+      if (fixed && (size < 0 || rows < 0)) {
+        // Keep HASH_FIXED per-bucket planning independent when one bucket contains corrupt
+        // negative size/row metadata: UnitAccumulator already invalidates snapshot health
+        // (SNAPSHOT_SCAN_FAILED), while PaimonFixedBucketFileWindow isolates only that bucket.
+        // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/BucketedAppendFileStoreWrite.java#L94-L130
+        structuralMetadataValid = false;
+      } else {
+        collector.addFile(partition, entry.bucket(), entry.file(), delete.healthCount);
+        totals.addFile(
+            entry.file(),
+            healthContext.smallFileBoundary(),
+            healthContext.targetFileSize(),
+            delete.healthCount);
+      }
 
       // Paimon ac223f47, manifest/FileEntry.java:49-55 carries the physical bucket layout.
       // A complete health scan still succeeds when this snapshot cannot safely be planned.
@@ -698,6 +726,20 @@ public final class PaimonAppendFileScanner {
           || (plannerPartitionPredicate != null && !plannerPartitionPredicate.test(partition))) {
         continue;
       }
+      if (fixed && !accumulator.fixedRewriteRejected) {
+        Optional<String> issue = PaimonFixedBucketTask.validateFileMetadata(entry.file());
+        if (issue.isPresent()) {
+          accumulator.fixedRewriteRejected = true;
+          rejectedFixedUnit = true;
+          LOG.warn(
+              "Skip unsafe Paimon unit table={},partition={},bucket={},snapshot={},reason={}",
+              healthContext.key().getTableId(),
+              partition,
+              entry.bucket(),
+              snapshot.id(),
+              issue.get());
+        }
+      }
       PaimonFileCandidate candidate = null;
       boolean problem;
       if (!fixed && collectCandidates) {
@@ -706,10 +748,15 @@ public final class PaimonAppendFileScanner {
                 partition, entry.file(), context, delete.deletionFile, delete.dvGroupKey);
         problem = candidate.isProblemFile();
       } else {
-        problem = PaimonFileCandidate.isProblemFile(entry.file(), context, delete.deletionFile);
+        problem =
+            !accumulator.fixedRewriteRejected
+                && PaimonFileCandidate.isProblemFile(entry.file(), context, delete.deletionFile);
       }
       if (problem) {
         eligibleFileCount++;
+        if (fixed) {
+          accumulator.fixedPlanningCandidates++;
+        }
       }
       if (!problem || candidateCount >= context.fileNumLimit()) {
         // At the limit there is still complete coverage until an actual file is omitted.
@@ -753,31 +800,85 @@ public final class PaimonAppendFileScanner {
         evaluator.evaluate(structuralStatistics, healthContext.activityInput(0));
     boolean plannerFactsAvailable =
         collectPlannerFacts && supported && layoutValid && failedDvUnits.isEmpty();
+    int fullSnapshotScanCount = 1;
     if (!plannerFactsAvailable) {
       if (collectCandidates) {
         candidates.clear();
       }
       plannerFiles.clear();
+    } else if (rejectedFixedUnit) {
+      // A later file can invalidate siblings that already occupied candidate slots. Refill only
+      // if the first scan omitted eligible healthy files, preserving the original scan order.
+      for (DualUnitAccumulator unit : units.values()) {
+        if (unit.fixedRewriteRejected) {
+          eligibleFileCount -= unit.fixedPlanningCandidates;
+        }
+      }
+      plannerFiles.removeIf(
+          file ->
+              units.get(PaimonAppendUnitKey.lookupView(file.partitionView(), file.bucket()))
+                  .fixedRewriteRejected);
+      if (plannerFiles.size() < context.fileNumLimit() && plannerFiles.size() < eligibleFileCount) {
+        refillFixedPlannerFiles(snapshot, units, plannerFileFactory, plannerFiles);
+        if (partitionFilter == null) {
+          fullSnapshotScanCount++;
+        }
+      }
     }
     PaimonAppendSnapshotAnalysis analysis =
         PaimonAppendSnapshotAnalysis.createForScan(
                 healthContext,
                 health,
-                structuralHealth,
-                totals,
+                structuralMetadataValid ? structuralHealth : null,
+                structuralMetadataValid ? totals : new ScanTotals(),
                 plannerFiles,
                 plannerFactsAvailable,
                 partitionFilter == null,
                 snapshot,
-                1)
-            .withPlannerFilesTruncated(plannerFactsAvailable && eligibleFileCount > candidateCount)
-            .withStructure(collector.finish(health.healthScore() >= 0));
+                fullSnapshotScanCount)
+            .withPlannerFilesTruncated(
+                plannerFactsAvailable && eligibleFileCount > plannerFiles.size())
+            .withStructure(collector.finish(structuralMetadataValid && health.healthScore() >= 0));
     return new ScanResult(snapshot.id(), candidates, analysis);
+  }
+
+  private void refillFixedPlannerFiles(
+      Snapshot snapshot,
+      Map<PaimonAppendUnitKey, DualUnitAccumulator> units,
+      PlannerFile.Factory factory,
+      List<PlannerFile> plannerFiles) {
+    plannerFiles.clear();
+    Iterator<ManifestEntry> entries = addFileIterator(snapshot, null, true, true);
+    while (plannerFiles.size() < context.fileNumLimit() && entries.hasNext()) {
+      ManifestEntry entry = entries.next();
+      if (entry.kind() != FileKind.ADD) {
+        continue;
+      }
+      DualUnitAccumulator unit =
+          units.get(PaimonAppendUnitKey.lookupView(entry.partition(), entry.bucket()));
+      if (unit == null
+          || unit.fixedRewriteRejected
+          || !PaimonFileCandidate.isProblemFile(entry.file(), context, null)) {
+        continue;
+      }
+      // Fixed rewrite only admits non-DV tables. Full metadata is fetched by the bucket window.
+      plannerFiles.add(
+          factory.create(
+              entry.partition(),
+              entry.bucket(),
+              entry.totalBuckets(),
+              entry.file(),
+              null,
+              null,
+              false));
+    }
   }
 
   private static final class DualUnitAccumulator {
     private final UnitAccumulator health;
     private final UnitAccumulator structural;
+    private long fixedPlanningCandidates;
+    private boolean fixedRewriteRejected;
 
     private DualUnitAccumulator(PaimonAppendHealthEvaluator evaluator) {
       this.health = evaluator.newUnitAccumulator();

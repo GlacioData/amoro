@@ -721,4 +721,122 @@ class TestPaimonFixedBucketTableCommit {
     assertTrue(
         expire.expireUntil(table.snapshotManager().earliestSnapshotId(), retainedSnapshot) > 0);
   }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "zeroRows",
+        "negativeSize",
+        "negativeSchema",
+        "deleteRows",
+        "firstRowId",
+        "writeCols",
+        "unsafeFileName"
+      })
+  void commitGuardRejectsInvalidAfterFileMetadataBeforeNativeCommit(
+      String defect, @TempDir Path warehouse) throws Exception {
+    try (PaimonFixedBucketTestSupport fixture = fixture(warehouse)) {
+      AppendOnlyFileStoreTable observedTable = spy(fixture.table);
+      PaimonCompactionTask task =
+          execute(input(observedTable, fixture.units().get("0:0"), COMMIT_USER, COMMIT_IDENTIFIER));
+      CommitMessageImpl original = message(task);
+      DataFileMeta after = original.compactIncrement().compactAfter().get(0);
+      DataFileMeta invalidAfter =
+          TestPaimonFixedBucketTaskSerializationMutator.mutate(after, defect);
+      CommitMessageSerializer serializer = new CommitMessageSerializer();
+      CommitMessageImpl tamperedMessage =
+          new CommitMessageImpl(
+              original.partition(),
+              original.bucket(),
+              original.totalBuckets(),
+              DataIncrement.emptyIncrement(),
+              new CompactIncrement(
+                  original.compactIncrement().compactBefore(),
+                  Collections.singletonList(invalidAfter),
+                  Collections.emptyList()));
+      PaimonCompactionOutput tamperedOutput =
+          new PaimonCompactionOutput(
+              serializer.serialize(tamperedMessage),
+              serializer.getVersion(),
+              original.compactIncrement().compactBefore().size(),
+              original.compactIncrement().compactBefore().stream()
+                  .mapToLong(DataFileMeta::fileSize)
+                  .sum(),
+              1,
+              invalidAfter.fileSize());
+      tamperedOutput.setRewriteRecords(
+          original.compactIncrement().compactBefore().stream()
+              .mapToLong(DataFileMeta::rowCount)
+              .sum(),
+          original.compactIncrement().compactBefore().stream()
+              .mapToLong(DataFileMeta::rowCount)
+              .sum());
+      setOutput(task, tamperedOutput);
+
+      long snapshotBefore = fixture.table.latestSnapshot().get().id();
+      assertThrows(
+          OptimizingCommitException.class,
+          () -> committer(observedTable, Collections.singletonList(task)).commit());
+      verify(observedTable, never()).newCommit(anyString());
+      assertEquals(snapshotBefore, fixture.table.latestSnapshot().get().id());
+    }
+  }
+
+  private static final class TestPaimonFixedBucketTaskSerializationMutator {
+    private static DataFileMeta mutate(DataFileMeta base, String defect) {
+      String name = base.fileName();
+      long size = base.fileSize();
+      long rows = base.rowCount();
+      long schemaId = base.schemaId();
+      Long deleteRows = base.deleteRowCount().orElse(null);
+      Long firstRowId = base.firstRowId();
+      List<String> writeCols = base.writeCols();
+      switch (defect) {
+        case "zeroRows":
+          rows = 0L;
+          break;
+        case "negativeSize":
+          size = -1L;
+          break;
+        case "negativeSchema":
+          schemaId = -1L;
+          break;
+        case "deleteRows":
+          deleteRows = 1L;
+          break;
+        case "firstRowId":
+          firstRowId = 0L;
+          break;
+        case "writeCols":
+          writeCols = Collections.singletonList("hm");
+          break;
+        case "unsafeFileName":
+          name = "../escape.parquet";
+          break;
+        default:
+          throw new IllegalArgumentException("Unknown defect: " + defect);
+      }
+      return DataFileMeta.create(
+          name,
+          size,
+          rows,
+          base.minKey(),
+          base.maxKey(),
+          base.keyStats(),
+          base.valueStats(),
+          base.minSequenceNumber(),
+          base.maxSequenceNumber(),
+          schemaId,
+          base.level(),
+          base.extraFiles(),
+          base.creationTime(),
+          deleteRows,
+          base.embeddedIndex(),
+          base.fileSource().orElse(null),
+          base.valueStatsCols(),
+          base.externalPath().orElse(null),
+          firstRowId,
+          writeCols);
+    }
+  }
 }
