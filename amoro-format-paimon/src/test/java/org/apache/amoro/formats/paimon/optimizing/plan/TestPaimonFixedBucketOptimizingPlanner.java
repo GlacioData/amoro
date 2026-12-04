@@ -22,6 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import org.apache.amoro.config.OptimizingConfig;
 import org.apache.amoro.formats.paimon.PaimonCatalogFactory;
@@ -34,28 +36,38 @@ import org.apache.amoro.formats.paimon.optimizing.PaimonFixedBucketTaskSerialize
 import org.apache.amoro.formats.paimon.optimizing.PaimonOptimizingEligibility;
 import org.apache.amoro.formats.paimon.optimizing.health.PaimonAppendSnapshotAnalysis;
 import org.apache.amoro.formats.paimon.optimizing.health.PaimonHealthEvaluationContext;
+import org.apache.amoro.optimizing.OptimizationContext;
 import org.apache.amoro.optimizing.OptimizingPlanResult;
 import org.apache.amoro.optimizing.OptimizingType;
+import org.apache.amoro.optimizing.PendingInputResult;
 import org.apache.amoro.table.TableIdentifier;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.FileKind;
+import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -65,6 +77,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -765,5 +778,336 @@ class TestPaimonFixedBucketOptimizingPlanner {
         .stream()
         .filter(entry -> entry.kind() == FileKind.ADD)
         .collect(Collectors.toList());
+  }
+
+  @ParameterizedTest(name = "defect={0}, problemBucket={1}, ordered={2}")
+  @org.junit.jupiter.params.provider.CsvSource({
+    "zeroRows,0,true",
+    "zeroRows,1,false",
+    "negativeRows,0,true",
+    "negativeSize,0,true",
+    "negativeSize,1,false",
+    "deleteRows,0,true",
+    "firstRowId,0,true",
+    "firstRowId,1,false",
+    "writeCols,0,true",
+    "writeCols,1,false",
+    "negativeSchema,0,true",
+    "unsafeFileName,0,true",
+    "unsafeExtraFile,0,true"
+  })
+  void coexistingHealthyAndAbnormalBucketsContinueDemandAndPlanningForHealthyBucket(
+      String defect, int problemBucket, boolean ordered, @TempDir Path warehouse) throws Exception {
+    int healthyBucket = 1 - problemBucket;
+    try (Catalog catalog = catalog(warehouse)) {
+      Map<String, String> options = baseOptions(ordered);
+      options.put("bucket", "2");
+      options.put("target-file-size", "64 mb");
+      options.put("compaction.min.file-num", "3");
+      Identifier id = Identifier.create("db", "c14_mixed_" + defect + "_" + problemBucket);
+      AppendOnlyFileStoreTable table = createTable(catalog, id, options);
+      // Seed real physical files in both buckets, then append one abnormal metadata entry to
+      // problemBucket so problemBucket has 4 files and healthyBucket has 3 real files.
+      for (int round = 0; round < 3; round++) {
+        writeRound(table, 10, ids(0, 16), 32);
+      }
+      List<org.apache.paimon.manifest.ManifestEntry> problemEntries =
+          activeFiles(table).stream()
+              .filter(entry -> entry.bucket() == problemBucket)
+              .collect(Collectors.toList());
+      assertEquals(3, problemEntries.size());
+      long nextMinSeq =
+          problemEntries.stream().mapToLong(e -> e.file().maxSequenceNumber()).max().orElse(0L)
+              + 1L;
+      DataFileMeta abnormal = abnormalManifestFile(defect, table.schema().id(), nextMinSeq);
+      // Commit problemBucket first in a fresh snapshot; also test problemBucket=0 so LinkedHashMap
+      // visits the abnormal bucket BEFORE the healthy bucket during refresh demand probing.
+      commitAppendMetadata(table, problemBucket, Collections.singletonList(abnormal));
+
+      PaimonTable wrapper = wrap(table, id);
+      OptimizingConfig config = configFor(OptimizingType.MINOR, false);
+      OptimizationContext runtimeContext = mockedRuntimeContext(config);
+
+      // 1. Refresh demand probe must NOT throw and must detect demand from healthyBucket.
+      PendingInputResult pending =
+          wrapper.evaluatePendingInput(runtimeContext, 100).orElseThrow(AssertionError::new);
+      assertTrue(pending.optimizingNecessary());
+      PaimonAppendSnapshotAnalysis analysis =
+          (PaimonAppendSnapshotAnalysis) pending.tableAnalysis().orElseThrow(AssertionError::new);
+
+      // The rejected unit consumes neither candidate facts nor a fixed bucket window.
+      assertEquals(3, analysis.plannerFiles().size());
+      assertTrue(analysis.plannerFiles().stream().allMatch(file -> file.bucket() == healthyBucket));
+
+      // 2. Planner must publish healthyBucket both from prepared refresh analysis and fallback
+      // scan.
+      OptimizingPlanResult<PaimonCompactionTask> fromPrepared =
+          planner(wrapper, 8.0D, config, analysis).plan();
+      assertEquals(1, fromPrepared.getTasks().size());
+      assertEquals(healthyBucket, decode(fromPrepared.getTasks().get(0)).bucket());
+
+      PaimonOptimizingPlanner fallbackPlanner = planner(wrapper, 8.0D, config, null);
+      OptimizingPlanResult<PaimonCompactionTask> planned = fallbackPlanner.plan();
+      assertEquals(1, planned.getTasks().size());
+      PaimonCompactionTask healthyTask = planned.getTasks().get(0);
+      assertEquals(healthyBucket, decode(healthyTask).bucket());
+
+      // 3. Healthy bucket task executes and commits cleanly while problemBucket stays untouched.
+      org.apache.amoro.formats.paimon.optimizing.PaimonCompactionOutput output =
+          new org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutor(
+                  healthyTask.getInput())
+              .execute();
+      java.nio.ByteBuffer serialized =
+          org.apache.amoro.utils.SerializationUtil.simpleSerialize(output);
+      byte[] bytes = new byte[serialized.remaining()];
+      serialized.get(bytes);
+      healthyTask.setOutputBytes(bytes);
+      new org.apache.amoro.formats.paimon.optimizing.commit.PaimonTableCommit(
+              table, planned.getTasks(), fallbackPlanner.getCommitUser(), PROCESS_ID)
+          .commit();
+
+      Map<Integer, Long> countsAfter = bucketFileCounts(table, 10);
+      assertEquals(1L, countsAfter.get(healthyBucket));
+      assertEquals(4L, countsAfter.get(problemBucket));
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"zeroRows,false,true", "negativeSchema,true,true", "firstRowId,true,false"})
+  void rejectedUnitFreesItsEntireCandidateBudgetIncludingSiblingsSeenBeforeTheDefect(
+      String defect, boolean badFileAfterBudget, boolean ordered, @TempDir Path warehouse)
+      throws Exception {
+    try (Catalog catalog = catalog(warehouse)) {
+      Map<String, String> options = baseOptions(ordered);
+      options.put("target-file-size", "64 mb");
+      options.put("compaction.min.file-num", "3");
+      options.put("compaction.file-num-limit", "3");
+      if (defect.equals("negativeSchema")) {
+        options.put(CoreOptions.MANIFEST_DELETE_FILE_DROP_STATS.key(), "true");
+      }
+      Identifier id = Identifier.create("db", "c14_bounded");
+      AppendOnlyFileStoreTable table = createTable(catalog, id, options);
+      if (badFileAfterBudget) {
+        for (int round = 0; round < 3; round++) {
+          writeBucketRound(table, 0, false);
+        }
+      }
+      List<DataFileMeta> badFiles = new ArrayList<>();
+      int badCount = badFileAfterBudget ? 1 : 3;
+      for (int i = 0; i < badCount; i++) {
+        badFiles.add(
+            abnormalManifestFile(defect, table.schema().id(), 100L + 10L * i)
+                .rename("abnormal-" + i + ".parquet"));
+      }
+      commitAppendMetadata(table, 0, badFiles);
+      for (int round = 0; round < 3; round++) {
+        writeBucketRound(table, 1, false);
+      }
+      // Prove the native scan runs out of slots before reaching the healthy bucket. In the late
+      // variant all initially retained files are valid but a later file invalidates their unit.
+      Iterator<ManifestEntry> files =
+          table.store().newScan().withSnapshot(table.latestSnapshot().get()).readFileIterator();
+      for (int i = 0; i < 3; i++) {
+        assertTrue(files.hasNext());
+        ManifestEntry entry = files.next();
+        assertEquals(0, entry.bucket());
+        assertEquals(
+            !badFileAfterBudget,
+            PaimonFixedBucketTask.validateFileMetadata(entry.file()).isPresent());
+      }
+      Set<String> healthyFiles =
+          activeFiles(table).stream()
+              .filter(entry -> entry.bucket() == 1)
+              .map(ManifestEntry::fileName)
+              .collect(Collectors.toSet());
+      assertEquals(3, healthyFiles.size());
+
+      PaimonTable wrapper = wrap(table, id);
+      OptimizingConfig config = configFor(OptimizingType.MINOR, false);
+      OptimizationContext runtimeContext = mockedRuntimeContext(config);
+      PaimonHealthEvaluationContext captured =
+          PaimonHealthEvaluationContext.capture(
+              table, wrapper.id().toString(), runtimeContext, wrapper.properties());
+      PendingInputResult pending =
+          wrapper.evaluatePendingInput(runtimeContext, 100).orElseThrow(AssertionError::new);
+      assertTrue(pending.optimizingNecessary());
+      PaimonAppendSnapshotAnalysis analysis =
+          (PaimonAppendSnapshotAnalysis) pending.tableAnalysis().orElseThrow(AssertionError::new);
+      assertEquals(3, analysis.plannerFiles().size());
+      assertFalse(analysis.plannerFilesTruncated());
+      for (PaimonAppendSnapshotAnalysis planAnalysis : Arrays.asList(analysis, null)) {
+        List<PaimonCompactionTask> tasks =
+            planner(wrapper, 8.0D, config, planAnalysis).plan().getTasks();
+        assertEquals(1, tasks.size());
+        PaimonFixedBucketTask task = decode(tasks.get(0));
+        assertEquals(1, task.bucket());
+        assertEquals(healthyFiles, new HashSet<>(fileNames(task)));
+      }
+
+      if (badFileAfterBudget) {
+        writeBucketRound(table, 1, true);
+        assertTrue(table.latestSnapshot().get().id() > captured.snapshot().get().id());
+        PaimonAppendSnapshotAnalysis pinned =
+            PaimonAppendFileScanner.analyze(
+                table, captured, runtimeContext, null, System.currentTimeMillis());
+        assertEquals(captured.snapshot().get().id(), pinned.snapshot().id());
+        assertEquals(2, pinned.fullSnapshotScanCount());
+        assertEquals(
+            healthyFiles,
+            pinned.plannerFiles().stream()
+                .map(PaimonAppendSnapshotAnalysis.PlannerFile::fileName)
+                .collect(Collectors.toSet()));
+      }
+    }
+  }
+
+  @Test
+  void rejectedUnitCannotConsumeTheSpareSlotNeededByAnOrderedFullRewrite(@TempDir Path warehouse)
+      throws Exception {
+    try (Catalog catalog = catalog(warehouse)) {
+      Map<String, String> options = optionsFor(OptimizingType.FULL, true, true);
+      options.put("compaction.file-num-limit", "3");
+      Identifier id = Identifier.create("db", "c14_ordered_full");
+      AppendOnlyFileStoreTable table = createTable(catalog, id, options);
+      long schema = table.schema().id();
+      commitAppendMetadata(
+          table, 0, Collections.singletonList(abnormalManifestFile("zeroRows", schema, 0L)));
+      List<DataFileMeta> healthy =
+          Arrays.asList(
+              fullRewriteFile("small-before.parquet", 128L, 0L, schema),
+              fullRewriteFile("target-sized.parquet", MAX_TASK_BYTES, 1L, schema),
+              fullRewriteFile("small-after.parquet", 128L, 2L, schema));
+      commitAppendMetadata(table, 1, healthy);
+
+      PaimonTable wrapper = wrap(table, id);
+      OptimizingConfig config = configFor(OptimizingType.FULL, true);
+      PendingInputResult pending =
+          wrapper
+              .evaluatePendingInput(mockedRuntimeContext(config), 100)
+              .orElseThrow(AssertionError::new);
+      assertTrue(pending.optimizingNecessary());
+      List<PaimonCompactionTask> tasks = planner(wrapper, 8.0D, config, null).plan().getTasks();
+      assertEquals(1, tasks.size());
+      PaimonFixedBucketTask task = decode(tasks.get(0));
+      assertEquals(1, task.bucket());
+      assertEquals(OptimizingType.FULL, task.optimizingType());
+      assertEquals(healthy, task.files());
+    }
+  }
+
+  private static DataFileMeta fullRewriteFile(String name, long size, long seq, long schema) {
+    return DataFileMeta.forAppend(
+        name,
+        size,
+        1L,
+        SimpleStats.EMPTY_STATS,
+        seq,
+        seq,
+        schema,
+        Collections.emptyList(),
+        null,
+        null,
+        null,
+        null,
+        null,
+        null);
+  }
+
+  private static void writeBucketRound(
+      AppendOnlyFileStoreTable table, int bucket, boolean overwrite) throws Exception {
+    BatchWriteBuilder builder = table.newBatchWriteBuilder();
+    if (overwrite) {
+      builder = builder.withOverwrite();
+    }
+    try (BatchTableWrite batchWrite = builder.newWrite();
+        BatchTableCommit batchCommit = builder.newCommit()) {
+      batchWrite.write(GenericRow.of(10, 1, BinaryString.fromString("payload")), bucket);
+      batchCommit.commit(batchWrite.prepareCommit());
+    }
+  }
+
+  private static void commitAppendMetadata(
+      AppendOnlyFileStoreTable table, int bucket, List<DataFileMeta> files) throws Exception {
+    try (StreamTableCommit commit = table.newCommit("c14-inject-" + bucket)) {
+      commit.commit(
+          999L,
+          Collections.singletonList(
+              new CommitMessageImpl(
+                  BinaryRow.singleColumn(10),
+                  bucket,
+                  2,
+                  new DataIncrement(files, Collections.emptyList(), Collections.emptyList()),
+                  CompactIncrement.emptyIncrement())));
+    }
+  }
+
+  private static OptimizationContext mockedRuntimeContext(OptimizingConfig config) {
+    OptimizationContext context = mock(OptimizationContext.class);
+    when(context.getOptimizingConfig()).thenReturn(config);
+    when(context.getMaxInputSizePerThread()).thenReturn(MAX_TASK_BYTES);
+    return context;
+  }
+
+  private static DataFileMeta abnormalManifestFile(String defect, long schemaId, long minSeq) {
+    String name = "abnormal-" + defect + ".parquet";
+    long size = 128L;
+    long rows = 10L;
+    long fileSchemaId = schemaId;
+    List<String> extraFiles = Collections.emptyList();
+    Long deleteRows = 0L;
+    Long firstRowId = null;
+    List<String> writeCols = null;
+    switch (defect) {
+      case "zeroRows":
+        rows = 0L;
+        break;
+      case "negativeRows":
+        rows = -1L;
+        break;
+      case "negativeSize":
+        size = -1L;
+        break;
+      case "deleteRows":
+        deleteRows = 2L;
+        break;
+      case "firstRowId":
+        firstRowId = 0L;
+        break;
+      case "writeCols":
+        writeCols = Collections.singletonList("id");
+        break;
+      case "negativeSchema":
+        fileSchemaId = -1L;
+        break;
+      case "unsafeFileName":
+        name = "../escape.parquet";
+        break;
+      case "unsafeExtraFile":
+        extraFiles = Collections.singletonList("../escape.index");
+        break;
+      default:
+        throw new IllegalArgumentException("Unknown defect: " + defect);
+    }
+    return DataFileMeta.create(
+        name,
+        size,
+        rows,
+        DataFileMeta.EMPTY_MIN_KEY,
+        DataFileMeta.EMPTY_MAX_KEY,
+        SimpleStats.EMPTY_STATS,
+        SimpleStats.EMPTY_STATS,
+        minSeq,
+        minSeq + Math.max(1L, rows) - 1L,
+        fileSchemaId,
+        DataFileMeta.DUMMY_LEVEL,
+        extraFiles,
+        org.apache.paimon.data.Timestamp.fromEpochMillis(1000L),
+        deleteRows,
+        null,
+        null,
+        null,
+        null,
+        firstRowId,
+        writeCols);
   }
 }

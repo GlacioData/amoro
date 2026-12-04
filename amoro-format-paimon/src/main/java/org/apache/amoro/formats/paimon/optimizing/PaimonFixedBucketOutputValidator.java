@@ -85,16 +85,16 @@ final class PaimonFixedBucketOutputValidator {
     // input's min sequence. Unordered tasks retain that native shape; ordered tasks use
     // PaimonFixedBucketRewrite's metadata-only adaptation to preserve their continuous range.
     for (DataFileMeta file : message.compactIncrement().compactAfter()) {
+      // Share single-file metadata invariants with planning/task construction
+      // (DataFileMeta.java:96-132, RowDataFileWriter.java:100-126,
+      // DataFilePathFactory.java:139-155).
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/io/DataFileMeta.java#L96-L132
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/io/RowDataFileWriter.java#L100-L126
       require(
-          safeName(file.fileName())
+          !PaimonFixedBucketTask.validateFileMetadata(file).isPresent()
               && names.add(file.fileName())
               && file.fileSource().orElse(null) == FileSource.COMPACT
-              && file.fileSize() >= 0
-              && file.rowCount() > 0
-              && file.schemaId() == outputSchema
-              && file.deleteRowCount().orElse(0L) == 0
-              && file.firstRowId() == null
-              && file.writeCols() == null,
+              && file.schemaId() == outputSchema,
           "Invalid fixed rewrite output metadata");
       require(
           file.externalPath().isPresent() == external
@@ -102,7 +102,8 @@ final class PaimonFixedBucketOutputValidator {
           "Fixed output path differs from the bound writer layout");
       for (String extra : file.extraFiles()) {
         require(
-            safeName(extra) && names.add(extra), "Invalid or reused fixed output index filename");
+            PaimonFixedBucketTask.isSafeFileName(extra) && names.add(extra),
+            "Invalid or reused fixed output index filename");
       }
       require(file.minSequenceNumber() == nextSequence, "Fixed output sequence start mismatch");
       long endSequence = Math.addExact(nextSequence, file.rowCount());
@@ -136,17 +137,6 @@ final class PaimonFixedBucketOutputValidator {
       }
     }
     return false;
-  }
-
-  private static boolean safeName(String name) {
-    return name != null
-        && !name.isEmpty()
-        && !name.equals(".")
-        && !name.equals("..")
-        && !name.contains("/")
-        && !name.contains("\\")
-        && !name.contains(":")
-        && name.indexOf(0) < 0;
   }
 
   private static void require(boolean condition, String message) {

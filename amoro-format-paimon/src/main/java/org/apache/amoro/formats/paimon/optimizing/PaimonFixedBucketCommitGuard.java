@@ -145,6 +145,13 @@ public final class PaimonFixedBucketCommitGuard {
       List<DataFileMeta> files,
       Map<FileEntry.Identifier, Integer> destination) {
     for (DataFileMeta file : files) {
+      // Defense-in-depth at commit boundary: verify every compactBefore/compactAfter file obeys
+      // the shared fixed-bucket append file contract before native manifest publication.
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/io/DataFileMeta.java#L96-L132
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/BaseAppendFileStoreWrite.java#L187-L223
+      Optional<String> fileIssue = PaimonFixedBucketTask.validateFileMetadata(file);
+      require(
+          !fileIssue.isPresent(), "Invalid fixed commit file metadata: " + fileIssue.orElse(""));
       FileEntry.Identifier key =
           ManifestEntry.create(
                   FileKind.ADD, message.partition(), message.bucket(), message.totalBuckets(), file)
