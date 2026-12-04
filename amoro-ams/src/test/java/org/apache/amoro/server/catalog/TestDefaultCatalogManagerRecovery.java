@@ -124,4 +124,24 @@ public class TestDefaultCatalogManagerRecovery extends AMSManagerTestBase {
         "http://localhost:2/also-unreachable", readMeta.getCatalogProperties().get("uri"));
     Assert.assertEquals("new-value", readMeta.getCatalogProperties().get("new-property"));
   }
+
+  @Test
+  public void testExternalCatalogDisposeAndRemoveServerCatalogCloseUnifiedCatalog() {
+    Map<String, String> props = new HashMap<>();
+    props.put("warehouse", "/tmp/test_ext_dispose_warehouse");
+    CatalogMeta extMeta =
+        CatalogTestHelpers.buildCatalogMeta(
+            "ext_dispose_test",
+            CatalogMetaProperties.CATALOG_TYPE_HADOOP,
+            props,
+            TableFormat.PAIMON);
+    ExternalCatalog externalCatalog = new ExternalCatalog(extMeta);
+    org.apache.amoro.UnifiedCatalog spiedUnified =
+        org.mockito.Mockito.spy(externalCatalog.unifiedCatalog);
+    externalCatalog.unifiedCatalog = spiedUnified;
+
+    CATALOG_MANAGER.setServerCatalog(externalCatalog);
+    CATALOG_MANAGER.removeServerCatalog("ext_dispose_test");
+    org.mockito.Mockito.verify(spiedUnified).close();
+  }
 }

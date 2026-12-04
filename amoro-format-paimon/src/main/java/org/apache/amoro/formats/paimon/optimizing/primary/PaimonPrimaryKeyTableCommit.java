@@ -21,11 +21,11 @@ package org.apache.amoro.formats.paimon.optimizing.primary;
 import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.exception.OptimizingCommitSkippedException;
 import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.optimizing.PaimonCommitOptions;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.optimizing.TableOptimizingCommitter.CommitMode;
 import org.apache.commons.lang3.exception.ExceptionUtils;
-import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
@@ -98,16 +98,13 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
     this.paimonTable = paimonTable;
     // This copy only publishes prepared messages. Keep compaction enabled on the executor copy.
     // Paimon 1.4.2 skips snapshot/changelog, tag, partition and consumer maintenance when
-    // write-only. Use copyWithoutTimeTravel so constructor option overrides never perform
-    // unauthenticated snapshot/tag I/O outside paimonTable.doAs.
+    // write-only, and avoids spawning expire-main-thread when snapshot.expire.execution-mode=sync.
+    // Use copyWithoutTimeTravel so constructor option overrides never perform unauthenticated
+    // snapshot/tag I/O outside paimonTable.doAs.
     // Source:
     // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/table/AbstractFileStoreTable.java#L328-L379
-    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/table/AbstractFileStoreTable.java#L469-L508
-    this.table =
-        table == null
-            ? null
-            : table.copyWithoutTimeTravel(
-                Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "true"));
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/table/sink/TableCommitImpl.java#L118-L124
+    this.table = PaimonCommitOptions.commitOnlyCopy(table);
     this.successTasks = successTasks;
   }
 

@@ -21,6 +21,7 @@ package org.apache.amoro.formats.paimon.optimizing.commit;
 import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.optimizing.PaimonAppendCapabilities;
+import org.apache.amoro.formats.paimon.optimizing.PaimonCommitOptions;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionOutput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionTask;
 import org.apache.amoro.formats.paimon.optimizing.PaimonFixedBucketCommitGuard;
@@ -112,7 +113,7 @@ public class PaimonTableCommit implements TableOptimizingCommitter {
       String commitUser,
       long commitIdentifier) {
     this.paimonTable = paimonTable;
-    this.table = table;
+    this.table = PaimonCommitOptions.appendCommitTable(table);
     this.successTasks = successTasks;
     this.commitUser = commitUser;
     this.commitIdentifier = commitIdentifier;
@@ -276,7 +277,8 @@ public class PaimonTableCommit implements TableOptimizingCommitter {
 
   private void directCommitOnce(List<CommitMessage> messages, PaimonFixedBucketCommitGuard guard)
       throws Exception {
-    AppendOnlyFileStoreTable bound = guard == null ? table : guard.table();
+    AppendOnlyFileStoreTable bound =
+        guard == null ? table : PaimonCommitOptions.appendCommitTable(guard.table());
     try (StreamTableCommit directCommit = bound.newCommit(commitUser)) {
       directCommit.commit(commitIdentifier, messages);
     }
@@ -337,7 +339,8 @@ public class PaimonTableCommit implements TableOptimizingCommitter {
         commitIdentifier,
         messages.size());
     int committed;
-    AppendOnlyFileStoreTable bound = guard == null ? table : guard.table();
+    AppendOnlyFileStoreTable bound =
+        guard == null ? table : PaimonCommitOptions.appendCommitTable(guard.table());
     try (StreamTableCommit commit = bound.newCommit(commitUser)) {
       committed = commit.filterAndCommit(Collections.singletonMap(commitIdentifier, messages));
     } catch (Exception failure) {

@@ -27,6 +27,8 @@ import org.apache.amoro.server.table.TableService;
 import org.apache.amoro.shade.guava32.com.google.common.annotations.VisibleForTesting;
 import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
 
+import java.util.Optional;
+
 /** Executor that refreshes table runtimes and evaluates optimizing status periodically. */
 public class TableRuntimeRefreshExecutor extends PeriodicTableScheduler {
 
@@ -75,6 +77,10 @@ public class TableRuntimeRefreshExecutor extends PeriodicTableScheduler {
       long lastOptimizedSnapshotId = defaultTableRuntime.getLastOptimizedSnapshotId();
       long lastOptimizedChangeSnapshotId = defaultTableRuntime.getLastOptimizedChangeSnapshotId();
       AmoroTable<?> table = loadTable(tableRuntime);
+      Optional<? extends AmoroTable<?>> refreshed = table.refreshCatalogTable();
+      if (refreshed.isPresent()) {
+        table = refreshed.get();
+      }
       defaultTableRuntime.refresh(table);
 
       OptimizingConfig optimizingConfig = defaultTableRuntime.getOptimizingConfig();

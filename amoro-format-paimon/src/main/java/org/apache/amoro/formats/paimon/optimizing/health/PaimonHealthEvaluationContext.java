@@ -45,6 +45,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -72,6 +73,7 @@ public final class PaimonHealthEvaluationContext {
   @Nullable private final String configurationError;
   private final TableAnalysisKey key;
   private final int offPeakRatioNow;
+  private final Map<String, String> effectiveTableOptions;
 
   private PaimonHealthEvaluationContext(
       String tableId,
@@ -83,6 +85,7 @@ public final class PaimonHealthEvaluationContext {
       long snapshotTimeMillis,
       @Nullable CoreOptions coreOptions,
       EffectiveOptions effectiveOptions,
+      Map<String, String> effectiveTableOptions,
       long optimizingCheckpointSnapshotId,
       String formulaVersion,
       String scoringConfigFingerprint,
@@ -96,6 +99,7 @@ public final class PaimonHealthEvaluationContext {
     this.snapshotTimeMillis = snapshotTimeMillis;
     this.coreOptions = coreOptions;
     this.effectiveOptions = effectiveOptions;
+    this.effectiveTableOptions = effectiveTableOptions;
     this.optimizingCheckpointSnapshotId = optimizingCheckpointSnapshotId;
     this.formulaVersion = formulaVersion;
     this.scoringConfigFingerprint = scoringConfigFingerprint;
@@ -179,13 +183,19 @@ public final class PaimonHealthEvaluationContext {
     EffectiveOptions effectiveOptions;
     String configurationError = null;
     Map<String, String> rawOptions = safeOptions(schema.options());
+    Map<String, String> mergedTableOptions = rawOptions;
     if (shape == TableShape.UNSUPPORTED) {
       effectiveOptions = EffectiveOptions.invalid();
     } else {
       try {
         coreOptions = Objects.requireNonNull(table.coreOptions(), "Core options must not be null");
         rawOptions = safeOptions(coreOptions.toMap());
-        effectiveOptions = EffectiveOptions.capture(shape, bucketMode, coreOptions, rawOptions);
+        mergedTableOptions = rawOptions;
+        if (shape == TableShape.PRIMARY_KEY) {
+          mergedTableOptions = withPrimaryKeyCatalogFallbacks(rawOptions, eligibilityTableOptions);
+        }
+        effectiveOptions =
+            EffectiveOptions.capture(shape, bucketMode, coreOptions, mergedTableOptions);
       } catch (RuntimeException e) {
         configurationError = stableConfigurationError(e);
         effectiveOptions = EffectiveOptions.invalid();
@@ -242,7 +252,7 @@ public final class PaimonHealthEvaluationContext {
             schemaId,
             formulaVersion,
             effectiveOptions,
-            rawOptions,
+            mergedTableOptions,
             eligibilityOptions,
             optimizingConfig,
             configurationError,
@@ -270,6 +280,7 @@ public final class PaimonHealthEvaluationContext {
         snapshotTimeMillis,
         coreOptions,
         effectiveOptions,
+        mergedTableOptions,
         baselineId,
         formulaVersion,
         fingerprint,
@@ -318,6 +329,36 @@ public final class PaimonHealthEvaluationContext {
 
   private static Map<String, String> safeOptions(@Nullable Map<String, String> options) {
     return options == null ? Collections.emptyMap() : options;
+  }
+
+  private static Map<String, String> withPrimaryKeyCatalogFallbacks(
+      Map<String, String> rawOptions, @Nullable Map<String, String> eligibilityTableOptions) {
+    if (eligibilityTableOptions == null) {
+      return rawOptions;
+    }
+    // Only the Amoro PK controls inherit table.* catalog values here. Append planning and
+    // health both read the native table options, including Paimon's own table-default.* values.
+    String idleTimeKey = PaimonPrimaryKeyOptions.PARTITION_IDLE_TIME;
+    String bucketRatioKey = PaimonPrimaryKeyOptions.MAJOR_MAX_BUCKET_RATIO;
+    String idleTime = eligibilityTableOptions.get(idleTimeKey);
+    String bucketRatio = eligibilityTableOptions.get(bucketRatioKey);
+    boolean inheritIdleTime = idleTime != null && !rawOptions.containsKey(idleTimeKey);
+    boolean inheritBucketRatio = bucketRatio != null && !rawOptions.containsKey(bucketRatioKey);
+    if (!inheritIdleTime && !inheritBucketRatio) {
+      return rawOptions;
+    }
+    Map<String, String> merged = new HashMap<>(rawOptions);
+    if (inheritIdleTime) {
+      merged.put(idleTimeKey, idleTime);
+    }
+    if (inheritBucketRatio) {
+      merged.put(bucketRatioKey, bucketRatio);
+    }
+    return Collections.unmodifiableMap(merged);
+  }
+
+  public Map<String, String> effectiveTableOptions() {
+    return effectiveTableOptions;
   }
 
   private static String combinedFormulaVersion(String structuralFormulaVersion) {
@@ -410,7 +451,11 @@ public final class PaimonHealthEvaluationContext {
 
   /** Match the existing Append planner's strict interval boundary, including disabled intervals. */
   public static boolean intervalReached(long now, long lastOptimizingTime, long interval) {
-    return interval >= 0 && now >= lastOptimizingTime && now - lastOptimizingTime > interval;
+    if (interval < 0) {
+      return false;
+    }
+    long baseline = Math.max(0L, lastOptimizingTime);
+    return now >= baseline && now - baseline > interval;
   }
 
   /** Validate {@code compaction.small-file-ratio} identically across health and planning paths. */

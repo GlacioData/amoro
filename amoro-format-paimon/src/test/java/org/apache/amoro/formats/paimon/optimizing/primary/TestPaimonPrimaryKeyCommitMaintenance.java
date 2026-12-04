@@ -82,8 +82,8 @@ class TestPaimonPrimaryKeyCommitMaintenance {
       FileStoreTable observed = spy(table);
       new PaimonPrimaryKeyTableCommit(observed, Collections.emptyList());
       ArgumentCaptor<Map<String, String>> overrides = ArgumentCaptor.forClass(Map.class);
-      verify(observed).copy(overrides.capture());
-      assertTrue(table.copy(overrides.getValue()).coreOptions().writeOnly());
+      verify(observed).copyWithoutTimeTravel(overrides.capture());
+      assertTrue(table.copyWithoutTimeTravel(overrides.getValue()).coreOptions().writeOnly());
       assertEquals(before, table.options());
       assertFalse(
           table

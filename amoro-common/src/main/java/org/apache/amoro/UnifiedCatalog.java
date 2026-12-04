@@ -24,7 +24,7 @@ import java.util.List;
 import java.util.Map;
 
 /** UnifiedCatalog is a catalog that can visit tables with all types of formats. */
-public interface UnifiedCatalog extends AmoroCatalog {
+public interface UnifiedCatalog extends AmoroCatalog, AutoCloseable {
 
   /** Name of this catalog */
   String name();
@@ -56,4 +56,7 @@ public interface UnifiedCatalog extends AmoroCatalog {
    * @return catalog properties
    */
   Map<String, String> properties();
+
+  @Override
+  default void close() {}
 }

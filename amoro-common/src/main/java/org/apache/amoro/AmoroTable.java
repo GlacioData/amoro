@@ -65,6 +65,15 @@ public interface AmoroTable<T> {
   /** Returns the original of this table */
   T originalTable();
 
+  /**
+   * Checks catalog metadata at the table runtime refresh boundary and returns a replacement when
+   * the loaded table is stale. Formats can also use this before publishing changes that depend on
+   * current table metadata.
+   */
+  default Optional<? extends AmoroTable<T>> refreshCatalogTable() {
+    return Optional.empty();
+  }
+
   /** Returns the current snapshot of this table */
   TableSnapshot currentSnapshot();
 

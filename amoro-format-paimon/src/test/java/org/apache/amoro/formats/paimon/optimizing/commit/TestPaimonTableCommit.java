@@ -19,6 +19,7 @@
 package org.apache.amoro.formats.paimon.optimizing.commit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -33,6 +34,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import org.apache.amoro.exception.OptimizingCommitException;
+import org.apache.amoro.formats.paimon.PaimonCatalog;
 import org.apache.amoro.formats.paimon.PaimonCatalogFactory;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutor;
@@ -40,6 +42,7 @@ import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionOutput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionTask;
 import org.apache.amoro.formats.paimon.optimizing.PaimonOptimizingEligibility;
 import org.apache.amoro.formats.paimon.optimizing.plan.PaimonOptimizingPlanner;
+import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
 import org.apache.amoro.optimizing.OptimizingPlanResult;
 import org.apache.amoro.optimizing.TableOptimizingCommitter.CommitMode;
 import org.apache.amoro.table.TableIdentifier;
@@ -47,6 +50,7 @@ import org.apache.amoro.utils.SerializationUtil;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.CachingCatalog;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
@@ -54,8 +58,10 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.options.CatalogOptions;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -806,5 +812,76 @@ public class TestPaimonTableCommit {
     assertEquals(
         snapshotBefore,
         ((AppendOnlyFileStoreTable) catalog.getTable(id)).snapshotManager().latestSnapshot().id());
+  }
+
+  @Test
+  @DisplayName("Write-only append commits avoid creating the asynchronous expiration executor")
+  void testWriteOnlyCommitAppliesSyncExpireOverride(@TempDir Path warehouse) throws Exception {
+    Catalog catalog = fsCatalog(warehouse);
+    catalog.createDatabase("db1", true);
+    Identifier id = Identifier.create("db1", "t_commit_overrides");
+    catalog.createTable(
+        id,
+        Schema.newBuilder()
+            .column("id", DataTypes.INT())
+            .option("bucket", "-1")
+            .option("write-only", "true")
+            .option("snapshot.expire.execution-mode", "async")
+            .option(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "true")
+            .build(),
+        true);
+    AppendOnlyFileStoreTable raw = (AppendOnlyFileStoreTable) catalog.getTable(id);
+    PaimonTableCommit committer = new PaimonTableCommit(raw, Collections.emptyList(), "user", 1L);
+    java.lang.reflect.Field tableField = PaimonTableCommit.class.getDeclaredField("table");
+    tableField.setAccessible(true);
+    AppendOnlyFileStoreTable bound = (AppendOnlyFileStoreTable) tableField.get(committer);
+    assertTrue(bound.coreOptions().writeOnly(), "Committer table copy must force write-only=true");
+    assertEquals(
+        CoreOptions.ExpireExecutionMode.SYNC,
+        bound.coreOptions().toConfiguration().get(CoreOptions.SNAPSHOT_EXPIRE_EXECUTION_MODE),
+        "Committer table copy must force snapshot.expire.execution-mode=sync to avoid expire-main-thread");
+  }
+
+  @Test
+  void testInFlightAppendCommitKeepsNativeExpirationAfterWriteOnlyIsDisabled(
+      @TempDir Path warehouse) throws Exception {
+    try (Catalog catalog = fsCatalog(warehouse)) {
+      String tableName = "append_retention";
+      createTinyAppendTable(catalog, tableName, 6);
+      Identifier id = Identifier.create("db1", tableName);
+      catalog.alterTable(
+          id,
+          Arrays.asList(
+              SchemaChange.setOption("snapshot.num-retained.min", "1"),
+              SchemaChange.setOption("snapshot.num-retained.max", "1"),
+              SchemaChange.setOption("snapshot.expire.execution-mode", "sync")),
+          false);
+      List<PaimonCompactionTask> tasks = planAndExecute(catalog, id, 1L, 42L);
+      assertFalse(tasks.isEmpty());
+
+      Catalog cachingCatalog = CachingCatalog.tryToCreate(catalog, new Options());
+      PaimonCatalog amoroCatalog = new PaimonCatalog(cachingCatalog, "test");
+      amoroCatalog.loadTable("db1", tableName);
+      catalog.alterTable(id, SchemaChange.setOption("write-only", "false"), false);
+
+      PaimonTable cached = (PaimonTable) amoroCatalog.loadTable("db1", tableName);
+      AppendOnlyFileStoreTable stale = (AppendOnlyFileStoreTable) cached.originalTable();
+      assertTrue(stale.coreOptions().writeOnly());
+      long earliestBefore = stale.snapshotManager().earliestSnapshotId();
+      long latestBefore = stale.snapshotManager().latestSnapshotId();
+      List<String> expectedRows = readRowStrings(stale);
+
+      new PaimonProcessFactory()
+          .createCommitter(
+              cached, latestBefore, -1, tasks, Collections.emptyMap(), Collections.emptyMap())
+          .commit();
+
+      catalog.invalidateTable(id);
+      AppendOnlyFileStoreTable result = (AppendOnlyFileStoreTable) catalog.getTable(id);
+      assertEquals(latestBefore + 1, result.snapshotManager().latestSnapshotId());
+      assertEquals(latestBefore + 1, result.snapshotManager().earliestSnapshotId());
+      assertFalse(result.snapshotManager().snapshotExists(earliestBefore));
+      assertEquals(expectedRows, readRowStrings(result));
+    }
   }
 }

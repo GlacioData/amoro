@@ -218,6 +218,20 @@ class TestPaimonAppendFileScanner {
           PaimonAppendFileScanner.evaluateAppendDemand(
                   amoroTable, waitingHealth, waitingAnalysis, append.options(), ctx, 3001L)
               .necessary());
+
+      when(ctx.getLastMinorOptimizingTime()).thenReturn(Long.MAX_VALUE - 500L);
+      PaimonHealthEvaluationContext saturatedHealth =
+          PaimonHealthEvaluationContext.captureAt(append, "db1.t_ctx_analyze", ctx, null, 2500L);
+      PaimonAppendSnapshotAnalysis saturatedAnalysis =
+          PaimonAppendFileScanner.analyze(append, saturatedHealth, ctx, null, 2500L);
+      PaimonAppendFileScanner.AppendDemandEvaluation saturatedDemand =
+          PaimonAppendFileScanner.evaluateAppendDemand(
+              amoroTable, saturatedHealth, saturatedAnalysis, append.options(), ctx, 2500L);
+      assertFalse(saturatedDemand.necessary());
+      assertEquals(
+          Long.MAX_VALUE,
+          saturatedDemand.nextEvaluationTime(),
+          "Saturated interval deadline must clamp wakeup to Long.MAX_VALUE without overflow");
     }
   }
 

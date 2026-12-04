@@ -21,7 +21,7 @@ package org.apache.amoro;
 import java.util.List;
 
 /** A catalog for a specific table format. */
-public interface FormatCatalog extends AmoroCatalog {
+public interface FormatCatalog extends AmoroCatalog, AutoCloseable {
 
   /**
    * Show table list of database.
@@ -31,4 +31,7 @@ public interface FormatCatalog extends AmoroCatalog {
    * @throws NoSuchDatabaseException when database not exists.
    */
   List<String> listTables(String database);
+
+  @Override
+  default void close() {}
 }

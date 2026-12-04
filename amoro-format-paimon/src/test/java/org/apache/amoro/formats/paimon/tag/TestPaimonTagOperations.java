@@ -48,17 +48,24 @@ import org.apache.amoro.table.tag.UpdateTagRetentionRequest;
 import org.apache.amoro.utils.CatalogUtil;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.paimon.catalog.CachingCatalog;
 import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.CatalogLoader;
+import org.apache.paimon.catalog.DelegateCatalog;
+import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
@@ -76,15 +83,20 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 class TestPaimonTagOperations {
   @TempDir java.nio.file.Path warehouse;
 
   private Catalog catalog() throws Exception {
+    return catalog(warehouse);
+  }
+
+  private Catalog catalog(java.nio.file.Path warehousePath) throws Exception {
     Catalog catalog =
         PaimonCatalogFactory.paimonCatalog(
-            Collections.singletonMap("warehouse", warehouse.toUri().toString()),
+            Collections.singletonMap("warehouse", warehousePath.toUri().toString()),
             new Configuration());
     catalog.createDatabase("db", true);
     catalog.createTable(
@@ -869,6 +881,68 @@ class TestPaimonTagOperations {
               TagOperationException.class, () -> PaimonTagReader.page(owner, changingTable, query));
       assertEquals(409, conflict.getStatus());
       assertEquals("NOT_APPLIED", conflict.getOutcome());
+    }
+  }
+
+  @Test
+  void tagMutationResolvesTheCurrentNativeTableAfterCatalogRemap(@TempDir java.nio.file.Path other)
+      throws Exception {
+    Identifier id = Identifier.create("db", "test");
+    try (Catalog first = catalog();
+        Catalog second = catalog(other)) {
+      FileStoreTable previous = (FileStoreTable) first.getTable(id);
+      FileStoreTable current = (FileStoreTable) second.getTable(id);
+      commit(previous, 11);
+      long target = commit(current, 22);
+      AtomicReference<Catalog> mapping = new AtomicReference<>(first);
+      Catalog remappable =
+          new DelegateCatalog(first) {
+            @Override
+            public CatalogLoader catalogLoader() {
+              return mapping.get().catalogLoader();
+            }
+
+            @Override
+            public Table getTable(Identifier identifier) throws TableNotExistException {
+              return mapping.get().getTable(identifier);
+            }
+          };
+      Catalog cached = CachingCatalog.tryToCreate(remappable, new Options());
+      TableTagOperations ops = table(cached).tagOperations().get();
+      CreateTagRequest staleRequest = create(ops, "after-remap", target);
+
+      mapping.set(second);
+      TagOperationException stale =
+          assertThrows(TagOperationException.class, () -> ops.createTag(staleRequest));
+      assertEquals(412, stale.getStatus());
+      assertEquals("NOT_APPLIED", stale.getOutcome());
+      assertFalse(current.fileIO().exists(current.tagManager().tagPath("after-remap")));
+
+      ops.createTag(create(ops, "after-remap", target));
+
+      assertTrue(previous.schemaManager().latest().isPresent());
+      assertFalse(previous.fileIO().exists(previous.tagManager().tagPath("after-remap")));
+      assertTrue(current.fileIO().exists(current.tagManager().tagPath("after-remap")));
+    }
+  }
+
+  @Test
+  void tagMutationReportsTableNotFoundAfterExternalDrop() throws Exception {
+    Identifier id = Identifier.create("db", "test");
+    try (Catalog nativeCatalog = catalog();
+        Catalog external =
+            new FileSystemCatalog(LocalFileIO.create(), new Path(warehouse.toUri()))) {
+      FileStoreTable original = (FileStoreTable) nativeCatalog.getTable(id);
+      long target = commit(original, 11);
+      TableTagOperations ops = table(nativeCatalog).tagOperations().get();
+      CreateTagRequest request = create(ops, "after-drop", target);
+
+      external.dropTable(id, false);
+      TagOperationException missing =
+          assertThrows(TagOperationException.class, () -> ops.createTag(request));
+      assertEquals(404, missing.getStatus());
+      assertEquals("TABLE_NOT_FOUND", missing.getReason());
+      assertEquals("NOT_APPLIED", missing.getOutcome());
     }
   }
 }
