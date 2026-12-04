@@ -76,6 +76,7 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
   private final PaimonTable paimonTable;
   private final FileStoreTable table;
   private final Collection<PaimonPrimaryKeyCompactionTask> successTasks;
+  private PaimonPrimaryKeyCommitGuard lastGuard;
 
   public PaimonPrimaryKeyTableCommit(
       FileStoreTable table, Collection<PaimonPrimaryKeyCompactionTask> successTasks) {
@@ -411,6 +412,10 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
         messages, identity.commitUser, identity.commitIdentifier, mode, identity, observation);
   }
 
+  PaimonPrimaryKeyCommitGuard lastGuard() {
+    return lastGuard;
+  }
+
   private void commitProtected(
       List<CommitMessage> messages,
       CommitIdentity identity,
@@ -424,6 +429,7 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
             identity.commitUser,
             identity.commitIdentifier,
             identity.targetSnapshotId);
+    this.lastGuard = guard;
     try {
       if (inspectProtected(guard, observation)) {
         return;
@@ -454,7 +460,12 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
         if (guard.rejected()) {
           throw failure;
         }
-        checkProtectedFull(identity, guard);
+        try {
+          checkProtectedFull(identity, guard);
+        } catch (OptimizingCommitSkippedException skipped) {
+          skipped.addSuppressed(failure);
+          throw skipped;
+        }
         guard.preflight();
         try {
           protectedAttempt(
@@ -468,6 +479,19 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
         }
       }
     } catch (OptimizingCommitSkippedException skipped) {
+      if (skipped.isPublicationUncertain()) {
+        try {
+          if (inspectProtected(guard, observation)) {
+            return;
+          }
+        } catch (Exception unresolved) {
+          if (unresolved != skipped) {
+            unresolved.addSuppressed(skipped);
+          }
+          throw new OptimizingCommitException(
+              "Cannot establish protected Paimon publication", unresolved);
+        }
+      }
       throw skipped;
     } catch (Exception failure) {
       try {

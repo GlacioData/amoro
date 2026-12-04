@@ -38,7 +38,33 @@ import org.apache.paimon.utils.SnapshotManager;
 
 import java.util.function.LongConsumer;
 
-/** Keeps catalog behavior while guarding each native atomic publication attempt. */
+/**
+ * Preserves catalog locks, branch copying, and snapshot loading while installing the final parent
+ * snapshot defense on {@link SnapshotCommit}.
+ *
+ * <p>Pinned to Apache Paimon 1.4.2 ({@code ac223f47d916f4c8e9c07fd1745db448e4e7d0d8}):
+ *
+ * <ul>
+ *   <li>{@code FileStoreCommitImpl.tryCommit} loads {@code snapshotManager.latestSnapshot()} (<a
+ *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L699-L701">L699-L701</a>)
+ *       <i>before</i> {@code tryCommitOnce} checks {@code CommitFailRetryResult} for an already
+ *       published {@code (commitUser, identifier, commitKind)} snapshot (<a
+ *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L784-L804">L784-L804</a>).
+ *       Therefore {@link #snapshotLoader()} must delegate unaltered without read-set validation;
+ *       validating inside {@link SnapshotLoader#load()} would misclassify our own published {@code
+ *       COMPACT} snapshot as a missing read-set conflict after a lost commit reply, and must keep
+ *       native {@link SnapshotLoader#copyWithBranch(String)} and {@link
+ *       UnsupportedOperationException} filesystem fallback intact (<a
+ *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/utils/SnapshotManager.java#L89-L95">SnapshotManager
+ *       L89-L95</a>, <a
+ *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/utils/SnapshotManager.java#L167-L203">L167-L203</a>).
+ *   <li>{@link #copy(Identifier)} re-wraps the copied environment so branch-switched tables (<a
+ *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/table/AbstractFileStoreTable.java#L247-L255">AbstractFileStoreTable
+ *       L247-L255</a>, <a
+ *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/table/CatalogEnvironment.java#L199-L209">CatalogEnvironment
+ *       L199-L209</a>) retain {@link PaimonPrimaryKeyCommitGuard} protection.
+ * </ul>
+ */
 final class PaimonPrimaryKeyCommitEnvironment extends CatalogEnvironment {
   private static final long serialVersionUID = 1L;
   private final CatalogEnvironment delegate;
@@ -47,21 +73,27 @@ final class PaimonPrimaryKeyCommitEnvironment extends CatalogEnvironment {
   PaimonPrimaryKeyCommitEnvironment(
       CatalogEnvironment delegate, PaimonPrimaryKeyCommitGuard guard) {
     super(null, null, null, null, null, null, false, false);
-    this.delegate = delegate;
+    this.delegate = delegate == null ? CatalogEnvironment.empty() : delegate;
     this.guard = guard;
   }
 
   @Override
   public SnapshotCommit snapshotCommit(SnapshotManager manager) {
     SnapshotCommit commit = delegate.snapshotCommit(manager);
-    // Match AbstractFileStore.newCommit's fallback, preserving configured catalog locks otherwise.
+    // Match AbstractFileStore.newCommit's RenamingSnapshotCommit fallback while preserving
+    // configured catalog locks:
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/table/CatalogEnvironment.java#L125-L139
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/AbstractFileStore.java#L277-L280
     return guard.wrap(
         commit == null ? new RenamingSnapshotCommit(manager, Lock.empty()) : commit, manager);
   }
 
   @Override
   public CatalogEnvironment copy(Identifier identifier) {
-    return new PaimonPrimaryKeyCommitEnvironment(delegate.copy(identifier), guard);
+    CatalogEnvironment copied = delegate.copy(identifier);
+    return copied instanceof PaimonPrimaryKeyCommitEnvironment
+        ? copied
+        : new PaimonPrimaryKeyCommitEnvironment(copied, guard);
   }
 
   @Override

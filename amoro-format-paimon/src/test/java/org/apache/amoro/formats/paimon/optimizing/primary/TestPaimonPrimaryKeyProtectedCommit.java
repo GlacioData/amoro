@@ -28,6 +28,7 @@ import static org.apache.amoro.formats.paimon.optimizing.primary.TestPaimonPrima
 import static org.apache.amoro.formats.paimon.optimizing.primary.TestPaimonPrimaryKeyReadDependencies.independentLookupCompact;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -52,13 +53,17 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.SnapshotCommit;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.fs.FileStatus;
+import org.apache.paimon.operation.LocalOrphanFilesClean;
 import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.Instant;
 import org.apache.paimon.table.PrimaryKeyFileStoreTable;
 import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.StreamWriteBuilder;
+import org.apache.paimon.utils.SnapshotLoader;
 import org.apache.paimon.utils.SnapshotManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -67,13 +72,23 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 class TestPaimonPrimaryKeyProtectedCommit {
   @ParameterizedTest
@@ -84,6 +99,7 @@ class TestPaimonPrimaryKeyProtectedCommit {
       FileStoreTable t = fixture(catalog, producer);
       PaimonPrimaryKeyCompactionTask task = prepare(t, OptimizingType.MINOR);
       AtomicInteger attempts = new AtomicInteger();
+      AtomicReference<Set<String>> manifestsAfterCasFalse = new AtomicReference<>();
       FileStoreTable intercepted =
           intercept(
               t,
@@ -91,12 +107,24 @@ class TestPaimonPrimaryKeyProtectedCommit {
                 if (attempts.incrementAndGet() == 1) {
                   append(t, GenericRow.of(1, 11, 11, 2L));
                   independentLookupCompact(t);
+                  manifestsAfterCasFalse.set(manifestFiles(t));
                 }
                 return delegate.commit(snapshot, branch, stats);
               },
               false);
-      assertThrows(OptimizingCommitException.class, () -> committer(intercepted, task).commit());
+      PaimonPrimaryKeyTableCommit commit = committer(intercepted, task);
+      OptimizingCommitException rejected =
+          assertThrows(OptimizingCommitException.class, commit::commit);
+      assertTrue(rejected.getCause() instanceof PaimonPrimaryKeyCommitGuard.ReadConflict);
       assertEquals(1, attempts.get(), "Stale retries must not reach the catalog again");
+      assertEquals(2, commit.lastGuard().conflictChecks());
+      assertEquals(1, commit.lastGuard().preCommitChecks());
+      assertEquals(1, commit.lastGuard().snapshotCommitAttempts());
+      assertFalse(commit.lastGuard().publicationUncertain());
+      assertEquals(
+          manifestsAfterCasFalse.get(),
+          manifestFiles(t),
+          "Attempt 2 must abort at ConflictDetection before writing any manifest/index-manifest");
       assertEquals(6L, t.snapshotManager().latestSnapshotId());
       assertEquals(1001, rows(t).size());
       assertTrue(rows(t).contains("1|11|11|2"));
@@ -123,8 +151,14 @@ class TestPaimonPrimaryKeyProtectedCommit {
                 return delegate.commit(snapshot, branch, stats);
               },
               false);
-      committer(intercepted, task).commit();
+      PaimonPrimaryKeyTableCommit commit = committer(intercepted, task);
+      commit.commit();
       assertEquals(2, attempts.get());
+      assertEquals(2, commit.lastGuard().conflictChecks());
+      assertEquals(2, commit.lastGuard().preCommitChecks());
+      assertEquals(2, commit.lastGuard().snapshotCommitAttempts());
+      assertFalse(commit.lastGuard().publicationUncertain());
+      assertFalse(commit.lastGuard().rejected());
       assertEquals(6L, t.snapshotManager().latestSnapshotId());
       assertEquals(1002L, t.latestSnapshot().get().totalRecordCount());
       // DV batch reads normally omit L0. Make the legitimate appended row visible first.
@@ -433,6 +467,338 @@ class TestPaimonPrimaryKeyProtectedCommit {
     }
   }
 
+  @Test
+  void dvChangeAfterPreflightBeforeAttemptAbortsWithZeroManifestsAndZeroRetries(
+      @TempDir Path warehouse) throws Exception {
+    try (Catalog catalog = catalog(warehouse)) {
+      FileStoreTable t = fixture(catalog, "lookup");
+      PaimonPrimaryKeyCompactionTask task = prepare(t, OptimizingType.MINOR);
+      AtomicInteger loaderCalls = new AtomicInteger();
+      AtomicReference<Set<String>> expectedManifests = new AtomicReference<>();
+      FileStoreTable hooked =
+          withSnapshotLoader(
+              t,
+              () -> {
+                // Call 1: inspectProtected(guard); Call 2: guard.preflight();
+                // Call 3: FileStoreCommitImpl.tryCommit iteration 0 -> inject DV mutation!
+                if (loaderCalls.incrementAndGet() == 3) {
+                  try {
+                    append(t, GenericRow.of(1, 11, 11, 2L));
+                    independentLookupCompact(t);
+                    expectedManifests.set(manifestFiles(t));
+                  } catch (Exception e) {
+                    throw new RuntimeException(e);
+                  }
+                }
+                return Optional.ofNullable(t.snapshotManager().latestSnapshotFromFileSystem());
+              });
+      PaimonPrimaryKeyTableCommit commit = committer(hooked, task);
+      OptimizingCommitException rejected =
+          assertThrows(OptimizingCommitException.class, commit::commit);
+      assertTrue(rejected.getCause() instanceof PaimonPrimaryKeyCommitGuard.ReadConflict);
+      assertEquals(1, commit.lastGuard().conflictChecks());
+      assertEquals(0, commit.lastGuard().preCommitChecks());
+      assertEquals(0, commit.lastGuard().snapshotCommitAttempts());
+      assertFalse(commit.lastGuard().publicationUncertain());
+      assertEquals(
+          expectedManifests.get(),
+          manifestFiles(t),
+          "Terminal ReadConflict at Stage 2 must write 0 manifest or index-manifest files");
+      assertOutputExists(t, task);
+    }
+  }
+
+  @Test
+  void preCallbackAbortsMidPrepConflictAndEmptyRollbackWithoutDeletingManifests(
+      @TempDir Path warehouse) throws Exception {
+    try (Catalog catalog = catalog(warehouse)) {
+      FileStoreTable t = fixture(catalog, "lookup");
+      // Ensure DV exists on bucket so compact produces delta + changelog + index-manifest.
+      append(t, GenericRow.of(1, 12, 12, 2L));
+      independentLookupCompact(t);
+      PaimonPrimaryKeyCompactionTask task = prepare(t, OptimizingType.MINOR);
+
+      // Subcase A: DV mutates while Stage 3 manifests are being written (before CommitPreCallback).
+      Set<String> baselineManifests = manifestFiles(t);
+      AtomicInteger loaderCalls = new AtomicInteger();
+      AtomicReference<Set<String>> expectedAfterConflict = new AtomicReference<>();
+      FileStoreTable midPrepConflict =
+          withSnapshotLoader(
+              t,
+              () -> {
+                // Calls: 1=inspectProtected, 2=preflight, 3=tryCommit L700, 4=CommitPreCallback!
+                if (loaderCalls.incrementAndGet() == 4) {
+                  assertTrue(manifestFiles(t).size() > baselineManifests.size());
+                  try {
+                    append(t, GenericRow.of(1, 13, 13, 3L));
+                    independentLookupCompact(t);
+                    expectedAfterConflict.set(manifestFiles(t));
+                  } catch (Exception e) {
+                    throw new RuntimeException(e);
+                  }
+                }
+                return Optional.ofNullable(t.snapshotManager().latestSnapshotFromFileSystem());
+              });
+      PaimonPrimaryKeyTableCommit commitA = committer(midPrepConflict, task);
+      OptimizingCommitException rejectedA =
+          assertThrows(OptimizingCommitException.class, commitA::commit);
+      assertTrue(rejectedA.getCause() instanceof PaimonPrimaryKeyCommitGuard.ReadConflict);
+      assertEquals(1, commitA.lastGuard().conflictChecks());
+      assertEquals(1, commitA.lastGuard().preCommitChecks());
+      assertEquals(0, commitA.lastGuard().snapshotCommitAttempts());
+      assertEquals(expectedAfterConflict.get(), manifestFiles(t));
+      assertOutputExists(t, task);
+
+      // Subcase B: latestSnapshot becomes null at tryCommit L700 (ConflictDetection skipped at
+      // L835).
+      PaimonPrimaryKeyCompactionTask taskB = prepare(t, OptimizingType.MINOR);
+      Set<String> beforeEmptyRollback = manifestFiles(t);
+      AtomicInteger emptyLoaderCalls = new AtomicInteger();
+      FileStoreTable emptyRollback =
+          withSnapshotLoader(
+              t,
+              () -> {
+                // Return null at tryCommit L700 (call 3) so FileStoreCommitImpl skips
+                // ConflictDetection and builds uncommitted manifests for newSnapshotId = 1.
+                if (emptyLoaderCalls.incrementAndGet() == 3) {
+                  return Optional.empty();
+                }
+                return Optional.ofNullable(t.snapshotManager().latestSnapshotFromFileSystem());
+              });
+      PaimonPrimaryKeyTableCommit commitB = committer(emptyRollback, taskB);
+      OptimizingCommitException rejectedB =
+          assertThrows(OptimizingCommitException.class, commitB::commit);
+      assertTrue(rejectedB.getCause() instanceof PaimonPrimaryKeyCommitGuard.ReadConflict);
+      assertTrue(rejectedB.getCause().getMessage().contains("Missing parent snapshot"));
+      assertEquals(0, commitB.lastGuard().conflictChecks());
+      assertEquals(1, commitB.lastGuard().preCommitChecks());
+      assertEquals(0, commitB.lastGuard().snapshotCommitAttempts());
+      Set<String> afterEmptyRollback = manifestFiles(t);
+      assertTrue(afterEmptyRollback.containsAll(beforeEmptyRollback));
+      assertTrue(afterEmptyRollback.size() > beforeEmptyRollback.size());
+    }
+  }
+
+  @Test
+  void lostReplyAfterPublishRecognizesOwnSnapshotViaSnapshotLoaderOnNativeRetry(
+      @TempDir Path warehouse) throws Exception {
+    try (Catalog catalog = catalog(warehouse)) {
+      FileStoreTable t = fixture(catalog, "lookup");
+      List<String> expected = rows(t);
+      PaimonPrimaryKeyCompactionTask task = prepare(t, OptimizingType.FULL);
+      AtomicInteger loaderCalls = new AtomicInteger();
+      AtomicBoolean loadedOwnPublishedSnapshot = new AtomicBoolean();
+      AtomicInteger delegateCalls = new AtomicInteger();
+      FileStoreTable withLoaderAndFault =
+          intercept(
+              t,
+              () -> {
+                loaderCalls.incrementAndGet();
+                Snapshot latest = t.snapshotManager().latestSnapshotFromFileSystem();
+                if (latest != null
+                    && latest.commitIdentifier() == task.getInput().getCommitIdentifier()
+                    && latest.commitKind() == Snapshot.CommitKind.COMPACT) {
+                  loadedOwnPublishedSnapshot.set(true);
+                }
+                return Optional.ofNullable(latest);
+              },
+              (delegate, snapshot, branch, stats) -> {
+                boolean published = delegate.commit(snapshot, branch, stats);
+                if (delegateCalls.incrementAndGet() == 1 && published) {
+                  throw new IOException("Injected lost reply after publishing COMPACT snapshot");
+                }
+                return published;
+              },
+              false);
+      // Keep default commit.max-retries=10 active so FileStoreCommitImpl retries internally!
+      PaimonPrimaryKeyTableCommit commit = committer(withLoaderAndFault, task);
+      commit.commit();
+      assertTrue(
+          loadedOwnPublishedSnapshot.get(),
+          "SnapshotLoader must load our own published COMPACT snapshot on retry without failing");
+      assertTrue(loaderCalls.get() >= 3);
+      assertEquals(1, delegateCalls.get());
+      assertEquals(1, commit.lastGuard().conflictChecks());
+      assertEquals(1, commit.lastGuard().preCommitChecks());
+      assertEquals(1, commit.lastGuard().snapshotCommitAttempts());
+      assertFalse(commit.lastGuard().rejected());
+      assertEquals(5L, t.snapshotManager().latestSnapshotId());
+      assertEquals(expected, rows(t));
+    }
+  }
+
+  @Test
+  void delayedVisibilityInFallbackStage2RecognizesOwnSnapshotWithoutDuplicateOrReadConflict(
+      @TempDir Path warehouse) throws Exception {
+    try (Catalog catalog = catalog(warehouse)) {
+      FileStoreTable t = fixture(catalog, "lookup");
+      List<String> expected = rows(t);
+      PaimonPrimaryKeyCompactionTask task = prepare(t, OptimizingType.MINOR);
+      Snapshot prePublishHead = t.snapshotManager().latestSnapshot();
+      AtomicBoolean hiddenUntilFallbackTryCommit = new AtomicBoolean(false);
+      AtomicInteger postFaultLoads = new AtomicInteger();
+      AtomicReference<Set<String>> manifestsAfterPublish = new AtomicReference<>();
+      FileStoreTable delayed =
+          intercept(
+                  t,
+                  () -> {
+                    if (hiddenUntilFallbackTryCommit.get()) {
+                      // Hide snapshot-5 during: 1=inspectProtected(L354), 2=preflight(L362),
+                      // 3=fallback filterCommitted(latestSnapshotOfUser); reveal snapshot-5 right
+                      // when fallback tryCommit calls latestSnapshot at L700 -> Stage 2!
+                      if (postFaultLoads.incrementAndGet() <= 3) {
+                        return Optional.of(prePublishHead);
+                      }
+                    }
+                    return Optional.ofNullable(t.snapshotManager().latestSnapshotFromFileSystem());
+                  },
+                  (delegate, snapshot, branch, stats) -> {
+                    boolean published = delegate.commit(snapshot, branch, stats);
+                    manifestsAfterPublish.set(manifestFiles(t));
+                    hiddenUntilFallbackTryCommit.set(true);
+                    if (published) {
+                      throw new IOException("Lost reply with delayed catalog visibility");
+                    }
+                    return false;
+                  },
+                  false)
+              .copy(Collections.singletonMap("commit.max-retries", "0"));
+      PaimonPrimaryKeyTableCommit commit = committer(delayed, task);
+      commit.commit();
+      assertFalse(commit.lastGuard().rejected());
+      assertFalse(commit.lastGuard().publicationUncertain());
+      assertEquals(1, commit.lastGuard().snapshotCommitAttempts());
+      assertEquals(
+          manifestsAfterPublish.get(),
+          manifestFiles(t),
+          "Fallback Stage 2 must recognize already-published COMPACT before writing manifests");
+      assertEquals(5L, t.snapshotManager().latestSnapshotId());
+      assertEquals(expected, rows(t));
+    }
+  }
+
+  @Test
+  void timeoutAndRetryExhaustionBoundAttemptsAndPreserveUncertainArtifacts(@TempDir Path warehouse)
+      throws Exception {
+    try (Catalog catalog = catalog(warehouse)) {
+      FileStoreTable t = fixture(catalog, "none");
+      PaimonPrimaryKeyCompactionTask casTimeoutTask = prepare(t, OptimizingType.MINOR);
+      Map<String, String> timeoutOpts = new HashMap<>();
+      timeoutOpts.put("commit.timeout", "10ms");
+      timeoutOpts.put("commit.min-retry-wait", "25ms");
+      timeoutOpts.put("commit.max-retry-wait", "30ms");
+      timeoutOpts.put("commit.max-retries", "10");
+      FileStoreTable casContended =
+          intercept(
+                  t,
+                  (delegate, snapshot, branch, stats) -> {
+                    Thread.sleep(15L);
+                    return false;
+                  },
+                  false)
+              .copy(timeoutOpts);
+      PaimonPrimaryKeyTableCommit timeoutCommit = committer(casContended, casTimeoutTask);
+      assertThrows(OptimizingCommitException.class, timeoutCommit::commit);
+      // 1 attempt in direct + 1 attempt in fallback because commit.timeout expires immediately.
+      assertEquals(2, timeoutCommit.lastGuard().snapshotCommitAttempts());
+      assertFalse(timeoutCommit.lastGuard().publicationUncertain());
+      assertFalse(timeoutCommit.lastGuard().rejected());
+      assertOutputExists(t, casTimeoutTask);
+
+      // Uncertain IOException exhaustion with max-retries=2: 3 attempts in direct + 3 in fallback.
+      PaimonPrimaryKeyCompactionTask uncertainTask = prepare(t, OptimizingType.MINOR);
+      Set<String> baselineManifests = manifestFiles(t);
+      Map<String, String> retryOpts = new HashMap<>();
+      retryOpts.put("commit.max-retries", "2");
+      retryOpts.put("commit.min-retry-wait", "1ms");
+      retryOpts.put("commit.max-retry-wait", "2ms");
+      FileStoreTable uncertainTable =
+          intercept(
+                  t,
+                  (delegate, snapshot, branch, stats) -> {
+                    throw new IOException("Uncertain catalog commit timeout");
+                  },
+                  false)
+              .copy(retryOpts);
+      PaimonPrimaryKeyTableCommit uncertainCommit = committer(uncertainTable, uncertainTask);
+      assertThrows(OptimizingCommitException.class, uncertainCommit::commit);
+      assertEquals(6, uncertainCommit.lastGuard().snapshotCommitAttempts());
+      assertTrue(uncertainCommit.lastGuard().publicationUncertain());
+      assertFalse(uncertainCommit.lastGuard().rejected());
+      assertTrue(
+          manifestFiles(t).size() > baselineManifests.size(),
+          "Uncertain attempt manifests must be preserved on disk for recovery");
+      assertOutputExists(t, uncertainTask);
+    }
+  }
+
+  @Test
+  void rollbackReusingParentIdPreservesBranchManifestsUntilSafeOrphanSweep(@TempDir Path warehouse)
+      throws Exception {
+    try (Catalog catalog = catalog(warehouse)) {
+      FileStoreTable t = fixture(catalog, "lookup");
+      Snapshot originalParent = t.snapshotManager().latestSnapshot();
+      t.createTag("saved", originalParent.id());
+      t.createBranch("savedbranch", "saved");
+      FileStoreTable savedBranch = t.switchToBranch("savedbranch");
+      List<String> savedRows = rows(savedBranch);
+      PaimonPrimaryKeyCompactionTask task = prepare(t, OptimizingType.MINOR);
+      Set<String> initialManifests = manifestFiles(t);
+      AtomicReference<Set<String>> attemptManifests = new AtomicReference<>();
+      AtomicInteger loads = new AtomicInteger();
+      FileStoreTable intercepted =
+          withSnapshotLoader(
+              t,
+              () -> {
+                // The fourth load runs in the pre-CAS callback, after manifests were written.
+                if (loads.incrementAndGet() == 4) {
+                  Set<String> createdDuringAttempt = manifestFiles(t);
+                  createdDuringAttempt.removeAll(initialManifests);
+                  assertFalse(createdDuringAttempt.isEmpty());
+                  attemptManifests.set(createdDuringAttempt);
+                  t.rollbackTo(originalParent.id() - 2);
+                  try {
+                    append(t, GenericRow.of(2000, 20, 20, 2L));
+                    independentLookupCompact(t);
+                    append(t, GenericRow.of(2001, 21, 21, 3L));
+                    assertEquals(savedRows, rows(savedBranch));
+                  } catch (Exception e) {
+                    throw new IOException(e);
+                  }
+                  assertEquals(originalParent.id() + 1, t.snapshotManager().latestSnapshotId());
+                  assertNotEquals(
+                      originalParent.toJson(),
+                      t.snapshotManager().tryGetSnapshot(originalParent.id()).toJson());
+                }
+                return Optional.ofNullable(t.snapshotManager().latestSnapshotFromFileSystem());
+              });
+
+      PaimonPrimaryKeyTableCommit commit = committer(intercepted, task);
+      OptimizingCommitException failure =
+          assertThrows(OptimizingCommitException.class, commit::commit);
+      assertTrue(failure.getCause() instanceof PaimonPrimaryKeyCommitGuard.ReadConflict);
+      assertEquals(1, commit.lastGuard().preCommitChecks());
+      assertEquals(0, commit.lastGuard().snapshotCommitAttempts());
+      assertEquals(savedRows, rows(savedBranch));
+      List<String> mainRows = rows(t);
+      Set<String> beforeSweep = manifestFiles(t);
+      assertTrue(beforeSweep.containsAll(attemptManifests.get()));
+
+      // Make the test warehouse manifests eligible without waiting for the production age cutoff.
+      long now = System.currentTimeMillis();
+      FileTime old = FileTime.fromMillis(now - TimeUnit.DAYS.toMillis(2));
+      Path manifestDirectory = Paths.get(t.store().pathFactory().manifestPath().toUri());
+      for (String manifest : beforeSweep) {
+        Files.setLastModifiedTime(manifestDirectory.resolve(manifest), old);
+      }
+      new LocalOrphanFilesClean(t, now - TimeUnit.DAYS.toMillis(1)).clean();
+
+      assertTrue(Collections.disjoint(attemptManifests.get(), manifestFiles(t)));
+      assertEquals(savedRows, rows(savedBranch));
+      assertEquals(mainRows, rows(t));
+    }
+  }
+
   static PaimonPrimaryKeyCompactionTask prepare(FileStoreTable table, OptimizingType type)
       throws Exception {
     PaimonPrimaryKeyCompactionInput input = input(table, type, 9901L);
@@ -470,7 +836,35 @@ class TestPaimonPrimaryKeyProtectedCommit {
 
   static FileStoreTable intercept(
       FileStoreTable table, PublicationAction action, boolean failClose) {
+    return intercept(table, null, action, failClose);
+  }
+
+  static FileStoreTable intercept(
+      FileStoreTable table,
+      SnapshotLoadAction loaderAction,
+      PublicationAction action,
+      boolean failClose) {
     CatalogEnvironment environment = spy(table.catalogEnvironment());
+    if (loaderAction != null) {
+      SnapshotLoader loader =
+          new SnapshotLoader() {
+            @Override
+            public Optional<Snapshot> load() throws IOException {
+              return loaderAction.load();
+            }
+
+            @Override
+            public void rollback(Instant instant) {
+              throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public SnapshotLoader copyWithBranch(String branch) {
+              return this;
+            }
+          };
+      doReturn(loader).when(environment).snapshotLoader();
+    }
     doAnswer(
             call -> {
               SnapshotCommit delegate = (SnapshotCommit) call.callRealMethod();
@@ -493,6 +887,46 @@ class TestPaimonPrimaryKeyProtectedCommit {
             })
         .when(environment)
         .snapshotCommit(any(SnapshotManager.class));
+    return new PrimaryKeyFileStoreTable(
+        table.fileIO(), table.location(), table.schema(), environment);
+  }
+
+  static Set<String> manifestFiles(FileStoreTable table) throws IOException {
+    org.apache.paimon.fs.Path dir = table.store().pathFactory().manifestPath();
+    if (!table.fileIO().exists(dir)) {
+      return new HashSet<>();
+    }
+    Set<String> names = new HashSet<>();
+    for (FileStatus status : table.fileIO().listStatus(dir)) {
+      names.add(status.getPath().getName());
+    }
+    return names;
+  }
+
+  interface SnapshotLoadAction {
+    Optional<Snapshot> load() throws IOException;
+  }
+
+  static FileStoreTable withSnapshotLoader(FileStoreTable table, SnapshotLoadAction loaderAction) {
+    CatalogEnvironment environment = spy(table.catalogEnvironment());
+    SnapshotLoader loader =
+        new SnapshotLoader() {
+          @Override
+          public Optional<Snapshot> load() throws IOException {
+            return loaderAction.load();
+          }
+
+          @Override
+          public void rollback(Instant instant) {
+            throw new UnsupportedOperationException();
+          }
+
+          @Override
+          public SnapshotLoader copyWithBranch(String branch) {
+            return this;
+          }
+        };
+    doReturn(loader).when(environment).snapshotLoader();
     return new PrimaryKeyFileStoreTable(
         table.fileIO(), table.location(), table.schema(), environment);
   }
