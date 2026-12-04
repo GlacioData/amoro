@@ -20,34 +20,113 @@ package org.apache.amoro.formats.paimon.optimizing.primary;
 
 import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
 
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.KeyValue;
+import org.apache.paimon.KeyValueFileStore;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.RenamingSnapshotCommit;
 import org.apache.paimon.catalog.SnapshotCommit;
+import org.apache.paimon.catalog.TableRollback;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.iceberg.IcebergCommitCallback;
+import org.apache.paimon.iceberg.IcebergOptions;
+import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMeta;
+import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.manifest.SimpleFileEntry;
+import org.apache.paimon.mergetree.compact.LookupMergeFunction;
+import org.apache.paimon.mergetree.compact.MergeFunctionFactory;
+import org.apache.paimon.metastore.AddPartitionCommitCallback;
+import org.apache.paimon.metastore.AddPartitionTagCallback;
+import org.apache.paimon.metastore.ChainTableCommitPreCallback;
+import org.apache.paimon.metastore.ChainTableOverwriteCommitCallback;
+import org.apache.paimon.metastore.TagPreviewCommitCallback;
+import org.apache.paimon.metastore.VisibilityWaitCallback;
+import org.apache.paimon.operation.FileStoreCommitImpl;
+import org.apache.paimon.operation.Lock;
+import org.apache.paimon.operation.commit.CommitRollback;
+import org.apache.paimon.operation.commit.CommitScanner;
+import org.apache.paimon.operation.commit.ConflictDetection;
 import org.apache.paimon.partition.PartitionStatistics;
+import org.apache.paimon.schema.KeyValueFieldsExtractor;
+import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Cache;
+import org.apache.paimon.stats.Statistics;
+import org.apache.paimon.table.BucketMode;
+import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.PartitionModification;
 import org.apache.paimon.table.PrimaryKeyFileStoreTable;
+import org.apache.paimon.table.PrimaryKeyTableUtils;
+import org.apache.paimon.table.sink.CallbackUtils;
+import org.apache.paimon.table.sink.CommitCallback;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.sink.CommitPreCallback;
+import org.apache.paimon.tag.TagPreview;
+import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.DVMetaCache;
+import org.apache.paimon.utils.FileStorePathFactory;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.SerializationUtils;
 import org.apache.paimon.utils.SnapshotManager;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
-/** Checks executor read dependencies against the parent of every native COMPACT publication. */
+/**
+ * Enforces executor read dependencies across the 5-stage native {@code COMPACT} attempt pipeline in
+ * Apache Paimon 1.4.2 ({@code ac223f47d916f4c8e9c07fd1745db448e4e7d0d8}):
+ *
+ * <ol>
+ *   <li><b>Publication identity recognition</b>: Paimon's {@code FileStoreCommitImpl.tryCommitOnce}
+ *       checks {@code CommitFailRetryResult} first (<a
+ *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L784-L804">L784-L804</a>),
+ *       and this guard also checks {@link #inspectPublication()} whenever a prior {@code
+ *       SnapshotCommit} attempt left publication uncertain so our own published {@code COMPACT}
+ *       snapshot is never misclassified as a {@link ReadConflict}.
+ *   <li><b>Read-set validation before manifest construction</b>: {@link ConflictDetection} runs at
+ *       <a
+ *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L835-L884">L835-L884</a>
+ *       with {@code allowRollback == false} for {@code CommitKind.COMPACT} (<a
+ *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L345-L358">L345-L358</a>).
+ *       Returning {@link ReadConflict} here aborts {@code tryCommit} immediately at {@code L882}
+ *       before any temporary manifest or index-manifest is written and without entering the {@code
+ *       commit.max-retries} retry loop.
+ *   <li><b>Manifest construction &amp; pre-CAS validation</b>: Paimon writes temporary manifests at
+ *       <a
+ *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L913-L998">L913-L998</a>.
+ *       A {@link CommitPreCallback} at <a
+ *       href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L1009-L1011">L1009-L1011</a>
+ *       (outside {@code L1014}'s retry {@code catch}) guards empty-table rollbacks ({@code
+ *       latestSnapshot == null}, where {@code L835} skips {@code ConflictDetection}) and concurrent
+ *       head conflicts occurring during manifest preparation. Paimon orphan-file maintenance
+ *       reclaims unreferenced manifests after the configured retention period.
+ *   <li><b>Final parent-snapshot defense</b>: {@link #wrap(SnapshotCommit, SnapshotManager)}
+ *       validates {@code candidate.id() - 1} right before atomic publication.
+ *   <li><b>CAS publication</b>: {@code delegate.commit(candidate, branch, statistics)} executes
+ *       atomic publication; if it throws, publication becomes uncertain and temporary manifests are
+ *       preserved on disk for recovery.
+ * </ol>
+ */
 final class PaimonPrimaryKeyCommitGuard {
   enum Publication {
     PUBLISHED,
@@ -66,6 +145,9 @@ final class PaimonPrimaryKeyCommitGuard {
   private ReadConflict rejected;
   private boolean uncertain;
   private boolean published;
+  private int conflictChecks;
+  private int preCommitChecks;
+  private int snapshotCommitAttempts;
 
   PaimonPrimaryKeyCommitGuard(
       FileStoreTable table,
@@ -102,6 +184,18 @@ final class PaimonPrimaryKeyCommitGuard {
     return rejected != null;
   }
 
+  int conflictChecks() {
+    return conflictChecks;
+  }
+
+  int preCommitChecks() {
+    return preCommitChecks;
+  }
+
+  int snapshotCommitAttempts() {
+    return snapshotCommitAttempts;
+  }
+
   Publication inspectPublication() throws IOException {
     return inspectPublication(false);
   }
@@ -113,21 +207,9 @@ final class PaimonPrimaryKeyCommitGuard {
     if (tasks == null || tasks.isEmpty()) {
       return Publication.UNKNOWN;
     }
-    String uuid = table.uuid();
-    long lower = Long.MAX_VALUE;
-    boolean missingOutput = false;
-    for (PaimonPrimaryKeyCompactionTask task : tasks) {
-      if (task == null || task.getOutput() == null) {
-        missingOutput = true;
-        lower = Math.min(lower, plannedSnapshot);
-        continue;
-      }
-      PaimonPrimaryKeyReadDependency dependency = task.getOutput().getReadDependency();
-      if (dependency != null) {
-        validateContext(task, dependency, uuid);
-      }
-      lower = Math.min(lower, dependency == null ? plannedSnapshot : dependency.snapshotId);
-    }
+    long lower = lowerBound();
+    boolean missingOutput =
+        tasks.stream().anyMatch(task -> task == null || task.getOutput() == null);
     SnapshotManager manager = table.snapshotManager();
     Snapshot latest = manager.latestSnapshot();
     if (latest == null || lower < 1 || latest.id() < lower) {
@@ -154,15 +236,74 @@ final class PaimonPrimaryKeyCommitGuard {
       if (snapshot == null) {
         return Publication.UNKNOWN;
       }
-      if (user.equals(snapshot.commitUser())
-          && identifier == snapshot.commitIdentifier()
-          && snapshot.commitKind() == Snapshot.CommitKind.COMPACT) {
+      if (matchesCompactIdentity(snapshot)) {
+        published = true;
+        uncertain = false;
         return Publication.PUBLISHED;
       }
     }
     // When a task is missing its compaction output, absence in (plannedSnapshot, latest.id()]
     // lacks task-level execution/skip/read-dependency evidence and must remain UNKNOWN.
     return missingOutput ? Publication.UNKNOWN : Publication.ABSENT;
+  }
+
+  private long lowerBound() {
+    String uuid = table.uuid();
+    long lower = Long.MAX_VALUE;
+    for (PaimonPrimaryKeyCompactionTask task : tasks) {
+      if (task == null || task.getOutput() == null) {
+        lower = Math.min(lower, plannedSnapshot);
+        continue;
+      }
+      PaimonPrimaryKeyReadDependency dependency = task.getOutput().getReadDependency();
+      if (dependency != null) {
+        validateContext(task, dependency, uuid);
+      }
+      lower = Math.min(lower, dependency == null ? plannedSnapshot : dependency.snapshotId);
+    }
+    return lower;
+  }
+
+  private boolean matchesCompactIdentity(Snapshot snapshot) {
+    return snapshot != null
+        && user.equals(snapshot.commitUser())
+        && identifier == snapshot.commitIdentifier()
+        && snapshot.commitKind() == Snapshot.CommitKind.COMPACT;
+  }
+
+  /**
+   * Resolves publication identity before any read-set rejection when a prior {@code SnapshotCommit}
+   * call left publication uncertain. Because {@code observed} is read before {@link
+   * #inspectPublication()} queries {@code latestSnapshot()}, returning {@code false} proves {@code
+   * observed} does not include our own published {@code COMPACT} snapshot.
+   */
+  private boolean checkUncertainPublication(Snapshot observed) {
+    if (!uncertain) {
+      return false;
+    }
+    if (published) {
+      uncertain = false;
+      return true;
+    }
+    if (observed != null && matchesCompactIdentity(observed) && observed.id() > lowerBound()) {
+      published = true;
+      uncertain = false;
+      return true;
+    }
+    Publication status;
+    try {
+      status = inspectPublication();
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
+    if (status == Publication.PUBLISHED) {
+      return true;
+    }
+    if (status == Publication.UNKNOWN) {
+      throw new IllegalStateException(
+          "Insufficient history to establish protected COMPACT publication");
+    }
+    return false;
   }
 
   void prepare(List<CommitMessage> messages) {
@@ -226,6 +367,9 @@ final class PaimonPrimaryKeyCommitGuard {
 
   void preflight() {
     Snapshot snapshot = table.snapshotManager().latestSnapshot();
+    if (checkUncertainPublication(snapshot)) {
+      return;
+    }
     require(snapshot != null, "Missing parent snapshot");
     validate(snapshot);
   }
@@ -245,14 +389,124 @@ final class PaimonPrimaryKeyCommitGuard {
   }
 
   FileStoreTable commitTable() {
-    PrimaryKeyFileStoreTable guarded =
-        new PrimaryKeyFileStoreTable(
-            table.fileIO(),
-            table.location(),
-            table.schema(),
-            new PaimonPrimaryKeyCommitEnvironment(table.catalogEnvironment(), this));
-    guarded.setManifestCache(table.getManifestCache());
+    CatalogEnvironment env = table.catalogEnvironment();
+    if (!(env instanceof PaimonPrimaryKeyCommitEnvironment)) {
+      env = new PaimonPrimaryKeyCommitEnvironment(env, this);
+    }
+    GuardedPrimaryKeyFileStoreTable guarded =
+        new GuardedPrimaryKeyFileStoreTable(
+            table.fileIO(), table.location(), table.schema(), env, this);
+    if (table.getManifestCache() != null) {
+      guarded.setManifestCache(table.getManifestCache());
+    }
     return guarded;
+  }
+
+  private ConflictDetection conflictDetection(
+      String tableName,
+      String commitUser,
+      RowType partitionType,
+      FileStorePathFactory pathFactory,
+      Comparator<InternalRow> keyComparator,
+      BucketMode bucketMode,
+      boolean deletionVectorsEnabled,
+      boolean dataEvolutionEnabled,
+      boolean pkClusteringOverride,
+      IndexFileHandler indexFileHandler,
+      SnapshotManager snapshotManager,
+      CommitScanner scanner) {
+    // Stage 2: FileStoreCommitImpl.tryCommitOnce invokes ConflictDetection.checkConflicts at
+    // L870-L883 AFTER duplicate publication recognition (L784-L804) and BEFORE manifest merging and
+    // writing (L913-L991). For CommitKind.COMPACT, allowRollback is false (L345-L358), so returning
+    // Optional.of(conflict) throws immediately at L882 with 0 retries and 0 temporary manifests.
+    // Source:
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L784-L884
+    return new ConflictDetection(
+        tableName,
+        commitUser,
+        partitionType,
+        pathFactory,
+        keyComparator,
+        bucketMode,
+        deletionVectorsEnabled,
+        dataEvolutionEnabled,
+        pkClusteringOverride,
+        indexFileHandler,
+        snapshotManager,
+        scanner) {
+      @Override
+      public Optional<RuntimeException> checkConflicts(
+          Snapshot latestSnapshot,
+          List<SimpleFileEntry> baseEntries,
+          List<SimpleFileEntry> deltaEntries,
+          List<IndexManifestEntry> deltaIndexEntries,
+          Snapshot.CommitKind commitKind) {
+        conflictChecks++;
+        Optional<RuntimeException> nativeConflict =
+            super.checkConflicts(
+                latestSnapshot, baseEntries, deltaEntries, deltaIndexEntries, commitKind);
+        if (nativeConflict.isPresent()) {
+          return nativeConflict;
+        }
+        try {
+          require(
+              commitKind == Snapshot.CommitKind.COMPACT
+                  && user.equals(commitUser)
+                  && table.snapshotManager().branch().equals(snapshotManager.branch()),
+              "Unexpected publication identity");
+          if (checkUncertainPublication(latestSnapshot)) {
+            return Optional.of(new AlreadyPublished());
+          }
+          validate(latestSnapshot);
+          return Optional.empty();
+        } catch (RuntimeException conflict) {
+          return Optional.of(conflict);
+        }
+      }
+    };
+  }
+
+  private CommitPreCallback preCallback(SnapshotManager snapshotManager) {
+    // This callback can reject before the native retry catch even if the head changes during
+    // manifest construction or an empty head bypasses ConflictDetection. The candidate can reuse
+    // published manifests, and rollback can reuse its parent's snapshot ID. Paimon orphan-file
+    // maintenance determines which manifests are unreferenced across branches.
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L992-L1018
+    return new CommitPreCallback() {
+      @Override
+      public void call(
+          List<SimpleFileEntry> baseFiles,
+          List<ManifestEntry> deltaFiles,
+          List<IndexManifestEntry> indexFiles,
+          Snapshot newSnapshot) {
+        preCommitChecks++;
+        require(
+            newSnapshot.commitKind() == Snapshot.CommitKind.COMPACT
+                && user.equals(newSnapshot.commitUser())
+                && identifier == newSnapshot.commitIdentifier()
+                && table.snapshotManager().branch().equals(snapshotManager.branch()),
+            "Unexpected publication identity");
+        if (checkUncertainPublication(null)) {
+          throw new AlreadyPublished();
+        }
+        require(newSnapshot.id() > Snapshot.FIRST_SNAPSHOT_ID, "Missing parent snapshot");
+        Snapshot parent = snapshotManager.snapshot(newSnapshot.id() - 1);
+        if (checkUncertainPublication(parent)) {
+          throw new AlreadyPublished();
+        }
+        validate(parent);
+        Snapshot latest = snapshotManager.latestSnapshot();
+        if (latest != null && latest.id() >= newSnapshot.id()) {
+          if (checkUncertainPublication(latest)) {
+            throw new AlreadyPublished();
+          }
+          validate(latest);
+        }
+      }
+
+      @Override
+      public void close() {}
+    };
   }
 
   SnapshotCommit wrap(SnapshotCommit delegate, SnapshotManager manager) {
@@ -260,19 +514,32 @@ final class PaimonPrimaryKeyCommitGuard {
       @Override
       public boolean commit(Snapshot candidate, String branch, List<PartitionStatistics> statistics)
           throws Exception {
+        snapshotCommitAttempts++;
         require(
             candidate.commitKind() == Snapshot.CommitKind.COMPACT
                 && user.equals(candidate.commitUser())
                 && identifier == candidate.commitIdentifier()
                 && table.snapshotManager().branch().equals(branch),
             "Unexpected publication identity");
-        // Paimon 1.4.2 chooses parent + 1, retries CAS failures and invokes this API on every
-        // attempt.
-        // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L687-L735
+        // Stage 4 & 5: Final parent-snapshot defense right before atomic CAS publication.
+        // Paimon 1.4.2 chooses parent + 1, catches SnapshotCommit exceptions at L1014 without
+        // cleaning temporary manifests (because publication outcome is uncertain), and retries up
+        // to commit.max-retries. Resolving uncertain publication before checking rejected/parent
+        // prevents misclassifying an already published COMPACT snapshot as ReadConflict.
+        // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L696-L735
+        // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L1006-L1032
+        if (checkUncertainPublication(null)) {
+          return false;
+        }
         if (rejected != null) {
           throw rejected;
         }
-        validate(manager.snapshot(candidate.id() - 1));
+        require(candidate.id() > Snapshot.FIRST_SNAPSHOT_ID, "Missing parent snapshot");
+        Snapshot parent = manager.snapshot(candidate.id() - 1);
+        if (checkUncertainPublication(parent)) {
+          return false;
+        }
+        validate(parent);
         boolean previousUncertainty = uncertain;
         uncertain = true;
         boolean success = delegate.commit(candidate, branch, statistics);
@@ -387,6 +654,294 @@ final class PaimonPrimaryKeyCommitGuard {
 
     private ReadConflict(String message) {
       super(message);
+    }
+  }
+
+  static final class AlreadyPublished extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    private AlreadyPublished() {
+      super("Protected Paimon COMPACT commit is already published");
+    }
+  }
+
+  /**
+   * {@link PrimaryKeyFileStoreTable} subclass that installs {@link GuardedKeyValueFileStore} and
+   * preserves guard wiring across {@link #copy(TableSchema)} and {@link #switchToBranch(String)}.
+   *
+   * <p>Matches {@code PrimaryKeyFileStoreTable.store()} and {@code AbstractFileStoreTable.copy} /
+   * {@code switchToBranch} in Paimon 1.4.2: <a
+   * href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/table/PrimaryKeyFileStoreTable.java#L73-L104">PrimaryKeyFileStoreTable
+   * L73-L104</a>, <a
+   * href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/table/AbstractFileStoreTable.java#L395-L413">AbstractFileStoreTable
+   * L395-L413</a>, <a
+   * href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/table/AbstractFileStoreTable.java#L755-L778">L755-L778</a>.
+   */
+  private static final class GuardedPrimaryKeyFileStoreTable extends PrimaryKeyFileStoreTable {
+    private static final long serialVersionUID = 1L;
+
+    private final PaimonPrimaryKeyCommitGuard guard;
+    private transient GuardedKeyValueFileStore lazyGuardedStore;
+    private transient Cache<Path, Snapshot> trackedSnapshotCache;
+    private transient Cache<String, Statistics> trackedStatsCache;
+    private transient DVMetaCache trackedDvMetaCache;
+
+    private GuardedPrimaryKeyFileStoreTable(
+        FileIO fileIO,
+        Path path,
+        TableSchema tableSchema,
+        CatalogEnvironment catalogEnvironment,
+        PaimonPrimaryKeyCommitGuard guard) {
+      super(fileIO, path, tableSchema, catalogEnvironment);
+      this.guard = guard;
+    }
+
+    @Override
+    public KeyValueFileStore store() {
+      if (lazyGuardedStore == null) {
+        TableSchema schema = schema();
+        RowType rowType = schema.logicalRowType();
+        CoreOptions options = CoreOptions.fromMap(schema.options());
+        KeyValueFieldsExtractor extractor =
+            PrimaryKeyTableUtils.PrimaryKeyFieldsExtractor.EXTRACTOR;
+        RowType keyType = new RowType(extractor.keyFields(schema));
+        MergeFunctionFactory<KeyValue> mfFactory =
+            PrimaryKeyTableUtils.createMergeFunctionFactory(schema);
+        if (options.needLookup()) {
+          mfFactory = LookupMergeFunction.wrap(mfFactory, options, keyType, rowType);
+        }
+        lazyGuardedStore =
+            new GuardedKeyValueFileStore(
+                fileIO(),
+                schemaManager(),
+                schema,
+                schema.crossPartitionUpdate(),
+                options,
+                schema.logicalPartitionType(),
+                keyType,
+                rowType,
+                extractor,
+                mfFactory,
+                name(),
+                catalogEnvironment(),
+                guard);
+      }
+      return lazyGuardedStore;
+    }
+
+    @Override
+    public void setSnapshotCache(Cache<Path, Snapshot> cache) {
+      this.trackedSnapshotCache = cache;
+      super.setSnapshotCache(cache);
+    }
+
+    @Override
+    public void setStatsCache(Cache<String, Statistics> cache) {
+      this.trackedStatsCache = cache;
+      super.setStatsCache(cache);
+    }
+
+    @Override
+    public void setDVMetaCache(DVMetaCache cache) {
+      this.trackedDvMetaCache = cache;
+      super.setDVMetaCache(cache);
+    }
+
+    @Override
+    public FileStoreTable copy(TableSchema newTableSchema) {
+      FileStoreTable copied = super.copy(newTableSchema);
+      if (!(copied instanceof PrimaryKeyFileStoreTable)) {
+        return copied;
+      }
+      GuardedPrimaryKeyFileStoreTable guarded =
+          new GuardedPrimaryKeyFileStoreTable(
+              copied.fileIO(),
+              copied.location(),
+              copied.schema(),
+              copied.catalogEnvironment(),
+              guard);
+      if (getManifestCache() != null) {
+        guarded.setManifestCache(getManifestCache());
+      }
+      if (trackedSnapshotCache != null) {
+        guarded.setSnapshotCache(trackedSnapshotCache);
+      }
+      if (trackedStatsCache != null) {
+        guarded.setStatsCache(trackedStatsCache);
+      }
+      if (trackedDvMetaCache != null) {
+        guarded.setDVMetaCache(trackedDvMetaCache);
+      }
+      return guarded;
+    }
+
+    @Override
+    public FileStoreTable switchToBranch(String branchName) {
+      FileStoreTable switched = super.switchToBranch(branchName);
+      if (switched == this || !(switched instanceof PrimaryKeyFileStoreTable)) {
+        return switched;
+      }
+      GuardedPrimaryKeyFileStoreTable guarded =
+          new GuardedPrimaryKeyFileStoreTable(
+              switched.fileIO(),
+              switched.location(),
+              switched.schema(),
+              switched.catalogEnvironment(),
+              guard);
+      if (getManifestCache() != null) {
+        guarded.setManifestCache(getManifestCache());
+      }
+      return guarded;
+    }
+  }
+
+  /**
+   * {@link KeyValueFileStore} subclass that wires guarded {@link ConflictDetection}, {@link
+   * CommitPreCallback}, and {@link SnapshotCommit} into {@link FileStoreCommitImpl} while
+   * preserving all native Paimon 1.4.2 commit callbacks and rollback hooks (<a
+   * href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/AbstractFileStore.java#L274-L321">AbstractFileStore
+   * L274-L321</a>, <a
+   * href="https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/AbstractFileStore.java#L379-L433">L379-L433</a>).
+   */
+  private static final class GuardedKeyValueFileStore extends KeyValueFileStore {
+    private final FileIO storeFileIO;
+    private final SchemaManager storeSchemaManager;
+    private final TableSchema storeSchema;
+    private final String storeTableName;
+    private final CatalogEnvironment storeEnv;
+    private final PaimonPrimaryKeyCommitGuard guard;
+
+    private GuardedKeyValueFileStore(
+        FileIO fileIO,
+        SchemaManager schemaManager,
+        TableSchema schema,
+        boolean crossPartitionUpdate,
+        CoreOptions options,
+        RowType partitionType,
+        RowType keyType,
+        RowType valueType,
+        KeyValueFieldsExtractor keyValueFieldsExtractor,
+        MergeFunctionFactory<KeyValue> mfFactory,
+        String tableName,
+        CatalogEnvironment catalogEnvironment,
+        PaimonPrimaryKeyCommitGuard guard) {
+      super(
+          fileIO,
+          schemaManager,
+          schema,
+          crossPartitionUpdate,
+          options,
+          partitionType,
+          keyType,
+          valueType,
+          keyValueFieldsExtractor,
+          mfFactory,
+          tableName,
+          catalogEnvironment);
+      this.storeFileIO = fileIO;
+      this.storeSchemaManager = schemaManager;
+      this.storeSchema = schema;
+      this.storeTableName = tableName;
+      this.storeEnv = catalogEnvironment;
+      this.guard = guard;
+    }
+
+    @Override
+    public FileStoreCommitImpl newCommit(String commitUser, FileStoreTable table) {
+      SnapshotManager snapshotManager = snapshotManager();
+      SnapshotCommit snapshotCommit = storeEnv.snapshotCommit(snapshotManager);
+      if (snapshotCommit == null) {
+        snapshotCommit =
+            guard.wrap(new RenamingSnapshotCommit(snapshotManager, Lock.empty()), snapshotManager);
+      }
+      ConflictDetection.Factory conflictDetectFactory =
+          scanner ->
+              guard.conflictDetection(
+                  storeTableName,
+                  commitUser,
+                  partitionType(),
+                  pathFactory(),
+                  newKeyComparator(),
+                  bucketMode(),
+                  options().deletionVectorsEnabled(),
+                  options().dataEvolutionEnabled(),
+                  options().pkClusteringOverride(),
+                  newIndexFileHandler(),
+                  snapshotManager,
+                  scanner);
+      CommitRollback rollback = null;
+      TableRollback tableRollback = storeEnv.catalogTableRollback();
+      if (tableRollback != null) {
+        rollback = new CommitRollback(tableRollback);
+      }
+      return new FileStoreCommitImpl(
+          snapshotCommit,
+          storeFileIO,
+          storeSchemaManager,
+          storeTableName,
+          commitUser,
+          partitionType(),
+          options(),
+          pathFactory(),
+          snapshotManager,
+          manifestFileFactory(),
+          manifestListFactory(),
+          indexManifestFileFactory(),
+          this::newScan,
+          newStatsFileHandler(),
+          bucketMode(),
+          createGuardedPreCallbacks(table, snapshotManager),
+          createNativeCommitCallbacks(commitUser, table),
+          conflictDetectFactory,
+          rollback);
+    }
+
+    private List<CommitPreCallback> createGuardedPreCallbacks(
+        FileStoreTable table, SnapshotManager snapshotManager) {
+      List<CommitPreCallback> callbacks = new ArrayList<>();
+      if (options().isChainTable()) {
+        callbacks.add(new ChainTableCommitPreCallback(table));
+      }
+      callbacks.add(guard.preCallback(snapshotManager));
+      return callbacks;
+    }
+
+    private List<CommitCallback> createNativeCommitCallbacks(
+        String commitUser, FileStoreTable table) {
+      CoreOptions options = options();
+      List<CommitCallback> callbacks = new ArrayList<>();
+      if (options.partitionedTableInMetastore() && !storeSchema.partitionKeys().isEmpty()) {
+        PartitionModification partitionModification = storeEnv.partitionModification();
+        if (partitionModification != null) {
+          callbacks.add(new AddPartitionCommitCallback(partitionModification, partitionComputer()));
+        }
+      }
+      TagPreview tagPreview = TagPreview.create(options);
+      if (options.tagToPartitionField() != null
+          && tagPreview != null
+          && storeSchema.partitionKeys().isEmpty()) {
+        PartitionModification partitionModification = storeEnv.partitionModification();
+        if (partitionModification != null) {
+          callbacks.add(
+              new TagPreviewCommitCallback(
+                  new AddPartitionTagCallback(partitionModification, options.tagToPartitionField()),
+                  tagPreview));
+        }
+      }
+      if (options.toConfiguration().get(IcebergOptions.METADATA_ICEBERG_STORAGE)
+          != IcebergOptions.StorageType.DISABLED) {
+        callbacks.add(new IcebergCommitCallback(table, commitUser));
+      }
+      if (options.isChainTable()) {
+        callbacks.add(new ChainTableOverwriteCommitCallback(table));
+      }
+      if (options.visibilityCallbackEnabled() && !storeSchema.primaryKeys().isEmpty()) {
+        if (table.bucketMode() == BucketMode.POSTPONE_MODE || options.deletionVectorsEnabled()) {
+          callbacks.add(new VisibilityWaitCallback(table));
+        }
+      }
+      callbacks.addAll(CallbackUtils.loadCommitCallbacks(options, table));
+      return callbacks;
     }
   }
 }
