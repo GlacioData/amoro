@@ -139,9 +139,17 @@ public class PaimonCompactionExecutor implements OptimizingExecutor<PaimonCompac
     if (table.bucketMode() != BucketMode.BUCKET_UNAWARE) {
       throw new IllegalStateException("Append compaction requires BUCKET_UNAWARE table");
     }
-    // A recovered task can predate the planner's capability gate. Refuse it before opening a
-    // writer. PaimonCompactionSchema also preserves and validates these bound execution options.
-    PaimonAppendCapabilities.dataEvolutionRejection(table.coreOptions())
+    // A recovered or in-flight task can predate capability toggles or target residual clustered
+    // files (level > 0). Check bound options, the latest persisted table schema, and input file
+    // levels before opening a writer:
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-flink/paimon-flink-common/src/main/java/org/apache/paimon/flink/sink/AppendTableSink.java#L98-L102
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/append/cluster/IncrementalClusterManager.java#L287-L292
+    PaimonAppendCapabilities.latestUnawareAppendRejection(table)
+        .ifPresent(
+            reason -> {
+              throw new IllegalStateException(reason);
+            });
+    PaimonAppendCapabilities.unawareInputFilesRejection(task.compactBefore())
         .ifPresent(
             reason -> {
               throw new IllegalStateException(reason);
@@ -154,6 +162,11 @@ public class PaimonCompactionExecutor implements OptimizingExecutor<PaimonCompac
                 table,
                 PaimonCompactionSchema.fileSchemaIds(task.compactBefore()),
                 input.getTargetSnapshotId());
+    PaimonAppendCapabilities.unawareAppendRejection(table.coreOptions())
+        .ifPresent(
+            reason -> {
+              throw new IllegalStateException(reason);
+            });
 
     CoreOptions coreOptions = table.coreOptions();
     Snapshot boundDvSnapshot =

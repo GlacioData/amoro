@@ -43,6 +43,7 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMeta;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileEntry.Identifier;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.IndexManifestEntry;
@@ -670,8 +671,30 @@ public final class PaimonAppendFileScanner {
               || entry.totalBuckets() != table.coreOptions().bucket())) {
         layoutValid = false;
       }
+      // Paimon 1.4.2 IncrementalClusterManager#upgrade writes clustered runs at level > 0, while
+      // ordinary BaseAppendFileStoreWrite#compactRewrite / RowDataFileWriter always outputs
+      // unsorted DUMMY_LEVEL (0). When clustering.incremental is disabled on a table that still
+      // retains level > 0 files, refuse ordinary unaware planning so clustered layouts are not
+      // degraded, while keeping health evaluation and AppendOnlySplitGenerator reads intact:
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/append/cluster/IncrementalClusterManager.java#L287-L292
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/io/RowDataFileWriter.java#L100-L125
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/table/source/AppendOnlySplitGenerator.java#L52-L69
+      if (!fixed && entry.file().level() > DataFileMeta.DUMMY_LEVEL) {
+        if (layoutValid) {
+          LOG.info(
+              "Paimon unaware-bucket table [{}] snapshot [{}] contains residual clustered file "
+                  + "[{}] at level {}; skip ordinary append optimization to preserve clustered "
+                  + "layout.",
+              healthContext.key().getTableId(),
+              snapshot.id(),
+              entry.file().fileName(),
+              entry.file().level());
+        }
+        layoutValid = false;
+      }
       if (!collectPlannerFacts
           || !supported
+          || !layoutValid
           || (plannerPartitionPredicate != null && !plannerPartitionPredicate.test(partition))) {
         continue;
       }
@@ -1025,6 +1048,10 @@ public final class PaimonAppendFileScanner {
       if (entry.kind() != FileKind.ADD) {
         continue;
       }
+      if (table.bucketMode() == BucketMode.BUCKET_UNAWARE
+          && entry.file().level() > DataFileMeta.DUMMY_LEVEL) {
+        return Collections.emptyMap();
+      }
       Deque<HydrationTarget> matching = targets.get(entry.identifier());
       HydrationTarget target = matching == null ? null : matching.pollFirst();
       if (target != null) {
@@ -1065,6 +1092,10 @@ public final class PaimonAppendFileScanner {
       ManifestEntry entry = iterator.next();
       if (entry.kind() != FileKind.ADD) {
         continue;
+      }
+      if (table.bucketMode() == BucketMode.BUCKET_UNAWARE
+          && entry.file().level() > DataFileMeta.DUMMY_LEVEL) {
+        return Collections.emptyMap();
       }
       BinaryRow partition = partitions.ownPartition(entry.partition());
       PaimonAppendUnitKey unitKey = PaimonAppendUnitKey.ofCanonical(partition, entry.bucket());
