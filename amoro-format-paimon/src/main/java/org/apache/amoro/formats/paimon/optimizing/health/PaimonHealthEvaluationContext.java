@@ -400,9 +400,12 @@ public final class PaimonHealthEvaluationContext {
         && bucketMode == BucketMode.BUCKET_UNAWARE
         && configurationError == null
         && coreOptions != null) {
-      // Invalidate previously cached planning facts for unsupported tables at the capability
-      // boundary. Supported unaware tables keep their existing digest and structural health.
-      PaimonAppendCapabilities.dataEvolutionRejection(coreOptions)
+      // Invalidate previously cached planning facts for unsupported unaware capabilities
+      // (Data Evolution and incremental clustering) at the capability boundary while keeping
+      // structural health evaluation intact:
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-api/src/main/java/org/apache/paimon/CoreOptions.java#L3642-L3644
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-flink/paimon-flink-common/src/main/java/org/apache/paimon/flink/sink/AppendTableSink.java#L98-L102
+      PaimonAppendCapabilities.unawareAppendRejection(coreOptions)
           .ifPresent(reason -> builder.add("unawareAppendPlanningRejection", reason));
     }
     if (shape == TableShape.APPEND

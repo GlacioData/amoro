@@ -27,17 +27,31 @@ import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionTask;
 import org.apache.amoro.formats.paimon.optimizing.PaimonFixedBucketCommitGuard;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.optimizing.TableOptimizingCommitter.CommitMode;
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.manifest.FileEntry;
+import org.apache.paimon.manifest.FileKind;
+import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.CommitMessageSerializer;
 import org.apache.paimon.table.sink.StreamTableCommit;
+import org.apache.paimon.table.source.ScanMode;
+import org.apache.paimon.utils.SnapshotManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.FileNotFoundException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
@@ -134,14 +148,6 @@ public class PaimonTableCommit implements TableOptimizingCommitter {
       return;
     }
 
-    // SUCCESS recovery bypasses the executor, so persisted outputs need the same capability
-    // fence before either native commit API can publish a snapshot.
-    Optional<String> rejection =
-        PaimonAppendCapabilities.dataEvolutionRejection(table.coreOptions());
-    if (rejection.isPresent()) {
-      throw new OptimizingCommitException(rejection.get(), false);
-    }
-
     List<CommitMessage> messages = new ArrayList<>(successTasks.size());
     CommitMessageSerializer serializer = new CommitMessageSerializer();
     for (PaimonCompactionTask task : successTasks) {
@@ -206,11 +212,35 @@ public class PaimonTableCommit implements TableOptimizingCommitter {
 
   void commitMessages(List<CommitMessage> messages, CommitMode mode)
       throws OptimizingCommitException {
+    if (!isUnawareTable()) {
+      Optional<String> rejection =
+          PaimonAppendCapabilities.dataEvolutionRejection(table.coreOptions());
+      if (rejection.isPresent()) {
+        throw new OptimizingCommitException(rejection.get(), false);
+      }
+    }
     PaimonFixedBucketCommitGuard guard =
         PaimonFixedBucketCommitGuard.validate(
             table, successTasks, messages, commitUser, commitIdentifier);
     validateUnawareDisjointDeletedIndexes(messages);
     if (mode == CommitMode.RECOVERY_REPLAY) {
+      if (isUnawareTable()) {
+        Optional<String> unawareRejection = unawareCommitRejection(messages);
+        if (unawareRejection.isPresent()) {
+          if (isUnawareCommitAlreadyPublished(messages)) {
+            LOG.info(
+                "PaimonTableCommit: commit already published before capability change mode={} "
+                    + "table={} commitUser={} identifier={} rejection={}",
+                mode,
+                table.name(),
+                commitUser,
+                commitIdentifier,
+                unawareRejection.get());
+            return;
+          }
+          throw new OptimizingCommitException(unawareRejection.get(), false);
+        }
+      }
       try {
         filterAndCommitOnce(messages, mode, "recovery", guard);
       } catch (Exception failure) {
@@ -219,6 +249,12 @@ public class PaimonTableCommit implements TableOptimizingCommitter {
       return;
     }
 
+    if (isUnawareTable()) {
+      Optional<String> unawareRejection = unawareCommitRejection(messages);
+      if (unawareRejection.isPresent()) {
+        throw new OptimizingCommitException(unawareRejection.get(), false);
+      }
+    }
     if (guard != null) {
       guard.validateUncommitted();
     }
@@ -260,6 +296,30 @@ public class PaimonTableCommit implements TableOptimizingCommitter {
           failure);
     }
 
+    if (isUnawareTable()) {
+      Optional<String> fallbackRejection = unawareCommitRejection(messages);
+      if (fallbackRejection.isPresent()) {
+        OptimizingCommitException rejected;
+        try {
+          if (isUnawareCommitAlreadyPublished(messages)) {
+            LOG.info(
+                "PaimonTableCommit: commit already published before capability change mode={} "
+                    + "stage=fallback table={} commitUser={} identifier={} rejection={}",
+                mode,
+                table.name(),
+                commitUser,
+                commitIdentifier,
+                fallbackRejection.get());
+            return;
+          }
+          rejected = new OptimizingCommitException(fallbackRejection.get(), false);
+        } catch (OptimizingCommitException unknownPublication) {
+          rejected = unknownPublication;
+        }
+        rejected.addSuppressed(directFailure);
+        throw rejected;
+      }
+    }
     try {
       filterAndCommitOnce(messages, mode, "fallback", guard);
     } catch (Exception fallbackFailure) {
@@ -273,6 +333,179 @@ public class PaimonTableCommit implements TableOptimizingCommitter {
       finalFailure.addSuppressed(directFailure);
       throw finalFailure;
     }
+  }
+
+  private boolean isUnawareTable() {
+    BucketMode bucketMode = table.bucketMode();
+    if (bucketMode != null) {
+      return bucketMode == BucketMode.BUCKET_UNAWARE;
+    }
+    CoreOptions options = table.coreOptions();
+    return options != null && options.bucket() == BucketMode.UNAWARE_BUCKET;
+  }
+
+  private Optional<String> unawareCommitRejection(List<CommitMessage> messages) {
+    // Enforce the unified unaware capability gate (Data Evolution and incremental clustering) plus
+    // residual clustered-level protection on unpublished commits:
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-flink/paimon-flink-common/src/main/java/org/apache/paimon/flink/sink/AppendTableSink.java#L98-L102
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/append/cluster/IncrementalClusterManager.java#L287-L292
+    Optional<String> capabilityRejection =
+        PaimonAppendCapabilities.latestUnawareAppendRejection(table);
+    if (capabilityRejection.isPresent()) {
+      return capabilityRejection;
+    }
+    for (CommitMessage message : messages) {
+      if (message instanceof CommitMessageImpl) {
+        CommitMessageImpl nativeMessage = (CommitMessageImpl) message;
+        Optional<String> levelRejection =
+            PaimonAppendCapabilities.unawareInputFilesRejection(
+                nativeMessage.compactIncrement().compactBefore());
+        if (levelRejection.isPresent()) {
+          return levelRejection;
+        }
+      }
+    }
+    return Optional.empty();
+  }
+
+  private boolean isUnawareCommitAlreadyPublished(List<CommitMessage> messages)
+      throws OptimizingCommitException {
+    // Recovery after a capability change can only acknowledge an existing publication. Require
+    // the exact COMPACT identity and DELTA:
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/commit/ManifestEntryChanges.java#L96-L140
+    int defaultNumBucket = table.coreOptions().bucket();
+    Map<FileEntry.Identifier, Integer> expectedBefore = new HashMap<>();
+    Map<FileEntry.Identifier, Integer> expectedAfter = new HashMap<>();
+    for (CommitMessage message : messages) {
+      if (!(message instanceof CommitMessageImpl)) {
+        return false;
+      }
+      CommitMessageImpl nativeMessage = (CommitMessageImpl) message;
+      if (!nativeMessage.newFilesIncrement().isEmpty()
+          || !nativeMessage.compactIncrement().changelogFiles().isEmpty()) {
+        return false;
+      }
+      int totalBuckets =
+          nativeMessage.totalBuckets() == null ? defaultNumBucket : nativeMessage.totalBuckets();
+      for (DataFileMeta beforeFile : nativeMessage.compactIncrement().compactBefore()) {
+        FileEntry.Identifier key =
+            ManifestEntry.create(
+                    FileKind.DELETE,
+                    nativeMessage.partition(),
+                    nativeMessage.bucket(),
+                    totalBuckets,
+                    beforeFile)
+                .identifier();
+        if (expectedBefore.put(key, totalBuckets) != null) {
+          return false;
+        }
+      }
+      for (DataFileMeta afterFile : nativeMessage.compactIncrement().compactAfter()) {
+        FileEntry.Identifier key =
+            ManifestEntry.create(
+                    FileKind.ADD,
+                    nativeMessage.partition(),
+                    nativeMessage.bucket(),
+                    totalBuckets,
+                    afterFile)
+                .identifier();
+        if (expectedAfter.put(key, totalBuckets) != null) {
+          return false;
+        }
+      }
+    }
+    if (expectedBefore.isEmpty()) {
+      return false;
+    }
+
+    long lowerExclusive = 0L;
+    if (successTasks != null) {
+      for (PaimonCompactionTask task : successTasks) {
+        if (task != null
+            && task.getInput() != null
+            && task.getInput().getTargetSnapshotId() >= Snapshot.FIRST_SNAPSHOT_ID) {
+          long targetSnapshotId = task.getInput().getTargetSnapshotId();
+          lowerExclusive =
+              lowerExclusive == 0L ? targetSnapshotId : Math.min(lowerExclusive, targetSnapshotId);
+        }
+      }
+    }
+
+    try {
+      SnapshotManager snapshotManager = table.snapshotManager();
+      Snapshot latest = snapshotManager.latestSnapshot();
+      if (latest == null || latest.id() < lowerExclusive) {
+        throw unknownUnawarePublication("latest snapshot is unavailable or behind the task", null);
+      }
+      if (latest.id() == lowerExclusive) {
+        return false;
+      }
+      Long earliestRetained = snapshotManager.earliestSnapshotId();
+      if (earliestRetained == null || earliestRetained > latest.id()) {
+        throw unknownUnawarePublication("retained snapshot range is unavailable", null);
+      }
+      // Follow Paimon's backwards lookup order across the retained range. A task's output can
+      // only be published after its planned snapshot. A gap in that range leaves the outcome
+      // unknown, even if no matching snapshot was found in the remaining history.
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/utils/SnapshotManager.java#L667-L700
+      for (long id = latest.id(); id > lowerExclusive && id >= earliestRetained; id--) {
+        Snapshot candidate = id == latest.id() ? latest : snapshotManager.tryGetSnapshot(id);
+        if (candidate == null) {
+          throw unknownUnawarePublication("snapshot " + id + " is unavailable", null);
+        }
+        if (!commitUser.equals(candidate.commitUser())) {
+          continue;
+        }
+        if (candidate.commitIdentifier() < commitIdentifier) {
+          return false;
+        }
+        if (candidate.commitIdentifier() > commitIdentifier) {
+          continue;
+        }
+        if (candidate.commitKind() != Snapshot.CommitKind.COMPACT) {
+          return false;
+        }
+        Map<FileEntry.Identifier, Integer> remainingBefore = new HashMap<>(expectedBefore);
+        Map<FileEntry.Identifier, Integer> remainingAfter = new HashMap<>(expectedAfter);
+        Iterator<ManifestEntry> entries =
+            table
+                .store()
+                .newScan()
+                .withSnapshot(candidate)
+                .withKind(ScanMode.DELTA)
+                .dropStats()
+                .readFileIterator();
+        while (entries.hasNext()) {
+          ManifestEntry entry = entries.next();
+          Map<FileEntry.Identifier, Integer> expected =
+              entry.kind() == FileKind.DELETE ? remainingBefore : remainingAfter;
+          if (!Integer.valueOf(entry.totalBuckets()).equals(expected.remove(entry.identifier()))) {
+            return false;
+          }
+        }
+        return remainingBefore.isEmpty() && remainingAfter.isEmpty();
+      }
+      if (earliestRetained - 1 > lowerExclusive) {
+        throw unknownUnawarePublication(
+            "retained history starts at snapshot " + earliestRetained + " after the task", null);
+      }
+      return false;
+    } catch (FileNotFoundException | RuntimeException e) {
+      throw unknownUnawarePublication("could not read the snapshot history or COMPACT delta", e);
+    }
+  }
+
+  private OptimizingCommitException unknownUnawarePublication(String detail, Throwable cause) {
+    return new OptimizingCommitException(
+        "Prior Paimon COMPACT publication is unknown for table="
+            + table.name()
+            + " commitUser="
+            + commitUser
+            + " identifier="
+            + commitIdentifier
+            + ": "
+            + detail,
+        cause);
   }
 
   private void directCommitOnce(List<CommitMessage> messages, PaimonFixedBucketCommitGuard guard)
