@@ -28,6 +28,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -90,6 +92,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 
 @DisplayName("PaimonPrimaryKeyCompactionExecutor")
 class TestPaimonPrimaryKeyCompactionExecutor {
@@ -208,6 +214,105 @@ class TestPaimonPrimaryKeyCompactionExecutor {
     assertNativeFullCompactionFlag(OptimizingType.MINOR, false);
     assertNativeFullCompactionFlag(OptimizingType.MAJOR, false);
     assertNativeFullCompactionFlag(OptimizingType.FULL, true);
+  }
+
+  @Test
+  void executorUsesConfiguredWriterReturnedByIoManagerSetup() throws Exception {
+    InnerTableWrite raw = mock(InnerTableWrite.class);
+    InnerTableWrite configured = mock(InnerTableWrite.class);
+    PaimonPrimaryKeyCompactionInput input = nativeInput(OptimizingType.MINOR, false, raw);
+    when(raw.withIOManager(any())).thenReturn(configured);
+    when(configured.prepareCommit()).thenReturn(Collections.emptyList());
+
+    new PaimonPrimaryKeyCompactionExecutor(input).execute();
+
+    verify(configured).withWriteRestore(any(WriteRestore.class));
+    verify(configured).compact(any(BinaryRow.class), eq(0), eq(false));
+    verify(configured).prepareCommit();
+    verify(configured).close();
+    verify(raw, never()).withWriteRestore(any(WriteRestore.class));
+    verify(raw, never()).compact(any(BinaryRow.class), eq(0), eq(false));
+    verify(raw, never()).prepareCommit();
+    verify(raw, never()).close();
+  }
+
+  @Test
+  void failedIoManagerSetupClosesTheRawWriter() throws Exception {
+    InnerTableWrite raw = mock(InnerTableWrite.class);
+    PaimonPrimaryKeyCompactionInput input = nativeInput(OptimizingType.MINOR, false, raw);
+    IllegalStateException setupFailure = new IllegalStateException("IOManager setup failed");
+    IllegalStateException closeFailure = new IllegalStateException("Writer close failed");
+    when(raw.withIOManager(any())).thenThrow(setupFailure);
+    doThrow(closeFailure).when(raw).close();
+
+    IllegalStateException failure =
+        assertThrows(
+            IllegalStateException.class,
+            () -> new PaimonPrimaryKeyCompactionExecutor(input).execute());
+
+    assertSame(setupFailure, failure.getCause());
+    assertEquals(1, setupFailure.getSuppressed().length);
+    assertSame(closeFailure, setupFailure.getSuppressed()[0]);
+    verify(raw).close();
+    verify(raw, never()).prepareCommit();
+  }
+
+  @Test
+  void cancellingDelegatedWriterWaitsForNativeCompactionBeforeClosing() throws Exception {
+    InnerTableWrite write = mock(InnerTableWrite.class);
+    PaimonPrimaryKeyCompactionInput input = nativeInput(OptimizingType.MINOR, false, write);
+    CountDownLatch compactStarted = new CountDownLatch(1);
+    CountDownLatch allowCompactReturn = new CountDownLatch(1);
+    CountDownLatch preparing = new CountDownLatch(1);
+    CountDownLatch nativeCompactionDone = new CountDownLatch(1);
+    CountDownLatch writerClosed = new CountDownLatch(1);
+    doAnswer(
+            invocation -> {
+              compactStarted.countDown();
+              assertTrue(allowCompactReturn.await(10, TimeUnit.SECONDS));
+              return null;
+            })
+        .when(write)
+        .compact(any(BinaryRow.class), eq(0), eq(false));
+    when(write.prepareCommit())
+        .thenAnswer(
+            invocation -> {
+              preparing.countDown();
+              assertTrue(nativeCompactionDone.await(10, TimeUnit.SECONDS));
+              return Collections.emptyList();
+            });
+    doAnswer(
+            invocation -> {
+              writerClosed.countDown();
+              return null;
+            })
+        .when(write)
+        .close();
+
+    PaimonPrimaryKeyCompactionExecutor executor = new PaimonPrimaryKeyCompactionExecutor(input);
+    FutureTask<PaimonPrimaryKeyCompactionOutput> caller = new FutureTask<>(executor::execute);
+    Thread callerThread = new Thread(caller);
+    callerThread.start();
+    try {
+      assertTrue(compactStarted.await(5, TimeUnit.SECONDS));
+      executor.close();
+      ExecutionException failure =
+          assertThrows(ExecutionException.class, () -> caller.get(2, TimeUnit.SECONDS));
+      assertTrue(failure.getCause() instanceof IllegalStateException);
+      assertEquals(1L, writerClosed.getCount());
+
+      // Cancellation landed before prepareCommit. The writer still has to synchronize the
+      // compaction submitted by compact(), so neither it nor its IOManager can close yet.
+      allowCompactReturn.countDown();
+      assertTrue(preparing.await(5, TimeUnit.SECONDS));
+      assertEquals(1L, writerClosed.getCount());
+      nativeCompactionDone.countDown();
+      assertTrue(writerClosed.await(5, TimeUnit.SECONDS));
+    } finally {
+      allowCompactReturn.countDown();
+      nativeCompactionDone.countDown();
+      callerThread.join(5_000L);
+    }
   }
 
   @Test
@@ -902,6 +1007,18 @@ class TestPaimonPrimaryKeyCompactionExecutor {
 
   private static void assertNativeFullCompactionFlag(
       OptimizingType optimizingType, boolean expectedFullCompaction) throws Exception {
+    InnerTableWrite write = mock(InnerTableWrite.class);
+    new PaimonPrimaryKeyCompactionExecutor(
+            nativeInput(optimizingType, expectedFullCompaction, write))
+        .execute();
+
+    verify(write).compact(any(BinaryRow.class), eq(0), eq(expectedFullCompaction));
+    verify(write).prepareCommit();
+  }
+
+  private static PaimonPrimaryKeyCompactionInput nativeInput(
+      OptimizingType optimizingType, boolean expectedFullCompaction, InnerTableWrite write)
+      throws Exception {
     FileStoreTable table = mock(FileStoreTable.class);
     when(table.primaryKeys()).thenReturn(Collections.singletonList("id"));
     when(table.bucketMode()).thenReturn(BucketMode.HASH_FIXED);
@@ -930,7 +1047,6 @@ class TestPaimonPrimaryKeyCompactionExecutor {
         .thenReturn(Optional.empty());
     when(store.newIndexFileHandler()).thenReturn(mock(IndexFileHandler.class));
     BatchWriteBuilder writeBuilder = mock(BatchWriteBuilder.class);
-    InnerTableWrite write = mock(InnerTableWrite.class);
     when(compactTable.newBatchWriteBuilder()).thenReturn(writeBuilder);
     when(writeBuilder.newWrite()).thenReturn(write);
     when(write.withIOManager(any())).thenReturn(write);
@@ -945,22 +1061,16 @@ class TestPaimonPrimaryKeyCompactionExecutor {
       when(snapshot.id()).thenReturn(targetSnapshotId);
       when(table.latestSnapshot()).thenReturn(Optional.of(snapshot));
     }
-    PaimonPrimaryKeyCompactionInput input =
-        new PaimonPrimaryKeyCompactionInput(
-            wrap(table, "t_native_" + optimizingType.name().toLowerCase()),
-            Collections.singletonList(
-                new PaimonBucketCompactionUnit(
-                    SerializationUtils.serializeBinaryRow(BinaryRow.EMPTY_ROW), 0, 1L, 1L, 1L, 1L)),
-            optimizingType,
-            expectedFullCompaction,
-            targetSnapshotId,
-            "user",
-            1L);
-
-    new PaimonPrimaryKeyCompactionExecutor(input).execute();
-
-    verify(write).compact(any(BinaryRow.class), eq(0), eq(expectedFullCompaction));
-    verify(write).prepareCommit();
+    return new PaimonPrimaryKeyCompactionInput(
+        wrap(table, "t_native_" + optimizingType.name().toLowerCase()),
+        Collections.singletonList(
+            new PaimonBucketCompactionUnit(
+                SerializationUtils.serializeBinaryRow(BinaryRow.EMPTY_ROW), 0, 1L, 1L, 1L, 1L)),
+        optimizingType,
+        expectedFullCompaction,
+        targetSnapshotId,
+        "user",
+        1L);
   }
 
   private static PaimonPrimaryKeyCompactionInput copyInput(
