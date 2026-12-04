@@ -57,6 +57,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -71,6 +72,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
 
 import java.io.IOException;
@@ -818,6 +820,114 @@ class TestPaimonPrimaryKeyTableCommit {
       assertEquals(before, latestSnapshotId(catalog, id));
       assertEquals(rows, readRows(catalog.getTable(id)));
     }
+  }
+
+  @Test
+  void nonDvFullReconcileHandlesNullTaskAndMissingOutputWithoutNpeOrFalseReplan(
+      @TempDir Path warehouse) throws Exception {
+    try (Catalog catalog = fsCatalog(warehouse)) {
+      Map<String, String> options = primaryKeyOptions();
+      options.put(PaimonPrimaryKeyOptions.PARTITION_IDLE_TIME, "0s");
+      Identifier id = createPrimaryKeyTable(catalog, "non_dv_missing_output_reconcile", options);
+      writeCommits(catalog.getTable(id), 2);
+      List<PaimonPrimaryKeyCompactionTask> executedTasks = fullTasks(catalog, id);
+      FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+
+      // Null task entry fails cleanly with OptimizingCommitException instead of NPE.
+      OptimizingCommitException nullTaskFailure =
+          assertThrows(
+              OptimizingCommitException.class,
+              () ->
+                  new PaimonPrimaryKeyTableCommit(table, Collections.singletonList(null))
+                      .reconcile());
+      assertTrue(nullTaskFailure.getMessage().contains("<null-task>"));
+
+      // Missing output before publication keeps publication UNKNOWN (never NPE, never REPLAN).
+      PaimonPrimaryKeyCompactionTask missingOutput =
+          new PaimonPrimaryKeyCompactionTask(
+              100L, "primary-key-buckets", executedTasks.get(0).getInput(), new HashMap<>());
+      OptimizingCommitException unpublishedMissing =
+          assertThrows(
+              OptimizingCommitException.class,
+              () ->
+                  new PaimonPrimaryKeyTableCommit(table, Collections.singletonList(missingOutput))
+                      .reconcile());
+      assertTrue(unpublishedMissing.getMessage().contains("UNKNOWN"));
+
+      // An APPEND snapshot sharing (commitUser, commitIdentifier) does not prove COMPACT
+      // publication when task output is missing.
+      PaimonPrimaryKeyCompactionInput input = executedTasks.get(0).getInput();
+      org.apache.paimon.table.sink.StreamWriteBuilder appendBuilder =
+          table.newStreamWriteBuilder().withCommitUser(input.getCommitUser());
+      try (org.apache.paimon.table.sink.StreamTableWrite appendWrite = appendBuilder.newWrite();
+          org.apache.paimon.table.sink.StreamTableCommit appendCommit = appendBuilder.newCommit()) {
+        appendWrite.write(GenericRow.of(50, BinaryString.fromString("append-same-id")));
+        appendCommit.commit(
+            input.getCommitIdentifier(),
+            appendWrite.prepareCommit(false, input.getCommitIdentifier()));
+      }
+      OptimizingCommitException appendCollision =
+          assertThrows(
+              OptimizingCommitException.class,
+              () ->
+                  new PaimonPrimaryKeyTableCommit(
+                          (FileStoreTable) catalog.getTable(id),
+                          Collections.singletonList(missingOutput))
+                      .reconcile());
+      assertTrue(appendCollision.getMessage().contains("UNKNOWN"));
+
+      // When an exact COMPACT snapshot is published on storage, read-only reconciliation proves
+      // PUBLISHED even if the persisted task output was missing.
+      Identifier publishedId =
+          createPrimaryKeyTable(catalog, "non_dv_missing_output_published", options);
+      writeCommits(catalog.getTable(publishedId), 2);
+      List<PaimonPrimaryKeyCompactionTask> publishedTasks = fullTasks(catalog, publishedId);
+      new PaimonPrimaryKeyTableCommit(
+              (FileStoreTable) catalog.getTable(publishedId), publishedTasks)
+          .commit();
+      writeCommit(catalog.getTable(publishedId), 99, "later-writer");
+      PaimonPrimaryKeyCompactionTask publishedMissingOutput =
+          new PaimonPrimaryKeyCompactionTask(
+              101L, "primary-key-buckets", publishedTasks.get(0).getInput(), new HashMap<>());
+      assertEquals(
+          ReconciliationResult.PUBLISHED,
+          new PaimonPrimaryKeyTableCommit(
+                  (FileStoreTable) catalog.getTable(publishedId),
+                  Collections.singletonList(publishedMissingOutput))
+              .reconcile());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void missingFullOutputFindsExactCompactBeyondCommitProbeBudget(boolean deletionVectors)
+      throws Exception {
+    FileStoreTable table = mockCommitTable();
+    when(table.bucketMode()).thenReturn(BucketMode.HASH_FIXED);
+    when(table.options())
+        .thenReturn(
+            Collections.singletonMap(
+                "deletion-vectors.enabled", Boolean.toString(deletionVectors)));
+    org.apache.paimon.utils.SnapshotManager manager =
+        mock(org.apache.paimon.utils.SnapshotManager.class);
+    when(table.snapshotManager()).thenReturn(manager);
+    long publishedId = 2L;
+    long headId = publishedId + PaimonPrimaryKeyTableCommit.MAX_IDENTITY_SNAPSHOT_PROBES;
+    Snapshot head = snapshot(headId, "later-writer", 1L);
+    Snapshot published = snapshot(publishedId, "user", 7L);
+    when(published.commitKind()).thenReturn(Snapshot.CommitKind.COMPACT);
+    when(table.latestSnapshot()).thenReturn(java.util.Optional.of(head));
+    when(manager.latestSnapshot()).thenReturn(head);
+    when(manager.tryGetSnapshot(org.mockito.ArgumentMatchers.anyLong())).thenReturn(head);
+    when(manager.tryGetSnapshot(publishedId)).thenReturn(published);
+    PaimonPrimaryKeyCompactionTask task = emptyFullTask();
+    task.setOutput((PaimonPrimaryKeyCompactionOutput) null);
+
+    assertEquals(
+        ReconciliationResult.PUBLISHED,
+        new PaimonPrimaryKeyTableCommit(table, Collections.singletonList(task)).reconcile());
+    verify(manager).tryGetSnapshot(publishedId);
+    verify(table, never()).newCommit(any());
   }
 
   @Test

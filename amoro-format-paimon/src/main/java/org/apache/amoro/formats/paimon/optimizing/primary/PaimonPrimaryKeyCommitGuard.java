@@ -81,8 +81,17 @@ final class PaimonPrimaryKeyCommitGuard {
   }
 
   static boolean applies(FileStoreTable table, Collection<PaimonPrimaryKeyCompactionTask> tasks) {
+    // Guard null task entries and missing task outputs before inspecting readDependency: Thrift
+    // OptimizingTaskResult.taskOutput is optional (amoro_optimizing_service.thrift), so legacy or
+    // corrupted persisted rows must not trigger a raw NullPointerException outside try blocks.
     return PaimonPrimaryKeyReadDependency.required(table)
-        || tasks.stream().anyMatch(t -> t.getOutput().getReadDependency() != null);
+        || (tasks != null
+            && tasks.stream()
+                .anyMatch(
+                    t ->
+                        t != null
+                            && t.getOutput() != null
+                            && t.getOutput().getReadDependency() != null));
   }
 
   boolean publicationUncertain() {
@@ -94,12 +103,25 @@ final class PaimonPrimaryKeyCommitGuard {
   }
 
   Publication inspectPublication() throws IOException {
+    return inspectPublication(false);
+  }
+
+  Publication inspectPublication(boolean searchRetainedHistory) throws IOException {
     if (published) {
       return Publication.PUBLISHED;
     }
+    if (tasks == null || tasks.isEmpty()) {
+      return Publication.UNKNOWN;
+    }
     String uuid = table.uuid();
     long lower = Long.MAX_VALUE;
+    boolean missingOutput = false;
     for (PaimonPrimaryKeyCompactionTask task : tasks) {
+      if (task == null || task.getOutput() == null) {
+        missingOutput = true;
+        lower = Math.min(lower, plannedSnapshot);
+        continue;
+      }
       PaimonPrimaryKeyReadDependency dependency = task.getOutput().getReadDependency();
       if (dependency != null) {
         validateContext(task, dependency, uuid);
@@ -111,9 +133,16 @@ final class PaimonPrimaryKeyCommitGuard {
     if (latest == null || lower < 1 || latest.id() < lower) {
       return Publication.UNKNOWN;
     }
-    int probes = 0;
+    // Paimon 1.4.2 FileStoreCommitImpl#tryCommitOnce establishes idempotent completion by matching
+    // (commitUser, commitIdentifier, CommitKind.COMPACT) across snapshots in
+    // [startCheckSnapshot, latestSnapshot.id()]. Read-only recovery with unavailable output
+    // searches all retained snapshots in its range so repeated recovery can reach old evidence.
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L784-L803
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/utils/SnapshotManager.java#L124-L146
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-api/src/main/java/org/apache/paimon/Snapshot.java#L331-L344
     for (long id = latest.id(); id > lower; id--) {
-      if (++probes > PaimonPrimaryKeyTableCommit.MAX_IDENTITY_SNAPSHOT_PROBES) {
+      if (!searchRetainedHistory
+          && latest.id() - id >= PaimonPrimaryKeyTableCommit.MAX_IDENTITY_SNAPSHOT_PROBES) {
         return Publication.UNKNOWN;
       }
       Snapshot snapshot;
@@ -131,15 +160,21 @@ final class PaimonPrimaryKeyCommitGuard {
         return Publication.PUBLISHED;
       }
     }
-    return Publication.ABSENT;
+    // When a task is missing its compaction output, absence in (plannedSnapshot, latest.id()]
+    // lacks task-level execution/skip/read-dependency evidence and must remain UNKNOWN.
+    return missingOutput ? Publication.UNKNOWN : Publication.ABSENT;
   }
 
   void prepare(List<CommitMessage> messages) {
     require(
         PaimonPrimaryKeyReadDependency.required(table),
         "Table no longer supports the captured DV mode");
+    require(tasks != null && !tasks.isEmpty(), "Missing compaction tasks");
     String uuid = table.uuid();
     for (PaimonPrimaryKeyCompactionTask task : tasks) {
+      require(
+          task != null && task.getOutput() != null,
+          "Missing executor compaction output; re-execute the task");
       PaimonPrimaryKeyReadDependency d = task.getOutput().getReadDependency();
       require(d != null, "Missing executor read dependency; re-execute the old task");
       validateContext(task, d, uuid);
@@ -198,7 +233,9 @@ final class PaimonPrimaryKeyCommitGuard {
   private void validateContext(
       PaimonPrimaryKeyCompactionTask task, PaimonPrimaryKeyReadDependency dependency, String uuid) {
     require(
-        dependency.version == 1 && dependency.snapshotId >= task.getInput().getTargetSnapshotId(),
+        task.getInput() != null
+            && dependency.version == 1
+            && dependency.snapshotId >= task.getInput().getTargetSnapshotId(),
         "Invalid read dependency version or snapshot");
     require(
         Objects.equals(uuid, dependency.uuid)
@@ -323,15 +360,21 @@ final class PaimonPrimaryKeyCommitGuard {
                     + " identifier="
                     + identifier
                     + " executionSnapshots="
-                    + tasks.stream()
-                        .map(task -> task.getOutput().getReadDependency())
-                        .map(
-                            dependency ->
-                                dependency == null
-                                    ? "missing"
-                                    : String.valueOf(dependency.snapshotId))
-                        .distinct()
-                        .collect(java.util.stream.Collectors.joining(","))
+                    + (tasks == null
+                        ? "missing"
+                        : tasks.stream()
+                            .map(
+                                task ->
+                                    task == null || task.getOutput() == null
+                                        ? null
+                                        : task.getOutput().getReadDependency())
+                            .map(
+                                dependency ->
+                                    dependency == null
+                                        ? "missing"
+                                        : String.valueOf(dependency.snapshotId))
+                            .distinct()
+                            .collect(java.util.stream.Collectors.joining(",")))
                     + ": "
                     + reason);
       }

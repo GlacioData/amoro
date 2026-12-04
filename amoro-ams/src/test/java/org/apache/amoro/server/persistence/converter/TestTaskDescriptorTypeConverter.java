@@ -29,16 +29,22 @@ import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionInput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionOutput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionTask;
 import org.apache.amoro.formats.paimon.optimizing.PaimonMetricsSummary;
+import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionExecutorFactory;
+import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionInput;
+import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionOutput;
+import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionTask;
 import org.apache.amoro.hive.optimizing.MixedHiveRewriteExecutorFactory;
 import org.apache.amoro.optimizing.IcebergRewriteExecutorFactory;
 import org.apache.amoro.optimizing.MetricsSummary;
 import org.apache.amoro.optimizing.MixedIcebergRewriteExecutorFactory;
+import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.RewriteFilesInput;
 import org.apache.amoro.optimizing.RewriteFilesOutput;
 import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.optimizing.TaskProperties;
 import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.server.optimizing.LegacyExecutorFactoryDefaults;
+import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -288,6 +294,43 @@ public class TestTaskDescriptorTypeConverter {
         () ->
             TaskDescriptorRecoveryTypes.validateRecoveredTask(
                 descriptor, null, TableFormat.PAIMON));
+  }
+
+  @Test
+  public void recoveryValidationRequiresOutputForSuccessStatusAcrossFormats() {
+    RewriteStageTask iceberg = new RewriteStageTask();
+    iceberg.ensureExecutorFactoryImpl(IcebergRewriteExecutorFactory.class.getName());
+    Assertions.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            TaskDescriptorRecoveryTypes.validateRecoveredTask(
+                iceberg, null, TableFormat.ICEBERG, TaskRuntime.Status.SUCCESS));
+    TaskDescriptorRecoveryTypes.validateRecoveredTask(
+        iceberg, null, TableFormat.ICEBERG, TaskRuntime.Status.ACKED);
+
+    PaimonCompactionTask appendTask = new PaimonCompactionTask();
+    appendTask.ensureExecutorFactoryImpl(PaimonCompactionExecutorFactory.class.getName());
+    PaimonCompactionInput appendInput =
+        new PaimonCompactionInput(null, new byte[] {1}, 2, "u", "p", 9L, 10L);
+    Assertions.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            TaskDescriptorRecoveryTypes.validateRecoveredTask(
+                appendTask, appendInput, TableFormat.PAIMON, TaskRuntime.Status.SUCCESS));
+
+    PaimonPrimaryKeyCompactionTask pkTask = new PaimonPrimaryKeyCompactionTask();
+    pkTask.ensureExecutorFactoryImpl(PaimonPrimaryKeyCompactionExecutorFactory.class.getName());
+    PaimonPrimaryKeyCompactionInput pkInput =
+        new PaimonPrimaryKeyCompactionInput(
+            null, Collections.emptyList(), OptimizingType.FULL, true, 10L, "u", 11L);
+    Assertions.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            TaskDescriptorRecoveryTypes.validateRecoveredTask(
+                pkTask, pkInput, TableFormat.PAIMON, TaskRuntime.Status.SUCCESS));
+    pkTask.setOutput(new PaimonPrimaryKeyCompactionOutput());
+    TaskDescriptorRecoveryTypes.validateRecoveredTask(
+        pkTask, pkInput, TableFormat.PAIMON, TaskRuntime.Status.SUCCESS);
   }
 
   private static void assertRecoveryTypes(

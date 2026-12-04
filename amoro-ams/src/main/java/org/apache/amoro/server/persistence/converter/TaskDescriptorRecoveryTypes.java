@@ -41,6 +41,7 @@ import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.optimizing.TaskMetricsSummary;
 import org.apache.amoro.optimizing.TaskProperties;
 import org.apache.amoro.process.StagedTaskDescriptor;
+import org.apache.amoro.server.optimizing.TaskRuntime;
 
 import java.lang.reflect.Type;
 import java.sql.ResultSet;
@@ -120,13 +121,29 @@ public final class TaskDescriptorRecoveryTypes {
 
   public static void validateRecoveredTask(
       StagedTaskDescriptor<?, ?, ?> descriptor, BaseOptimizingInput input) {
-    validateRecoveredTask(descriptor, input, null);
+    validateRecoveredTask(descriptor, input, null, null);
   }
 
   public static void validateRecoveredTask(
       StagedTaskDescriptor<?, ?, ?> descriptor,
       BaseOptimizingInput input,
       TableFormat tableFormat) {
+    validateRecoveredTask(descriptor, input, tableFormat, null);
+  }
+
+  /**
+   * Validates the recovered descriptor, input, output, and summary runtime types, and requires a
+   * non-null decoded output when {@code status == TaskRuntime.Status.SUCCESS}.
+   *
+   * <p>Persisted {@code SUCCESS} rows without {@code rewrite_output} (for example, written before
+   * Thrift optional {@code OptimizingTaskResult.taskOutput} was enforced at task completion) lack
+   * the commit messages and format read-dependency evidence required to resume or replay a commit.
+   */
+  public static void validateRecoveredTask(
+      StagedTaskDescriptor<?, ?, ?> descriptor,
+      BaseOptimizingInput input,
+      TableFormat tableFormat,
+      TaskRuntime.Status status) {
     if (descriptor == null) {
       throw new IllegalArgumentException("Recovered task descriptor must not be null");
     }
@@ -142,6 +159,10 @@ public final class TaskDescriptorRecoveryTypes {
     RecoveryTypes types = resolve(factoryImpl);
     validateType("descriptor", descriptor, types.descriptorClass());
     validateType("input", input, types.inputClass());
+    if (status == TaskRuntime.Status.SUCCESS && descriptor.getOutput() == null) {
+      throw new IllegalArgumentException(
+          "Recovered SUCCESS task is missing output, expected " + types.outputClass().getName());
+    }
     validateType("output", descriptor.getOutput(), types.outputClass());
     validateType("summary", descriptor.getSummary(), types.summaryClass());
   }

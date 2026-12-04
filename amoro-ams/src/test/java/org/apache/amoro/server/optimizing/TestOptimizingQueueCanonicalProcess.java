@@ -57,6 +57,7 @@ import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.server.catalog.CatalogManager;
 import org.apache.amoro.server.persistence.NestedSqlSession;
+import org.apache.amoro.server.persistence.OptimizingPayloadCodec;
 import org.apache.amoro.server.persistence.OptimizingPayloadException;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.SqlSessionFactoryProvider;
@@ -95,6 +96,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.sql.PreparedStatement;
+import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -847,6 +849,51 @@ class TestOptimizingQueueCanonicalProcess extends PersistentBase {
       statement.setLong(2, processId);
       assertEquals(1, statement.executeUpdate());
     }
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "missing,DESCRIPTOR_INCOMPATIBLE",
+    "corrupt,UNKNOWN_FORMAT",
+    "wrong-type,DESCRIPTOR_INCOMPATIBLE"
+  })
+  void ordinaryRecoveryRejectsUnusableSuccessOutput(String output, String failureCategory)
+      throws Exception {
+    DefaultTableRuntime runtime = createRuntimeAndQueue(2);
+    TaskRuntime<?> successful = queue.pollTask(optimizer, 5000L);
+    assertNotNull(successful);
+    queue.ackTask(successful.getTaskId(), optimizer);
+    completeSuccessfully(queue, successful);
+    assertEquals(TaskRuntime.Status.SUCCESS, persistedTask(successful).getStatus());
+    queue.detachTable(runtime);
+
+    try (SqlSession session = SqlSessionFactoryProvider.getInstance().get().openSession(true);
+        PreparedStatement statement =
+            session
+                .getConnection()
+                .prepareStatement(
+                    "UPDATE task_runtime SET rewrite_output = ? WHERE process_id = ? AND task_id = ?")) {
+      if ("missing".equals(output)) {
+        statement.setNull(1, Types.BLOB);
+      } else {
+        statement.setBytes(
+            1,
+            "corrupt".equals(output)
+                ? new byte[] {1, 2, 3}
+                : OptimizingPayloadCodec.encode("invalid output class"));
+      }
+      statement.setLong(2, successful.getProcessId());
+      statement.setInt(3, successful.getTaskId().getTaskId());
+      assertEquals(1, statement.executeUpdate());
+    }
+
+    queue.recoverOwnedTable(runtime);
+    assertNull(runtime.getOptimizingProcess());
+    assertEquals(0L, runtime.getProcessId());
+    TableProcessMeta closed = persistedProcess(successful);
+    assertEquals(ProcessStatus.CLOSED, closed.getStatus());
+    assertTrue(closed.getFailMessage().contains(failureCategory), closed.getFailMessage());
+    assertEquals(0, commits.get());
   }
 
   @Test

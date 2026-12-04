@@ -149,21 +149,66 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
       throw new OptimizingCommitException(
           "Read-only reconciliation requires a FULL table process", false);
     }
+    boolean skippedBeforeExecute = hasSkippedOutput(identity);
+    boolean missingOutput = hasMissingOutput();
+    boolean missingRequiredReadDependency =
+        PaimonPrimaryKeyReadDependency.required(table) && hasMissingReadDependency();
     if (PaimonPrimaryKeyCommitGuard.applies(table, successTasks)) {
       try {
         java.util.concurrent.Callable<ReconciliationResult> inspect =
-            () ->
-                inspectProtected(
-                        new PaimonPrimaryKeyCommitGuard(
-                            table,
-                            successTasks,
-                            identity.commitUser,
-                            identity.commitIdentifier,
-                            identity.targetSnapshotId),
-                        observation)
-                    ? ReconciliationResult.PUBLISHED
-                    : ReconciliationResult.REPLAN;
+            () -> {
+              PaimonPrimaryKeyCommitGuard.Publication publication =
+                  new PaimonPrimaryKeyCommitGuard(
+                          table,
+                          successTasks,
+                          identity.commitUser,
+                          identity.commitIdentifier,
+                          identity.targetSnapshotId)
+                      .inspectPublication(missingOutput || missingRequiredReadDependency);
+              if (publication == PaimonPrimaryKeyCommitGuard.Publication.PUBLISHED) {
+                if (skippedBeforeExecute) {
+                  throw new OptimizingCommitException(
+                      "Paimon FULL output conflicts with its published identity: "
+                          + identity.commitIdentifier,
+                      false);
+                }
+                observation.outcome = "already_published";
+                return ReconciliationResult.PUBLISHED;
+              }
+              if (missingOutput) {
+                throw new OptimizingCommitException(
+                    "Cannot reconcile protected Paimon FULL publication for table="
+                        + name()
+                        + " identifier="
+                        + identity.commitIdentifier
+                        + ": task output is missing so publication remains UNKNOWN",
+                    false);
+              }
+              if (publication == PaimonPrimaryKeyCommitGuard.Publication.UNKNOWN) {
+                throw new IllegalStateException(
+                    "Insufficient history to establish protected COMPACT publication");
+              }
+              if (missingRequiredReadDependency) {
+                throw new OptimizingCommitException(
+                    "Cannot reconcile protected Paimon FULL publication for table="
+                        + name()
+                        + " identifier="
+                        + identity.commitIdentifier
+                        + ": executor readDependency evidence is missing so publication remains "
+                        + "UNKNOWN",
+                    false);
+              }
+              return ReconciliationResult.REPLAN;
+            };
         return paimonTable == null ? inspect.call() : paimonTable.doAs(inspect);
+      } catch (OptimizingCommitException commitFailure) {
+        throw commitFailure;
+      } catch (RuntimeException runtimeFailure) {
+        if (runtimeFailure.getCause() instanceof OptimizingCommitException) {
+          throw (OptimizingCommitException) runtimeFailure.getCause();
+        }
+        throw new OptimizingCommitException(
+            "Cannot reconcile protected Paimon publication", runtimeFailure);
       } catch (Exception failure) {
         throw new OptimizingCommitException(
             "Cannot reconcile protected Paimon publication", failure);
@@ -174,14 +219,65 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
     // FileStoreCommitImpl#filterCommitted returns all messages when history expires and cannot
     // prove non-publication.
     // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L246-L284
+    if (missingOutput) {
+      // When a non-DV FULL success task is missing its output (for example, from an older Thrift
+      // completion without taskOutput), only an exact COMPACT snapshot match in
+      // (targetSnapshotId, latest.id()] per Paimon 1.4.2 FileStoreCommitImpl#tryCommitOnce can
+      // prove publication; otherwise publication remains UNKNOWN and must never be downgraded to
+      // REPLAN.
+      // Source:
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L784-L803
+      try {
+        java.util.concurrent.Callable<Boolean> exactProbe =
+            () -> inspectExactCompactPublication(identity, observation, "reconcile");
+        boolean alreadyPublished =
+            paimonTable == null ? exactProbe.call() : paimonTable.doAs(exactProbe);
+        if (alreadyPublished) {
+          if (skippedBeforeExecute) {
+            throw new OptimizingCommitException(
+                "Paimon FULL output conflicts with its published identity: "
+                    + identity.commitIdentifier,
+                false);
+          }
+          return ReconciliationResult.PUBLISHED;
+        }
+      } catch (OptimizingCommitException commitFailure) {
+        throw commitFailure;
+      } catch (RuntimeException runtimeFailure) {
+        if (runtimeFailure.getCause() instanceof OptimizingCommitException) {
+          throw (OptimizingCommitException) runtimeFailure.getCause();
+        }
+        throw new OptimizingCommitException(
+            "Failed to reconcile Paimon FULL publication for table=" + name(), runtimeFailure);
+      } catch (Exception failure) {
+        throw new OptimizingCommitException(
+            "Failed to reconcile Paimon FULL publication for table=" + name(), failure);
+      }
+      throw new OptimizingCommitException(
+          "Cannot reconcile Paimon FULL publication for table="
+              + name()
+              + " identifier="
+              + identity.commitIdentifier
+              + ": task output is missing so publication remains UNKNOWN",
+          false);
+    }
     try {
       FullStatus status =
           paimonTable == null
               ? inspectFull(identity, observation, "reconcile")
               : paimonTable.doAs(() -> inspectFull(identity, observation, "reconcile"));
-      return status == FullStatus.ALREADY_PUBLISHED
-          ? ReconciliationResult.PUBLISHED
-          : ReconciliationResult.REPLAN;
+      if (status == FullStatus.ALREADY_PUBLISHED) {
+        if (skippedBeforeExecute) {
+          throw new OptimizingCommitException(
+              "Paimon FULL output conflicts with its published identity: "
+                  + identity.commitIdentifier,
+              false);
+        }
+        return ReconciliationResult.PUBLISHED;
+      }
+      return ReconciliationResult.REPLAN;
+    } catch (OptimizingCommitException commitFailure) {
+      throw commitFailure;
     } catch (RuntimeException failure) {
       throw new OptimizingCommitException(
           "Failed to reconcile Paimon FULL publication for table=" + name(), failure);
@@ -471,7 +567,10 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
   private boolean hasSkippedOutput(CommitIdentity identity) throws OptimizingCommitException {
     boolean skipped = false;
     for (PaimonPrimaryKeyCompactionTask task : successTasks) {
-      PaimonPrimaryKeyCompactionOutput output = task.getOutput();
+      PaimonPrimaryKeyCompactionOutput output = task == null ? null : task.getOutput();
+      if (output == null) {
+        continue;
+      }
       String reason = output.getSkipReason();
       if (reason == null) {
         continue;
@@ -485,6 +584,32 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
       skipped = true;
     }
     return skipped;
+  }
+
+  private boolean hasMissingOutput() {
+    for (PaimonPrimaryKeyCompactionTask task : successTasks) {
+      if (task == null || task.getOutput() == null) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private boolean hasMissingReadDependency() {
+    for (PaimonPrimaryKeyCompactionTask task : successTasks) {
+      if (task == null || task.getOutput() == null) {
+        return true;
+      }
+      PaimonPrimaryKeyCompactionOutput output = task.getOutput();
+      if (PaimonPrimaryKeyCompactionOutput.STALE_FULL_BEFORE_EXECUTE.equals(
+          output.getSkipReason())) {
+        continue;
+      }
+      if (output.getReadDependency() == null) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private List<CommitMessage> collectCommitMessages(PaimonCommitObservation observation)
@@ -680,6 +805,68 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
         probes,
         result);
     return result;
+  }
+
+  /**
+   * Probes {@code (identity.targetSnapshotId, latest.id()]} for an exact {@code CommitKind.COMPACT}
+   * publication matching {@code (commitUser, commitIdentifier)} when task output evidence is
+   * missing. Search up to the plan boundary or first expired snapshot. A fixed probe limit would
+   * hide exact, retained publication evidence on every recovery retry.
+   *
+   * <p>Source: Paimon 1.4.2 {@code FileStoreCommitImpl#tryCommitOnce} and {@code
+   * SnapshotManager#tryGetSnapshot}:
+   * https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L784-L803
+   * https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/utils/SnapshotManager.java#L124-L146
+   */
+  private boolean inspectExactCompactPublication(
+      CommitIdentity identity, PaimonCommitObservation observation, String phase)
+      throws IOException {
+    long start = System.nanoTime();
+    String result = "failed";
+    try {
+      Optional<Snapshot> latest = table.latestSnapshot();
+      if (!latest.isPresent() && table.snapshotManager() != null) {
+        latest = Optional.ofNullable(table.snapshotManager().latestSnapshot());
+      }
+      if (!latest.isPresent()
+          || identity.targetSnapshotId < 1L
+          || latest.get().id() < identity.targetSnapshotId) {
+        result = "UNKNOWN";
+        return false;
+      }
+      long latestId = latest.get().id();
+      for (long id = latestId; id > identity.targetSnapshotId; id--) {
+        Snapshot snapshot;
+        try {
+          snapshot = id == latestId ? latest.get() : table.snapshotManager().tryGetSnapshot(id);
+        } catch (FileNotFoundException expired) {
+          result = FullStatus.EXPIRED.name();
+          return false;
+        }
+        if (snapshot == null) {
+          result = "UNKNOWN";
+          return false;
+        }
+        if (identity.commitUser.equals(snapshot.commitUser())
+            && identity.commitIdentifier == snapshot.commitIdentifier()
+            && snapshot.commitKind() == Snapshot.CommitKind.COMPACT) {
+          result = FullStatus.ALREADY_PUBLISHED.name();
+          LOG.info(
+              "Paimon FULL already published (exact COMPACT): table={} user={} identifier={} "
+                  + "snapshot={} probes={}",
+              name(),
+              identity.commitUser,
+              identity.commitIdentifier,
+              id,
+              latestId - id + 1);
+          return true;
+        }
+      }
+      result = "UNKNOWN_MISSING_OUTPUT";
+      return false;
+    } finally {
+      observation.record("full_inspection", phase, start, result);
+    }
   }
 
   private enum FullStatus {

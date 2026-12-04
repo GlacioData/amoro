@@ -107,12 +107,42 @@ public class TaskRuntime<T extends StagedTaskDescriptor<?, ?, ?>> extends Stated
     }
     invokeConsistency(
         () -> {
+          // Thrift OptimizingTaskResult defines both taskOutput and errorMessage as optional
+          // (amoro-common/src/main/thrift/amoro_optimizing_service.thrift). Decode and validate a
+          // non-null typed output before transitioning to Status.SUCCESS so a missing, empty,
+          // null-deserialized, or corrupted payload cannot persist a SUCCESS row without output or
+          // leave the task stuck mid-transition.
           if (result.getErrorMessage() != null) {
+            taskDescriptor.reset();
             statusMachine.accept(Status.FAILED);
             failReason = result.getErrorMessage();
           } else {
-            statusMachine.accept(Status.SUCCESS);
-            taskDescriptor.setOutputBytes(result.getTaskOutput());
+            byte[] outputBytes = result.getTaskOutput();
+            if (outputBytes == null || outputBytes.length == 0) {
+              taskDescriptor.reset();
+              statusMachine.accept(Status.FAILED);
+              failReason =
+                  outputBytes == null
+                      ? "Task completed without errorMessage or taskOutput"
+                      : "Task completed with empty taskOutput";
+            } else {
+              try {
+                taskDescriptor.setOutputBytes(outputBytes);
+                if (taskDescriptor.getOutput() == null) {
+                  taskDescriptor.reset();
+                  statusMachine.accept(Status.FAILED);
+                  failReason = "Task completed with null deserialized taskOutput";
+                } else {
+                  statusMachine.accept(Status.SUCCESS);
+                  failReason = null;
+                }
+              } catch (RuntimeException decodeFailure) {
+                LOG.warn("Failed to decode taskOutput for task {}", taskId, decodeFailure);
+                taskDescriptor.reset();
+                statusMachine.accept(Status.FAILED);
+                failReason = decodeFailureReason(decodeFailure);
+              }
+            }
           }
           endTime = System.currentTimeMillis();
           costTime += endTime - startTime;
@@ -332,6 +362,24 @@ public class TaskRuntime<T extends StagedTaskDescriptor<?, ?, ?>> extends Stated
     return result.getSummary() == null
         ? null
         : result.getSummary().get(TaskProperties.TASK_ATTEMPT_ID);
+  }
+
+  private static String decodeFailureReason(RuntimeException failure) {
+    // Keep the persisted diagnostic bounded within Derby's task_runtime.fail_reason VARCHAR(4096)
+    // while logging the full stack trace above.
+    StringBuilder reason =
+        new StringBuilder("Failed to decode taskOutput: ").append(failure.getClass().getName());
+    if (failure.getMessage() != null && !failure.getMessage().isEmpty()) {
+      reason.append(": ").append(failure.getMessage());
+    }
+    if (failure.getCause() != null) {
+      reason.append(" (caused by ").append(failure.getCause().getClass().getName());
+      if (failure.getCause().getMessage() != null && !failure.getCause().getMessage().isEmpty()) {
+        reason.append(": ").append(failure.getCause().getMessage());
+      }
+      reason.append(')');
+    }
+    return reason.length() > 4000 ? reason.substring(0, 4000) : reason.toString();
   }
 
   private void persistTaskRuntime() {

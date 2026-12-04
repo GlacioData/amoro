@@ -35,6 +35,7 @@ import org.apache.amoro.exception.PersistenceException;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutorFactory;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionInput;
+import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionOutput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionTask;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCommitTestSupport;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionTask;
@@ -422,7 +423,14 @@ class TestOptimizingRecoveryWithMySQL {
             null, new byte[] {1, 2, 3}, 1, commitUser, "dt=2026-08-27", 10L, processId);
     insertProcess(
         runtime, processId, OptimizingPayloadCodec.encode(Collections.singletonMap(1, input)));
-    insertTask(tableId, processId, 1, TaskRuntime.Status.SUCCESS, null, paimonTaskProperties());
+    insertTask(
+        tableId,
+        processId,
+        1,
+        TaskRuntime.Status.SUCCESS,
+        OptimizingPayloadCodec.encode(
+            new PaimonCompactionOutput(new byte[] {4, 5}, 1, 1L, 10L, 1L, 10L)),
+        paimonTaskProperties());
 
     RecordingCommitter committer = new RecordingCommitter();
     ProcessFactory factory = Mockito.mock(ProcessFactory.class);
