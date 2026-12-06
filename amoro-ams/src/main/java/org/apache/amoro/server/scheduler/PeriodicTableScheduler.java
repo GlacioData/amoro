@@ -21,24 +21,24 @@ package org.apache.amoro.server.scheduler;
 import org.apache.amoro.Action;
 import org.apache.amoro.AmoroTable;
 import org.apache.amoro.IcebergActions;
-import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableRuntime;
 import org.apache.amoro.config.TableConfiguration;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.table.RuntimeHandlerChain;
 import org.apache.amoro.server.table.TableService;
+import org.apache.amoro.shade.guava32.com.google.common.collect.MapMaker;
 import org.apache.amoro.shade.guava32.com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.Collections;
-import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 public abstract class PeriodicTableScheduler extends RuntimeHandlerChain {
@@ -47,76 +47,62 @@ public abstract class PeriodicTableScheduler extends RuntimeHandlerChain {
 
   protected static final long START_DELAY = 10 * 1000L;
 
-  protected final Set<ServerTableIdentifier> scheduledTables =
-      Collections.synchronizedSet(new HashSet<>());
+  private final IdentityHashMap<TableRuntime, ScheduledFuture<?>> scheduledFutures =
+      new IdentityHashMap<>();
+  // Removal handlers can run before the service drops its runtime reference. Weak identity keys
+  // prevent rescheduling in that window without retaining removed runtimes.
+  private final Set<TableRuntime> removedRuntimes =
+      Collections.newSetFromMap(new MapMaker().weakKeys().makeMap());
   private final Action action;
-  private final ScheduledExecutorService executor;
+  private final ScheduledThreadPoolExecutor executor;
   private final TableService tableService;
 
   protected PeriodicTableScheduler(Action action, TableService tableService, int poolSize) {
     this.action = action;
     this.tableService = tableService;
     this.executor =
-        Executors.newScheduledThreadPool(
+        new ScheduledThreadPoolExecutor(
             poolSize,
             new ThreadFactoryBuilder()
                 .setDaemon(false)
                 .setNameFormat("async-" + getThreadName() + "-%d")
                 .build());
+    executor.setRemoveOnCancelPolicy(true);
   }
 
   protected PeriodicTableScheduler(TableService tableService, int poolSize) {
-    this.action = IcebergActions.SYSTEM;
-    this.tableService = tableService;
-    this.executor =
-        Executors.newScheduledThreadPool(
-            poolSize,
-            new ThreadFactoryBuilder()
-                .setDaemon(false)
-                .setNameFormat("async-" + getThreadName() + "-%d")
-                .build());
+    this(IcebergActions.SYSTEM, tableService, poolSize);
   }
 
   @Override
   protected void initHandler(List<TableRuntime> tableRuntimeList) {
     tableRuntimeList.stream()
         .filter(this::enabled)
-        .forEach(
-            tableRuntime -> {
-              if (scheduledTables.add(tableRuntime.getTableIdentifier())) {
-                scheduleTableExecution(tableRuntime, getStartDelay(tableRuntime));
-              }
-            });
+        .forEach(tableRuntime -> scheduleTableExecution(tableRuntime, getStartDelay(tableRuntime)));
 
     logger.info("Table executor {} initialized", getClass().getSimpleName());
   }
 
   private void scheduleTableExecution(TableRuntime tableRuntime, long delay) {
-    executor.schedule(() -> executeTask(tableRuntime), delay, TimeUnit.MILLISECONDS);
+    synchronized (scheduledFutures) {
+      if (executor.isShutdown()
+          || removedRuntimes.contains(tableRuntime)
+          || scheduledFutures.containsKey(tableRuntime)) {
+        return;
+      }
+      ScheduledExecution task = new ScheduledExecution(tableRuntime);
+      task.future = executor.schedule(task, delay, TimeUnit.MILLISECONDS);
+      scheduledFutures.put(tableRuntime, task.future);
+    }
     logger.debug(
         "Scheduled execution for table {} with delay {} ms",
         tableRuntime.getTableIdentifier(),
         delay);
   }
 
-  private void executeTask(TableRuntime tableRuntime) {
-    try {
-      if (isExecutable(tableRuntime)) {
-        execute(tableRuntime);
-      }
-    } catch (Exception e) {
-      logger.error("exception when schedule for table: {}", tableRuntime.getTableIdentifier(), e);
-    } finally {
-      scheduledTables.remove(tableRuntime.getTableIdentifier());
-      scheduleIfNecessary(tableRuntime, getNextExecutingTime(tableRuntime));
-    }
-  }
-
   protected final void scheduleIfNecessary(TableRuntime tableRuntime, long millisecondsTime) {
     if (isExecutable(tableRuntime)) {
-      if (scheduledTables.add(tableRuntime.getTableIdentifier())) {
-        executor.schedule(() -> executeTask(tableRuntime), millisecondsTime, TimeUnit.MILLISECONDS);
-      }
+      scheduleTableExecution(tableRuntime, millisecondsTime);
     }
   }
 
@@ -132,7 +118,7 @@ public abstract class PeriodicTableScheduler extends RuntimeHandlerChain {
   }
 
   private boolean isExecutable(TableRuntime tableRuntime) {
-    return tableService.contains(tableRuntime.getTableIdentifier().getId())
+    return tableService.getRuntime(tableRuntime.getTableIdentifier().getId()) == tableRuntime
         && enabled(tableRuntime);
   }
 
@@ -143,7 +129,13 @@ public abstract class PeriodicTableScheduler extends RuntimeHandlerChain {
 
   @Override
   public void handleTableRemoved(TableRuntime tableRuntime) {
-    // DO nothing, handling would be canceled when calling executeTable
+    synchronized (scheduledFutures) {
+      removedRuntimes.add(tableRuntime);
+      ScheduledFuture<?> future = scheduledFutures.remove(tableRuntime);
+      if (future != null) {
+        future.cancel(false);
+      }
+    }
   }
 
   @Override
@@ -151,6 +143,9 @@ public abstract class PeriodicTableScheduler extends RuntimeHandlerChain {
 
   @Override
   public void handleTableAdded(AmoroTable<?> table, TableRuntime tableRuntime) {
+    synchronized (scheduledFutures) {
+      removedRuntimes.remove(tableRuntime);
+    }
     scheduleIfNecessary(tableRuntime, getStartDelay(tableRuntime));
   }
 
@@ -162,14 +157,14 @@ public abstract class PeriodicTableScheduler extends RuntimeHandlerChain {
   }
 
   public void gracefulShutdown() {
-    if (executor == null || executor.isShutdown()) {
-      return;
+    synchronized (scheduledFutures) {
+      if (executor.isShutdown()) {
+        return;
+      }
+      executor.shutdown();
     }
 
     try {
-      // Stop accepting new tasks.
-      executor.shutdown();
-
       // Wait for the current task to complete, with a maximum waiting time of 30 seconds.
       if (!executor.awaitTermination(30, TimeUnit.SECONDS)) {
         // If the timeout occurs, try to cancel the task that is currently being executed.
@@ -184,6 +179,10 @@ public abstract class PeriodicTableScheduler extends RuntimeHandlerChain {
       // Re-cancel the interrupt status of the current thread.
       Thread.currentThread().interrupt();
       executor.shutdownNow();
+    } finally {
+      synchronized (scheduledFutures) {
+        scheduledFutures.clear();
+      }
     }
   }
 
@@ -203,5 +202,39 @@ public abstract class PeriodicTableScheduler extends RuntimeHandlerChain {
 
   public Action getAction() {
     return action;
+  }
+
+  private final class ScheduledExecution implements Runnable {
+    private final TableRuntime tableRuntime;
+    // Published together with the map entry before run() can acquire the monitor.
+    private ScheduledFuture<?> future;
+
+    private ScheduledExecution(TableRuntime tableRuntime) {
+      this.tableRuntime = tableRuntime;
+    }
+
+    @Override
+    public void run() {
+      synchronized (scheduledFutures) {
+        if (scheduledFutures.get(tableRuntime) != future) {
+          return;
+        }
+      }
+      try {
+        if (isExecutable(tableRuntime)) {
+          execute(tableRuntime);
+        }
+      } catch (Exception e) {
+        logger.error("exception when schedule for table: {}", tableRuntime.getTableIdentifier(), e);
+      } finally {
+        boolean finishedCurrentFuture;
+        synchronized (scheduledFutures) {
+          finishedCurrentFuture = scheduledFutures.remove(tableRuntime, future);
+        }
+        if (finishedCurrentFuture) {
+          scheduleIfNecessary(tableRuntime, getNextExecutingTime(tableRuntime));
+        }
+      }
+    }
   }
 }

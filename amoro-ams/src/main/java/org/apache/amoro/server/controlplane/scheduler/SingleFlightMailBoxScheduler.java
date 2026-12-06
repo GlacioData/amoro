@@ -1,0 +1,538 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.amoro.server.controlplane.scheduler;
+
+import static org.apache.amoro.server.controlplane.envelope.TableControlEnvelope.DETACHED;
+import static org.apache.amoro.server.controlplane.envelope.TableControlEnvelope.DIRTY_WAKEUP;
+import static org.apache.amoro.server.controlplane.envelope.TableControlEnvelope.IDLE;
+import static org.apache.amoro.server.controlplane.envelope.TableControlEnvelope.QUEUED;
+import static org.apache.amoro.server.controlplane.envelope.TableControlEnvelope.RUNNING;
+import static org.apache.amoro.server.controlplane.envelope.TableControlEnvelope.STATE_MASK;
+
+import org.apache.amoro.controlplane.ControlFailure;
+import org.apache.amoro.controlplane.Controller;
+import org.apache.amoro.controlplane.Either;
+import org.apache.amoro.controlplane.TerminalState;
+import org.apache.amoro.controlplane.TransitionResult;
+import org.apache.amoro.server.controlplane.envelope.IndexedEnvelopeHeap;
+import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
+import org.apache.amoro.shade.guava32.com.google.common.util.concurrent.ThreadFactoryBuilder;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
+import java.util.function.LongUnaryOperator;
+
+/** Bounded-by-registration mailbox scheduler with one intrusive queue slot per table. */
+public final class SingleFlightMailBoxScheduler implements AutoCloseable {
+  private static final Logger LOG = LoggerFactory.getLogger(SingleFlightMailBoxScheduler.class);
+  private static final long NO_SCHEDULE = -1L;
+  private static final long SHUTDOWN_GRACE_NANOS = TimeUnit.SECONDS.toNanos(5);
+  private static final long INTERRUPT_GRACE_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
+  private static final AtomicInteger NEXT_SCHEDULER_ID = new AtomicInteger();
+
+  private final int schedulerId = NEXT_SCHEDULER_ID.incrementAndGet();
+  private final Reconciler reconciler;
+  private final NanoClock clock;
+  private final RetryBackoff backoff;
+  private final LongUnaryOperator randomBelow;
+  private final Thread[] workers;
+
+  private final ReentrantLock heapLock = new ReentrantLock();
+  private final Condition headChanged = heapLock.newCondition();
+  private final IndexedEnvelopeHeap heap = new IndexedEnvelopeHeap();
+  private final Map<Long, TableControlEnvelope> registry = new HashMap<>();
+  private Thread timedWaiter;
+  private boolean closed;
+
+  private volatile int envelopeCount;
+  private final AtomicInteger activeWorkers = new AtomicInteger();
+  private final AtomicLong totalReconciles = new AtomicLong();
+  private final AtomicLong totalDirtyWakeups = new AtomicLong();
+  private final AtomicLong totalTransientFailures = new AtomicLong();
+
+  public SingleFlightMailBoxScheduler(int workerCount, Reconciler reconciler) {
+    this(
+        workerCount,
+        reconciler,
+        System::nanoTime,
+        RetryBackoff.DEFAULT,
+        bound -> ThreadLocalRandom.current().nextLong(bound));
+  }
+
+  public SingleFlightMailBoxScheduler(
+      int workerCount, Reconciler reconciler, NanoClock clock, long[] backoffNanos) {
+    this(
+        workerCount,
+        reconciler,
+        clock,
+        new RetryBackoff(backoffNanos, TimeUnit.NANOSECONDS),
+        bound -> ThreadLocalRandom.current().nextLong(bound));
+  }
+
+  SingleFlightMailBoxScheduler(
+      int workerCount,
+      Reconciler reconciler,
+      NanoClock clock,
+      RetryBackoff backoff,
+      LongUnaryOperator randomBelow) {
+    if (workerCount <= 0) {
+      throw new IllegalArgumentException("workerCount must be positive");
+    }
+    this.reconciler = Objects.requireNonNull(reconciler, "reconciler");
+    this.clock = Objects.requireNonNull(clock, "clock");
+    this.backoff = backoff;
+    this.randomBelow = randomBelow;
+    this.workers = new Thread[workerCount];
+    ThreadFactory factory =
+        new ThreadFactoryBuilder().setDaemon(true).setNameFormat("ams-mailbox-%d").build();
+    for (int i = 0; i < workers.length; i++) {
+      workers[i] = factory.newThread(this::runWorker);
+    }
+    for (Thread worker : workers) {
+      worker.start();
+    }
+  }
+
+  /**
+   * Registers one idle envelope. A detached running instance reserves its table ID until its
+   * already admitted invocation returns.
+   */
+  public boolean register(TableControlEnvelope envelope) {
+    heapLock.lock();
+    try {
+      return registerUnderLock(envelope);
+    } finally {
+      heapLock.unlock();
+    }
+  }
+
+  public void registerAndScatter(
+      Collection<TableControlEnvelope> envelopes, long scatterWindowNanos) {
+    long window = Math.max(0, Math.min(scatterWindowNanos, RetryBackoff.MAX_DELAY_NANOS));
+    heapLock.lock();
+    try {
+      long now = clock.nanoTime();
+      for (TableControlEnvelope envelope : envelopes) {
+        if (registerUnderLock(envelope)) {
+          long deadline = now + randomBelow.applyAsLong(window + 1);
+          enqueue(envelope, IDLE, deadline);
+        }
+      }
+    } finally {
+      heapLock.unlock();
+    }
+  }
+
+  private boolean registerUnderLock(TableControlEnvelope envelope) {
+    Long key = envelope.getTableId();
+    if (closed || registry.containsKey(key) || !envelope.claimScheduler(schedulerId)) {
+      return false;
+    }
+    registry.put(key, envelope);
+    envelopeCount++;
+    return true;
+  }
+
+  /**
+   * Advances a queued deadline. Wakeups received during a reconcile coalesce into one immediate
+   * follow-up, without touching the heap.
+   */
+  public boolean wakeUp(TableControlEnvelope envelope, long delayNanos) {
+    if (!envelope.isOwnedBy(schedulerId)) {
+      return false;
+    }
+    while (true) {
+      int bits = envelope.mailboxState();
+      if ((bits & DETACHED) != 0) {
+        return false;
+      }
+      if ((bits & STATE_MASK) == RUNNING) {
+        // CAS even if already dirty, to linearize against the worker consuming the dirty bit.
+        if (envelope.compareAndSetMailboxState(bits, bits | DIRTY_WAKEUP)) {
+          totalDirtyWakeups.incrementAndGet();
+          return true;
+        }
+        continue;
+      }
+
+      long deadline =
+          clock.nanoTime() + Math.max(0, Math.min(delayNanos, RetryBackoff.MAX_DELAY_NANOS));
+      heapLock.lock();
+      try {
+        if (bits != envelope.mailboxState()) {
+          continue;
+        }
+        if (bits == IDLE) {
+          enqueue(envelope, bits, deadline);
+        } else {
+          TableControlEnvelope previousHead = heap.peek();
+          long previousDeadline = previousHead.getNextDesiredNanos();
+          heap.expedite(envelope, deadline);
+          signalEarlierHead(previousDeadline);
+        }
+        return true;
+      } finally {
+        heapLock.unlock();
+      }
+    }
+  }
+
+  /**
+   * Revokes all future dispatches of this envelope. An invocation already admitted by a worker may
+   * finish, but cannot reschedule the envelope or overlap a replacement for the same table ID.
+   */
+  public boolean detach(long tableId) {
+    heapLock.lock();
+    try {
+      TableControlEnvelope envelope = registry.get(tableId);
+      if (envelope == null || envelope.isDetached()) {
+        return false;
+      }
+      detachUnderLock(envelope);
+      return true;
+    } finally {
+      heapLock.unlock();
+    }
+  }
+
+  private void detachUnderLock(TableControlEnvelope envelope) {
+    int bits;
+    int state;
+    do {
+      bits = envelope.mailboxState();
+      state = bits & STATE_MASK;
+    } while (!envelope.compareAndSetMailboxState(
+        bits, (state == RUNNING ? RUNNING : IDLE) | DETACHED));
+
+    if (state == QUEUED) {
+      boolean wasHead = heap.peek() == envelope;
+      heap.remove(envelope);
+      if (wasHead) {
+        signalHeadChanged();
+      }
+    }
+    if (state != RUNNING) {
+      registry.remove(envelope.getTableId());
+    }
+    envelopeCount--;
+  }
+
+  private boolean enqueue(TableControlEnvelope envelope, int bits, long deadline) {
+    TableControlEnvelope previousHead = heap.peek();
+    long previousDeadline = previousHead == null ? deadline : previousHead.getNextDesiredNanos();
+    if (!envelope.compareAndSetMailboxState(bits, QUEUED)) {
+      return false;
+    }
+    heap.add(envelope, deadline);
+    if (previousHead == null) {
+      signalHeadChanged();
+    } else {
+      signalEarlierHead(previousDeadline);
+    }
+    return true;
+  }
+
+  private void signalEarlierHead(long previousDeadline) {
+    if (heap.peek().getNextDesiredNanos() - previousDeadline < 0) {
+      signalHeadChanged();
+    }
+  }
+
+  private void signalHeadChanged() {
+    timedWaiter = null;
+    headChanged.signal();
+  }
+
+  /** Wakes workers after an injected clock has advanced. */
+  public void signalTimeAdvanced() {
+    heapLock.lock();
+    try {
+      timedWaiter = null;
+      headChanged.signalAll();
+    } finally {
+      heapLock.unlock();
+    }
+  }
+
+  private TableControlEnvelope takeDue() throws InterruptedException {
+    heapLock.lockInterruptibly();
+    try {
+      while (!closed) {
+        TableControlEnvelope head = heap.peek();
+        if (head == null) {
+          headChanged.await();
+          continue;
+        }
+        long remaining = head.getNextDesiredNanos() - clock.nanoTime();
+        if (remaining <= 0) {
+          heap.remove(head);
+          if (head.compareAndSetMailboxState(QUEUED, RUNNING)) {
+            return head;
+          }
+        } else if (timedWaiter != null) {
+          headChanged.await();
+        } else {
+          Thread current = Thread.currentThread();
+          timedWaiter = current;
+          try {
+            headChanged.awaitNanos(remaining);
+          } finally {
+            if (timedWaiter == current) {
+              timedWaiter = null;
+            }
+          }
+        }
+      }
+      return null;
+    } finally {
+      if (timedWaiter == null && heap.peek() != null) {
+        headChanged.signal();
+      }
+      heapLock.unlock();
+    }
+  }
+
+  private void runWorker() {
+    while (true) {
+      try {
+        TableControlEnvelope envelope = takeDue();
+        if (envelope == null) {
+          return;
+        }
+        reconcile(envelope);
+      } catch (InterruptedException e) {
+        // Close signals the condition. A controller's interrupt must not shrink the worker pool.
+        LOG.debug("Mailbox worker interrupted", e);
+      }
+    }
+  }
+
+  private void reconcile(TableControlEnvelope envelope) {
+    long delay = NO_SCHEDULE;
+    boolean honorDirty = false;
+    activeWorkers.incrementAndGet();
+    try {
+      if (envelope.isDetached()) {
+        return;
+      }
+      totalReconciles.incrementAndGet();
+      Either<ControlFailure, ReconcileResult> outcome = reconciler.invoke(envelope);
+      if (outcome.isRight()) {
+        envelope.setBackoffStep((short) 0);
+        delay = outcome.getRight().nextDelayNanos;
+        honorDirty = true;
+      } else {
+        ControlFailure failure = outcome.getLeft();
+        if (failure.isRecoverable()) {
+          delay = retryDelay(envelope);
+        } else {
+          LOG.warn(
+              "Reconcile failed for table {}: {}",
+              envelope.getTableId(),
+              failure,
+              failure.getCause());
+          honorDirty = true;
+        }
+      }
+    } catch (TerminalState terminal) {
+      detach(envelope.getTableId());
+    } catch (RuntimeException failure) {
+      LOG.debug("Transient reconcile failure for table {}", envelope.getTableId(), failure);
+      delay = retryDelay(envelope);
+    } finally {
+      activeWorkers.decrementAndGet();
+      release(envelope, delay, honorDirty);
+    }
+  }
+
+  private long retryDelay(TableControlEnvelope envelope) {
+    totalTransientFailures.incrementAndGet();
+    short step = envelope.getBackoffStep();
+    envelope.setBackoffStep(backoff.advance(step));
+    return backoff.delay(step) + randomBelow.applyAsLong(RetryBackoff.MAX_JITTER_NANOS + 1);
+  }
+
+  private void release(TableControlEnvelope envelope, long delay, boolean honorDirty) {
+    heapLock.lock();
+    try {
+      while (true) {
+        int bits = envelope.mailboxState();
+        if ((bits & DETACHED) != 0) {
+          envelope.compareAndSetMailboxState(bits, DETACHED | IDLE);
+          registry.remove(envelope.getTableId());
+          return;
+        }
+        long nextDelay = honorDirty && (bits & DIRTY_WAKEUP) != 0 ? 0 : delay;
+        if (nextDelay == NO_SCHEDULE) {
+          if (envelope.compareAndSetMailboxState(bits, IDLE)) {
+            return;
+          }
+        } else if (enqueue(envelope, bits, clock.nanoTime() + nextDelay)) {
+          return;
+        }
+      }
+    } finally {
+      heapLock.unlock();
+    }
+  }
+
+  public int envelopeCount() {
+    return envelopeCount;
+  }
+
+  public int queuedCount() {
+    return heap.size();
+  }
+
+  public int activeWorkerCount() {
+    return activeWorkers.get();
+  }
+
+  public long totalReconcileCount() {
+    return totalReconciles.get();
+  }
+
+  public long totalDirtyWakeups() {
+    return totalDirtyWakeups.get();
+  }
+
+  public long totalTransientFailures() {
+    return totalTransientFailures.get();
+  }
+
+  @Override
+  public void close() {
+    heapLock.lock();
+    try {
+      closed = true;
+      heap.clear();
+      for (TableControlEnvelope envelope : registry.values()) {
+        int bits;
+        do {
+          bits = envelope.mailboxState();
+        } while (!envelope.compareAndSetMailboxState(bits, DETACHED | (bits & RUNNING)));
+      }
+      registry.clear();
+      envelopeCount = 0;
+      headChanged.signalAll();
+    } finally {
+      heapLock.unlock();
+    }
+
+    // A reconciler can request shutdown. Returning lets it finish and avoids workers joining
+    // themselves or each other.
+    for (Thread worker : workers) {
+      if (worker == Thread.currentThread()) {
+        return;
+      }
+    }
+
+    try {
+      if (!awaitWorkers(SHUTDOWN_GRACE_NANOS)) {
+        interruptWorkers();
+        if (!awaitWorkers(INTERRUPT_GRACE_NANOS)) {
+          LOG.warn("Mailbox workers did not terminate after interruption");
+        }
+      }
+    } catch (InterruptedException e) {
+      interruptWorkers();
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  private boolean awaitWorkers(long timeoutNanos) throws InterruptedException {
+    long deadline = System.nanoTime() + timeoutNanos;
+    for (Thread worker : workers) {
+      long remaining = deadline - System.nanoTime();
+      if (remaining > 0 && worker.isAlive()) {
+        TimeUnit.NANOSECONDS.timedJoin(worker, remaining);
+      }
+      if (worker.isAlive()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private void interruptWorkers() {
+    for (Thread worker : workers) {
+      if (worker.isAlive()) {
+        worker.interrupt();
+      }
+    }
+  }
+
+  /** Envelope-aware adapter for the existing parameterless control-plane controller contract. */
+  @FunctionalInterface
+  public interface Reconciler {
+    Either<ControlFailure, ReconcileResult> invoke(TableControlEnvelope envelope);
+
+    static Reconciler fromControllers(Function<TableControlEnvelope, Controller> controllers) {
+      return envelope -> Either.right(ReconcileResult.of(controllers.apply(envelope).invoke()));
+    }
+  }
+
+  /** Extends the shared transition result with an optional mailbox deadline. */
+  public static final class ReconcileResult {
+    private static final ReconcileResult[] DEFAULTS =
+        new ReconcileResult[TransitionResult.values().length];
+
+    static {
+      for (TransitionResult result : TransitionResult.values()) {
+        DEFAULTS[result.ordinal()] =
+            new ReconcileResult(result, result == TransitionResult.UNCOMPLETED ? 0 : NO_SCHEDULE);
+      }
+    }
+
+    private final TransitionResult transition;
+    private final long nextDelayNanos;
+
+    private ReconcileResult(TransitionResult transition, long nextDelayNanos) {
+      this.transition = Objects.requireNonNull(transition, "transition");
+      this.nextDelayNanos = nextDelayNanos;
+    }
+
+    public static ReconcileResult of(TransitionResult transition) {
+      return DEFAULTS[transition.ordinal()];
+    }
+
+    public static ReconcileResult after(TransitionResult transition, long delayNanos) {
+      if (delayNanos < 0 || delayNanos > RetryBackoff.MAX_DELAY_NANOS) {
+        throw new IllegalArgumentException("Invalid reconcile delay");
+      }
+      return new ReconcileResult(transition, delayNanos);
+    }
+
+    public TransitionResult transition() {
+      return transition;
+    }
+  }
+}
