@@ -1,0 +1,154 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.amoro.controlplane.spi;
+
+import org.apache.amoro.ActivePlugin;
+import org.apache.amoro.TableFormat;
+import org.apache.amoro.TableRuntime;
+import org.apache.amoro.optimizing.TableOptimizingCommitter;
+import org.apache.amoro.process.ExecuteEngine;
+import org.apache.amoro.process.RecoverProcessFailedException;
+import org.apache.amoro.process.TableProcess;
+import org.apache.amoro.process.TableProcessStore;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+
+/**
+ * Format-agnostic Service Provider Interface unifying data compaction, index building, version
+ * expiration, storage reclamation, and metadata synchronization across Iceberg, Mixed-Format,
+ * Paimon, Hudi, and Lance.
+ *
+ * <p>AMS control-plane schedulers depend strictly on this interface and never import format-private
+ * planner, committer, or index implementation classes.
+ */
+public interface FormatLifecyclePlugin extends ActivePlugin {
+
+  /** Canonical format name reserved for Lance vector lakehouse plugins registered dynamically. */
+  String LANCE_FORMAT_NAME = "LANCE";
+
+  /** Declares the {@link TableFormat}s handled by this lifecycle plugin. */
+  Set<TableFormat> supportedFormats();
+
+  /** Declares the lifecycle action classes supported for {@code format}. */
+  Set<TableActionClass> supportedActionClasses(TableFormat format);
+
+  /**
+   * Lists all concrete action names exposed under {@code actionClass} for {@code format}, avoiding
+   * starvation when a format defines multiple sibling actions in one {@link TableActionClass}.
+   */
+  default List<String> supportedActionNames(TableFormat format, TableActionClass actionClass) {
+    Objects.requireNonNull(actionClass, "actionClass must not be null");
+    if (format == null || !supportedActionClasses(format).contains(actionClass)) {
+      return Collections.emptyList();
+    }
+    return Collections.singletonList(actionClass.defaultActionName());
+  }
+
+  /**
+   * Evaluates every concrete action matching {@code context.getActionClass()} (or only the single
+   * targeted action when {@link ActionEvalContext#getActionName()} or {@link
+   * ActionEvalContext#getLegacyAction()} is specified) without invoking side-effectful process
+   * creation.
+   */
+  default List<TableActionEvaluation> evaluateAll(ActionEvalContext context) {
+    Objects.requireNonNull(context, "ActionEvalContext must not be null");
+    if (context.getActionName() != null || context.getLegacyAction() != null) {
+      return Collections.singletonList(evaluate(context));
+    }
+    TableFormat format = context.getTableRuntime().getFormat();
+    List<String> actionNames = supportedActionNames(format, context.getActionClass());
+    if (actionNames.isEmpty()) {
+      return Collections.emptyList();
+    }
+    List<TableActionEvaluation> evaluations = new ArrayList<>(actionNames.size());
+    for (String actionName : actionNames) {
+      evaluations.add(evaluate(context.withActionName(actionName)));
+    }
+    return Collections.unmodifiableList(evaluations);
+  }
+
+  /**
+   * Returns the conflict arbitration policy applied by {@code ActionArbiter} after checking the
+   * global baseline for {@code format}.
+   */
+  default ActionConflictPolicy conflictPolicy(TableFormat format) {
+    return ActionConflictPolicy.defaultBaseline();
+  }
+
+  /**
+   * Performs a lightweight version and necessity check for the requested action class.
+   * Implementations must not retain heavy file lists or invoke side-effectful process creation
+   * during evaluation.
+   */
+  TableActionEvaluation evaluate(ActionEvalContext context);
+
+  /**
+   * Plans 1..N {@code StagedTaskDescriptor}s (with optional {@link CapabilityTag} requirements) or
+   * a durable {@link ExternalAsyncJobSpec}.
+   */
+  TableActionPlan plan(ActionPlanContext context);
+
+  /**
+   * Creates a centralized committer for {@link ExecutionMode#OPTIMIZER_TASKS} actions requiring
+   * central AMS commit, or returns empty for non-central-commit actions.
+   */
+  Optional<TableOptimizingCommitter> createCommitter(ActionCommitContext context);
+
+  /**
+   * Returns {@code true} if {@code format} provides deterministic read-only publication probing
+   * capable of recovering an uncertain {@link CommitReceipt.State#IN_FLIGHT} receipt across crashes
+   * or timeouts.
+   */
+  default boolean supportsManagedCommitRecovery(TableFormat format) {
+    return false;
+  }
+
+  /**
+   * Returns a read-only publication probe used during {@code RECONCILING_COMMIT} to resolve an
+   * uncertain {@link CommitReceipt.State#IN_FLIGHT} receipt across crashes or I/O timeouts.
+   *
+   * <p>Implementations must only return {@link CommitPublicationProbe.ProbeOutcome#NOT_PUBLISHED}
+   * when metadata proves the prior commit attempt can never publish; transient metadata
+   * invisibility must return {@link CommitPublicationProbe.ProbeOutcome#INDETERMINATE}.
+   */
+  default CommitPublicationProbe publicationProbe(TableFormat format) {
+    return CommitPublicationProbe.unsupported();
+  }
+
+  /**
+   * Reconstructs an in-flight external asynchronous {@link TableProcess} from durable persistence
+   * during shard migration or AMS restart adoption.
+   */
+  default Optional<TableProcess> recoverExternalAction(
+      TableRuntime runtime, TableProcessStore store) throws RecoverProcessFailedException {
+    return Optional.empty();
+  }
+
+  /**
+   * Supplies available execution engines (such as local or remote Spark engines) to plugins that
+   * produce {@link ExecutionMode#EXTERNAL_ASYNC_ENGINE} plans.
+   */
+  default void availableExecuteEngines(Collection<ExecuteEngine> allAvailableEngines) {}
+}

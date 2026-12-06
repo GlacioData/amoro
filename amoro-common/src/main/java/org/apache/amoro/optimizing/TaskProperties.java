@@ -19,8 +19,12 @@
 package org.apache.amoro.optimizing;
 
 import org.apache.amoro.OptimizerProperties;
+import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.controlplane.spi.TableActionClass;
 
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 
 public class TaskProperties {
 
@@ -35,6 +39,12 @@ public class TaskProperties {
    * from the current one.
    */
   public static final String TASK_ATTEMPT_ID = "task-attempt-id";
+
+  /** Capability tag required by an optimizing task for heterogeneous optimizer routing. */
+  public static final String CAPABILITY_TAG = "amoro.task.capability";
+
+  /** Lifecycle action class name propagated to executors for metrics and timeout isolation. */
+  public static final String ACTION_CLASS = "amoro.task.action-class";
 
   public static final String EXTEND_DISK_STORAGE =
       OptimizerProperties.OPTIMIZER_EXTEND_DISK_STORAGE;
@@ -56,5 +66,39 @@ public class TaskProperties {
       processId = UNKNOWN_PROCESS_ID;
     }
     return processId;
+  }
+
+  /**
+   * Resolves the required {@link CapabilityTag} from task properties, defaulting to {@link
+   * CapabilityTag#CPU_GENERAL} when {@code properties} or the key is absent or blank.
+   */
+  public static CapabilityTag getCapabilityTag(Map<String, String> properties) {
+    if (properties == null) {
+      return CapabilityTag.CPU_GENERAL;
+    }
+    String raw = properties.get(CAPABILITY_TAG);
+    if (raw == null || raw.trim().isEmpty()) {
+      return CapabilityTag.CPU_GENERAL;
+    }
+    return CapabilityTag.of(raw);
+  }
+
+  /**
+   * Resolves the optional {@link TableActionClass} from task properties, returning empty if absent
+   * or unrecognized by this node version.
+   */
+  public static Optional<TableActionClass> getActionClass(Map<String, String> properties) {
+    if (properties == null) {
+      return Optional.empty();
+    }
+    String raw = properties.get(ACTION_CLASS);
+    if (raw == null || raw.trim().isEmpty()) {
+      return Optional.empty();
+    }
+    try {
+      return Optional.of(TableActionClass.valueOf(raw.trim().toUpperCase(Locale.ROOT)));
+    } catch (IllegalArgumentException ignored) {
+      return Optional.empty();
+    }
   }
 }

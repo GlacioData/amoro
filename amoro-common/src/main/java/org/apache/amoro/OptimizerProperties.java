@@ -18,6 +18,12 @@
 
 package org.apache.amoro;
 
+import org.apache.amoro.controlplane.spi.CapabilityTag;
+
+import java.util.Map;
+import java.util.Set;
+
+/** Property keys and defaults for optimizer containers, resource groups, and runtime nodes. */
 public class OptimizerProperties {
 
   // Resource properties
@@ -107,4 +113,21 @@ public class OptimizerProperties {
   public static final String DYNAMIC_ALLOCATION_DRAIN_TIMEOUT = "dynamic-allocation.drain-timeout";
 
   public static final String DYNAMIC_ALLOCATION_DRAIN_TIMEOUT_DEFAULT = "15min";
+
+  /**
+   * Comma-separated execution capabilities advertised in {@code OptimizerRegisterInfo.properties}.
+   */
+  public static final String OPTIMIZER_CAPABILITIES = "amoro.optimizer.capabilities";
+
+  /**
+   * Parses advertised optimizer capabilities from registration properties, defaulting to {@code
+   * {CapabilityTag.CPU_GENERAL}} when the property is missing or blank for rolling compatibility
+   * with legacy optimizers.
+   */
+  public static Set<CapabilityTag> parseCapabilities(Map<String, String> properties) {
+    if (properties == null) {
+      return CapabilityTag.parseSet(null);
+    }
+    return CapabilityTag.parseSet(properties.get(OPTIMIZER_CAPABILITIES));
+  }
 }
