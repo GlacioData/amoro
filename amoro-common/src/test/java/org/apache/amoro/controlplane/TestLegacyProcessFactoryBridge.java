@@ -97,15 +97,93 @@ import java.util.function.Function;
 public class TestLegacyProcessFactoryBridge {
 
   @Test
+  void planWithoutPinUsesUnknownRetentionOrder() {
+    StubTable table = new StubTable(TableFormat.PAIMON, "42", 1000L);
+    StubTableRuntime runtime =
+        new StubTableRuntime(
+            ServerTableIdentifier.of(22L, "cat", "db", "unpinned", TableFormat.PAIMON), table);
+    StubPlanner planner =
+        new StubPlanner(
+            true,
+            OptimizingType.MAJOR,
+            42L,
+            Collections.singletonList(new StubTask(22L)),
+            new StubFormatAnalysis());
+    LegacyProcessFactoryBridge bridge =
+        new LegacyProcessFactoryBridge(new RecordingOptimizingFactory(true, planner, null));
+    ActionDescriptor descriptor =
+        ActionDescriptor.builder(
+                TableActionClass.REWRITE_DATA, "rewrite-data", ActionUrgency.REWRITE)
+            .build();
+    TableActionPlan plan =
+        bridge.plan(ActionPlanContext.builder(runtime, descriptor).table(table).build());
+    assertTrue(plan.isReady());
+    assertEquals(
+        TableVersionStamp.UNKNOWN_ORDER, plan.getPinnedVersion().getRetentionOrderMillis());
+  }
+
+  @Test
+  public void testKnownCleanupMappingsCannotBypassPins() {
+    StubTable table = new StubTable(TableFormat.PAIMON, "100", 2000L);
+    StubTableRuntime runtime =
+        new StubTableRuntime(
+            ServerTableIdentifier.of(21L, "cat", "db", "protected_tbl", TableFormat.PAIMON), table);
+    for (Action action :
+        Arrays.asList(
+            IcebergActions.EXPIRE_SNAPSHOTS,
+            IcebergActions.CLEAN_ORPHAN,
+            IcebergActions.CLEAN_DANGLING_DELETE,
+            PaimonActions.CLEAN_ORPHANS,
+            IcebergActions.EXPIRE_DATA)) {
+      RecordingMaintenanceFactory factory =
+          new RecordingMaintenanceFactory(runtime, action, Action.register("punchlist-extra"));
+      LegacyProcessFactoryBridge bridge =
+          new LegacyProcessFactoryBridge(
+              factory, Collections.singletonMap(action, TableActionClass.SYNC_METADATA));
+      TableActionClass protectedClass =
+          new LegacyProcessFactoryBridge(factory).mapActionToClass(action);
+      assertEquals(protectedClass, bridge.mapActionToClass(action));
+      assertTrue(
+          bridge
+              .evaluate(
+                  ActionEvalContext.builder(runtime, protectedClass)
+                      .legacyAction(action)
+                      .activePins(
+                          Collections.singletonList(
+                              VersionPin.of(50L, TableActionClass.REWRITE_DATA, 100L, 2000L, 1L)))
+                      .build())
+              .isRetryable());
+      assertEquals(0, factory.triggerCalls.get());
+    }
+  }
+
+  @Test
   public void testTableFormatSerialVersionUidAndNoPreRegisteredLance() throws Exception {
     // Regression guard: TableFormat must preserve HEAD's implicit serialVersionUID and not eagerly
     // register "LANCE" before a Lance adapter module is installed.
     assertEquals(
         347323377192046471L, ObjectStreamClass.lookup(TableFormat.class).getSerialVersionUID());
-    assertNull(TableFormat.valueOf(FormatLifecyclePlugin.LANCE_FORMAT_NAME));
-    assertTrue(
-        Arrays.stream(TableFormat.values())
-            .noneMatch(f -> FormatLifecyclePlugin.LANCE_FORMAT_NAME.equals(f.name())));
+    try (java.net.URLClassLoader fresh =
+        new java.net.URLClassLoader(
+            new java.net.URL[] {
+              TableFormat.class.getProtectionDomain().getCodeSource().getLocation()
+            },
+            TableFormat.class.getClassLoader()) {
+          @Override
+          protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (!name.equals(TableFormat.class.getName())) {
+              return super.loadClass(name, resolve);
+            }
+            Class<?> type = findLoadedClass(name);
+            return type == null ? findClass(name) : type;
+          }
+        }) {
+      Class<?> tableFormat = fresh.loadClass(TableFormat.class.getName());
+      assertNull(
+          tableFormat
+              .getMethod("valueOf", String.class)
+              .invoke(null, FormatLifecyclePlugin.LANCE_FORMAT_NAME));
+    }
 
     ByteArrayOutputStream bytesOut = new ByteArrayOutputStream();
     try (ObjectOutputStream oos = new ObjectOutputStream(bytesOut)) {
@@ -131,7 +209,6 @@ public class TestLegacyProcessFactoryBridge {
             .build();
     assertTrue(lancePolicy.conflictsWith(rewrite, index));
     assertFalse(bridge.conflictPolicy(TableFormat.ICEBERG).conflictsWith(rewrite, index));
-    assertNull(TableFormat.valueOf(FormatLifecyclePlugin.LANCE_FORMAT_NAME));
   }
 
   @Test
@@ -164,7 +241,7 @@ public class TestLegacyProcessFactoryBridge {
 
     // 1. Ineligible runtime short-circuits without calling loadTable() or createPlanner()
     factory.eligible = false;
-    TableVersionStamp snap42 = TableVersionStamp.singleDomain(42L, 1000L);
+    TableVersionStamp snap42 = TableVersionStamp.singleDomain(42L, 987L);
     TableActionEvaluation ineligible =
         bridge.evaluate(
             ActionEvalContext.builder(runtime, TableActionClass.REWRITE_DATA)
@@ -213,6 +290,7 @@ public class TestLegacyProcessFactoryBridge {
     assertTrue(plan.isReady());
     assertEquals(ExecutionMode.OPTIMIZER_TASKS, plan.getMode());
     assertEquals(99L, plan.getPlannedProcessId());
+    assertEquals(987L, plan.getPinnedVersion().getRetentionOrderMillis());
     assertTrue(plan.isRequiresCentralCommit());
     assertEquals(1, plan.getTasks().size());
     assertSame(task, plan.getTasks().get(0));
@@ -229,6 +307,8 @@ public class TestLegacyProcessFactoryBridge {
                 .build());
     assertTrue(drifted.isReplanRequired());
     assertFalse(drifted.isReady());
+    assertEquals(
+        TableVersionStamp.UNKNOWN_ORDER, drifted.getPinnedVersion().getRetentionOrderMillis());
     assertEquals(2, planner.planCalls.get());
     assertEquals(2, planner.closeCalls.get());
 

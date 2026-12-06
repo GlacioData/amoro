@@ -47,6 +47,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -106,7 +107,7 @@ public final class LegacyProcessFactoryBridge implements FormatLifecyclePlugin {
 
   /**
    * Creates a bridge with explicit {@link Action} to {@link TableActionClass} overrides checked
-   * prior to the default mapping rules.
+   * prior to the default mapping rules, while retaining pin protection for known actions.
    */
   public LegacyProcessFactoryBridge(
       ProcessFactory delegate, Map<Action, TableActionClass> customActionMappings) {
@@ -300,11 +301,11 @@ public final class LegacyProcessFactoryBridge implements FormatLifecyclePlugin {
   /** Maps a legacy {@link Action} into the unified {@link TableActionClass}. */
   public TableActionClass mapActionToClass(Action action) {
     Objects.requireNonNull(action, "action must not be null");
+    TableActionClass mapped = DEFAULT_ACTION_MAPPINGS.get(action);
     TableActionClass custom = customActionMappings.get(action);
-    if (custom != null) {
+    if (custom != null && (!requiresPinProtection(mapped) || requiresPinProtection(custom))) {
       return custom;
     }
-    TableActionClass mapped = DEFAULT_ACTION_MAPPINGS.get(action);
     if (mapped != null) {
       return mapped;
     }
@@ -436,11 +437,16 @@ public final class LegacyProcessFactoryBridge implements FormatLifecyclePlugin {
       }
       long resultProcessId =
           planResult.getProcessId() >= 0L ? planResult.getProcessId() : plannerProcessId;
-      TableVersionStamp planVersion = buildPlanVersionStamp(planResult);
       TableVersionStamp expectedPin = context.getExpectedPinnedVersion();
+      TableVersionStamp planVersion = buildPlanVersionStamp(planResult);
       if (!expectedPin.isEmpty() && !expectedPin.agreesWith(planVersion)) {
         return TableActionPlan.replanRequired(
             descriptor, ExecutionMode.OPTIMIZER_TASKS, planVersion, resultProcessId);
+      }
+      if (!expectedPin.isEmpty()) {
+        planVersion =
+            TableVersionStamp.of(
+                planVersion.getDomainVersions(), expectedPin.getRetentionOrderMillis(), null);
       }
       List<? extends StagedTaskDescriptor<?, ?, ?>> tasks =
           planResult.getTasks() != null ? planResult.getTasks() : Collections.emptyList();
@@ -591,14 +597,21 @@ public final class LegacyProcessFactoryBridge implements FormatLifecyclePlugin {
   }
 
   private static TableVersionStamp buildPlanVersionStamp(OptimizingPlanResult<?> planResult) {
-    long orderMillis = Math.max(0L, planResult.getPlanTime());
     long baseOrSingle = planResult.getTargetSnapshotId();
     long change = planResult.getTargetChangeSnapshotId();
     if (change >= 0L) {
-      return TableVersionStamp.dualDomain(baseOrSingle, change, orderMillis);
+      Map<String, Long> domains = new LinkedHashMap<>();
+      if (baseOrSingle >= 0L) {
+        domains.put(TableVersionStamp.BASE_DOMAIN, baseOrSingle);
+      }
+      domains.put(TableVersionStamp.CHANGE_DOMAIN, change);
+      return TableVersionStamp.of(domains, TableVersionStamp.UNKNOWN_ORDER, null);
     }
     if (baseOrSingle >= 0L) {
-      return TableVersionStamp.singleDomain(baseOrSingle, orderMillis);
+      return TableVersionStamp.of(
+          Collections.singletonMap(TableVersionStamp.DEFAULT_DOMAIN, baseOrSingle),
+          TableVersionStamp.UNKNOWN_ORDER,
+          null);
     }
     return TableVersionStamp.empty();
   }

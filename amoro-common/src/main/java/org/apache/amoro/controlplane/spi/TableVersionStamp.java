@@ -178,9 +178,9 @@ public final class TableVersionStamp implements Serializable {
 
     MixedSnapshotAccessor mixedAccessor = MIXED_SNAPSHOT_ACCESSORS.get(snapshot.getClass());
     if (mixedAccessor.isSupported()) {
-      long baseId = mixedAccessor.readBaseSnapshotId(snapshot);
-      long changeId = mixedAccessor.readChangeSnapshotId(snapshot);
-      if (baseId >= 0L || changeId >= 0L) {
+      Long baseId = mixedAccessor.readBaseSnapshotId(snapshot);
+      Long changeId = mixedAccessor.readChangeSnapshotId(snapshot);
+      if (baseId != null && changeId != null && (baseId >= 0L || changeId >= 0L)) {
         return dualDomain(baseId, changeId, orderMillis, fingerprint);
       }
     }
@@ -211,7 +211,11 @@ public final class TableVersionStamp implements Serializable {
           Objects.requireNonNull(versionId, "domain versionId must not be null");
           Preconditions.checkArgument(
               versionId >= 0L, "domain '%s' versionId must be >= 0, got %s", domain, versionId);
-          copy.put(domain.trim(), versionId);
+          String normalized = domain.trim();
+          Preconditions.checkArgument(
+              copy.putIfAbsent(normalized, versionId) == null,
+              "Duplicate version domain '%s'",
+              normalized);
         });
     return Collections.unmodifiableMap(copy);
   }
@@ -317,7 +321,6 @@ public final class TableVersionStamp implements Serializable {
         if (returnType != long.class && returnType != Long.class) {
           return null;
         }
-        method.setAccessible(true);
         return method;
       } catch (NoSuchMethodException | SecurityException ignored) {
         return null;
@@ -328,19 +331,30 @@ public final class TableVersionStamp implements Serializable {
       return baseIdMethod != null && changeIdMethod != null;
     }
 
-    private long readBaseSnapshotId(TableSnapshot snapshot) {
+    @Nullable
+    private Long readBaseSnapshotId(TableSnapshot snapshot) {
       return invokeLongGetter(baseIdMethod, snapshot);
     }
 
-    private long readChangeSnapshotId(TableSnapshot snapshot) {
+    @Nullable
+    private Long readChangeSnapshotId(TableSnapshot snapshot) {
       return invokeLongGetter(changeIdMethod, snapshot);
     }
 
-    private static long invokeLongGetter(Method method, TableSnapshot snapshot) {
+    @Nullable
+    private static Long invokeLongGetter(Method method, TableSnapshot snapshot) {
       try {
-        Object value = method.invoke(snapshot);
+        Object value;
+        try {
+          value = method.invoke(snapshot);
+        } catch (IllegalAccessException inaccessible) {
+          method.setAccessible(true);
+          value = method.invoke(snapshot);
+        }
         return value instanceof Number ? ((Number) value).longValue() : -1L;
-      } catch (IllegalAccessException | InvocationTargetException ex) {
+      } catch (IllegalAccessException | SecurityException inaccessible) {
+        return null;
+      } catch (InvocationTargetException ex) {
         throw new IllegalStateException(
             "Failed to inspect dual-domain snapshot getter "
                 + method.getName()

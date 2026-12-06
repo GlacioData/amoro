@@ -113,7 +113,15 @@ public final class ActionDescriptor implements Serializable {
       return null;
     }
     String trimmed = scopeKey.trim();
-    return trimmed.isEmpty() ? null : trimmed;
+    int end = trimmed.length();
+    while (end > 0) {
+      char trailing = trimmed.charAt(end - 1);
+      if (trailing != '/' && trailing > ' ') {
+        break;
+      }
+      end--;
+    }
+    return end == 0 ? null : trimmed.substring(0, end);
   }
 
   public TableActionClass getActionClass() {

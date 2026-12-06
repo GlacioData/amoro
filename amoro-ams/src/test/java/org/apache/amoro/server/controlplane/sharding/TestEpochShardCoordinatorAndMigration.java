@@ -102,6 +102,7 @@ class TestEpochShardCoordinatorAndMigration extends PersistentBase {
 
   @BeforeAll
   static void observeRuntimePageReads() {
+    DATABASE.clear();
     SqlSessionFactoryProvider.getInstance()
         .get()
         .getConfiguration()

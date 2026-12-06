@@ -38,13 +38,18 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 
 public final class ControlPlaneDerbyFixture extends PersistentBase {
-  static {
-    new DerbyPersistence();
+  private static final Database DATABASE = new Database();
+
+  public static void clearAll() {
+    DATABASE.clear();
   }
 
   public ServerTableIdentifier createTable(String name, long epoch) {
-    ServerTableIdentifier id =
-        ServerTableIdentifier.of("catalog", "database", name, TableFormat.ICEBERG);
+    return createTable(name, TableFormat.ICEBERG, epoch);
+  }
+
+  public ServerTableIdentifier createTable(String name, TableFormat format, long epoch) {
+    ServerTableIdentifier id = ServerTableIdentifier.of("catalog", "database", name, format);
     write(TableMetaMapper.class, mapper -> mapper.insertTable(id));
     TableRuntimeMeta meta = new TableRuntimeMeta();
     meta.setTableId(id.getId());
@@ -94,5 +99,11 @@ public final class ControlPlaneDerbyFixture extends PersistentBase {
 
   public <M, T> T read(Class<M> mapper, Function<M, T> read) {
     return getAs(mapper, read);
+  }
+
+  private static final class Database extends DerbyPersistence {
+    void clear() {
+      after();
+    }
   }
 }

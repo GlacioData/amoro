@@ -48,6 +48,48 @@ import java.util.Set;
 public class TestCommitReceiptAndVersionPin {
 
   @Test
+  void publicMixedGettersWorkWhenAccessChecksCannotBeSuppressed() {
+    TableSnapshot snapshot = new PublicMixedSnapshotStub();
+    SecurityManager previous = System.getSecurityManager();
+    SecurityManager restricted =
+        new SecurityManager() {
+          @Override
+          public void checkPermission(java.security.Permission permission) {
+            if (permission instanceof java.lang.reflect.ReflectPermission
+                && "suppressAccessChecks".equals(permission.getName())) {
+              for (Class<?> caller : getClassContext()) {
+                if (caller
+                    .getName()
+                    .equals(TableVersionStamp.class.getName() + "$MixedSnapshotAccessor")) {
+                  throw new SecurityException("Snapshot access must use public getters");
+                }
+              }
+            }
+            if (previous != null) {
+              previous.checkPermission(permission);
+            }
+          }
+        };
+    TableVersionStamp stamp;
+    System.setSecurityManager(restricted);
+    try {
+      stamp = TableVersionStamp.fromSnapshot(snapshot);
+    } finally {
+      System.setSecurityManager(previous);
+    }
+    assertEquals(51L, stamp.versionOf(TableVersionStamp.BASE_DOMAIN).get().longValue());
+    assertEquals(123L, stamp.versionOf(TableVersionStamp.CHANGE_DOMAIN).get().longValue());
+  }
+
+  @Test
+  public void testRejectsDuplicateNormalizedVersionDomains() {
+    java.util.Map<String, Long> domains = new java.util.LinkedHashMap<>();
+    domains.put("change", 10L);
+    domains.put(" change ", 11L);
+    assertThrows(IllegalArgumentException.class, () -> new TableVersionStamp(domains, 20L, null));
+  }
+
+  @Test
   public void testCommitReceiptBindingOwnershipAndStateTransitions() {
     CommitReceipt unbound = CommitReceipt.unbound();
     assertEquals(0L, unbound.getProcessId());
@@ -434,7 +476,23 @@ public class TestCommitReceiptAndVersionPin {
     return new LegacyMixedSnapshotStub(id, commitTime, baseSnapshotId, changeSnapshotId);
   }
 
-  private static final class LegacyMixedSnapshotStub implements TableSnapshot {
+  public static final class PublicMixedSnapshotStub extends LegacyMixedSnapshotStub {
+    public PublicMixedSnapshotStub() {
+      super("snap123_snap51", 6000L, 51L, 123L);
+    }
+
+    @Override
+    public long getBaseSnapshotId() {
+      return super.getBaseSnapshotId();
+    }
+
+    @Override
+    public long getChangeSnapshotId() {
+      return super.getChangeSnapshotId();
+    }
+  }
+
+  private static class LegacyMixedSnapshotStub implements TableSnapshot {
     private final String id;
     private final long commitTime;
     private final long baseSnapshotId;

@@ -38,8 +38,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -183,7 +185,9 @@ class TestTableControlEnvelopeAndConfigPool {
   @Test
   void registersBuiltInAndCustomFormatsUpToByteCapacity() {
     FormatCodeRegistry registry = new FormatCodeRegistry();
+    Set<String> registered = new HashSet<>();
     for (TableFormat format : TableFormat.values()) {
+      registered.add(format.name());
       assertEquals(format.name(), registry.resolve(registry.register(format.name())));
     }
     assertEquals("HUDI", registry.resolve(registry.register("HUDI")));
@@ -191,7 +195,9 @@ class TestTableControlEnvelopeAndConfigPool {
     assertEquals(lance, registry.register(new String("LANCE")));
     assertEquals("LANCE", registry.resolve(lance));
 
-    int formats = lance;
+    registered.add("HUDI");
+    registered.add("LANCE");
+    int formats = registered.size();
     while (formats < 127) {
       assertEquals(formats + 1, registry.register("CUSTOM_" + formats));
       formats++;

@@ -93,6 +93,9 @@ public final class TableActionPlan {
     Preconditions.checkArgument(
         maxTaskRetries >= 0, "maxTaskRetries must be >= 0, got %s", maxTaskRetries);
 
+    this.fromSequence = immutableSequenceMap(fromSequence);
+    this.toSequence = immutableSequenceMap(toSequence);
+
     if (status != PlanStatus.READY) {
       Preconditions.checkArgument(
           tasks == null || tasks.isEmpty(),
@@ -133,8 +136,6 @@ public final class TableActionPlan {
     }
 
     this.plannedProcessId = plannedProcessId;
-    this.fromSequence = immutableSequenceMap(fromSequence);
-    this.toSequence = immutableSequenceMap(toSequence);
     this.maxTaskRetries = maxTaskRetries;
   }
 

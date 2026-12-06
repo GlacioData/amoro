@@ -78,6 +78,47 @@ import java.util.function.Function;
 public class TestActionConflictPolicyAndCapability {
 
   @Test
+  public void testTrailingScopeSeparatorsPreserveOverlap() {
+    ActionDescriptor parent =
+        ActionDescriptor.builder(TableActionClass.REWRITE_DATA, "rewrite", ActionUrgency.REWRITE)
+            .scopeKey(" dt=1// / ")
+            .build();
+    ActionDescriptor child =
+        ActionDescriptor.builder(TableActionClass.REWRITE_DATA, "rewrite", ActionUrgency.REWRITE)
+            .scopeKey("dt=1/bucket=2")
+            .build();
+    assertEquals("dt=1", parent.getScopeKey());
+    assertTrue(ActionConflictPolicy.defaultBaseline().conflictsWith(parent, child));
+  }
+
+  @Test
+  public void testInvalidSequenceMapsLeaveEveryTaskUnchanged() {
+    ActionDescriptor descriptor =
+        ActionDescriptor.builder(TableActionClass.REWRITE_DATA, "rewrite", ActionUrgency.REWRITE)
+            .build();
+    for (boolean invalidFrom : Arrays.asList(true, false)) {
+      StagedTaskDescriptor<String, String, String> first = new SimpleTask(1L, null);
+      StagedTaskDescriptor<String, String, String> second =
+          new SimpleTask(1L, Collections.emptyMap());
+      Map<String, Long> invalid = Collections.singletonMap("dt=1", null);
+      assertThrows(
+          NullPointerException.class,
+          () ->
+              TableActionPlan.optimizerTasks(
+                  descriptor,
+                  TableVersionStamp.singleDomain(1L, 1L),
+                  1L,
+                  true,
+                  Arrays.asList(first, second),
+                  invalidFrom ? invalid : null,
+                  invalidFrom ? null : invalid,
+                  0));
+      assertNull(first.getProperties());
+      assertTrue(second.getProperties().isEmpty());
+    }
+  }
+
+  @Test
   public void testCapabilityTagNormalizationCanonicalFormattingAndLegacyFallbacks() {
     assertSame(CapabilityTag.CPU_GENERAL, CapabilityTag.of("CPU_GENERAL"));
     assertSame(CapabilityTag.CPU_GENERAL, CapabilityTag.of(" cpu-general "));
