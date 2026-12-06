@@ -198,5 +198,9 @@ ALTER TABLE resource
 | **`PR-03`** | `amoro-ams`（`controlplane/scheduler/`, `controlplane/envelope/`, `scheduler/PeriodicTableScheduler`） | `amoro-format-*`, `amoro-optimizer`, `amoro-web` |
 | **`PR-04`** | `amoro-ams`（`controlplane/reconcile/`, `controlplane/dispatch/`, `controlplane/commit/`, `optimizing/`, `table/DefaultTableRuntime`, `process/`） | `amoro-optimizer`, `amoro-web`, Thrift IDL |
 | **`PR-05`** | `amoro-ams`（`ha/`, `AmsAssignService`, `table/DefaultTableService`, `resource/`, `manager/`, `dashboard/controller/Optimizer*`） | `amoro-format-*`, `amoro-optimizer`, `amoro-web` |
-| **`PR-06`** | `amoro-format-iceberg`, `amoro-format-mixed`, `amoro-format-paimon`（+ `amoro-ams` 桥接移除旧格式硬编码） | `amoro-optimizer`, `amoro-web`, Thrift IDL |
-| **`PR-07`** | `amoro-common`（Lance 插件测试契约套件）, `amoro-ams`（10w 表基准与 15 项混沌验证测试套件）, `amoro-format-lance`（若合入分支后挂载适配器） | Thrift IDL, `amoro-web` |
+| **`PR-06`** | `amoro-format-iceberg` / `amoro-format-mixed` / `amoro-format-paimon` **仅限薄层控制面适配器**（`FormatLifecyclePlugin` 桥接、`CommitPublicationProbe` 只读委托、`VersionPin` 下界接入）+ `amoro-ams` 移除旧格式硬编码 | **严格禁止修改既有 Iceberg / Mixed / Paimon 具体 Compaction / Rewrite 规划器、执行器、分桶恢复、DV 维护与文件合并内核算法类**；禁止触碰 `amoro-optimizer`、`amoro-web`、Thrift IDL |
+| **`PR-07`** | `amoro-common`（Lance 插件测试契约套件）, `amoro-ams`（10w 表基准与 15 项混沌验证测试套件）, `amoro-format-lance`（若合入分支后挂载适配器） | Thrift IDL, `amoro-web`, 既有 Iceberg / Paimon Compaction 内核 |
+
+### 逐步强制本地提交门禁（`DR-002`）
+
+- 每一个步骤（`PR-01 ~ PR-07`）在通过 `spotless:apply checkstyle:check`、对应模块 JUnit 5 回归、白名单审计与对抗审查 `APPROVE` 后，**必须立即向本地分支 `feat/ams-scheduling-control-plane` 生成一次独立 `git commit`**，不得将多步改动合并延迟提交，且严禁未经明确授权执行 `git push`。

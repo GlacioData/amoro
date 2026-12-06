@@ -32,7 +32,7 @@
 3. **`PR-03`（`amoro-ams` 十万表极简常驻信封与 O(1) 单飞调和邮箱引擎）**：实现定长标量 `TableControlEnvelope`（$\le 512\text{ B/表}$，配套 `ConfigProfilePool` 享元池将十万表常驻压至 `<64MB`）、每表至多 1 槽的 `SingleFlightMailBoxScheduler`（3 态原子邮箱 + `dirtyWakeup` 零漏唤醒 + 斐波那契退避抖动 + 冷表启动打散）、有界异步执行池（`EvalPlanPool`、`CommitProbePool`、`AsyncExternalPoller`，彻底消灭 `TableProcessExecutor` 阻塞 `Thread.sleep(5000)` 饥饿与瞬时 `UNKNOWN` 丢句柄，根除 TLA-06 & TLA-13），并在过渡期修复 `PeriodicTableScheduler` 身份校验防止切桶饥饿。
 4. **`PR-04`（`amoro-ams` 统一声明式状态机、`ReadyProcessRing` 与全格式受栅栏提交协议）**：以纯状态机 `TableLifecycleController` + `ToIdle/ToEvaluating/ToPlanning/ToExecuting/ToCommitting/ToReconcilingCommit/ToDraining` 接管表全生命周期，根除 `DefaultTableRuntime.dispose()` `L2 -> L1` ABBA 死锁；落地 `ActionArbiter`（统一执行冲突矩阵、紧迫度仲裁、`VersionPin` 保护与 `TableBlocker` 双向栅栏）；落地按 `(groupName, capabilityTag)` 分区的 $O(\log K_{\text{ready}})$ `ReadyProcessRing` 与先落库 CAS 后出队的原子 `pollTask`（根除 TLA-04 与 `3s` 锁空等，清理 `PartialCommit` 并发竞态）；落地全格式 `FencedCommitCoordinator`（根除幽灵提交 TLA-01、`hasCommitted` 畸形行 TLA-03 与 `+pid` 永久死锁 TLA-07）；统一控制台取消与统计分类隔离。
 5. **`PR-05`（`amoro-ams` 可自愈 HA 租约、分片世代强隔离与两阶段执行资源状态机）**：移除 `DataBaseHighAvailabilityContainer.leadershipRevoked` 永久自杀门闩并解耦节点心跳上报（根除 TLA-09 & TLA-11）；以 `EpochShardCoordinator` 替代非原子多节点写并修复 `syncBucketTables` 空分片早退双主漏洞（根除 TLA-08）；区分 `TABLE_DROPPED` 与 `SHARD_MIGRATED` 实现无损脱离/领养（根除 TLA-14）并为每个分片归属节点独立开启任务超时检测；落地 `TwoPhaseResourceManager`（`PROVISIONING -> AUTHENTICATED -> DRAINING -> RELEASED` 杜绝容器风暴、支持一键释放未认证卡死容器、主动释放同步驱逐授权）与切主心跳水合（根除 TLA-10）。
-6. **`PR-06`（Iceberg / Mixed / Paimon 格式插件全面适配统一控制面）**：为 `amoro-format-iceberg`、`amoro-format-mixed` 与 `amoro-format-paimon` 实现标准 `FormatLifecyclePlugin`、`CommitPublicationProbe` 与 `VersionPin` 接入（Iceberg 快照 summary `amoro.process-id` 探测、Mixed-Hive 写前栅栏防误删、Paimon PK/Append 守卫接入确定性 `RECONCILING_COMMIT` 自愈、全格式快照过期与孤儿清理消费持久化 `minPinnedVersion` 彻底消除 TLA-15 NPE 与校验链截断）。
+6. **`PR-06`（Iceberg / Mixed / Paimon 薄层契约适配 — 零改动既有 Compaction 内核）**：严格遵循 `DR-001`，**绝不修改** Iceberg、Mixed 与 Paimon 既有的具体 Compaction / Rewrite 规划与执行内核算法（文件重写、分桶恢复、DV 维护、小文件筛选等原样复用）；格式模块侧仅新增极薄的适配桥接类对接 `FormatLifecyclePlugin`（委托既有 `ProcessFactory` / Planner / Committer）、封装只读 `CommitPublicationProbe`（Iceberg 读快照 summary `amoro.process-id`；Paimon 委托既有 `PaimonPrimaryKeyCommitGuard` / `PaimonFixedBucketCommitGuard` 只读探测接口使悬空 `IN_FLIGHT` 存证确定性收敛），并让快照过期维护入口消费持久化 `minPinnedVersion` 下界（根除 TLA-15 NPE 与校验链截断）。
 7. **`PR-07`（Lance 格式接入契约套件、十万表压测与 15 项混沌验证门禁）**：在 `amoro-common` / `amoro-ams` 提供面向 `amoro-format-lance` 的完整契约测试套件（验证 Fragment Compaction vs `GPU_VECTOR` 向量索引冲突串行、能力标签路由、Dataset Manifest Version Pinning 与 Transaction UUID `PublicationProbe`），构建十万表常驻内存/派发 P99 基准测试与针对全部 `TLA-01 ~ TLA-15` 的自动化故障注入混沌回归套件。
 
 ---
@@ -65,7 +65,7 @@
 | **Thrift 与存量升级零破坏**：不改 Thrift IDL 字段号，DB 演进纯增量带安全默认值，支持旧版 Optimizer 滚动共存 | PASS | PASS（`contracts/` 第三节验证零 IDL 变更；`data-model.md` 第三/七节所有新增列均具安全默认值且三库对齐） |
 | **TLA+ 形式化不变量一一落地**：全部 13 条 Safety 不变式与 1 条 Temporal Liveness 定理均有明确代码级强制原语 | PASS | PASS（`data-model.md` 与 `contracts/` 将 `afterCommit`、`shard_epoch`/`state_version` CAS、`CommitReceipt` + `PublicationProbe`、`VersionPin` 与 `bucket_shard_epoch` 完整映射） |
 | **100k 表内存与复杂度硬约束**：避免在常驻信封引入重型对象或 $O(N)$ 全表扫描 | PASS | PASS（`TableControlEnvelope <= 512B` + `ConfigProfilePool` 享元 + `idx_bucket_id` 索引 + $O(\log K_{\text{ready}})$ `ReadyProcessRing`） |
-| **工作区安全、代码风格与异构红蓝对抗**：禁止污染主工作区、每 PR 独立干净 worktree、ASF Header + Spotless + Checkstyle + 跨模型盲审 | PASS | PASS（下文已按 `amoro-codex-dispatch` 锁定每个 PR 的 Author/Reviewer 路由及白名单校验脚本） |
+| **工作区安全、薄适配红线、逐步本地提交与异构红蓝对抗**：禁止污染主工作区、零改动既有 Iceberg/Paimon Compaction 核心算法（`DR-001`）、每步验证闭环后强制立即本地提交至 `feat/ams-scheduling-control-plane`（`DR-002`）、ASF Header + Spotless + Checkstyle + 跨模型盲审 | PASS | PASS（`plan.md` 与 `contracts/` 已明确锁定 `PR-06` 仅含薄层适配器白名单及 `PR-01 ~ PR-07` 逐步强制本地 `git commit` 门禁） |
 
 ---
 
@@ -183,7 +183,10 @@ amoro-ams/src/test/.../controlplane/                     # [PR-07] 10w 表堆/�
 
 ## Dynamic Model Routing & 7-PR Delivery Plan (`amoro-codex-dispatch`)
 
-严格遵循 `amoro-codex-dispatch` 异构红蓝对抗铁律（Coordinator Gemini 仅负责 Spec/Plan/Worktree 编排、审核裁决与本地提交；Author 与 Reviewer 跨模型家族配对；P0 数据正确性与核心并发路径启用 **Dual-Blind 双盲审查**）：
+严格遵循 `amoro-codex-dispatch` 治理铁律与用户强约束 **`DR-001 ~ DR-003`**：
+- **既有格式薄适配红线（`DR-001`）**：`PR-01 ~ PR-05` 专注打磨通用控制面框架，`PR-06` 在 Iceberg / Mixed / Paimon 侧仅做极薄的 SPI 适配器封装，**严禁触碰既有 Compaction / Rewrite 规划、文件重写与 DV 执行算法类**；
+- **逐步强制本地提交纪律（`DR-002`）**：每完成一个 PR 步骤（`PR-01` → `PR-02` → … → `PR-07`），通过 Spotless + Checkstyle + 模块回归 + 跨模型审查 `APPROVE` 后，**必须立即在 `feat/ams-scheduling-control-plane` 本地执行 `git commit` 固化该步成果**，再基于最新 commit 推进下一步；
+- **异构红蓝对抗**：Coordinator Gemini 仅负责 Spec/Plan/Worktree 编排、审核裁决与每步本地提交；Author 与 Reviewer 跨模型家族配对；P0 数据正确性与核心并发路径启用 **Dual-Blind 双盲审查**：
 
 | PR 单元 | 覆盖 User Story / 核心目标 | 指定 Author 引擎 | 指定 Adversarial Reviewer | 路由理由 |
 | :--- | :--- | :--- | :--- | :--- |
