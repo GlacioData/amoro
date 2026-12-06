@@ -33,6 +33,7 @@
 | [tla/AmoroDualTrackProcess_Fixed.cfg](./tla/AmoroDualTrackProcess_Fixed.cfg) | 双轨通用流程模块 `TARGET_FIXED` 穷举模型检验配置 |
 | [tla/run-tlc-verification.sh](./tla/run-tlc-verification.sh) | 一键运行 `TARGET_FIXED` 全状态穷举验证与 `DEV_AS_BUILT` 15 项反例复现的可复现脚本 |
 | [03-tlc-counterexample-traces.md](./03-tlc-counterexample-traces.md) | 官方 `tlc2.TLC` 实机生成的 15 条 `DEV_AS_BUILT` 最短反例路径摘要 |
+| [04-control-plane-refactoring-comparison-and-evidence.md](./04-control-plane-refactoring-comparison-and-evidence.md) | 声明式调度控制面重构全景对比、第一性原理释义、15+1 项缺陷根除对照、10 万表性能实测与 531/531 全量验收证据 |
 
 ## 快速复现验证
 
