@@ -23,7 +23,10 @@ import static org.apache.amoro.utils.MixedTableUtil.BLOB_TYPE_OPTIMIZED_SEQUENCE
 
 import org.apache.amoro.IcebergFileEntry;
 import org.apache.amoro.config.DataExpirationConfig;
+import org.apache.amoro.controlplane.spi.TableVersionStamp;
+import org.apache.amoro.controlplane.spi.VersionPin;
 import org.apache.amoro.data.FileNameRules;
+import org.apache.amoro.formats.iceberg.controlplane.VersionPinRetentionGuard;
 import org.apache.amoro.maintainer.MaintainerMetrics;
 import org.apache.amoro.maintainer.TableMaintainer;
 import org.apache.amoro.maintainer.TableMaintainerContext;
@@ -31,6 +34,7 @@ import org.apache.amoro.scan.TableEntriesScan;
 import org.apache.amoro.shade.guava32.com.google.common.annotations.VisibleForTesting;
 import org.apache.amoro.shade.guava32.com.google.common.base.Strings;
 import org.apache.amoro.shade.guava32.com.google.common.collect.ImmutableMap;
+import org.apache.amoro.shade.guava32.com.google.common.collect.ImmutableSet;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Iterables;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Maps;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Sets;
@@ -60,10 +64,14 @@ import org.apache.iceberg.util.StructLikeMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -123,25 +131,45 @@ public class MixedTableMaintainer implements TableMaintainer {
 
   @Override
   public Map<String, String> expireSnapshots() {
+    return expireSnapshots(Collections.emptyList());
+  }
+
+  /**
+   * Expires snapshots across Mixed {@code change} and {@code base} stores while preserving any
+   * snapshot or retention boundary protected by active {@link VersionPin}s ({@code TLA-15}).
+   */
+  public Map<String, String> expireSnapshots(@Nullable Collection<VersionPin> activePins) {
     Map<String, String> result = Maps.newHashMap();
     if (changeMaintainer != null) {
-      result.putAll(changeMaintainer.expireSnapshots());
+      result.putAll(changeMaintainer.expireSnapshots(activePins));
     }
-    baseMaintainer
-        .expireSnapshots()
-        .forEach(
-            (k, v) ->
-                result.merge(
-                    k, v, (a, b) -> String.valueOf(Long.parseLong(a) + Long.parseLong(b))));
+    mergeExpirationCounts(result, baseMaintainer.expireSnapshots(activePins));
     return result;
+  }
+
+  private static void mergeExpirationCounts(
+      Map<String, String> target, Map<String, String> addition) {
+    addition.forEach(
+        (k, v) ->
+            target.merge(k, v, (a, b) -> String.valueOf(Long.parseLong(a) + Long.parseLong(b))));
   }
 
   @VisibleForTesting
   protected void expireSnapshots(long mustOlderThan, int minCount) {
+    expireSnapshots(mustOlderThan, minCount, Collections.emptyList());
+  }
+
+  /**
+   * Expires snapshots older than {@code mustOlderThan} across Mixed stores after clamping against
+   * domain-specific active {@link VersionPin} boundaries.
+   */
+  @VisibleForTesting
+  public void expireSnapshots(
+      long mustOlderThan, int minCount, @Nullable Collection<VersionPin> activePins) {
     if (changeMaintainer != null) {
-      changeMaintainer.expireSnapshots(mustOlderThan, minCount);
+      changeMaintainer.expireSnapshots(mustOlderThan, minCount, activePins);
     }
-    baseMaintainer.expireSnapshots(mustOlderThan, minCount);
+    baseMaintainer.expireSnapshots(mustOlderThan, minCount, activePins);
   }
 
   @Override
@@ -379,6 +407,11 @@ public class MixedTableMaintainer implements TableMaintainer {
     }
 
     @Override
+    protected String versionDomain() {
+      return TableVersionStamp.CHANGE_DOMAIN;
+    }
+
+    @Override
     @VisibleForTesting
     public void expireSnapshots(long mustOlderThan, int minCount) {
       expireFiles(mustOlderThan);
@@ -386,18 +419,60 @@ public class MixedTableMaintainer implements TableMaintainer {
     }
 
     @Override
+    @VisibleForTesting
+    public void expireSnapshots(
+        long mustOlderThan, int minCount, @Nullable Collection<VersionPin> activePins) {
+      long protectedOlderThan =
+          VersionPinRetentionGuard.effectiveExpireOlderThan(
+              table, mustOlderThan, activePins, protectedVersionDomains());
+      if (!VersionPinRetentionGuard.canSafelyExpireSnapshots(
+          table, protectedOlderThan, activePins, protectedVersionDomains())) {
+        LOG.info(
+            "Defer change-table snapshot expiration for table {} because active VersionPins cannot be proven safe against branch/ref retention policies",
+            table.name());
+        return;
+      }
+      expireFiles(protectedOlderThan);
+      super.expireSnapshots(protectedOlderThan, minCount, activePins);
+    }
+
+    @Override
     public Map<String, String> expireSnapshots() {
+      return expireSnapshots(Collections.emptyList());
+    }
+
+    @Override
+    public Map<String, String> expireSnapshots(@Nullable Collection<VersionPin> activePins) {
       if (!expireSnapshotEnabled()) {
         return Maps.newHashMap();
       }
       long now = System.currentTimeMillis();
-      expireFiles(now - getSnapshotsKeepTime());
+      long ttlCutoff =
+          VersionPinRetentionGuard.effectiveExpireOlderThan(
+              table, now - getSnapshotsKeepTime(), activePins, protectedVersionDomains());
+      long mustOlderCutoff = mustOlderThan(now, activePins);
+      long safetyCutoff = Math.min(ttlCutoff, mustOlderCutoff);
+      if (!VersionPinRetentionGuard.canSafelyExpireSnapshots(
+          table, safetyCutoff, activePins, protectedVersionDomains())) {
+        LOG.info(
+            "Defer change-table snapshot expiration for table {} because active VersionPins cannot be proven safe against branch/ref retention policies",
+            table.name());
+        return Maps.newHashMap();
+      }
+      expireFiles(ttlCutoff);
       int cleaned =
           expireSnapshots(
-              getMustOlderThan(now),
+              mustOlderCutoff,
               context.getTableConfiguration().getSnapshotMinCount(),
-              expireSnapshotNeedToExcludeFiles());
+              expireSnapshotNeedToExcludeFiles(),
+              activePins);
       return ImmutableMap.of("snapshot-files-cleaned", String.valueOf(cleaned));
+    }
+
+    @Override
+    public long mustOlderThan(long now, @Nullable Collection<VersionPin> activePins) {
+      return VersionPinRetentionGuard.effectiveExpireOlderThan(
+          table, getMustOlderThan(now), activePins, protectedVersionDomains());
     }
 
     private long getSnapshotsKeepTime() {
@@ -535,6 +610,18 @@ public class MixedTableMaintainer implements TableMaintainer {
       super(unkeyedTable, mixedTable.id(), context);
       // Get Hive location paths from context, no longer depends on HiveLocationUtil
       this.hiveFiles = context.getHiveLocationPaths();
+    }
+
+    @Override
+    protected String versionDomain() {
+      return TableVersionStamp.BASE_DOMAIN;
+    }
+
+    @Override
+    protected Set<String> protectedVersionDomains() {
+      return mixedTable.isUnkeyedTable()
+          ? ImmutableSet.of(TableVersionStamp.BASE_DOMAIN, TableVersionStamp.DEFAULT_DOMAIN)
+          : Collections.singleton(TableVersionStamp.BASE_DOMAIN);
     }
 
     @Override

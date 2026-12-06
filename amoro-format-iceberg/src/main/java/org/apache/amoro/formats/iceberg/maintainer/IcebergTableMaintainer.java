@@ -24,6 +24,9 @@ import org.apache.amoro.api.CommitMetaProducer;
 import org.apache.amoro.config.DataExpirationConfig;
 import org.apache.amoro.config.TableConfiguration;
 import org.apache.amoro.config.TagConfiguration;
+import org.apache.amoro.controlplane.spi.TableVersionStamp;
+import org.apache.amoro.controlplane.spi.VersionPin;
+import org.apache.amoro.formats.iceberg.controlplane.VersionPinRetentionGuard;
 import org.apache.amoro.formats.iceberg.utils.IcebergTableUtil;
 import org.apache.amoro.formats.iceberg.utils.RollingFileCleaner;
 import org.apache.amoro.iceberg.Constants;
@@ -77,6 +80,8 @@ import org.apache.iceberg.util.SnapshotUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -87,6 +92,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -187,14 +193,23 @@ public class IcebergTableMaintainer implements TableMaintainer {
 
   @Override
   public Map<String, String> expireSnapshots() {
+    return expireSnapshots(Collections.emptyList());
+  }
+
+  /**
+   * Expires outdated snapshots while honoring active {@link VersionPin} retention floors so pinned
+   * snapshots (and non-monotonic 64-bit UUIDs) are never deleted ({@code TLA-15}).
+   */
+  public Map<String, String> expireSnapshots(@Nullable Collection<VersionPin> activePins) {
     if (!expireSnapshotEnabled()) {
       return Maps.newHashMap();
     }
     int cleaned =
         expireSnapshots(
-            mustOlderThan(System.currentTimeMillis()),
+            mustOlderThan(System.currentTimeMillis(), activePins),
             context.getTableConfiguration().getSnapshotMinCount(),
-            expireSnapshotNeedToExcludeFiles());
+            expireSnapshotNeedToExcludeFiles(),
+            activePins);
 
     return ImmutableMap.of("snapshot-files-cleaned", String.valueOf(cleaned));
   }
@@ -207,6 +222,35 @@ public class IcebergTableMaintainer implements TableMaintainer {
   @VisibleForTesting
   public void expireSnapshots(long mustOlderThan, int minCount) {
     expireSnapshots(mustOlderThan, minCount, expireSnapshotNeedToExcludeFiles());
+  }
+
+  /**
+   * Expires snapshots older than {@code mustOlderThan}, clamping against active {@link VersionPin}
+   * boundaries before calling {@code expireSnapshots}.
+   */
+  @VisibleForTesting
+  public void expireSnapshots(
+      long mustOlderThan, int minCount, @Nullable Collection<VersionPin> activePins) {
+    expireSnapshots(mustOlderThan, minCount, expireSnapshotNeedToExcludeFiles(), activePins);
+  }
+
+  /** Protected pin-aware expiration entry point honoring {@link #protectedVersionDomains()}. */
+  protected int expireSnapshots(
+      long olderThan,
+      int minCount,
+      Set<String> exclude,
+      @Nullable Collection<VersionPin> activePins) {
+    long protectedOlderThan =
+        VersionPinRetentionGuard.effectiveExpireOlderThan(
+            table, olderThan, activePins, protectedVersionDomains());
+    if (!VersionPinRetentionGuard.canSafelyExpireSnapshots(
+        table, protectedOlderThan, activePins, protectedVersionDomains())) {
+      LOG.info(
+          "Defer snapshot expiration for table {} because active VersionPins cannot be proven safe against branch/ref retention policies",
+          table.name());
+      return 0;
+    }
+    return expireSnapshots(protectedOlderThan, minCount, exclude);
   }
 
   protected int expireSnapshots(long olderThan, int minCount, Set<String> exclude) {
@@ -418,6 +462,25 @@ public class IcebergTableMaintainer implements TableMaintainer {
       // keep at least flink committed snapshot for flink job recovering
       return min(mustOlderThan, latestFlinkCommitTime);
     }
+  }
+
+  /**
+   * Computes {@link #mustOlderThan(long)} clamped strictly below all active {@link VersionPin}
+   * protection floors for {@link #protectedVersionDomains()}.
+   */
+  public long mustOlderThan(long now, @Nullable Collection<VersionPin> activePins) {
+    return VersionPinRetentionGuard.effectiveExpireOlderThan(
+        table, mustOlderThan(now), activePins, protectedVersionDomains());
+  }
+
+  /** Returns the primary {@link VersionPin} domain key corresponding to this maintainer. */
+  protected String versionDomain() {
+    return TableVersionStamp.DEFAULT_DOMAIN;
+  }
+
+  /** Returns all {@link VersionPin} domain keys respected by this maintainer. */
+  protected Set<String> protectedVersionDomains() {
+    return Collections.singleton(versionDomain());
   }
 
   public long snapshotsKeepTime() {

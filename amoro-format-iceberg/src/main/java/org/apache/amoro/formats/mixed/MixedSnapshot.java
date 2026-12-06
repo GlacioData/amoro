@@ -18,13 +18,18 @@
 
 package org.apache.amoro.formats.mixed;
 
-import org.apache.amoro.TableSnapshot;
+import org.apache.amoro.controlplane.spi.DomainVersionedSnapshot;
+import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.shade.guava32.com.google.common.primitives.Longs;
 import org.apache.iceberg.Snapshot;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Optional;
 
-public class MixedSnapshot implements TableSnapshot {
+/** Dual-domain {@link org.apache.amoro.TableSnapshot} view for Mixed-Format tables. */
+public class MixedSnapshot implements DomainVersionedSnapshot {
 
   private final Snapshot changeSnapshot;
 
@@ -67,6 +72,23 @@ public class MixedSnapshot implements TableSnapshot {
 
   public long getBaseSnapshotId() {
     return Optional.ofNullable(baseSnapshot).map(Snapshot::snapshotId).orElse(-1L);
+  }
+
+  @Override
+  public Map<String, Long> domainVersions() {
+    long baseSnapshotId = getBaseSnapshotId();
+    long changeSnapshotId = getChangeSnapshotId();
+    if (baseSnapshotId < 0L && changeSnapshotId < 0L) {
+      return Collections.emptyMap();
+    }
+    Map<String, Long> versions = new LinkedHashMap<>(2);
+    if (baseSnapshotId >= 0L) {
+      versions.put(TableVersionStamp.BASE_DOMAIN, baseSnapshotId);
+    }
+    if (changeSnapshotId >= 0L) {
+      versions.put(TableVersionStamp.CHANGE_DOMAIN, changeSnapshotId);
+    }
+    return Collections.unmodifiableMap(versions);
   }
 
   @Override
