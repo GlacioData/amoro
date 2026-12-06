@@ -358,8 +358,7 @@ public class ProcessService extends PersistentBase {
    */
   private void executeOrTraceProcess(TableProcessStore store, TableProcess process) {
     TableProcessHolder holder =
-        getTableProcessInstances(process.getTableRuntime().getTableIdentifier())
-            .get(store.getProcessId());
+        getTableProcessInstances(process.getTableIdentifier()).get(store.getProcessId());
     if (holder == null || holder.getStore() != store) {
       return;
     }
@@ -464,8 +463,7 @@ public class ProcessService extends PersistentBase {
   private void scheduleRetry(TableProcessStore store, TableProcess process) {
     try {
       TableProcessHolder holder =
-          getTableProcessInstances(process.getTableRuntime().getTableIdentifier())
-              .get(store.getProcessId());
+          getTableProcessInstances(process.getTableIdentifier()).get(store.getProcessId());
       if (holder == null || holder.getStore() != store) {
         return;
       }
