@@ -24,6 +24,9 @@ import org.apache.amoro.config.TableConfiguration;
 import org.apache.amoro.exception.AmoroRuntimeException;
 import org.apache.amoro.exception.PersistenceException;
 import org.apache.amoro.exception.RuntimeStateConflictException;
+import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
+import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
+import org.apache.amoro.server.controlplane.persistence.VersionPinStore;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.persistence.NestedSqlSession;
 import org.apache.amoro.server.persistence.PersistentBase;
@@ -69,6 +72,8 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
       ThreadLocal.withInitial(ArrayDeque::new);
   private final ServerTableIdentifier tableIdentifier;
   private final TableRuntimeMeta meta;
+  private final NestedSqlSession.TransactionLocal<RuntimeProjection> pendingProjection =
+      new NestedSqlSession.TransactionLocal<>();
   private final Map<String, TableRuntimeState> states = new ConcurrentHashMap<>();
 
   private TableRuntimeHandler runtimeHandler;
@@ -103,31 +108,42 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
 
   @Override
   public String getGroupName() {
-    return this.meta.getGroupName();
+    return currentMeta().getGroupName();
   }
 
   @Override
   public Map<String, String> getTableConfig() {
-    return this.meta.getTableConfig();
+    return currentMeta().getTableConfig();
   }
 
   @Override
   public int getStatusCode() {
-    return this.meta.getStatusCode();
+    return currentMeta().getStatusCode();
   }
 
   /** @return the persisted timestamp when the status code was last updated. */
   public long getStatusCodeUpdateTime() {
-    return this.meta.getStatusCodeUpdateTime();
+    return currentMeta().getStatusCodeUpdateTime();
   }
 
   @Override
   public <T> T getState(StateKey<T> key) {
     Preconditions.checkNotNull(key, "TableRuntime state key cannot be null");
-    Preconditions.checkNotNull(
-        states.containsKey(key.getKey()), "TableRuntime state %s not initialized", key);
-    TableRuntimeState tableState = states.get(key.getKey());
+    TableRuntimeState tableState = currentState(key.getKey());
+    Preconditions.checkNotNull(tableState, "TableRuntime state %s not initialized", key);
     return key.deserialize(tableState.getStateValue());
+  }
+
+  private TableRuntimeMeta currentMeta() {
+    RuntimeProjection pending = pendingProjection.get();
+    return pending != null && pending.meta != null ? pending.meta : meta;
+  }
+
+  private TableRuntimeState currentState(String key) {
+    RuntimeProjection pending = pendingProjection.get();
+    return pending != null && pending.states.containsKey(key)
+        ? pending.states.get(key)
+        : states.get(key);
   }
 
   @Override
@@ -165,15 +181,24 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
     Preconditions.checkState(tableLock.isHeldByCurrentThread(), "runtime lock is required");
     Preconditions.checkState(!NestedSqlSession.hasActiveSession(), "transaction must be closed");
     OptimizingStatus previous = OptimizingStatus.ofCode(meta.getStatusCode());
-    meta.setStatusCode(committed.getStatusCode());
-    meta.setStatusCodeUpdateTime(committed.getStatusCodeUpdateTime());
-    meta.setTableSummary(committed.getTableSummary());
+    publishMeta(committed);
     committedStates.forEach(state -> states.put(state.getStateKey(), state));
     TableRuntimeHandler handler = runtimeHandler;
     TableRuntime runtime = tableRuntime;
     if (handler != null && runtime != null && previous != OptimizingStatus.IDLE) {
       dispatchOrDeferRuntimeHandlerCallback(() -> handler.handleTableChanged(runtime, previous));
     }
+  }
+
+  private void publishMeta(TableRuntimeMeta committed) {
+    meta.setGroupName(committed.getGroupName());
+    meta.setStatusCode(committed.getStatusCode());
+    meta.setStatusCodeUpdateTime(committed.getStatusCodeUpdateTime());
+    meta.setTableSummary(committed.getTableSummary());
+    meta.setTableConfig(committed.getTableConfig());
+    meta.setBucketId(committed.getBucketId());
+    meta.setShardEpoch(committed.getShardEpoch());
+    meta.setStateVersion(committed.getStateVersion());
   }
 
   private void dispatchOrDeferRuntimeHandlerCallback(Runnable callback) {
@@ -184,7 +209,7 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
   }
 
   private void drainRuntimeHandlerCallbacksIfUnlocked() {
-    if (tableLock.isHeldByCurrentThread()) {
+    if (tableLock.isHeldByCurrentThread() || NestedSqlSession.hasActiveSession()) {
       return;
     }
 
@@ -272,6 +297,10 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
           }
         });
 
+    // These rows are owned by the control-plane stores, not the format runtime's state keys.
+    stateMap.remove(VersionPinStore.STATE_KEY);
+    stateMap.remove(CommitReceiptStore.STATE_KEY);
+    stateMap.remove(ActionLaneStore.STATE_KEY);
     if (!stateMap.isEmpty()) {
       LOG.warn("Found {} useless runtime states for {}", stateMap.size(), tableIdentifier);
       stateMap.forEach(
@@ -296,6 +325,11 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
     return false;
   }
 
+  private static final class RuntimeProjection {
+    private TableRuntimeMeta meta;
+    private final Map<String, TableRuntimeState> states = new HashMap<>();
+  }
+
   private class TableRuntimeOperationImpl implements TableRuntimeOperation {
 
     private TableRuntimeMeta oldMeta;
@@ -303,7 +337,7 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
     private final Set<String> stateKeys = Sets.newHashSet();
     private final Set<String> optimisticKeys = Sets.newHashSet();
     private final Map<String, Long> expectedVersions = new HashMap<>();
-    private final Map<String, String> oldStates = new ConcurrentHashMap<>();
+    private final Map<String, String> oldStates = new HashMap<>();
     private boolean metaOperation = false;
 
     private final List<BiConsumer<TableRuntimeHandler, TableRuntime>> handlerCallbacks =
@@ -390,13 +424,31 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
     @Override
     public void commit() {
       try (NestedSqlSession session = beginSession()) {
+        tableLock.lock();
+        boolean unlockOnCompletion = false;
         try {
-          tableLock.lock();
           initializeWorkingSnapshot();
+          handlerCallbacks.clear();
           operations.forEach(Runnable::run);
-          persist();
+          RuntimeProjection projection = persist(session);
+          if (session.isNested()) {
+            stageProjection(projection);
+          }
+          Runnable callback = runtimeHandlerCallback();
+          // Serialize snapshots through publication. Completion runs on this thread after
+          // the JDBC connection has been returned, so handlers can borrow their own connection.
+          session.afterCommit(
+              () -> {
+                try {
+                  makeVisible(projection);
+                } finally {
+                  tableLock.unlock();
+                }
+                dispatchOrDeferRuntimeHandlerCallback(callback);
+              });
+          session.afterRollback(tableLock::unlock);
+          unlockOnCompletion = true;
           session.commit();
-          makeVisible();
         } catch (Throwable t) {
           if (t instanceof RuntimeStateConflictException) {
             LOG.debug("Version-fenced runtime state update conflicted: {}", t.getMessage());
@@ -406,70 +458,80 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
           rollbackAfterFailure(session, t);
           throw AmoroRuntimeException.wrap(t, PersistenceException::new);
         } finally {
-          tableLock.unlock();
+          if (!unlockOnCompletion) {
+            tableLock.unlock();
+          }
         }
       }
-      // A handler may start its own persistence transaction (for example, strict Process close).
-      // Invoke it only after the current NestedSqlSession is closed so its commit is not absorbed
-      // as a nested no-op after this operation has already committed.
-      dispatchOrDeferRuntimeHandlerCallback(runtimeHandlerCallback());
     }
 
     private void initializeWorkingSnapshot() {
-      oldMeta = meta.copy();
+      oldMeta = metaOperation ? currentMeta().copy() : null;
       oldStates.clear();
-      states.forEach((key, state) -> oldStates.put(key, state.getStateValue()));
       expectedVersions.clear();
-      for (String key : optimisticKeys) {
-        TableRuntimeState fresh =
-            getAs(
-                TableRuntimeMapper.class, mapper -> mapper.getState(tableIdentifier.getId(), key));
-        Preconditions.checkNotNull(fresh, "TableRuntime state %s not initialized", key);
-        oldStates.put(key, fresh.getStateValue());
-        expectedVersions.put(key, fresh.getStateVersion());
+      for (String key : stateKeys) {
+        TableRuntimeState state =
+            optimisticKeys.contains(key)
+                ? getAs(
+                    TableRuntimeMapper.class,
+                    mapper -> mapper.getState(tableIdentifier.getId(), key))
+                : currentState(key);
+        Preconditions.checkNotNull(state, "TableRuntime state %s not initialized", key);
+        oldStates.put(key, state.getStateValue());
+        expectedVersions.put(key, state.getStateVersion());
       }
     }
 
-    private void persist() {
-      doAs(
-          TableRuntimeMapper.class,
-          mapper -> {
-            if (metaOperation) {
-              mapper.updateRuntime(oldMeta);
-            }
-            stateKeys.forEach(
-                key -> {
-                  String storedValue = oldStates.get(key);
-                  if (optimisticKeys.contains(key)) {
-                    int updated =
-                        mapper.setStateValueIfVersion(
-                            tableIdentifier.getId(), key, expectedVersions.get(key), storedValue);
-                    if (updated != 1) {
-                      throw new RuntimeStateConflictException(tableIdentifier.getId(), key);
-                    }
-                  } else {
-                    mapper.setStateValue(tableIdentifier.getId(), key, storedValue);
-                  }
-                });
-          });
-    }
-
-    private void makeVisible() {
+    private RuntimeProjection persist(NestedSqlSession session) {
+      TableRuntimeMapper mapper = getMapper(session, TableRuntimeMapper.class);
+      RuntimeProjection projection = new RuntimeProjection();
       if (metaOperation) {
-        meta.setGroupName(oldMeta.getGroupName());
-        meta.setStatusCode(oldMeta.getStatusCode());
-        meta.setStatusCodeUpdateTime(oldMeta.getStatusCodeUpdateTime());
-        meta.setTableSummary(oldMeta.getTableSummary());
-        meta.setTableConfig(oldMeta.getTableConfig());
+        long version = oldMeta.getStateVersion();
+        if (mapper.updateRuntimeIfVersion(oldMeta, oldMeta.getShardEpoch(), version) != 1) {
+          throw new RuntimeStateConflictException(tableIdentifier.getId(), "table_runtime");
+        }
+        oldMeta.setStateVersion(version + 1);
+        projection.meta = oldMeta;
       }
-      stateKeys.forEach(
-          key -> {
-            TableRuntimeState state = states.get(key);
-            state.setStateValue(oldStates.get(key));
-            if (optimisticKeys.contains(key)) {
-              state.setStateVersion(expectedVersions.get(key) + 1);
-            }
-          });
+      for (String key : stateKeys) {
+        String value = oldStates.get(key);
+        long version = expectedVersions.get(key);
+        if (optimisticKeys.contains(key)) {
+          if (mapper.setStateValueIfVersion(tableIdentifier.getId(), key, version, value) != 1) {
+            throw new RuntimeStateConflictException(tableIdentifier.getId(), key);
+          }
+        } else {
+          mapper.setStateValue(tableIdentifier.getId(), key, value);
+        }
+        TableRuntimeState state = new TableRuntimeState();
+        state.setStateId(currentState(key).getStateId());
+        state.setTableId(tableIdentifier.getId());
+        state.setStateKey(key);
+        state.setStateValue(value);
+        state.setStateVersion(version + 1);
+        projection.states.put(key, state);
+      }
+      return projection;
+    }
+
+    private void stageProjection(RuntimeProjection projection) {
+      RuntimeProjection pending = pendingProjection.get();
+      if (pending == null) {
+        pending = new RuntimeProjection();
+        pendingProjection.set(pending);
+      }
+      if (projection.meta != null) {
+        pending.meta = projection.meta.copy();
+      }
+      pending.states.putAll(projection.states);
+    }
+
+    private void makeVisible(RuntimeProjection projection) {
+      Preconditions.checkState(tableLock.isHeldByCurrentThread(), "runtime lock is required");
+      if (projection.meta != null) {
+        publishMeta(projection.meta);
+      }
+      states.putAll(projection.states);
     }
 
     private Runnable runtimeHandlerCallback() {

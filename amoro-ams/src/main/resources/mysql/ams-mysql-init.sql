@@ -69,6 +69,8 @@ CREATE TABLE `resource`
     `properties`                mediumtext COMMENT 'optimizer instance properties',
     `create_time`               timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     `update_time`               timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    `resource_status`           VARCHAR(32) NOT NULL DEFAULT 'AUTHENTICATED',
+    `provision_deadline_ts`     BIGINT DEFAULT NULL,
     PRIMARY KEY (`resource_id`),
     KEY  `resource_group` (`group_name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT 'Optimizer instance info';
@@ -139,10 +141,22 @@ CREATE TABLE `table_runtime`
     `bucket_id`          VARCHAR(4)  DEFAULT NULL COMMENT 'Bucket id to which the record table belongs',
     `create_time`        timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     `update_time`        timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    `state_version`      BIGINT NOT NULL DEFAULT 0,
+    `shard_epoch`        BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (`table_id`),
+    INDEX idx_bucket_id (bucket_id),
     INDEX idx_status_and_time (status_code, status_code_update_time DESC)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT 'Table running information of each table' ROW_FORMAT=DYNAMIC;
 
+
+CREATE TABLE IF NOT EXISTS bucket_shard_epoch (
+    cluster_name   VARCHAR(64)  NOT NULL,
+    bucket_id      VARCHAR(16)  NOT NULL,
+    owner_node_key VARCHAR(256) DEFAULT NULL,
+    shard_epoch    BIGINT       NOT NULL DEFAULT 0,
+    updated_at     BIGINT       NOT NULL,
+    PRIMARY KEY (cluster_name, bucket_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE `table_runtime_state` (
   `state_id` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT 'Primary key',
@@ -172,7 +186,10 @@ CREATE TABLE `table_process`
     `process_parameters`            mediumtext COMMENT 'Table process parameters',
     `summary`                       mediumtext COMMENT 'Max change transaction id of these tasks',
     `update_time`                   timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    `state_version`                  BIGINT NOT NULL DEFAULT 0,
+    `action_class`                   VARCHAR(32) DEFAULT NULL,
     PRIMARY KEY (`process_id`),
+    KEY `idx_table_status` (`table_id`, `status`),
     KEY  `table_index` (`table_id`, `create_time`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT 'History of optimizing after each commit';
 

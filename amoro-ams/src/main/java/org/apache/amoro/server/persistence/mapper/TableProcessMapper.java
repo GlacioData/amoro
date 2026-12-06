@@ -42,23 +42,91 @@ public interface TableProcessMapper {
   @Delete("DELETE FROM table_process WHERE process_id <= #{processId} AND table_id = #{tableId}")
   void deleteBefore(@Param("tableId") long tableId, @Param("processId") long processId);
 
+  String EXPIRATION_TERMINAL_GUARD =
+      " AND (status IN ('SUCCESS', 'CLOSED', 'CANCELED', 'KILLED')"
+          + " OR (status = 'FAILED' AND retry_number &gt;= #{maxRetryTime})) ";
+
+  String WITHOUT_OPTIMIZING_DATA =
+      " AND NOT EXISTS (SELECT 1 FROM optimizing_process_state s"
+          + " WHERE s.process_id = table_process.process_id AND s.table_id = table_process.table_id)"
+          + " AND NOT EXISTS (SELECT 1 FROM task_runtime t"
+          + " WHERE t.process_id = table_process.process_id AND t.table_id = table_process.table_id)"
+          + " AND NOT EXISTS (SELECT 1 FROM optimizing_task_quota q"
+          + " WHERE q.process_id = table_process.process_id AND q.table_id = table_process.table_id) ";
+
+  @Select(
+      "<script>"
+          + "SELECT process_id FROM table_process "
+          + "WHERE table_id = #{tableId} AND process_id &lt;= #{maxProcessId}"
+          + EXPIRATION_TERMINAL_GUARD
+          + "<if test='withoutOptimizingData'>"
+          + WITHOUT_OPTIMIZING_DATA
+          + "</if>"
+          + "ORDER BY process_id ASC "
+          + "<choose>"
+          + "<when test=\"_databaseId == 'derby'\">FETCH FIRST #{limit} ROWS ONLY</when>"
+          + "<otherwise>LIMIT #{limit}</otherwise>"
+          + "</choose></script>")
+  List<Long> selectExpiredTerminalIds(
+      @Param("tableId") long tableId,
+      @Param("maxProcessId") long maxProcessId,
+      @Param("maxRetryTime") int maxRetryTime,
+      @Param("withoutOptimizingData") boolean withoutOptimizingData,
+      @Param("limit") int limit);
+
   @Delete(
-      "DELETE FROM table_process WHERE process_id <= #{minProcessId} "
-          + "AND table_id = #{tableId} "
-          + "AND status NOT IN ('SUBMITTED', 'RUNNING', 'PENDING', 'CANCELING')")
-  void deleteExpiredProcesses(
-      @Param("tableId") long tableId, @Param("minProcessId") long minProcessId);
+      "<script>"
+          + "DELETE FROM table_process WHERE table_id = #{tableId} AND process_id IN "
+          + "<foreach collection='processIds' item='id' open='(' separator=',' close=')'>"
+          + "#{id}</foreach>"
+          + EXPIRATION_TERMINAL_GUARD
+          + "<if test='withoutOptimizingData'>"
+          + WITHOUT_OPTIMIZING_DATA
+          + "</if>"
+          + "</script>")
+  int deleteExpiredTerminalProcesses(
+      @Param("tableId") long tableId,
+      @Param("processIds") List<Long> processIds,
+      @Param("maxRetryTime") int maxRetryTime,
+      @Param("withoutOptimizingData") boolean withoutOptimizingData);
+
+  default void insertProcess(
+      long tableId,
+      long processId,
+      String externalProcessIdentifier,
+      ProcessStatus status,
+      String processType,
+      String processStage,
+      String executionEngine,
+      int retryNumber,
+      long createTime,
+      Map<String, String> processParameters,
+      Map<String, String> summary) {
+    insertProcessWithActionClass(
+        tableId,
+        processId,
+        externalProcessIdentifier,
+        status,
+        processType,
+        processStage,
+        executionEngine,
+        retryNumber,
+        createTime,
+        processParameters,
+        summary,
+        null);
+  }
 
   @Insert(
       "INSERT INTO table_process "
           + "(process_id, table_id, external_process_identifier, status, process_type, process_stage, execution_engine, retry_number, "
-          + "create_time, process_parameters, summary) "
+          + "create_time, process_parameters, summary, state_version, action_class) "
           + "VALUES (#{processId}, #{tableId}, #{externalProcessIdentifier}, #{status}, #{processType}, #{processStage}, "
           + "#{executionEngine}, #{retryNumber}, "
           + "#{createTime, typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter}, "
           + "#{processParameters, typeHandler=org.apache.amoro.server.persistence.converter.Map2StringConverter}, "
-          + "#{summary, typeHandler=org.apache.amoro.server.persistence.converter.Map2StringConverter})")
-  void insertProcess(
+          + "#{summary, typeHandler=org.apache.amoro.server.persistence.converter.Map2StringConverter}, 0, #{actionClass, jdbcType=VARCHAR})")
+  void insertProcessWithActionClass(
       @Param("tableId") long tableId,
       @Param("processId") long processId,
       @Param("externalProcessIdentifier") String externalProcessIdentifier,
@@ -69,9 +137,10 @@ public interface TableProcessMapper {
       @Param("retryNumber") int retryNumber,
       @Param("createTime") long createTime,
       @Param("processParameters") Map<String, String> processParameters,
-      @Param("summary") Map<String, String> summary);
+      @Param("summary") Map<String, String> summary,
+      @Param("actionClass") String actionClass);
 
-  @Update(
+  String UPDATE_PROCESS =
       "UPDATE table_process SET external_process_identifier = #{externalProcessIdentifier},"
           + "status = #{status}, "
           + "process_stage = #{processStage}, "
@@ -79,8 +148,9 @@ public interface TableProcessMapper {
           + "finish_time = #{finishTime, typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter}, "
           + "fail_message = #{failMessage, jdbcType=LONGVARCHAR}, "
           + "process_parameters = #{processParameters, typeHandler=org.apache.amoro.server.persistence.converter.Map2StringConverter}, "
-          + "summary = #{summary, typeHandler=org.apache.amoro.server.persistence.converter.Map2StringConverter} "
-          + "WHERE process_id = #{processId} AND table_id = #{tableId}")
+          + "summary = #{summary, typeHandler=org.apache.amoro.server.persistence.converter.Map2StringConverter}, state_version = state_version + 1 ";
+
+  @Update(UPDATE_PROCESS + "WHERE process_id = #{processId} AND table_id = #{tableId}")
   void updateProcess(
       @Param("tableId") long tableId,
       @Param("processId") long processId,
@@ -94,11 +164,29 @@ public interface TableProcessMapper {
       @Param("summary") Map<String, String> summary);
 
   @Update(
+      UPDATE_PROCESS
+          + "WHERE process_id = #{processId} AND table_id = #{tableId} "
+          + "AND state_version = #{expectedStateVersion}")
+  int updateProcessIfVersion(
+      @Param("tableId") long tableId,
+      @Param("processId") long processId,
+      @Param("externalProcessIdentifier") String externalProcessIdentifier,
+      @Param("status") ProcessStatus status,
+      @Param("processStage") String processStage,
+      @Param("retryNumber") int retryNumber,
+      @Param("finishTime") long finishTime,
+      @Param("failMessage") String failMessage,
+      @Param("processParameters") Map<String, String> processParameters,
+      @Param("summary") Map<String, String> summary,
+      @Param("expectedStateVersion") long expectedStateVersion);
+
+  @Update(
       "UPDATE table_process SET status = 'CLOSED', process_stage = 'committing', "
           + "finish_time = #{finishTime, typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter}, "
           + "fail_message = #{reason, jdbcType=LONGVARCHAR}, "
           + "process_parameters = #{parameters,typeHandler=org.apache.amoro.server.persistence.converter.Map2StringConverter}, "
-          + "summary = #{summary,typeHandler=org.apache.amoro.server.persistence.converter.Map2StringConverter} "
+          + "summary = #{summary,typeHandler=org.apache.amoro.server.persistence.converter.Map2StringConverter}, "
+          + "state_version = state_version + 1 "
           + "WHERE table_id = #{tableId} AND process_id = #{processId} "
           + "AND status = 'RUNNING' AND process_type = 'FULL' AND execution_engine = 'AMORO' "
           + "AND process_stage = #{expectedStage}")
@@ -112,7 +200,7 @@ public interface TableProcessMapper {
       @Param("summary") Map<String, String> summary);
 
   @Select(
-      "SELECT process_id, process_type, finish_time FROM table_process WHERE process_id = "
+      "SELECT process_id, process_type, finish_time, state_version, action_class FROM table_process WHERE process_id = "
           + "(SELECT MAX(process_id) FROM table_process WHERE table_id = #{tableId} "
           + "AND status = 'SUCCESS' AND process_type IN ('MINOR', 'MAJOR', 'FULL'))")
   @ResultMap("tableProcessMap")
@@ -120,7 +208,7 @@ public interface TableProcessMapper {
 
   @Select(
       "SELECT process_id, table_id, external_process_identifier, status, process_type, process_stage, execution_engine, retry_number, "
-          + "create_time, finish_time, fail_message, process_parameters, summary "
+          + "create_time, finish_time, fail_message, process_parameters, summary, state_version, action_class "
           + "FROM table_process WHERE process_id = #{processId}")
   @Results(
       id = "tableProcessMap",
@@ -133,6 +221,8 @@ public interface TableProcessMapper {
         @Result(column = "process_stage", property = "processStage"),
         @Result(column = "execution_engine", property = "executionEngine"),
         @Result(column = "retry_number", property = "retryNumber"),
+        @Result(column = "state_version", property = "stateVersion"),
+        @Result(column = "action_class", property = "actionClass"),
         @Result(
             column = "create_time",
             property = "createTime",
@@ -153,7 +243,7 @@ public interface TableProcessMapper {
   @Select(
       "<script>"
           + "SELECT process_id, table_id, external_process_identifier, status, process_type, process_stage, execution_engine, retry_number, "
-          + "create_time, finish_time, fail_message, process_parameters, summary "
+          + "create_time, finish_time, fail_message, process_parameters, summary, state_version, action_class "
           + "FROM table_process WHERE table_id = #{tableId} "
           + " <if test='processType != null'> AND process_type = #{processType}</if>"
           + " <if test='status != null'> AND status = #{status}</if>"
@@ -168,7 +258,7 @@ public interface TableProcessMapper {
   @Select(
       "<script>"
           + "SELECT process_id, table_id, external_process_identifier, status, process_type, process_stage, execution_engine, retry_number, "
-          + "create_time, finish_time, process_parameters, summary "
+          + "create_time, finish_time, process_parameters, summary, state_version, action_class "
           + "FROM table_process WHERE table_id = #{tableId} "
           + " <if test='processType != null'> AND process_type = #{processType}</if>"
           + " <if test='status != null'> AND status = #{status}</if>"
@@ -189,7 +279,7 @@ public interface TableProcessMapper {
 
   @Select(
       "SELECT process_id, table_id, external_process_identifier, status, process_type, process_stage, execution_engine, retry_number, "
-          + "create_time, finish_time, fail_message, process_parameters, summary "
+          + "create_time, finish_time, fail_message, process_parameters, summary, state_version, action_class "
           + "FROM table_process WHERE table_id in (#{tableIds::number[]}) "
           + "AND status in ('SUBMITTED', 'RUNNING')")
   @Lang(InListExtendedLanguageDriver.class)

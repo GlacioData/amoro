@@ -119,6 +119,11 @@ class TestFullCompactionCompletion extends PersistentBase {
         getAs(TableProcessMapper.class, m -> m.getProcessMeta(processId))
             .getProcessParameters()
             .get(FullCompactionCompletion.REASON_KEY));
+    assertEquals(
+        1L, getAs(TableRuntimeMapper.class, m -> m.selectRuntime(id.getId())).getStateVersion());
+    store.begin().updateGroup(group -> "after-skip").commit();
+    assertEquals(
+        2L, getAs(TableRuntimeMapper.class, m -> m.selectRuntime(id.getId())).getStateVersion());
   }
 
   @org.junit.jupiter.params.ParameterizedTest
@@ -147,7 +152,8 @@ class TestFullCompactionCompletion extends PersistentBase {
           m.setStateValue(id.getId(), DefaultTableRuntime.PROCESS_ID_KEY.getKey(), "0");
           TableRuntimeMeta meta = m.selectRuntime(id.getId());
           meta.setStatusCode(OptimizingStatus.IDLE.getCode());
-          m.updateRuntime(meta);
+          assertEquals(
+              1, m.updateRuntimeIfVersion(meta, meta.getShardEpoch(), meta.getStateVersion()));
         });
     new FullCompactionCompletion().complete(store, processId, null, null);
     assertEquals(0L, store.getState(DefaultTableRuntime.PROCESS_ID_KEY));
@@ -155,6 +161,9 @@ class TestFullCompactionCompletion extends PersistentBase {
     assertEquals(
         terminal, getAs(TableProcessMapper.class, m -> m.getProcessMeta(processId)).getStatus());
     assertEquals(0L, persistedState().getFullStaleSkipCount());
+    store.begin().updateGroup(group -> "after-replay").commit();
+    assertEquals(
+        2L, getAs(TableRuntimeMapper.class, m -> m.selectRuntime(id.getId())).getStateVersion());
   }
 
   @AfterEach

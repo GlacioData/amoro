@@ -311,6 +311,15 @@ public interface TableMetaMapper {
   @Options(useGeneratedKeys = true, keyProperty = "tableIdentifier.id")
   void insertTable(@Param("tableIdentifier") ServerTableIdentifier tableIdentifier);
 
+  /** Locks a stable table key through the end of the caller's transaction. */
+  @Update(
+      "UPDATE table_identifier SET table_name = table_name "
+          + "WHERE catalog_name = #{catalog} AND db_name = #{database} AND table_name = #{table}")
+  void lockTableIdentifier(
+      @Param("catalog") String catalog,
+      @Param("database") String database,
+      @Param("table") String table);
+
   @Delete("DELETE FROM table_identifier WHERE table_id = #{tableId}")
   Integer deleteTableIdById(@Param("tableId") long tableId);
 

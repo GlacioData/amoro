@@ -19,9 +19,11 @@
 package org.apache.amoro.server.scheduler.inline;
 
 import org.apache.amoro.TableRuntime;
+import org.apache.amoro.exception.RuntimeStateConflictException;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
+import org.apache.amoro.server.process.ActionCoordinatorScheduler;
 import org.apache.amoro.server.scheduler.PeriodicTableScheduler;
 import org.apache.amoro.server.table.TableService;
 import org.apache.amoro.utils.SnowflakeIdGenerator;
@@ -29,9 +31,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.util.List;
 
 public class ProcessDataExpiringExecutor extends PeriodicTableScheduler {
   private static final Logger LOG = LoggerFactory.getLogger(ProcessDataExpiringExecutor.class);
+
+  private static final int EXPIRATION_BATCH_SIZE = 500;
 
   private final Persistency persistency = new Persistency();
   private final long optimizingKeepTimeMs;
@@ -79,35 +84,53 @@ public class ProcessDataExpiringExecutor extends PeriodicTableScheduler {
       long tableId = tableRuntime.getTableIdentifier().getId();
       long now = System.currentTimeMillis();
 
-      // 1. Expire optimizing runtime data (optimizingKeepTimeMs, e.g. 30d)
-      long optimizingMinId = SnowflakeIdGenerator.getMinSnowflakeId(now - optimizingKeepTimeMs);
-      doAsTransaction(
-          () ->
-              doAs(
-                  TableProcessMapper.class,
-                  mapper -> mapper.deleteBefore(tableId, optimizingMinId)),
-          () ->
-              doAs(
-                  OptimizingProcessMapper.class,
-                  mapper -> mapper.deleteProcessStateBefore(tableId, optimizingMinId)),
-          () ->
-              doAs(
-                  OptimizingProcessMapper.class,
-                  mapper -> mapper.deleteTaskRuntimesBefore(tableId, optimizingMinId)),
-          () ->
-              doAs(
-                  OptimizingProcessMapper.class,
-                  mapper -> mapper.deleteOptimizingQuotaBefore(tableId, optimizingMinId)));
-
-      // 2. Expire process history terminal records (processKeepTimeMs, e.g. 7d)
-      //    Only deletes terminal records in the window between processKeepTime and keepTime,
-      //    since records older than keepTime are already removed by step 1.
+      expire(tableId, SnowflakeIdGenerator.getMinSnowflakeId(now - optimizingKeepTimeMs), false);
       if (processKeepTimeMs < optimizingKeepTimeMs) {
-        long processMinId = SnowflakeIdGenerator.getMinSnowflakeId(now - processKeepTimeMs);
-        doAs(
-            TableProcessMapper.class,
-            mapper -> mapper.deleteExpiredProcesses(tableId, processMinId));
+        // Keep the parent for the longer retention window when optimizing children still exist.
+        // Their process IDs must remain discoverable when that window expires.
+        expire(tableId, SnowflakeIdGenerator.getMinSnowflakeId(now - processKeepTimeMs), true);
       }
+    }
+
+    private void expire(long tableId, long maxProcessId, boolean withoutOptimizingData) {
+      int maxRetryTime = ActionCoordinatorScheduler.PROCESS_MAX_RETRY_NUMBER;
+      long deleted;
+      do {
+        deleted =
+            updateAs(
+                TableProcessMapper.class,
+                processes -> {
+                  List<Long> expired =
+                      processes.selectExpiredTerminalIds(
+                          tableId,
+                          maxProcessId,
+                          maxRetryTime,
+                          withoutOptimizingData,
+                          EXPIRATION_BATCH_SIZE);
+                  if (expired.isEmpty()) {
+                    return 0;
+                  }
+                  if (!withoutOptimizingData) {
+                    doAs(
+                        OptimizingProcessMapper.class,
+                        mapper -> {
+                          mapper.deleteTaskRuntimesByProcessIds(tableId, expired);
+                          mapper.deleteOptimizingQuotasByProcessIds(tableId, expired);
+                          mapper.deleteProcessStatesByIds(tableId, expired);
+                        });
+                  }
+                  int count =
+                      processes.deleteExpiredTerminalProcesses(
+                          tableId, expired, maxRetryTime, withoutOptimizingData);
+                  if (count != expired.size()) {
+                    // A selected parent changed concurrently. Roll back its child deletions with
+                    // the
+                    // rest of this batch.
+                    throw new RuntimeStateConflictException(tableId, "expired_table_processes");
+                  }
+                  return count;
+                });
+      } while (deleted == EXPIRATION_BATCH_SIZE);
     }
   }
 }

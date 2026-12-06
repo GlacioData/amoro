@@ -38,11 +38,12 @@ public interface TableBlockerMapper {
 
   @Select(
       "SELECT blocker_id,catalog_name,db_name,table_name,operations,create_time,"
-          + "expiration_time,properties FROM "
+          + "expiration_time,properties,prev_blocker_id FROM "
           + TABLE_NAME
           + " WHERE expiration_time > #{now, typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter}")
   @Results({
     @Result(property = "blockerId", column = "blocker_id"),
+    @Result(property = "prevBlockerId", column = "prev_blocker_id"),
     @Result(property = "catalog", column = "catalog_name"),
     @Result(property = "database", column = "db_name"),
     @Result(property = "tableName", column = "table_name"),
@@ -61,7 +62,7 @@ public interface TableBlockerMapper {
 
   @Select(
       "SELECT blocker_id,catalog_name,db_name,table_name,operations,create_time,"
-          + "expiration_time,properties FROM "
+          + "expiration_time,properties,prev_blocker_id FROM "
           + TABLE_NAME
           + " "
           + "WHERE catalog_name = #{catalog} "
@@ -70,6 +71,7 @@ public interface TableBlockerMapper {
           + "AND expiration_time > #{now, typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter}")
   @Results({
     @Result(property = "blockerId", column = "blocker_id"),
+    @Result(property = "prevBlockerId", column = "prev_blocker_id"),
     @Result(property = "catalog", column = "catalog_name"),
     @Result(property = "database", column = "db_name"),
     @Result(property = "tableName", column = "table_name"),
@@ -92,13 +94,14 @@ public interface TableBlockerMapper {
 
   @Select(
       "SELECT blocker_id,catalog_name,db_name,table_name,operations,create_time,"
-          + "expiration_time,properties FROM "
+          + "expiration_time,properties,prev_blocker_id FROM "
           + TABLE_NAME
           + " "
           + "WHERE blocker_id = #{blockerId} "
           + "AND expiration_time > #{now, typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter}")
   @Results({
     @Result(property = "blockerId", column = "blocker_id"),
+    @Result(property = "prevBlockerId", column = "prev_blocker_id"),
     @Result(property = "catalog", column = "catalog_name"),
     @Result(property = "database", column = "db_name"),
     @Result(property = "tableName", column = "table_name"),
@@ -114,6 +117,11 @@ public interface TableBlockerMapper {
     @Result(property = "properties", column = "properties", typeHandler = Map2StringConverter.class)
   })
   TableBlocker selectBlocker(@Param("blockerId") long blockerId, @Param("now") long now);
+
+  /** Holds the predecessor row until transaction completion, including on Derby. */
+  @Update(
+      "UPDATE table_blocker SET prev_blocker_id = prev_blocker_id WHERE blocker_id = #{blockerId}")
+  void lockBlocker(@Param("blockerId") long blockerId);
 
   @Update(
       "UPDATE "

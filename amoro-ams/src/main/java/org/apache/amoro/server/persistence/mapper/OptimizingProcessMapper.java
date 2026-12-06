@@ -67,6 +67,23 @@ public interface OptimizingProcessMapper {
       "DELETE FROM optimizing_process_state WHERE process_id <= #{processId} AND table_id = #{tableId}")
   void deleteProcessStateBefore(@Param("tableId") long tableId, @Param("processId") long processId);
 
+  String EXPIRING_PROCESS_IDS =
+      " WHERE table_id = #{tableId} AND process_id IN "
+          + "<foreach collection='processIds' item='id' open='(' separator=',' close=')'>"
+          + "#{id}</foreach></script>";
+
+  @Delete("<script>DELETE FROM optimizing_process_state" + EXPIRING_PROCESS_IDS)
+  void deleteProcessStatesByIds(
+      @Param("tableId") long tableId, @Param("processIds") List<Long> processIds);
+
+  @Delete("<script>DELETE FROM task_runtime" + EXPIRING_PROCESS_IDS)
+  void deleteTaskRuntimesByProcessIds(
+      @Param("tableId") long tableId, @Param("processIds") List<Long> processIds);
+
+  @Delete("<script>DELETE FROM optimizing_task_quota" + EXPIRING_PROCESS_IDS)
+  void deleteOptimizingQuotasByProcessIds(
+      @Param("tableId") long tableId, @Param("processIds") List<Long> processIds);
+
   @Select("SELECT rewrite_input FROM optimizing_process_state WHERE process_id = #{processId}")
   @Results({@Result(column = "rewrite_input", jdbcType = JdbcType.BLOB)})
   List<byte[]> selectProcessInputFiles(@Param("processId") long processId);
@@ -94,6 +111,32 @@ public interface OptimizingProcessMapper {
         typeHandler = MapLong2StringConverter.class),
   })
   OptimizingProcessState getProcessState(@Param("processId") long processId);
+
+  @Update(
+      "UPDATE task_runtime SET status = 'SCHEDULED', optimizer_token = #{token, jdbcType=VARCHAR}, "
+          + "thread_id = #{threadId, jdbcType=INTEGER}, "
+          + "start_time = #{startTime,typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter}, "
+          + "properties = #{properties,typeHandler=org.apache.amoro.server.persistence.converter.Map2StringConverter} "
+          + "WHERE process_id = #{processId} AND task_id = #{taskId} AND status = 'PLANNED'")
+  int scheduleTaskIfPlanned(
+      @Param("processId") long processId,
+      @Param("taskId") int taskId,
+      @Param("token") String token,
+      @Param("threadId") Integer threadId,
+      @Param("startTime") long startTime,
+      @Param("properties") Map<String, String> properties);
+
+  @Update(
+      "UPDATE task_runtime SET status = 'CANCELED', "
+          + "end_time = #{endTime,typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter}, "
+          + "fail_reason = #{failReason, jdbcType=LONGVARCHAR} "
+          + "WHERE table_id = #{tableId} AND process_id = #{processId} "
+          + "AND status IN ('PLANNED', 'SCHEDULED', 'ACKED')")
+  int cancelUnfinishedTasks(
+      @Param("tableId") long tableId,
+      @Param("processId") long processId,
+      @Param("endTime") long endTime,
+      @Param("failReason") String failReason);
 
   /** Optimizing TaskRuntime operation below */
   @Insert({

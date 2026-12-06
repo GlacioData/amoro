@@ -40,12 +40,117 @@ import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.function.Supplier;
 
 public class TestNestedSqlSession {
 
   @Mock private SqlSession sqlSession;
   private NestedSqlSession nestedSession;
+
+  @Test
+  void commitAndRollbackHooksCanQueryThroughASingleConnectionPool() throws Exception {
+    try (SingleConnectionDerby pool = new SingleConnectionDerby()) {
+      List<Integer> counts = new ArrayList<>();
+      int expected = pool.runtimeCount();
+      pool.transaction(
+          () -> {
+            assertEquals(expected, pool.runtimeCount());
+            NestedSqlSession.registerAfterCommit(() -> counts.add(pool.runtimeCount()));
+          });
+      try (NestedSqlSession session = pool.beginSession()) {
+        assertEquals(expected, pool.runtimeCount());
+        session.afterRollback(() -> counts.add(pool.runtimeCount()));
+        session.rollback();
+        assertEquals(Arrays.asList(expected), counts);
+      }
+      assertEquals(Arrays.asList(expected, expected), counts);
+    }
+  }
+
+  @Test
+  void topLevelCloseRunsEveryCommittedHookInOrder() {
+    List<Integer> order = new ArrayList<>();
+    RuntimeException first = new IllegalStateException("first hook");
+    RuntimeException second = new IllegalArgumentException("second hook");
+    try (NestedSqlSession outer = NestedSqlSession.openSession(() -> sqlSession)) {
+      outer.afterCommit(
+          () -> {
+            assertFalse(NestedSqlSession.hasActiveSession());
+            try (NestedSqlSession independent =
+                NestedSqlSession.openSession(() -> mock(SqlSession.class))) {
+              assertNotSame(outer, independent);
+              independent.commit();
+            }
+            order.add(1);
+            throw first;
+          });
+      try (NestedSqlSession inner = outer.openNestedSession()) {
+        NestedSqlSession.registerAfterCommit(
+            () -> {
+              order.add(2);
+              throw second;
+            });
+        inner.commit();
+        assertEquals(0, order.size());
+        verifyNoInteractions(sqlSession);
+      }
+      outer.commit();
+      assertEquals(0, order.size());
+      verify(sqlSession).commit(true);
+      assertSame(first, assertThrows(RuntimeException.class, outer::close));
+      verify(sqlSession).close();
+      assertFalse(NestedSqlSession.hasActiveSession());
+      assertEquals(Arrays.asList(second), Arrays.asList(first.getSuppressed()));
+      assertEquals(Arrays.asList(1, 2), order);
+    }
+  }
+
+  @Test
+  void rollbackAndImplicitCloseDiscardCommitHooks() {
+    List<Integer> order = new ArrayList<>();
+    try (NestedSqlSession outer = NestedSqlSession.openSession(() -> sqlSession)) {
+      try (NestedSqlSession inner = outer.openNestedSession()) {
+        inner.afterCommit(() -> order.add(-1));
+        NestedSqlSession.registerAfterRollback(
+            () -> {
+              assertFalse(NestedSqlSession.hasActiveSession());
+              order.add(1);
+            });
+        inner.rollback();
+        assertEquals(0, order.size());
+        assertThrows(IllegalStateException.class, () -> inner.afterCommit(() -> {}));
+      }
+      outer.rollback();
+      assertEquals(0, order.size());
+      outer.afterCommit(() -> order.add(-2));
+      outer.afterRollback(
+          () -> {
+            assertFalse(NestedSqlSession.hasActiveSession());
+            verify(sqlSession).close();
+            order.add(2);
+          });
+    }
+    assertEquals(Arrays.asList(1, 2), order);
+    verify(sqlSession).rollback(true);
+  }
+
+  @Test
+  void jdbcCommitFailureLeavesOnlyRollbackHooksEligible() {
+    List<String> callbacks = new ArrayList<>();
+    RuntimeException failure = new IllegalStateException("commit failed");
+    doThrow(failure).when(sqlSession).commit(true);
+    try (NestedSqlSession session = NestedSqlSession.openSession(() -> sqlSession)) {
+      session.afterCommit(() -> callbacks.add("commit"));
+      session.afterRollback(() -> callbacks.add("rollback"));
+      assertSame(failure, assertThrows(RuntimeException.class, session::commit));
+      assertEquals(0, callbacks.size());
+      session.rollback();
+    }
+    assertEquals(Arrays.asList("rollback"), callbacks);
+  }
 
   @BeforeEach
   void setUp() {
@@ -69,11 +174,12 @@ public class TestNestedSqlSession {
     Supplier<SqlSession> supplier = mock(Supplier.class);
     when(supplier.get()).thenReturn(sqlSession);
 
-    NestedSqlSession session = NestedSqlSession.openSession(supplier);
-    assertNotNull(session);
-    verify(supplier).get();
-    assertEquals(0, getNestCount(session));
-    verifyNoMoreInteractions(supplier);
+    try (NestedSqlSession session = NestedSqlSession.openSession(supplier)) {
+      assertNotNull(session);
+      verify(supplier).get();
+      assertEquals(0, getNestCount(session));
+      verifyNoMoreInteractions(supplier);
+    }
   }
 
   @Test

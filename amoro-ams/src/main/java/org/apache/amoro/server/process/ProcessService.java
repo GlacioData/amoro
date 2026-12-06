@@ -286,12 +286,7 @@ public class ProcessService extends PersistentBase {
         return;
       }
       DefaultTableProcessStore store =
-          new DefaultTableProcessStore(
-              processId,
-              tableRuntime,
-              processMeta,
-              scheduler.getAction(),
-              processMeta.getRetryNumber());
+          new DefaultTableProcessStore(tableRuntime, processMeta, scheduler.getAction());
       try {
         TableProcess process = scheduler.recover(tableRuntime, store);
         PersistenceFailureReporter.throwIfStartupFailed();
@@ -548,11 +543,7 @@ public class ProcessService extends PersistentBase {
                 processMeta.getProcessParameters(),
                 processMeta.getSummary()));
     return new DefaultTableProcessStore(
-        processMeta.getProcessId(),
-        process.getTableRuntime(),
-        processMeta,
-        process.getAction(),
-        processMeta.getRetryNumber());
+        process.getTableRuntime(), processMeta, process.getAction());
   }
 
   /**

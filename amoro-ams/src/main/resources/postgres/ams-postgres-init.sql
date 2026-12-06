@@ -80,7 +80,9 @@ CREATE TABLE resource
     thread_count INT,
     total_memory BIGINT,
     start_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    properties TEXT
+    properties TEXT,
+    resource_status VARCHAR(32) NOT NULL DEFAULT 'AUTHENTICATED',
+    provision_deadline_ts BIGINT DEFAULT NULL
 );
 CREATE INDEX resource_resource_group_index ON resource (group_name);
 
@@ -191,8 +193,12 @@ create table if not exists table_runtime (
     status_code_update_time timestamptz not null default now(),
     table_config        text,
     table_summary       text,
-    bucket_id           varchar(4)
+    bucket_id           varchar(4),
+    state_version       bigint not null default 0,
+    shard_epoch         bigint not null default 0
 );
+
+create index if not exists idx_bucket_id on table_runtime (bucket_id);
 
 create index if not exists idx_status_and_time
     on table_runtime (status_code, status_code_update_time desc);
@@ -203,6 +209,15 @@ comment on column table_runtime.status_code_update_time is 'Table runtime status
 comment on column table_runtime.table_config is 'table configuration cached from table.properties';
 comment on column table_runtime.table_summary is 'table summary for ams';
 comment on column table_runtime.bucket_id is 'Bucket number to which the record table belongs';
+
+CREATE TABLE IF NOT EXISTS bucket_shard_epoch (
+    cluster_name   VARCHAR(64)  NOT NULL,
+    bucket_id      VARCHAR(16)  NOT NULL,
+    owner_node_key VARCHAR(256) DEFAULT NULL,
+    shard_epoch    BIGINT       NOT NULL DEFAULT 0,
+    updated_at     BIGINT       NOT NULL,
+    PRIMARY KEY (cluster_name, bucket_id)
+);
 
 create table if not exists table_runtime_state (
     state_id      bigserial primary key,
@@ -240,10 +255,13 @@ CREATE TABLE table_process (
     fail_message                    text,
     process_parameters              text,
     summary                         text,
+    state_version                   bigint NOT NULL DEFAULT 0,
+    action_class                    varchar(32) DEFAULT NULL,
     CONSTRAINT table_process_unique UNIQUE (process_id)
 );
 
 CREATE INDEX table_process_table_idx ON table_process (table_id, create_time);
+CREATE INDEX idx_table_status ON table_process (table_id, status);
 
 COMMENT ON TABLE  table_process IS 'History of optimizing after each commit';
 COMMENT ON COLUMN table_process.process_id                  IS 'table process id';

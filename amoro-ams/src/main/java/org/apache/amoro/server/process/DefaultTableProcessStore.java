@@ -22,6 +22,7 @@ import org.apache.amoro.Action;
 import org.apache.amoro.TableRuntime;
 import org.apache.amoro.exception.AmoroRuntimeException;
 import org.apache.amoro.exception.PersistenceException;
+import org.apache.amoro.exception.RuntimeStateConflictException;
 import org.apache.amoro.process.ProcessEvent;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.TableProcessStore;
@@ -42,11 +43,14 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
   private static final Logger LOG = LoggerFactory.getLogger(DefaultTableProcessStore.class);
   private final Lock tableProcessLock = new ReentrantLock();
   private final TableProcessMeta meta;
+  private final NestedSqlSession.TransactionLocal<TableProcessMeta> pendingMeta =
+      new NestedSqlSession.TransactionLocal<>();
   private final Action action;
 
   private volatile long processId;
   private TableRuntime tableRuntime;
-  private volatile int maxRetryTime = 1;
+
+  private final int maxRetryTime;
 
   // Concurrency guards for status transitions
   private final java.util.concurrent.locks.ReentrantLock transitionLock =
@@ -63,10 +67,12 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
    * @param action action type
    */
   public DefaultTableProcessStore(TableRuntime tableRuntime, TableProcessMeta meta, Action action) {
-    this.processId = meta.getProcessId();
-    this.meta = meta;
-    this.tableRuntime = tableRuntime;
-    this.action = action;
+    this(
+        meta.getProcessId(),
+        tableRuntime,
+        meta,
+        action,
+        ActionCoordinatorScheduler.PROCESS_MAX_RETRY_NUMBER);
   }
 
   /**
@@ -88,7 +94,7 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
     this.meta = meta;
     this.tableRuntime = tableRuntime;
     this.action = action;
-    this.maxRetryTime = maxRetryTime;
+    this.maxRetryTime = Math.max(0, maxRetryTime);
   }
 
   /**
@@ -118,7 +124,7 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
    */
   @Override
   public String getExternalProcessIdentifier() {
-    return meta.getExternalProcessIdentifier();
+    return currentMeta().getExternalProcessIdentifier();
   }
 
   /**
@@ -128,7 +134,7 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
    */
   @Override
   public ProcessStatus getStatus() {
-    return meta.getStatus();
+    return currentMeta().getStatus();
   }
 
   /**
@@ -168,7 +174,7 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
    */
   @Override
   public int getRetryNumber() {
-    return meta.getRetryNumber();
+    return currentMeta().getRetryNumber();
   }
 
   /**
@@ -178,7 +184,7 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
    */
   @Override
   public long getCreateTime() {
-    return meta.getCreateTime();
+    return currentMeta().getCreateTime();
   }
 
   /**
@@ -188,7 +194,7 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
    */
   @Override
   public long getFinishTime() {
-    return meta.getFinishTime();
+    return currentMeta().getFinishTime();
   }
 
   /**
@@ -198,7 +204,7 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
    */
   @Override
   public String getFailMessage() {
-    return meta.getFailMessage();
+    return currentMeta().getFailMessage();
   }
 
   /**
@@ -208,7 +214,7 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
    */
   @Override
   public Map<String, String> getProcessParameters() {
-    return meta.getProcessParameters();
+    return currentMeta().getProcessParameters();
   }
 
   /**
@@ -218,7 +224,7 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
    */
   @Override
   public Map<String, String> getSummary() {
-    return meta.getSummary();
+    return currentMeta().getSummary();
   }
 
   /**
@@ -229,6 +235,11 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
   @Override
   public Action getAction() {
     return action;
+  }
+
+  private TableProcessMeta currentMeta() {
+    TableProcessMeta pending = pendingMeta.get();
+    return pending == null ? meta : pending;
   }
 
   /** Dispose this store and clean persisted state. */
@@ -323,12 +334,6 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
       Map<String, String> summary) {
     transitionLock.lock();
     try {
-      int priority = processEvent.getPriority();
-      if (priority >= ProcessEvent.KILL_REQUESTED.getPriority()) {
-        highestPriority.updateAndGet(curr -> Math.max(curr, priority));
-        terminalRequested = true;
-      }
-
       ProcessStatus currentStatus = getStatus();
       if (isTerminal(currentStatus)) {
         LOG.warn(
@@ -392,6 +397,16 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
           break;
         default:
           return false;
+      }
+      int priority = processEvent.getPriority();
+      if (priority >= ProcessEvent.KILL_REQUESTED.getPriority()) {
+        // The transaction-local status guards subsequent nested transitions. Publish the shared
+        // latch only after persistence succeeds, so a rollback cannot poison future transitions.
+        NestedSqlSession.registerAfterCommit(
+            () -> {
+              highestPriority.updateAndGet(current -> Math.max(current, priority));
+              terminalRequested = true;
+            });
       }
     } finally {
       transitionLock.unlock();
@@ -501,7 +516,12 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
     private boolean metaOperation = false;
 
     public TableProcessOperationImpl() {
-      this.oldMeta = meta.copy();
+      tableProcessLock.lock();
+      try {
+        this.oldMeta = currentMeta().copy();
+      } finally {
+        tableProcessLock.unlock();
+      }
     }
 
     /**
@@ -637,29 +657,33 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
     /** Commit all staged operations atomically. */
     @Override
     public void commit() {
+      if (!metaOperation) {
+        return;
+      }
       try (NestedSqlSession session = beginSession()) {
         try {
-          tableProcessLock.lock();
           operations.forEach(Runnable::run);
-          persist();
+          persist(session);
+          oldMeta.setStateVersion(oldMeta.getStateVersion() + 1);
+          TableProcessMeta projection = oldMeta.copy();
+          if (session.isNested()) {
+            pendingMeta.set(projection);
+          }
+          session.afterCommit(() -> visitable(projection));
           session.commit();
         } catch (Throwable t) {
           LOG.error("failed to commit operations", t);
           rollbackAfterFailure(session, t);
           throw AmoroRuntimeException.wrap(t, PersistenceException::new);
-        } finally {
-          tableProcessLock.unlock();
         }
-        visitable();
       }
     }
 
     /** Persist current metadata changes to storage. */
-    private void persist() {
-      doAs(
-          TableProcessMapper.class,
-          mapper ->
-              mapper.updateProcess(
+    private void persist(NestedSqlSession session) {
+      int updated =
+          getMapper(session, TableProcessMapper.class)
+              .updateProcessIfVersion(
                   oldMeta.getTableId(),
                   oldMeta.getProcessId(),
                   oldMeta.getExternalProcessIdentifier(),
@@ -669,20 +693,32 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
                   oldMeta.getFinishTime(),
                   oldMeta.getFailMessage(),
                   oldMeta.getProcessParameters(),
-                  oldMeta.getSummary()));
+                  oldMeta.getSummary(),
+                  oldMeta.getStateVersion());
+      if (updated != 1) {
+        throw new RuntimeStateConflictException(
+            oldMeta.getTableId(), "table_process:" + oldMeta.getProcessId());
+      }
     }
 
-    /** Make updated fields visible to outer meta if any changes have been applied. */
-    private void visitable() {
-      if (metaOperation) {
-        meta.setExternalProcessIdentifier(oldMeta.getExternalProcessIdentifier());
-        meta.setStatus(oldMeta.getStatus());
-        meta.setFailMessage(oldMeta.getFailMessage());
-        meta.setRetryNumber(oldMeta.getRetryNumber());
-        meta.setCreateTime(oldMeta.getCreateTime());
-        meta.setFinishTime(oldMeta.getFinishTime());
-        meta.setProcessParameters(oldMeta.getProcessParameters());
-        meta.setSummary(oldMeta.getSummary());
+    /** Publish the committed version without regressing a newer projection. */
+    private void visitable(TableProcessMeta committed) {
+      tableProcessLock.lock();
+      try {
+        if (meta.getStateVersion() >= committed.getStateVersion()) {
+          return;
+        }
+        meta.setExternalProcessIdentifier(committed.getExternalProcessIdentifier());
+        meta.setFailMessage(committed.getFailMessage());
+        meta.setRetryNumber(committed.getRetryNumber());
+        meta.setCreateTime(committed.getCreateTime());
+        meta.setFinishTime(committed.getFinishTime());
+        meta.setProcessParameters(committed.getProcessParameters());
+        meta.setSummary(committed.getSummary());
+        meta.setStatus(committed.getStatus());
+        meta.setStateVersion(committed.getStateVersion());
+      } finally {
+        tableProcessLock.unlock();
       }
     }
   }

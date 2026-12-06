@@ -22,9 +22,11 @@ import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
 import org.apache.amoro.config.TableConfiguration;
-import org.apache.amoro.server.AMSManagerTestBase;
+import org.apache.amoro.exception.PersistenceException;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
+import org.apache.amoro.server.persistence.NestedSqlSession;
 import org.apache.amoro.server.persistence.PersistentBase;
+import org.apache.amoro.server.persistence.SingleConnectionDerby;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
 import org.apache.amoro.server.persistence.TableRuntimeState;
 import org.apache.amoro.server.persistence.mapper.TableMetaMapper;
@@ -32,10 +34,11 @@ import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Lists;
 import org.apache.amoro.table.StateKey;
 import org.apache.amoro.table.TableRuntimeStore;
-import org.junit.After;
 import org.junit.Assert;
-import org.junit.Before;
-import org.junit.Test;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
@@ -52,7 +55,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 
-public class TestDefaultTableRuntimeStore extends AMSManagerTestBase {
+public class TestDefaultTableRuntimeStore {
 
   StateKey<String> key1 = StateKey.stateKey("key1").stringType().defaultValue("default1");
   StateKey<String> key2 = StateKey.stateKey("key2").stringType().defaultValue("default2");
@@ -64,7 +67,141 @@ public class TestDefaultTableRuntimeStore extends AMSManagerTestBase {
   private TableRuntimeMeta meta;
   private ServerTableIdentifier tableIdentifier;
 
-  @Before
+  @BeforeAll
+  static void initializeDerby() {
+    new DerbyPersistence();
+  }
+
+  @Test
+  void nestedRuntimeHandlerCanQueryThroughASingleConnectionPool() throws Exception {
+    try (SingleConnectionDerby pool = new SingleConnectionDerby()) {
+      DefaultTableRuntimeStore store =
+          new DefaultTableRuntimeStore(
+              tableIdentifier, meta, requiredKeys, Collections.emptyList()) {
+            @Override
+            protected NestedSqlSession beginSession() {
+              return pool.beginSession();
+            }
+          };
+      AtomicInteger callbacks = new AtomicInteger();
+      store.setTableRuntime(Mockito.mock(TableRuntime.class));
+      store.setRuntimeHandler(
+          new NoOpTableRuntimeHandler() {
+            @Override
+            public void handleTableChanged(TableRuntime runtime, OptimizingStatus previous) {
+              Assert.assertFalse(NestedSqlSession.hasActiveSession());
+              Assert.assertTrue(pool.runtimeCount() >= 1);
+              callbacks.incrementAndGet();
+            }
+          });
+      pool.transaction(
+          () -> {
+            pool.runtimeCount();
+            store.begin().updateStatusCode(status -> OptimizingStatus.PENDING.getCode()).commit();
+            Assert.assertEquals(0, callbacks.get());
+          });
+      Assert.assertEquals(1, callbacks.get());
+    }
+  }
+
+  @Test
+  void nestedRollbackNeverPublishesTheTransactionOverlay() throws Exception {
+    DefaultTableRuntimeStore store = newStore();
+    TableRuntimeHandler handler = Mockito.mock(TableRuntimeHandler.class);
+    store.setRuntimeHandler(handler);
+    ExecutorService observer = Executors.newSingleThreadExecutor();
+    try {
+      Assert.assertThrows(
+          PersistenceException.class,
+          () ->
+              persistence.transaction(
+                  () -> {
+                    store
+                        .begin()
+                        .updateStatusCode(status -> OptimizingStatus.PENDING.getCode())
+                        .updateGroup(group -> "tentative")
+                        .updateState(key1, value -> "tentative")
+                        .commit();
+                    Assert.assertEquals("tentative", store.getGroupName());
+                    Assert.assertEquals("tentative", store.getState(key1));
+                    Assert.assertEquals("default", meta.getGroupName());
+                    Assert.assertEquals(0, meta.getStateVersion());
+                    Future<List<String>> observed =
+                        observer.submit(
+                            () -> Arrays.asList(store.getGroupName(), store.getState(key1)));
+                    try {
+                      Assert.assertEquals(
+                          Arrays.asList("default", "default1"), observed.get(5, TimeUnit.SECONDS));
+                    } catch (Exception e) {
+                      throw new AssertionError(e);
+                    }
+                    Mockito.verifyNoInteractions(handler);
+                    throw new PersistenceException("outer rollback");
+                  }));
+    } finally {
+      observer.shutdownNow();
+    }
+    Assert.assertEquals("default", store.getGroupName());
+    Assert.assertEquals("default1", store.getState(key1));
+    Assert.assertEquals("default", persistence.runtime(tableIdentifier.getId()).getGroupName());
+    Assert.assertEquals(0, meta.getStateVersion());
+    Mockito.verifyNoInteractions(handler);
+  }
+
+  @Test
+  void nestedCommitPublishesSuccessiveWritesAndInvokesHandlersOutsideTheSessionAndLock()
+      throws Exception {
+    DefaultTableRuntimeStore store = newStore();
+    List<String> callbacks = new ArrayList<>();
+    ExecutorService observer = Executors.newSingleThreadExecutor();
+    store.setRuntimeHandler(
+        new NoOpTableRuntimeHandler() {
+          @Override
+          public void handleTableChanged(TableRuntime runtime, OptimizingStatus previous) {
+            Assert.assertFalse(NestedSqlSession.hasActiveSession());
+            try {
+              Assert.assertEquals(
+                  "one-two",
+                  observer
+                      .submit(
+                          () -> {
+                            store.synchronizedInvoke(() -> {});
+                            return store.getState(key1);
+                          })
+                      .get(5, TimeUnit.SECONDS));
+            } catch (Exception e) {
+              throw new AssertionError(e);
+            }
+            callbacks.add(store.getGroupName());
+          }
+        });
+    try {
+      persistence.transaction(
+          () -> {
+            store
+                .begin()
+                .updateStatusCode(status -> OptimizingStatus.PENDING.getCode())
+                .updateGroup(group -> "one")
+                .updateState(key1, value -> "one")
+                .commit();
+            store
+                .begin()
+                .updateGroup(group -> group + "-two")
+                .updateState(key1, value -> value + "-two")
+                .commit();
+            Assert.assertEquals("one-two", store.getGroupName());
+            Assert.assertEquals("default", meta.getGroupName());
+            Assert.assertTrue(callbacks.isEmpty());
+          });
+    } finally {
+      observer.shutdownNow();
+    }
+    Assert.assertEquals(Collections.singletonList("one-two"), callbacks);
+    Assert.assertEquals("one-two", meta.getGroupName());
+    Assert.assertEquals(2, meta.getStateVersion());
+  }
+
+  @BeforeEach
   public void before() {
     persistence = new Persistence();
     meta = new TableRuntimeMeta();
@@ -74,7 +211,7 @@ public class TestDefaultTableRuntimeStore extends AMSManagerTestBase {
     persistence.persistTableRuntimeMeta(tableIdentifier, meta);
   }
 
-  @After
+  @AfterEach
   public void after() {
     persistence.clean(tableIdentifier.getId());
   }
@@ -502,6 +639,9 @@ public class TestDefaultTableRuntimeStore extends AMSManagerTestBase {
   }
 
   class Persistence extends PersistentBase {
+    void transaction(Runnable operation) {
+      doAsTransaction(operation);
+    }
 
     public void persistTableRuntimeMeta(ServerTableIdentifier identifier, TableRuntimeMeta meta) {
       doAs(TableMetaMapper.class, m -> m.insertTable(identifier));

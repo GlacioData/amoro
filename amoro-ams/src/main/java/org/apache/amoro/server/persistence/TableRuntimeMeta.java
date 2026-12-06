@@ -27,12 +27,14 @@ import java.util.Map;
 /** The class for table used when transfer data from/to database. */
 public class TableRuntimeMeta {
   private Long tableId;
-  private String groupName;
-  private Integer statusCode;
-  private long statusCodeUpdateTime = System.currentTimeMillis();
-  private Map<String, String> tableConfig = new HashMap<>();
-  private TableSummary tableSummary = new TableSummary();
+  private volatile String groupName;
+  private volatile Integer statusCode;
+  private volatile long statusCodeUpdateTime = System.currentTimeMillis();
+  private volatile Map<String, String> tableConfig = new HashMap<>();
+  private volatile TableSummary tableSummary = new TableSummary();
   private String bucketId;
+  private volatile long stateVersion;
+  private long shardEpoch;
 
   public TableRuntimeMeta copy() {
     TableRuntimeMeta meta = new TableRuntimeMeta();
@@ -43,7 +45,25 @@ public class TableRuntimeMeta {
     meta.setTableConfig(Maps.newHashMap(this.tableConfig));
     meta.setTableSummary(this.tableSummary.copy());
     meta.setBucketId(this.bucketId);
+    meta.setStateVersion(this.stateVersion);
+    meta.setShardEpoch(this.shardEpoch);
     return meta;
+  }
+
+  public long getStateVersion() {
+    return stateVersion;
+  }
+
+  public void setStateVersion(long stateVersion) {
+    this.stateVersion = stateVersion;
+  }
+
+  public long getShardEpoch() {
+    return shardEpoch;
+  }
+
+  public void setShardEpoch(long shardEpoch) {
+    this.shardEpoch = shardEpoch;
   }
 
   public Long getTableId() {

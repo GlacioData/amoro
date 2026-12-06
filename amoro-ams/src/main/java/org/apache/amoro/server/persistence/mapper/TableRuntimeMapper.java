@@ -25,6 +25,7 @@ import org.apache.amoro.server.persistence.extension.InListExtendedLanguageDrive
 import org.apache.ibatis.annotations.Delete;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Lang;
+import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Result;
 import org.apache.ibatis.annotations.ResultMap;
@@ -33,34 +34,56 @@ import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 import org.apache.ibatis.type.JdbcType;
 
+import java.util.ArrayList;
 import java.util.List;
 
 public interface TableRuntimeMapper {
   String TABLE_NAME = "table_runtime";
+  int BUCKET_RUNTIME_PAGE_SIZE = 1024;
 
   /* ---------- insert ---------- */
   @Insert(
       "INSERT INTO "
           + TABLE_NAME
-          + " (table_id, group_name, status_code, table_config, table_summary, bucket_id) "
+          + " (table_id, group_name, status_code, table_config, table_summary, bucket_id, state_version, shard_epoch) "
           + "VALUES (#{tableId}, #{groupName}, #{statusCode}, "
           + "#{tableConfig,typeHandler=org.apache.amoro.server.persistence.converter.Map2StringConverter}, "
           + "#{tableSummary,typeHandler=org.apache.amoro.server.persistence.converter.JsonObjectConverter}, "
-          + "#{bucketId, jdbcType=VARCHAR})")
+          + "#{bucketId, jdbcType=VARCHAR}, #{stateVersion}, #{shardEpoch})")
   int insertRuntime(TableRuntimeMeta meta);
 
-  /* ---------- update ---------- */
+  /** Legacy callers share the version-advancing runtime update. */
+  default int updateRuntime(TableRuntimeMeta meta) {
+    return updateRuntimeIfVersion(meta, meta.getShardEpoch(), meta.getStateVersion());
+  }
+
   @Update(
-      "UPDATE "
-          + TABLE_NAME
-          + " SET group_name         = #{groupName}, "
-          + "     status_code        = #{statusCode}, "
-          + "     status_code_update_time = #{statusCodeUpdateTime, typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter}, "
-          + "     table_config       = #{tableConfig,typeHandler=org.apache.amoro.server.persistence.converter.Map2StringConverter}, "
-          + "     table_summary      = #{tableSummary,typeHandler=org.apache.amoro.server.persistence.converter.JsonObjectConverter}, "
-          + "     bucket_id        = #{bucketId, jdbcType=VARCHAR} "
-          + " WHERE table_id = #{tableId}")
-  int updateRuntime(TableRuntimeMeta meta);
+      "UPDATE table_runtime SET group_name = #{meta.groupName}, status_code = #{meta.statusCode}, "
+          + "status_code_update_time = #{meta.statusCodeUpdateTime, typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter}, "
+          + "table_config = #{meta.tableConfig,typeHandler=org.apache.amoro.server.persistence.converter.Map2StringConverter}, "
+          + "table_summary = #{meta.tableSummary,typeHandler=org.apache.amoro.server.persistence.converter.JsonObjectConverter}, "
+          + "bucket_id = #{meta.bucketId, jdbcType=VARCHAR}, state_version = state_version + 1 "
+          + "WHERE table_id = #{meta.tableId} AND shard_epoch = #{expectedShardEpoch} "
+          + "AND state_version = #{expectedStateVersion}")
+  int updateRuntimeIfVersion(
+      @Param("meta") TableRuntimeMeta meta,
+      @Param("expectedShardEpoch") long expectedShardEpoch,
+      @Param("expectedStateVersion") long expectedStateVersion);
+
+  @Update(
+      "UPDATE table_runtime SET shard_epoch = #{newShardEpoch}, state_version = state_version + 1 "
+          + "WHERE table_id = #{tableId} AND shard_epoch = #{expectedShardEpoch}")
+  int updateShardEpochIfMatch(
+      @Param("tableId") long tableId,
+      @Param("expectedShardEpoch") long expectedShardEpoch,
+      @Param("newShardEpoch") long newShardEpoch);
+
+  /** Locks the runtime row through the caller's transaction. */
+  @Update("UPDATE table_runtime SET shard_epoch = shard_epoch WHERE table_id = #{tableId}")
+  void lockRuntimeRow(@Param("tableId") long tableId);
+
+  @Select("SELECT shard_epoch FROM table_runtime WHERE table_id = #{tableId}")
+  Long selectShardEpoch(@Param("tableId") long tableId);
 
   /**
    * Sets bucket_id only when it is still null. Avoids overwriting status/config/summary with stale
@@ -69,17 +92,28 @@ public interface TableRuntimeMapper {
   @Update(
       "UPDATE "
           + TABLE_NAME
-          + " SET bucket_id = #{bucketId, jdbcType=VARCHAR} "
+          + " SET bucket_id = #{bucketId, jdbcType=VARCHAR}, state_version = state_version + 1 "
           + "WHERE table_id = #{tableId} AND bucket_id IS NULL")
   int updateBucketIdIfNull(@Param("tableId") Long tableId, @Param("bucketId") String bucketId);
+
+  /** Advances the version of the transaction's working snapshot after updating the row. */
+  default int completeSkippedRuntime(TableRuntimeMeta meta, int expectedStatus) {
+    int updated = completeSkippedRuntimeIfVersion(meta, expectedStatus);
+    if (updated == 1) {
+      meta.setStateVersion(meta.getStateVersion() + 1);
+    }
+    return updated;
+  }
 
   /** Completes a skip without overwriting concurrently updated configuration or group. */
   @Update(
       "UPDATE table_runtime SET status_code = #{meta.statusCode}, "
           + "status_code_update_time = #{meta.statusCodeUpdateTime, typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter}, "
-          + "table_summary = #{meta.tableSummary,typeHandler=org.apache.amoro.server.persistence.converter.JsonObjectConverter} "
-          + "WHERE table_id = #{meta.tableId} AND status_code = #{expectedStatus}")
-  int completeSkippedRuntime(
+          + "table_summary = #{meta.tableSummary,typeHandler=org.apache.amoro.server.persistence.converter.JsonObjectConverter}, "
+          + "state_version = state_version + 1 "
+          + "WHERE table_id = #{meta.tableId} AND status_code = #{expectedStatus} "
+          + "AND shard_epoch = #{meta.shardEpoch} AND state_version = #{meta.stateVersion}")
+  int completeSkippedRuntimeIfVersion(
       @Param("meta") TableRuntimeMeta meta, @Param("expectedStatus") int expectedStatus);
 
   /* ---------- delete ---------- */
@@ -87,12 +121,7 @@ public interface TableRuntimeMapper {
   int deleteRuntime(@Param("tableId") Long tableId);
 
   /* ---------- select ---------- */
-  @Select(
-      "SELECT table_id, group_name, status_code, status_code_update_time, "
-          + "       table_config, table_summary, bucket_id "
-          + "FROM "
-          + TABLE_NAME
-          + " WHERE table_id = #{tableId}")
+  @Select("SELECT " + SELECT_COLS + "FROM " + TABLE_NAME + " WHERE table_id = #{tableId}")
   @Results(
       id = "tableRuntimeMeta",
       value = {
@@ -114,46 +143,74 @@ public interface TableRuntimeMapper {
             typeHandler = org.apache.amoro.server.persistence.converter.JsonObjectConverter.class,
             jdbcType = JdbcType.VARCHAR),
         @Result(column = "table_id", property = "tableId"),
-        @Result(column = "bucket_id", property = "bucketId")
+        @Result(column = "bucket_id", property = "bucketId"),
+        @Result(column = "state_version", property = "stateVersion"),
+        @Result(column = "shard_epoch", property = "shardEpoch")
       })
   TableRuntimeMeta selectRuntime(@Param("tableId") Long tableId);
 
   String SELECT_COLS =
-      " table_id, group_name, status_code, status_code_update_time, table_config, table_summary, bucket_id ";
+      " table_id, group_name, status_code, status_code_update_time, table_config, table_summary, bucket_id, state_version, shard_epoch ";
 
   @Select("SELECT " + SELECT_COLS + "FROM " + TABLE_NAME)
   @ResultMap("tableRuntimeMeta")
   List<TableRuntimeMeta> selectAllRuntimes();
 
-  @Select(
-      "<script>"
-          + "SELECT "
-          + SELECT_COLS
-          + "FROM "
-          + TABLE_NAME
-          + " WHERE bucket_id IN "
-          + "<foreach item='item' collection='bucketIds' open='(' separator=',' close=')'>"
-          + "#{item}"
-          + "</foreach>"
-          + "<if test='includeNullBucketId'> OR bucket_id IS NULL </if>"
-          + "</script>")
   /**
-   * Select runtimes by bucket ids.
+   * Loads the assigned bucket runtimes with bounded queries for the existing service callers.
    *
    * @param includeNullBucketId false = only rows with bucket_id in list (master-slave); true = also
    *     include bucket_id IS NULL (e.g. for non-master-slave compatibility)
    */
+  default List<TableRuntimeMeta> selectRuntimesByBucketIds(
+      List<String> bucketIds, boolean includeNullBucketId) {
+    List<TableRuntimeMeta> runtimes = new ArrayList<>();
+    // Table identifiers are generated positive IDs.
+    long afterTableId = 0L;
+    while (true) {
+      List<TableRuntimeMeta> page =
+          selectRuntimesByBucketIdsAfterId(
+              bucketIds, includeNullBucketId, afterTableId, BUCKET_RUNTIME_PAGE_SIZE);
+      runtimes.addAll(page);
+      if (page.size() < BUCKET_RUNTIME_PAGE_SIZE) {
+        return runtimes;
+      }
+      afterTableId = page.get(page.size() - 1).getTableId();
+    }
+  }
+
+  @Select(
+      "<script>"
+          + "<bind name='isDerby' value=\"_databaseId == 'derby'\"/>"
+          + "SELECT "
+          + SELECT_COLS
+          + "FROM table_runtime WHERE table_id &gt; #{afterTableId} "
+          + "AND <choose>"
+          + "<when test='bucketIds != null and !bucketIds.isEmpty()'> (bucket_id IN "
+          + "<foreach item='bucket' collection='bucketIds' open='(' separator=',' close=')'>"
+          + "#{bucket}"
+          + "</foreach>"
+          + "<if test='includeNullBucketId'> OR bucket_id IS NULL </if>) </when>"
+          + "<when test='includeNullBucketId'> bucket_id IS NULL </when>"
+          + "<otherwise> 1 = 0 </otherwise>"
+          + "</choose> ORDER BY table_id ASC "
+          + "<choose>"
+          + "<when test='isDerby'> FETCH FIRST #{limit} ROWS ONLY </when>"
+          + "<otherwise> LIMIT #{limit} </otherwise>"
+          + "</choose></script>")
   @ResultMap("tableRuntimeMeta")
-  List<TableRuntimeMeta> selectRuntimesByBucketIds(
+  List<TableRuntimeMeta> selectRuntimesByBucketIdsAfterId(
       @Param("bucketIds") List<String> bucketIds,
-      @Param("includeNullBucketId") boolean includeNullBucketId);
+      @Param("includeNullBucketId") boolean includeNullBucketId,
+      @Param("afterTableId") long afterTableId,
+      @Param("limit") int limit);
 
   @Select(
       "<script>"
           + "<bind name=\"isMySQL\" value=\"_databaseId == 'mysql'\" />"
           + "<bind name=\"isPostgreSQL\" value=\"_databaseId == 'postgres'\" />"
           + "<bind name=\"isDerby\" value=\"_databaseId == 'derby'\" />"
-          + "SELECT r.table_id, group_name, status_code, status_code_update_time, table_config, table_summary, bucket_id FROM "
+          + "SELECT r.table_id, group_name, status_code, status_code_update_time, table_config, table_summary, bucket_id, state_version, shard_epoch FROM "
           + TABLE_NAME
           + " r JOIN table_identifier i "
           + " ON r.table_id = i.table_id "
@@ -210,10 +267,12 @@ public interface TableRuntimeMapper {
           + "WHERE table_id = #{tableId} AND state_key = #{stateKey}")
   int lockCommitState(@Param("tableId") long tableId, @Param("stateKey") String stateKey);
 
-  @Select(
+  String SELECT_STATE =
       "SELECT state_id, table_id, state_key, state_value, state_version FROM "
           + STATE_TABLE_NAME
-          + " WHERE table_id = #{tableId} AND state_key = #{stateKey}")
+          + " WHERE table_id = #{tableId} AND state_key = #{stateKey}";
+
+  @Select(SELECT_STATE)
   @Results(
       id = "runtimeState",
       value = {
@@ -224,6 +283,12 @@ public interface TableRuntimeMapper {
         @Result(column = "state_version", property = "stateVersion"),
       })
   TableRuntimeState getState(@Param("tableId") long tableId, @Param("stateKey") String stateKey);
+
+  @Select(SELECT_STATE)
+  @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+  @ResultMap("runtimeState")
+  TableRuntimeState getCurrentState(
+      @Param("tableId") long tableId, @Param("stateKey") String stateKey);
 
   @Select(
       "SELECT state_id, table_id, state_key, state_value, state_version FROM " + STATE_TABLE_NAME)

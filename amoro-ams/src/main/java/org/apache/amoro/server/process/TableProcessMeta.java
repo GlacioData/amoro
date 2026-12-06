@@ -18,12 +18,14 @@
 
 package org.apache.amoro.server.process;
 
+import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.process.TableProcessStore;
 import org.apache.amoro.utils.SnowflakeIdGenerator;
 
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 
 public class TableProcessMeta {
@@ -31,16 +33,18 @@ public class TableProcessMeta {
   private long processId;
   private long tableId;
   private volatile String externalProcessIdentifier;
-  private ProcessStatus status;
+  private volatile ProcessStatus status;
   private String processType;
   private String processStage;
   private String executionEngine;
-  private int retryNumber;
-  private long createTime;
-  private long finishTime;
-  private String failMessage;
-  private Map<String, String> processParameters;
-  private Map<String, String> summary;
+  private volatile int retryNumber;
+  private volatile long stateVersion;
+  private volatile String actionClass;
+  private volatile long createTime;
+  private volatile long finishTime;
+  private volatile String failMessage;
+  private volatile Map<String, String> processParameters;
+  private volatile Map<String, String> summary;
 
   public long getProcessId() {
     return processId;
@@ -146,12 +150,67 @@ public class TableProcessMeta {
     this.processParameters = processParameters;
   }
 
+  public long getStateVersion() {
+    return stateVersion;
+  }
+
+  public void setStateVersion(long stateVersion) {
+    this.stateVersion = stateVersion;
+  }
+
+  public String getActionClass() {
+    return actionClass;
+  }
+
+  public void setActionClass(String actionClass) {
+    this.actionClass = actionClass;
+  }
+
+  /** Resolves the action class of a row written before action classes were persisted. */
+  public TableActionClass resolveActionClass() {
+    String storedClass = actionClass;
+    if (storedClass != null) {
+      return TableActionClass.valueOf(storedClass);
+    }
+    if (processType == null) {
+      return TableActionClass.SYNC_METADATA;
+    }
+    String type = processType.toUpperCase(Locale.ROOT).replace('-', '_');
+    switch (type) {
+      case "MINOR":
+      case "MAJOR":
+      case "FULL":
+      case "REWRITE":
+        return TableActionClass.REWRITE_DATA;
+      case "EXPIRE_SNAPSHOTS":
+      case "EXPIRE_DATA":
+      case "AUTO_CREATE_TAGS":
+        return TableActionClass.EXPIRE_VERSIONS;
+      case "CLEAN_ORPHAN_FILES":
+      case "CLEAN_ORPHANS":
+      case "CLEAN_DANGLING_DELETE_FILES":
+        return TableActionClass.RECLAIM_STORAGE;
+      case "SYNC_HIVE_METADATA":
+      case "SYNC_HIVE_TABLES":
+      case "SYNC_TABLE_META":
+        return TableActionClass.SYNC_METADATA;
+      default:
+        try {
+          return TableActionClass.valueOf(type);
+        } catch (IllegalArgumentException ignored) {
+          return TableActionClass.SYNC_METADATA;
+        }
+    }
+  }
+
   public TableProcessMeta copy() {
     TableProcessMeta meta = new TableProcessMeta();
 
     meta.setProcessId(this.processId);
     meta.setTableId(this.tableId);
     meta.setRetryNumber(this.retryNumber);
+    meta.setStateVersion(this.stateVersion);
+    meta.setActionClass(this.actionClass);
     meta.setCreateTime(this.createTime);
     meta.setFinishTime(this.finishTime);
 

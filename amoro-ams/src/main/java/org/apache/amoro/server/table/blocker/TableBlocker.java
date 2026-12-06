@@ -66,6 +66,7 @@ public class TableBlocker {
     tableBlocker.setCatalog(tableIdentifier.getCatalog());
     tableBlocker.setDatabase(tableIdentifier.getDatabase());
     tableBlocker.setTableName(tableIdentifier.getTableName());
+    tableBlocker.setPrevBlockerId(prevBlockerId);
     tableBlocker.setCreateTime(now);
     tableBlocker.setExpirationTime(now + blockerTimeout);
     tableBlocker.setOperations(

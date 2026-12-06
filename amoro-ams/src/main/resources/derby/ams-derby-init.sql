@@ -55,6 +55,8 @@ CREATE TABLE resource (
     total_memory              INT,
     start_time                TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     properties                CLOB(64m),
+    resource_status           VARCHAR(32) NOT NULL DEFAULT 'AUTHENTICATED',
+    provision_deadline_ts     BIGINT DEFAULT NULL,
     CONSTRAINT resource_pk PRIMARY KEY (resource_id)
 );
 
@@ -114,11 +116,24 @@ CREATE TABLE table_runtime (
     status_code_update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     table_config        CLOB,
     table_summary       CLOB,
-    bucket_id          VARCHAR(4)
+    bucket_id          VARCHAR(4),
+    state_version      BIGINT NOT NULL DEFAULT 0,
+    shard_epoch        BIGINT NOT NULL DEFAULT 0
 );
+
+CREATE INDEX idx_bucket_id ON table_runtime (bucket_id);
 
 CREATE INDEX idx_status_time_desc
     ON table_runtime (status_code, status_code_update_time DESC);
+
+CREATE TABLE bucket_shard_epoch (
+    cluster_name   VARCHAR(64)  NOT NULL,
+    bucket_id      VARCHAR(16)  NOT NULL,
+    owner_node_key VARCHAR(256) DEFAULT NULL,
+    shard_epoch    BIGINT       NOT NULL DEFAULT 0,
+    updated_at     BIGINT       NOT NULL,
+    PRIMARY KEY (cluster_name, bucket_id)
+);
 
 CREATE TABLE table_runtime_state (
     state_id        BIGINT NOT NULL GENERATED ALWAYS AS IDENTITY (START WITH 1, INCREMENT BY 1),
@@ -147,9 +162,12 @@ CREATE TABLE table_process (
     finish_time      TIMESTAMP DEFAULT NULL,
     fail_message     CLOB,
     process_parameters          CLOB(64m),
-    summary          CLOB(64m)
+    summary          CLOB(64m),
+    state_version    BIGINT NOT NULL DEFAULT 0,
+    action_class     VARCHAR(32) DEFAULT NULL
 );
 CREATE INDEX table_process_table_idx ON table_process (table_id, create_time);
+CREATE INDEX idx_table_status ON table_process (table_id, status);
 
 CREATE TABLE optimizing_process_state (
     process_id                BIGINT NOT NULL PRIMARY KEY,

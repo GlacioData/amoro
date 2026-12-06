@@ -134,6 +134,9 @@ public abstract class PersistentBase {
   }
 
   protected static void rollbackAfterFailure(NestedSqlSession session, Throwable originalFailure) {
+    if (session.isCommitted()) {
+      return;
+    }
     try {
       session.rollback();
     } catch (Throwable rollbackFailure) {

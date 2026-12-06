@@ -41,6 +41,7 @@ import org.apache.amoro.server.dashboard.model.TableOptimizingInfo;
 import org.apache.amoro.server.dashboard.utils.OptimizingUtil;
 import org.apache.amoro.server.optimizing.OptimizingTaskMeta;
 import org.apache.amoro.server.optimizing.TaskRuntime;
+import org.apache.amoro.server.persistence.NestedSqlSession;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
 import org.apache.amoro.server.persistence.mapper.OptimizerMapper;
@@ -55,6 +56,7 @@ import org.apache.amoro.server.table.blocker.TableBlocker;
 import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Lists;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Maps;
+import org.apache.amoro.shade.guava32.com.google.common.util.concurrent.Striped;
 import org.apache.amoro.utils.SnowflakeIdGenerator;
 import org.apache.commons.lang.StringUtils;
 import org.apache.commons.lang3.tuple.Pair;
@@ -63,12 +65,15 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.locks.Lock;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -76,6 +81,7 @@ public class DefaultTableManager extends PersistentBase implements TableManager 
 
   public static final Logger LOG = LoggerFactory.getLogger(DefaultTableManager.class);
   private static final int TABLE_BLOCKER_RETRY = 3;
+  private static final Striped<Lock> BLOCKER_LOCKS = Striped.lock(1024);
   private final long blockerTimeout;
 
   private final CatalogManager catalogManager;
@@ -149,51 +155,116 @@ public class DefaultTableManager extends PersistentBase implements TableManager 
     Preconditions.checkNotNull(operations, "operations should not be null");
     Preconditions.checkArgument(!operations.isEmpty(), "operations should not be empty");
     Preconditions.checkArgument(blockerTimeout > 0, "blocker timeout must > 0");
-    String catalog = tableIdentifier.getCatalog();
-    String database = tableIdentifier.getDatabase();
-    String table = tableIdentifier.getTableName();
-    int tryCount = 0;
-    while (tryCount++ < TABLE_BLOCKER_RETRY) {
-      long now = System.currentTimeMillis();
-      doAs(
-          TableBlockerMapper.class,
-          mapper -> mapper.deleteExpiredBlockers(catalog, database, table, now));
-      List<TableBlocker> tableBlockers =
-          getAs(
-              TableBlockerMapper.class,
-              mapper ->
-                  mapper.selectBlockers(
-                      tableIdentifier.getCatalog(),
-                      tableIdentifier.getDatabase(),
-                      tableIdentifier.getTableName(),
-                      now));
-      if (TableBlocker.conflict(operations, tableBlockers)) {
-        throw new BlockerConflictException(operations + " is conflict with " + tableBlockers);
-      }
-      Optional<Long> maxBlockerOpt =
-          tableBlockers.stream()
-              .map(TableBlocker::getBlockerId)
-              .max(Comparator.comparingLong(l -> l));
-      long prevBlockerId = maxBlockerOpt.orElse(-1L);
-
-      TableBlocker tableBlocker =
-          TableBlocker.buildTableBlocker(
-              tableIdentifier, operations, properties, now, blockerTimeout, prevBlockerId);
-      try {
-        doAs(TableBlockerMapper.class, mapper -> mapper.insert(tableBlocker));
-        if (tableBlocker.getBlockerId() > 0) {
-          return tableBlocker.buildBlocker();
+    Lock lock = blockerLock(tableIdentifier);
+    lock.lock();
+    try {
+      for (int attempt = 0; attempt < TABLE_BLOCKER_RETRY; attempt++) {
+        TableBlocker[] inserted = new TableBlocker[1];
+        try {
+          doAsTransaction(
+              () -> lockBlockerTable(tableIdentifier),
+              () -> inserted[0] = insertBlocker(tableIdentifier, operations, properties));
+          return inserted[0].buildBlocker();
+        } catch (PersistenceException failure) {
+          if (!isBlockerChainRace(failure) || NestedSqlSession.hasActiveSession()) {
+            throw failure;
+          }
         }
-      } catch (PersistenceException e) {
-        LOG.warn("An exception occurs when creating a blocker:{}", tableBlocker, e);
+      }
+      throw new BlockerConflictException("Failed to create a blocker: conflict meet max retry");
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private TableBlocker insertBlocker(
+      TableIdentifier identifier,
+      List<BlockableOperation> operations,
+      Map<String, String> properties) {
+    String catalog = identifier.getCatalog();
+    String database = identifier.getDatabase();
+    String table = identifier.getTableName();
+    long now = System.currentTimeMillis();
+    return getAs(
+        TableBlockerMapper.class,
+        mapper -> {
+          mapper.deleteExpiredBlockers(catalog, database, table, now);
+          List<TableBlocker> active = mapper.selectBlockers(catalog, database, table, now);
+          long predecessor = latestBlockerId(active);
+          // A different AMS can release the predecessor without this JVM's lock. Hold its
+          // database row through insertion, and recheck the chain if the release won the race.
+          while (predecessor != -1L) {
+            mapper.lockBlocker(predecessor);
+            active = mapper.selectBlockers(catalog, database, table, now);
+            long latest = latestBlockerId(active);
+            if (latest == predecessor) {
+              break;
+            }
+            predecessor = latest;
+          }
+          if (TableBlocker.conflict(operations, active)) {
+            throw new BlockerConflictException(operations + " is conflict with " + active);
+          }
+          TableBlocker blocker =
+              TableBlocker.buildTableBlocker(
+                  identifier, operations, properties, now, blockerTimeout, predecessor);
+          Preconditions.checkState(
+              mapper.insert(blocker) == 1 && blocker.getBlockerId() > 0,
+              "Blocker insert did not return a generated identifier");
+          return blocker;
+        });
+  }
+
+  private static long latestBlockerId(List<TableBlocker> active) {
+    return active.stream().mapToLong(TableBlocker::getBlockerId).max().orElse(-1L);
+  }
+
+  private static boolean isBlockerChainRace(PersistenceException failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof SQLException) {
+        SQLException sql = (SQLException) cause;
+        if (sql.getErrorCode() == 1062 || "23505".equals(sql.getSQLState())) {
+          String message = String.valueOf(sql.getMessage()).toLowerCase(Locale.ROOT);
+          return message.contains("uq_prev") || message.contains("prev_uq");
+        }
       }
     }
-    throw new BlockerConflictException("Failed to create a blocker: conflict meet max retry");
+    return false;
+  }
+
+  private static Lock blockerLock(TableIdentifier identifier) {
+    return BLOCKER_LOCKS.get(
+        identifier.getCatalog()
+            + "\0"
+            + identifier.getDatabase()
+            + "\0"
+            + identifier.getTableName());
+  }
+
+  private void lockBlockerTable(TableIdentifier identifier) {
+    doAs(
+        TableMetaMapper.class,
+        mapper ->
+            mapper.lockTableIdentifier(
+                identifier.getCatalog(), identifier.getDatabase(), identifier.getTableName()));
   }
 
   @Override
   public void releaseBlocker(TableIdentifier tableIdentifier, String blockerId) {
-    doAs(TableBlockerMapper.class, mapper -> mapper.deleteBlocker(Long.parseLong(blockerId)));
+    long id = Long.parseLong(blockerId);
+    if (tableIdentifier == null) {
+      doAs(TableBlockerMapper.class, mapper -> mapper.deleteBlocker(id));
+      return;
+    }
+    Lock lock = blockerLock(tableIdentifier);
+    lock.lock();
+    try {
+      doAsTransaction(
+          () -> lockBlockerTable(tableIdentifier),
+          () -> doAs(TableBlockerMapper.class, mapper -> mapper.deleteBlocker(id)));
+    } finally {
+      lock.unlock();
+    }
   }
 
   @Override

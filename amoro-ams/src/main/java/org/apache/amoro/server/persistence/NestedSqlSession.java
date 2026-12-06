@@ -23,6 +23,11 @@ import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
 import org.apache.ibatis.session.SqlSession;
 
 import java.io.Closeable;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 public final class NestedSqlSession implements Closeable {
@@ -33,7 +38,12 @@ public final class NestedSqlSession implements Closeable {
 
   private int nestCount = 0;
   private boolean isRollingback = false;
+  private boolean committed;
   private SqlSession sqlSession;
+  private List<Runnable> commitHooks;
+  private List<Runnable> rollbackHooks;
+  private List<Runnable> closeHooks;
+  private Map<TransactionLocal<?>, Object> transactionLocals;
 
   /** Read-only guard for completion paths that require a real top-level commit. */
   public static boolean hasActiveSession() {
@@ -51,7 +61,73 @@ public final class NestedSqlSession implements Closeable {
   }
 
   SqlSession getSqlSession() {
+    committed = false;
     return sqlSession;
+  }
+
+  public boolean isNested() {
+    return nestCount > 0;
+  }
+
+  public boolean isCommitted() {
+    return committed;
+  }
+
+  public void afterCommit(Runnable callback) {
+    Objects.requireNonNull(callback, "callback");
+    checkState(true);
+    committed = false;
+    if (commitHooks == null) {
+      commitHooks = new ArrayList<>();
+    }
+    commitHooks.add(callback);
+  }
+
+  public void afterRollback(Runnable callback) {
+    Objects.requireNonNull(callback, "callback");
+    checkState(false);
+    if (rollbackHooks == null) {
+      rollbackHooks = new ArrayList<>();
+    }
+    rollbackHooks.add(callback);
+  }
+
+  public static void registerAfterCommit(Runnable callback) {
+    Objects.requireNonNull(callback, "callback");
+    NestedSqlSession session = sessions.get();
+    if (session == null) {
+      callback.run();
+    } else {
+      session.afterCommit(callback);
+    }
+  }
+
+  public static void registerAfterRollback(Runnable callback) {
+    Objects.requireNonNull(callback, "callback");
+    NestedSqlSession session = sessions.get();
+    if (session != null) {
+      session.afterRollback(callback);
+    }
+  }
+
+  /** An overlay visible only to the thread using the current transaction. */
+  public static final class TransactionLocal<T> {
+    @SuppressWarnings("unchecked")
+    public T get() {
+      NestedSqlSession session = sessions.get();
+      return session == null || session.transactionLocals == null
+          ? null
+          : (T) session.transactionLocals.get(this);
+    }
+
+    public void set(T value) {
+      NestedSqlSession session = Objects.requireNonNull(sessions.get(), "active session");
+      session.checkState(true);
+      if (session.transactionLocals == null) {
+        session.transactionLocals = new IdentityHashMap<>();
+      }
+      session.transactionLocals.put(this, value);
+    }
   }
 
   @VisibleForTesting
@@ -72,6 +148,8 @@ public final class NestedSqlSession implements Closeable {
     checkState(true);
     if (nestCount == 0) {
       sqlSession.commit(true);
+      committed = true;
+      completeOnClose(commitHooks);
     }
   }
 
@@ -79,8 +157,55 @@ public final class NestedSqlSession implements Closeable {
     checkState(false);
     isRollingback = true;
     if (nestCount == 0) {
-      sqlSession.rollback(true);
-      isRollingback = false;
+      try {
+        sqlSession.rollback(true);
+        committed = false;
+        completeOnClose(rollbackHooks);
+      } finally {
+        isRollingback = false;
+      }
+    }
+  }
+
+  private void completeOnClose(List<Runnable> hooks) {
+    if (hooks != null) {
+      if (closeHooks == null) {
+        closeHooks = hooks;
+      } else {
+        closeHooks.addAll(hooks);
+      }
+    }
+    commitHooks = null;
+    rollbackHooks = null;
+    transactionLocals = null;
+  }
+
+  private static Throwable runHooks(List<Runnable> hooks, Throwable failure) {
+    if (hooks != null) {
+      for (Runnable hook : hooks) {
+        try {
+          hook.run();
+        } catch (Throwable hookFailure) {
+          if (failure == null) {
+            failure = hookFailure;
+          } else if (failure != hookFailure) {
+            failure.addSuppressed(hookFailure);
+          }
+        }
+      }
+    }
+    return failure;
+  }
+
+  private static void rethrow(Throwable failure) {
+    if (failure instanceof RuntimeException) {
+      throw (RuntimeException) failure;
+    }
+    if (failure instanceof Error) {
+      throw (Error) failure;
+    }
+    if (failure != null) {
+      throw new IllegalStateException(failure);
     }
   }
 
@@ -96,17 +221,23 @@ public final class NestedSqlSession implements Closeable {
     if (nestCount > 0) {
       nestCount--;
     } else if (nestCount == 0 && sqlSession != null) {
+      Throwable closeFailure = null;
       try {
         sqlSession.close();
-      } catch (RuntimeException failure) {
+      } catch (Throwable failure) {
         PersistenceFailureReporter.record(PersistenceFailureReporter.Phase.CLOSE, failure);
-        throw failure;
+        closeFailure = failure;
       } finally {
         sqlSession = null;
         sessions.remove();
         nestCount = -1;
         isRollingback = false;
       }
+      // Any hooks still pending belong to work without an acknowledged JDBC commit.
+      completeOnClose(rollbackHooks);
+      List<Runnable> hooks = closeHooks;
+      closeHooks = null;
+      rethrow(runHooks(hooks, closeFailure));
     }
   }
 }
