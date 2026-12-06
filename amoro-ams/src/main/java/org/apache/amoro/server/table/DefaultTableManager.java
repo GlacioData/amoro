@@ -383,7 +383,9 @@ public class DefaultTableManager extends PersistentBase implements TableManager 
             .collect(Collectors.toMap(ServerTableIdentifier::getId, Function.identity()));
 
     List<Long> processIds =
-        getAs(TableProcessMapper.class, mapper -> mapper.selectTableMaxProcessIds(tableIds));
+        getAs(
+            TableProcessMapper.class,
+            mapper -> mapper.selectTableMaxOptimizingProcessIds(tableIds));
 
     List<OptimizingTaskMeta> taskMetas =
         getAs(

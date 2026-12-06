@@ -224,7 +224,9 @@ public class OptimizingQueue extends PersistentBase {
         return;
       }
       recoverOwnedTableInternal(tableRuntime, expectedProcessId, trigger);
-      removePendingRecovery(tableRuntime);
+      if (pending != null) {
+        pendingRecoveries.remove(tableId, pending);
+      }
     } catch (RuntimeException e) {
       if ("STARTUP".equals(trigger)) {
         PersistenceFailureReporter.record(PersistenceFailureReporter.Phase.STATEMENT, e);
@@ -259,6 +261,9 @@ public class OptimizingQueue extends PersistentBase {
       DefaultTableRuntime tableRuntime, long expectedProcessId, String trigger) {
     OptimizingOwnership ownership = ownershipGuard.apply(tableRuntime);
     if (ownership != OptimizingOwnership.OWNED) {
+      if (ownership == OptimizingOwnership.UNKNOWN) {
+        registerPendingRecovery(tableRuntime, expectedProcessId, trigger, null);
+      }
       LOG.debug(
           "Optimizing reconciliation trigger={} table={} processId={} eligibility=NOT_EVALUATED"
               + " ownership={} action=SKIP result=OWNERSHIP_CHANGED",
@@ -322,8 +327,11 @@ public class OptimizingQueue extends PersistentBase {
         return;
       }
       if (localProcess.getStatus() == ProcessStatus.RUNNING) {
-        if (process.reconcileEligibility(trigger) == EligibilityReconciliationResult.ELIGIBLE) {
+        EligibilityReconciliationResult reconciliation = process.reconcileEligibility(trigger);
+        if (reconciliation == EligibilityReconciliationResult.ELIGIBLE) {
           resumeOwnedTable(tableRuntime, process, trigger);
+        } else if (reconciliation == EligibilityReconciliationResult.UNKNOWN) {
+          registerPendingRecovery(tableRuntime, expectedProcessId, trigger, null);
         }
       }
       return;
@@ -366,6 +374,9 @@ public class OptimizingQueue extends PersistentBase {
               ? reconcileEligibilityWithoutProcess(tableRuntime, trigger)
               : reconcileProcessIfRunning(process, trigger);
       if (reconciliation != EligibilityReconciliationResult.ELIGIBLE) {
+        if (reconciliation == EligibilityReconciliationResult.UNKNOWN) {
+          registerPendingRecovery(tableRuntime, expectedProcessId, trigger, null);
+        }
         return;
       }
     }
@@ -490,8 +501,8 @@ public class OptimizingQueue extends PersistentBase {
             });
     if (shouldLogRecoveryAttempt(pending.attempts)) {
       LOG.warn(
-          "Optimizing reconciliation trigger={} table={} processId={} eligibility=UNKNOWN"
-              + " ownership=OWNED action=RETRY result=ERROR attempt={} nextRetryMs={}",
+          "Optimizing reconciliation trigger={} table={} processId={}"
+              + " action=RETRY result=ERROR attempt={} nextRetryMs={}",
           trigger,
           tableRuntime.getTableIdentifier(),
           expectedProcessId,
@@ -547,6 +558,8 @@ public class OptimizingQueue extends PersistentBase {
     if (ownership != OptimizingOwnership.OWNED) {
       if (ownership == OptimizingOwnership.NOT_OWNED) {
         pendingRecoveries.remove(tableId, pending);
+      } else {
+        pendingRecoveries.replace(tableId, pending, pending.nextAttempt(true));
       }
       return;
     }
@@ -732,7 +745,10 @@ public class OptimizingQueue extends PersistentBase {
 
   private void offerRecoveredProcess(
       DefaultTableRuntime tableRuntime, TableOptimizingProcess process, String trigger) {
-    if (!process.offerIfEligibleAndOwned(trigger)) {
+    PlanningFenceResult fence = process.offerIfEligibleAndOwned(trigger);
+    if (fence == PlanningFenceResult.UNKNOWN) {
+      registerPendingRecovery(tableRuntime, process.getProcessId(), trigger, null);
+    } else if (fence != PlanningFenceResult.ALLOW) {
       scheduler.removeTable(tableRuntime);
     }
   }
@@ -757,6 +773,10 @@ public class OptimizingQueue extends PersistentBase {
     }
 
     OptimizingOwnership resetOwnership = ownershipGuard.apply(tableRuntime);
+    if (resetOwnership == OptimizingOwnership.UNKNOWN) {
+      registerPendingRecovery(tableRuntime, tableRuntime.getProcessId(), trigger, null);
+      return;
+    }
     if (resetOwnership != OptimizingOwnership.OWNED) {
       scheduler.removeTable(tableRuntime);
       // Recovery also visits idle tables with no process. Ownership loss is a normal skip;
@@ -1390,6 +1410,10 @@ public class OptimizingQueue extends PersistentBase {
     if (fence == PlanningFenceResult.ALLOW) {
       return true;
     }
+    if (fence == PlanningFenceResult.UNKNOWN) {
+      registerPendingRecovery(tableRuntime, tableRuntime.getProcessId(), stage, null);
+      return false;
+    }
     scheduler.removeTable(tableRuntime);
     if (fence != PlanningFenceResult.INELIGIBLE) {
       return false;
@@ -1401,10 +1425,12 @@ public class OptimizingQueue extends PersistentBase {
 
   private boolean offerPlannedProcess(
       DefaultTableRuntime tableRuntime, TableOptimizingProcess process) {
-    PlanningFenceResult fence = evaluateOptimizingFence(tableRuntime, "BEFORE_LOCAL_QUEUE_OFFER");
+    String trigger = "BEFORE_LOCAL_QUEUE_OFFER";
+    PlanningFenceResult fence = evaluateOptimizingFence(tableRuntime, trigger);
     if (fence == PlanningFenceResult.ALLOW || fence == PlanningFenceResult.INELIGIBLE) {
       try {
-        if (process.offerIfEligibleAndOwned("BEFORE_LOCAL_QUEUE_OFFER")) {
+        fence = process.offerIfEligibleAndOwned(trigger);
+        if (fence == PlanningFenceResult.ALLOW) {
           return true;
         }
       } catch (RuntimeException e) {
@@ -1415,7 +1441,11 @@ public class OptimizingQueue extends PersistentBase {
             e);
       }
     }
-    scheduler.removeTable(tableRuntime);
+    if (fence == PlanningFenceResult.UNKNOWN) {
+      registerPendingRecovery(tableRuntime, process.getProcessId(), trigger, null);
+    } else {
+      scheduler.removeTable(tableRuntime);
+    }
     process.detachLocalProcess();
     return false;
   }
@@ -1701,8 +1731,6 @@ public class OptimizingQueue extends PersistentBase {
     private final CommitMode commitMode;
     private final boolean replanOnRecovery;
     private volatile boolean detached;
-    private boolean closeAfterTaskCompletion;
-    private boolean completingTask;
     // Widened to StagedTaskDescriptor<?,?,?> so non-Iceberg formats (Paimon today, Mixed-Hive
     // tomorrow) share the same process/queue machinery without unchecked downcasts.
     private final Map<OptimizingTaskId, TaskRuntime<? extends StagedTaskDescriptor<?, ?, ?>>>
@@ -1716,6 +1744,7 @@ public class OptimizingQueue extends PersistentBase {
     private Map<String, Long> toSequence = Maps.newHashMap();
     private final Map<String, String> persistedSummaryOverride;
     private boolean hasCommitted = false;
+    private boolean completionPending;
     private volatile FullCompactionCompletion.Decision fullSkipDecision;
 
     public TaskRuntime<?> poll(OptimizerThread thread, boolean needQuotaChecking) {
@@ -1728,14 +1757,15 @@ public class OptimizingQueue extends PersistentBase {
               int actualQuota = getActualQuota();
               int quotaLimit = getQuotaLimit();
               if (!needQuotaChecking || actualQuota < quotaLimit) {
-                task = taskQueue.poll();
+                task = taskQueue.peek();
               }
             }
             if (task != null) {
+              task.schedule(thread);
+              taskQueue.remove();
               optimizingTasksMap
                   .computeIfAbsent(tableRuntime.getTableIdentifier(), k -> new AtomicInteger(0))
                   .incrementAndGet();
-              task.schedule(thread);
             }
             return task;
           } finally {
@@ -2035,19 +2065,7 @@ public class OptimizingQueue extends PersistentBase {
         if (detached || status != ProcessStatus.RUNNING) {
           throw new OptimizingClosedException(processId);
         }
-        completingTask = true;
-        try {
-          taskRuntime.complete(thread, result);
-        } catch (RuntimeException | Error failure) {
-          closeAfterTaskCompletion = false;
-          throw failure;
-        } finally {
-          completingTask = false;
-        }
-        if (closeAfterTaskCompletion) {
-          closeAfterTaskCompletion = false;
-          closeForReplan();
-        }
+        taskRuntime.complete(thread, result);
       } finally {
         lock.unlock();
       }
@@ -2217,9 +2235,10 @@ public class OptimizingQueue extends PersistentBase {
       }
     }
 
-    private boolean offerIfEligibleAndOwned(String trigger) {
+    private PlanningFenceResult offerIfEligibleAndOwned(String trigger) {
       lock.lock();
-      AtomicReference<Boolean> offered = new AtomicReference<>(false);
+      AtomicReference<PlanningFenceResult> result =
+          new AtomicReference<>(PlanningFenceResult.NOT_OWNED);
       try {
         tableRuntime
             .store()
@@ -2236,16 +2255,16 @@ public class OptimizingQueue extends PersistentBase {
                     if (tableQueue.stream().noneMatch(process -> process.processId == processId)) {
                       tableQueue.offer(this);
                     }
-                    offered.set(true);
                   } else if (fence == PlanningFenceResult.INELIGIBLE) {
                     closeStrict(trigger, OptimizingOwnership.OWNED, "FALSE");
                   }
+                  result.set(fence);
                 });
-        return offered.get();
+        return result.get();
       } finally {
         // Reject and detach under the same process lock as publication. A delayed planning
         // callback must not re-offer P after recovery has attached another instance Q.
-        if (!offered.get()) {
+        if (result.get() != PlanningFenceResult.ALLOW) {
           detachLocalProcess();
         }
         lock.unlock();
@@ -2352,6 +2371,9 @@ public class OptimizingQueue extends PersistentBase {
         recordCommitStage(
             "process_lock_wait", invocationStart, "acquired", committingSince, false, entryMillis);
         if (detached) {
+          if (hasCommitted) {
+            throw new IllegalStateException("Optimizing process already committed: " + processId);
+          }
           return;
         }
         if (replanOnRecovery) {
@@ -2362,51 +2384,40 @@ public class OptimizingQueue extends PersistentBase {
           persistSkippedFull();
           return;
         }
-        if (hasCommitted) {
-          LOG.warn("{} has already committed, give up", tableRuntime.getTableIdentifier());
-          try {
-            persistAndSetCompleted(status == ProcessStatus.SUCCESS);
-          } catch (Exception ignored) {
+        if (status != ProcessStatus.RUNNING || hasCommitted) {
+          if (completionPending) {
+            persistCommitCompletion();
           }
-          throw new IllegalStateException("repeat commit, and last error " + failedReason);
+          return;
         }
         try {
-          hasCommitted = true;
-          // Task completion, retry, cancellation and commit are serialized by this process lock.
-          // Keep the real zero-success guard, but never decide it from an unlocked task snapshot.
+          // Decide from the task set under the same lock as task completion.
           boolean hasSuccessfulTask =
               taskMap.values().stream().anyMatch(task -> task.getStatus() == Status.SUCCESS);
-          LOG.debug(
-              "{} has successful task to commit: {}",
-              tableRuntime.getTableIdentifier(),
-              hasSuccessfulTask);
           if (!hasSuccessfulTask) {
             status = ProcessStatus.FAILED;
             failedReason =
                 "No successful task is available for commit, stop building committer to avoid"
                     + " invalid commit identity.";
-            endTime = System.currentTimeMillis();
-            persistAndSetCompleted(false);
-            return;
-          }
-          buildCommit().commit(commitMode);
-          if (allTasksPrepared()) {
-            status = ProcessStatus.SUCCESS;
-          } else if (taskMap.values().stream()
-              .anyMatch(task -> task.getStatus() == TaskRuntime.Status.FAILED)) {
-            status = ProcessStatus.FAILED;
           } else {
-            status = ProcessStatus.CLOSED;
+            buildCommit().commit(commitMode);
+            hasCommitted = true;
+            if (allTasksPrepared()) {
+              status = ProcessStatus.SUCCESS;
+            } else if (taskMap.values().stream()
+                .anyMatch(task -> task.getStatus() == Status.FAILED)) {
+              status = ProcessStatus.FAILED;
+            } else {
+              status = ProcessStatus.CLOSED;
+            }
           }
-          endTime = System.currentTimeMillis();
-          persistAndSetCompleted(status == ProcessStatus.SUCCESS);
         } catch (OptimizingCommitSkippedException skipped) {
           if (skipped.getReason() != OptimizingCommitSkippedException.Reason.STALE_FULL
               || optimizingType != OptimizingType.FULL) {
             status = ProcessStatus.FAILED;
             failedReason = "Unsupported commit skip: " + skipped.getMessage();
             endTime = System.currentTimeMillis();
-            persistAndSetCompleted(false);
+            persistCommitCompletion();
             return;
           }
           endTime = System.currentTimeMillis();
@@ -2418,21 +2429,34 @@ public class OptimizingQueue extends PersistentBase {
           status = ProcessStatus.CLOSED;
           failedReason = FullCompactionCompletion.REASON;
           persistSkippedFull();
+          return;
         } catch (PersistenceException e) {
           LOG.warn(
-              "{} failed to persist process completed, will retry next commit",
+              "{} could not execute lakehouse commit, will retry",
               tableRuntime.getTableIdentifier(),
               e);
+          return;
         } catch (Throwable t) {
           LOG.error("{} Commit optimizing failed ", tableRuntime.getTableIdentifier(), t);
           status = ProcessStatus.FAILED;
           failedReason = ExceptionUtil.getErrorMessage(t);
-          endTime = System.currentTimeMillis();
-          persistAndSetCompleted(false);
         }
+        endTime = System.currentTimeMillis();
+        persistCommitCompletion();
       } finally {
         lock.unlock();
         recordCommitStage("commit_invocation", invocationStart, "exited", committingSince, false);
+      }
+    }
+
+    private void persistCommitCompletion() {
+      try {
+        persistAndSetCompleted(status == ProcessStatus.SUCCESS);
+      } catch (PersistenceException e) {
+        LOG.warn(
+            "{} failed to persist process completed, will retry next commit",
+            tableRuntime.getTableIdentifier(),
+            e);
       }
     }
 
@@ -2528,13 +2552,7 @@ public class OptimizingQueue extends PersistentBase {
           return;
         }
         if (NestedSqlSession.hasActiveSession()) {
-          // Only task completion drains this intent after commit; reject other nested callers
-          // instead of silently skipping closure.
-          if (!completingTask) {
-            throw new PersistenceException("FULL replan requires a top-level transaction");
-          }
-          closeAfterTaskCompletion = true;
-          return;
+          throw new PersistenceException("FULL replan requires a top-level transaction");
         }
         if (FullCompactionCompletion.isSkipped(loadProcessMeta(processId))) {
           tableRuntime.completeSkippedFull(processId, null, null);
@@ -2578,6 +2596,7 @@ public class OptimizingQueue extends PersistentBase {
         cancelTasks();
         clearProcess(this);
         tableRuntime.detachOptimizingProcess(this);
+        detached = true;
       } catch (RuntimeException failure) {
         registerPendingRecovery(tableRuntime, processId, "FULL_SKIP_COMPLETION", failure);
         throw failure;
@@ -2748,6 +2767,7 @@ public class OptimizingQueue extends PersistentBase {
     }
 
     private void persistAndSetCompleted(boolean success, boolean strictOwner) {
+      completionPending = true;
       long start = System.nanoTime();
       long committingSince = committingStartTime();
       boolean topLevel = !NestedSqlSession.hasActiveSession();
@@ -2782,7 +2802,13 @@ public class OptimizingQueue extends PersistentBase {
                 tableRuntime.completeProcess(this, success);
               }
             },
-            () -> clearProcess(this));
+            () ->
+                NestedSqlSession.registerAfterCommit(
+                    () -> {
+                      detached = true;
+                      completionPending = false;
+                      clearProcess(this);
+                    }));
         persisted = true;
         // NestedSqlSession only commits JDBC at the outermost transaction boundary.
         outcome = topLevel ? status.name() : "pending_outer_commit";

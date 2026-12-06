@@ -28,6 +28,7 @@ import org.apache.amoro.optimizing.TaskProperties;
 import org.apache.amoro.process.SimpleFuture;
 import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.server.AmoroServiceConstants;
+import org.apache.amoro.server.persistence.NestedSqlSession;
 import org.apache.amoro.server.persistence.StatedPersistentBase;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.resource.OptimizerThread;
@@ -49,14 +50,14 @@ public class TaskRuntime<T extends StagedTaskDescriptor<?, ?, ?>> extends Stated
   private final TaskStatusMachine statusMachine = new TaskStatusMachine();
   private OptimizingTaskId taskId;
   private T taskDescriptor;
-  @StateField private Status status = Status.PLANNED;
-  @StateField private int runTimes = 0;
-  @StateField private long startTime = AmoroServiceConstants.INVALID_TIME;
-  @StateField private long endTime = AmoroServiceConstants.INVALID_TIME;
-  @StateField private long costTime = AmoroServiceConstants.INVALID_TIME;
-  @StateField private String token;
-  @StateField private int threadId = -1;
-  @StateField private String failReason;
+  @StateField private volatile Status status = Status.PLANNED;
+  @StateField private volatile int runTimes = 0;
+  @StateField private volatile long startTime = AmoroServiceConstants.INVALID_TIME;
+  @StateField private volatile long endTime = AmoroServiceConstants.INVALID_TIME;
+  @StateField private volatile long costTime = AmoroServiceConstants.INVALID_TIME;
+  @StateField private volatile String token;
+  @StateField private volatile int threadId = -1;
+  @StateField private volatile String failReason;
 
   public static long taskRunningQuotaTime(
       long calculatingStartTime, long calculatingEndTime, long taskStartTime, long taskCostTime) {
@@ -105,7 +106,7 @@ public class TaskRuntime<T extends StagedTaskDescriptor<?, ?, ?>> extends Stated
           reportedAttemptId(result));
       return;
     }
-    invokeConsistency(
+    finishTask(
         () -> {
           // Thrift OptimizingTaskResult defines both taskOutput and errorMessage as optional
           // (amoro-common/src/main/thrift/amoro_optimizing_service.thrift). Decode and validate a
@@ -147,11 +148,8 @@ public class TaskRuntime<T extends StagedTaskDescriptor<?, ?, ?>> extends Stated
           endTime = System.currentTimeMillis();
           costTime += endTime - startTime;
           runTimes += 1;
-          persistTaskRuntime();
-          future.complete();
-          token = null;
-          threadId = -1;
-        });
+        },
+        true);
   }
 
   void reset() {
@@ -185,6 +183,22 @@ public class TaskRuntime<T extends StagedTaskDescriptor<?, ?, ?>> extends Stated
         });
   }
 
+  /** Projects a committed schedule CAS while the dispatcher still owns the in-memory claim. */
+  public void projectScheduled(
+      String optimizerToken,
+      int optimizerThreadId,
+      long scheduledAt,
+      Map<String, String> scheduledProperties) {
+    if (status != Status.PLANNED) {
+      throw new IllegalTaskStateException(taskId, status.name(), Status.SCHEDULED.name());
+    }
+    token = optimizerToken;
+    threadId = optimizerThreadId;
+    startTime = scheduledAt;
+    taskDescriptor.setProperties(scheduledProperties);
+    status = Status.SCHEDULED;
+  }
+
   void ack(OptimizerThread thread) {
     // If the task has been reset/rescheduled, reject the stale ack so the optimizer skips executing
     // this obsolete round (OptimizerExecutor treats the failure as "skip"). Thrown outside the
@@ -207,17 +221,18 @@ public class TaskRuntime<T extends StagedTaskDescriptor<?, ?, ?>> extends Stated
   }
 
   void tryCanceling() {
-    invokeConsistency(
+    if (!statusMachine.getNext().contains(Status.CANCELED)) {
+      return;
+    }
+    finishTask(
         () -> {
-          if (statusMachine.tryAccepting(Status.CANCELED)) {
-            endTime = System.currentTimeMillis();
-            if (startTime != AmoroServiceConstants.INVALID_TIME) {
-              costTime += endTime - startTime;
-            }
-            persistTaskRuntime();
-            future.complete();
+          statusMachine.accept(Status.CANCELED);
+          endTime = System.currentTimeMillis();
+          if (startTime != AmoroServiceConstants.INVALID_TIME) {
+            costTime += endTime - startTime;
           }
-        });
+        },
+        false);
   }
 
   public boolean finished() {
@@ -343,6 +358,11 @@ public class TaskRuntime<T extends StagedTaskDescriptor<?, ?, ?>> extends Stated
    * StateField}), which merely skips a value and never reuses one.
    */
   private void stampNextAttemptId() {
+    taskDescriptor.setProperties(nextScheduleProperties());
+  }
+
+  /** Builds the properties for a schedule CAS without modifying the current attempt. */
+  public Map<String, String> nextScheduleProperties() {
     String current = currentAttemptId();
     long next = current == null ? 1 : Long.parseLong(current) + 1;
     Map<String, String> properties =
@@ -350,7 +370,7 @@ public class TaskRuntime<T extends StagedTaskDescriptor<?, ?, ?>> extends Stated
             ? Maps.newHashMap()
             : Maps.newHashMap(taskDescriptor.getProperties());
     properties.put(TaskProperties.TASK_ATTEMPT_ID, Long.toString(next));
-    taskDescriptor.setProperties(properties);
+    return properties;
   }
 
   private String currentAttemptId() {
@@ -386,6 +406,37 @@ public class TaskRuntime<T extends StagedTaskDescriptor<?, ?, ?>> extends Stated
     doAs(OptimizingProcessMapper.class, mapper -> mapper.updateTaskRuntime(this));
   }
 
+  private void finishTask(Runnable update, boolean resetsOutputOnRollback) {
+    doAsTransaction(
+        () -> {
+          Status previousStatus = status;
+          long previousEndTime = endTime;
+          long previousCost = costTime;
+          int previousRunTimes = runTimes;
+          String previousReason = failReason;
+          String previousToken = token;
+          int previousThread = threadId;
+          NestedSqlSession.registerAfterRollback(
+              () -> {
+                endTime = previousEndTime;
+                costTime = previousCost;
+                runTimes = previousRunTimes;
+                failReason = previousReason;
+                token = previousToken;
+                threadId = previousThread;
+                status = previousStatus;
+                if (resetsOutputOnRollback) {
+                  taskDescriptor.reset();
+                }
+              });
+          update.run();
+          token = null;
+          threadId = -1;
+          persistTaskRuntime();
+          NestedSqlSession.registerAfterCommit(future::complete);
+        });
+  }
+
   public TaskQuota getCurrentQuota() {
     if (startTime == AmoroServiceConstants.INVALID_TIME
         || endTime == AmoroServiceConstants.INVALID_TIME) {
@@ -417,14 +468,6 @@ public class TaskRuntime<T extends StagedTaskDescriptor<?, ?, ?>> extends Stated
 
     private Set<Status> getNext() {
       return nextStatusMap.get(status);
-    }
-
-    public synchronized boolean tryAccepting(Status targetStatus) {
-      if (!getNext().contains(targetStatus)) {
-        return false;
-      }
-      status = targetStatus;
-      return true;
     }
   }
 

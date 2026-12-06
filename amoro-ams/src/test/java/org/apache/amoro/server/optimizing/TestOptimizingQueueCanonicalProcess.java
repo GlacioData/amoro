@@ -180,6 +180,84 @@ class TestOptimizingQueueCanonicalProcess extends PersistentBase {
   }
 
   @Test
+  void recoveryRetainsItsRetryWhileOwnershipIsUnknown() {
+    DefaultTableRuntime runtime = createRuntimeAndQueue();
+    runtime.completeEmptyProcess();
+    AtomicReference<OptimizingOwnership> ownership =
+        new AtomicReference<>(OptimizingOwnership.UNKNOWN);
+    OptimizingQueue recoveryQueue =
+        new OptimizingQueue(
+            catalog,
+            new ResourceGroup.Builder("unknown-ownership", "local").build(),
+            ignored -> 1,
+            Runnable::run,
+            Collections.emptyList(),
+            1,
+            router,
+            ignored -> ownership.get());
+    try {
+      recoveryQueue.recoverOwnedTable(runtime);
+      assertEquals(1, recoveryQueue.pendingRecoveryCount());
+      recoveryQueue.retryPendingRecoveries(Long.MAX_VALUE);
+      assertEquals(1, recoveryQueue.pendingRecoveryCount());
+      ownership.set(OptimizingOwnership.OWNED);
+      recoveryQueue.retryPendingRecoveries(Long.MAX_VALUE);
+      assertEquals(0, recoveryQueue.pendingRecoveryCount());
+      assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
+    } finally {
+      recoveryQueue.dispose();
+    }
+  }
+
+  @Test
+  void derbyScheduleFailureLeavesTaskPlannedAndPollable() {
+    DefaultTableRuntime runtime = createRuntimeAndQueue();
+    OptimizerThread oversizedToken =
+        new OptimizerThread(9, null) {
+          @Override
+          public String getToken() {
+            return String.join("", Collections.nCopies(51, "x"));
+          }
+        };
+    assertThrows(PersistenceException.class, () -> queue.pollTask(oversizedToken, 5000L));
+    long processId = runtime.getProcessId();
+    assertEquals(TaskRuntime.Status.PLANNED, persistedTask(processId).getStatus());
+    TaskRuntime<?> retry = queue.pollTask(optimizer, 5000L);
+    assertNotNull(retry);
+    assertEquals(processId, retry.getProcessId());
+    assertEquals(TaskRuntime.Status.SCHEDULED, persistedTask(retry).getStatus());
+  }
+
+  @Test
+  void processCompletionRetryDoesNotPublishTwice() {
+    DefaultTableRuntime runtime = createRuntimeAndQueue();
+    TaskRuntime<?> task = queue.pollTask(optimizer, 5000L);
+    assertNotNull(task);
+    queue.ackTask(task.getTaskId(), optimizer);
+    completeSuccessfully(queue, task);
+    AtomicBoolean failOnce = new AtomicBoolean(true);
+    doAnswer(
+            invocation -> {
+              if (failOnce.compareAndSet(true, false)) {
+                throw new PersistenceException("injected process completion failure");
+              }
+              return invocation.callRealMethod();
+            })
+        .when(runtime)
+        .completeProcess(any(), anyBoolean());
+    OptimizingProcess process = runtime.getOptimizingProcess();
+
+    process.commit();
+    assertEquals(1, commits.get());
+    assertEquals(ProcessStatus.RUNNING, persistedProcess(task).getStatus());
+    assertTrue(persistedProcess(task).getFinishTime() <= 0L);
+    process.commit();
+    assertEquals(ProcessStatus.SUCCESS, persistedProcess(task).getStatus());
+    assertThrows(IllegalStateException.class, process::commit);
+    assertEquals(1, commits.get());
+  }
+
+  @Test
   void configRecoveryMustNotReplaceTheProcessPublishedAfterItsInitialNullRead() throws Exception {
     DefaultTableRuntime runtime = createRuntimeAndQueue();
     CountDownLatch observedNoLocalProcess = new CountDownLatch(1);
@@ -302,7 +380,7 @@ class TestOptimizingQueueCanonicalProcess extends PersistentBase {
     try {
       assertTrue(beginProcessReturned.await(10, TimeUnit.SECONDS));
       assertSame(published.get(), runtime.getOptimizingProcess());
-      assertEquals(OptimizingStatus.MINOR_OPTIMIZING, runtime.getOptimizingStatus());
+      assertEquals(OptimizingStatus.PLANNING, runtime.getOptimizingStatus());
       configRefresh =
           configExecutor.submit(
               () -> {
@@ -321,6 +399,7 @@ class TestOptimizingQueueCanonicalProcess extends PersistentBase {
     assertNotNull(task);
     assertNotNull(configRefresh);
     configRefresh.get(10, TimeUnit.SECONDS);
+    assertEquals(OptimizingStatus.MINOR_OPTIMIZING, runtime.getOptimizingStatus());
 
     // A later refresh must not materialize Q while the task queue still routes RPCs to P.
     queue.reconcileTableConfig(runtime);
@@ -936,7 +1015,7 @@ class TestOptimizingQueueCanonicalProcess extends PersistentBase {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  void taskFailureCompletionRemainsPendingUntilOuterCommit(boolean rollbackOuterTransaction) {
+  void taskFailureCompletesProcessOnlyAfterTaskCommit(boolean rollbackOuterTransaction) {
     DefaultTableRuntime runtime = createRuntimeAndQueue();
     TaskRuntime<?> task = queue.pollTask(optimizer, 5000L);
     assertNotNull(task);
@@ -989,10 +1068,17 @@ class TestOptimizingQueueCanonicalProcess extends PersistentBase {
       } else {
         complete.run();
       }
-      assertTrue(observedOuterTransaction.get());
-      assertEquals(1, events.size());
-      assertTrue(events.get(0).contains("outcome=pending_outer_commit"));
-      assertTrue(events.get(0).contains("committing_end_to_end_ms=unavailable"));
+      assertFalse(observedOuterTransaction.get());
+      if (rollbackOuterTransaction) {
+        assertTrue(events.isEmpty());
+        assertEquals(TaskRuntime.Status.ACKED, task.getStatus());
+        assertFalse(task.getCompletedFuture().isDone());
+      } else {
+        assertEquals(1, events.size());
+        assertTrue(events.get(0).contains("outcome=FAILED"));
+        assertTrue(events.get(0).contains("committing_end_to_end_ms=unavailable"));
+        assertTrue(task.getCompletedFuture().isDone());
+      }
       assertEquals(
           rollbackOuterTransaction ? ProcessStatus.RUNNING : ProcessStatus.FAILED,
           persistedProcess(task).getStatus());

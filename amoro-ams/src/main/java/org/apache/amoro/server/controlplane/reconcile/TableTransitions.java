@@ -1,0 +1,1083 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.amoro.server.controlplane.reconcile;
+
+import org.apache.amoro.Action;
+import org.apache.amoro.AmoroTable;
+import org.apache.amoro.api.OptimizingTaskId;
+import org.apache.amoro.controlplane.TransitionResult;
+import org.apache.amoro.controlplane.spi.ActionCommitContext;
+import org.apache.amoro.controlplane.spi.ActionDescriptor;
+import org.apache.amoro.controlplane.spi.ActionEvalContext;
+import org.apache.amoro.controlplane.spi.ActionPlanContext;
+import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.controlplane.spi.CommitPublicationProbe;
+import org.apache.amoro.controlplane.spi.CommitReceipt;
+import org.apache.amoro.controlplane.spi.ExecutionMode;
+import org.apache.amoro.controlplane.spi.ExternalAsyncJobSpec;
+import org.apache.amoro.controlplane.spi.TableActionClass;
+import org.apache.amoro.controlplane.spi.TableActionEvaluation;
+import org.apache.amoro.controlplane.spi.TableActionPlan;
+import org.apache.amoro.controlplane.spi.TableVersionStamp;
+import org.apache.amoro.controlplane.spi.VersionPin;
+import org.apache.amoro.exception.RuntimeStateConflictException;
+import org.apache.amoro.optimizing.BaseOptimizingInput;
+import org.apache.amoro.optimizing.TableOptimizingCommitter;
+import org.apache.amoro.optimizing.TaskProperties;
+import org.apache.amoro.process.ExecuteEngine;
+import org.apache.amoro.process.ProcessEvent;
+import org.apache.amoro.process.ProcessStatus;
+import org.apache.amoro.process.StagedTaskDescriptor;
+import org.apache.amoro.process.TableProcess;
+import org.apache.amoro.process.TableProcessStore;
+import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator;
+import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator.CommitOutcome;
+import org.apache.amoro.server.controlplane.commit.FencedTableTransaction;
+import org.apache.amoro.server.controlplane.dispatch.ReadyProcessRing;
+import org.apache.amoro.server.controlplane.envelope.ControlPhase;
+import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
+import org.apache.amoro.server.controlplane.persistence.ActionLaneEntry;
+import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
+import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
+import org.apache.amoro.server.controlplane.persistence.VersionPinStore;
+import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker;
+import org.apache.amoro.server.controlplane.scheduler.BoundedAsyncStagePools;
+import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler.ReconcileResult;
+import org.apache.amoro.server.optimizing.TaskRuntime;
+import org.apache.amoro.server.persistence.NestedSqlSession;
+import org.apache.amoro.server.persistence.OptimizingProcessState;
+import org.apache.amoro.server.persistence.PersistentBase;
+import org.apache.amoro.server.persistence.TableRuntimeState;
+import org.apache.amoro.server.persistence.TaskFilesPersistence;
+import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
+import org.apache.amoro.server.persistence.mapper.TableBlockerMapper;
+import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
+import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
+import org.apache.amoro.server.process.DefaultTableProcessStore;
+import org.apache.amoro.server.process.TableProcessMeta;
+import org.apache.amoro.server.table.blocker.TableBlocker;
+import org.apache.amoro.table.TableIdentifier;
+import org.apache.amoro.utils.SnowflakeIdGenerator;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+import java.util.function.LongSupplier;
+import java.util.stream.Collectors;
+
+/** Seven-state lifecycle. Each durable transition publishes its envelope only after commit. */
+public final class TableTransitions extends PersistentBase {
+  static final String STATE_KEY = "table_lifecycle";
+  private static final String OPTIMIZER_ENGINE = "AMORO";
+  private static final ReconcileResult NEXT = ReconcileResult.of(TransitionResult.UNCOMPLETED);
+  private static final long ACTIVE_PATROL_NANOS = TimeUnit.SECONDS.toNanos(1);
+
+  private final VersionPinStore pins;
+  private final ActionLaneStore lanes;
+  private final CommitReceiptStore receipts;
+  private final FencedCommitCoordinator commits;
+  private final FencedTableTransaction transaction = new FencedTableTransaction();
+  private final ReadyProcessRing ready;
+  private final AsyncExternalActionTracker external;
+  private final BoundedAsyncStagePools pools;
+  private final Function<String, ExecuteEngine> engines;
+  private final LongSupplier processIds;
+  private final long coldPatrolNanos;
+
+  public TableTransitions(
+      VersionPinStore pins,
+      ActionLaneStore lanes,
+      CommitReceiptStore receipts,
+      ReadyProcessRing ready,
+      AsyncExternalActionTracker external,
+      BoundedAsyncStagePools pools,
+      Function<String, ExecuteEngine> engines,
+      long coldPatrolNanos) {
+    this(
+        pins,
+        lanes,
+        receipts,
+        ready,
+        external,
+        pools,
+        engines,
+        SnowflakeIdGenerator.INSTANCE::generateId,
+        coldPatrolNanos);
+  }
+
+  /** Accepts a globally unique, increasing process ID source for multi-node deployments. */
+  public TableTransitions(
+      VersionPinStore pins,
+      ActionLaneStore lanes,
+      CommitReceiptStore receipts,
+      ReadyProcessRing ready,
+      AsyncExternalActionTracker external,
+      BoundedAsyncStagePools pools,
+      Function<String, ExecuteEngine> engines,
+      LongSupplier processIds,
+      long coldPatrolNanos) {
+    this.pins = Objects.requireNonNull(pins, "pins");
+    this.lanes = Objects.requireNonNull(lanes, "lanes");
+    this.receipts = Objects.requireNonNull(receipts, "receipts");
+    this.commits = new FencedCommitCoordinator(receipts, pins, lanes);
+    this.ready = Objects.requireNonNull(ready, "ready");
+    this.external = Objects.requireNonNull(external, "external");
+    this.pools = Objects.requireNonNull(pools, "pools");
+    this.engines = Objects.requireNonNull(engines, "engines");
+    this.processIds = Objects.requireNonNull(processIds, "processIds");
+    ReconcileResult.after(TransitionResult.COMPLETED, coldPatrolNanos);
+    this.coldPatrolNanos = coldPatrolNanos;
+  }
+
+  Executor stageExecutor(ControlPhase phase) {
+    switch (phase) {
+      case EVALUATING:
+      case PLANNING:
+        return pools.evalPlanExecutor();
+      case COMMITTING:
+      case RECONCILING_COMMIT:
+        return pools.commitProbeExecutor();
+      default:
+        return null;
+    }
+  }
+
+  void restore(TableLifecycleController table) {
+    table.requireOwnership();
+    long id = table.envelope.getTableId();
+    pins.evictCache(id);
+    lanes.evictCache(id);
+    receipts.evictCache(id);
+    TableRuntimeState saved =
+        getAs(TableRuntimeMapper.class, mapper -> mapper.getState(id, STATE_KEY));
+    LifecycleCheckpoint checkpoint =
+        saved == null ? recoverCheckpoint(table.envelope) : LifecycleCheckpoint.decode(saved);
+    project(table, checkpoint);
+  }
+
+  /**
+   * Legacy runtime initialization can delete unknown state keys. Rebuild the cursor from the
+   * control rows it preserves, using drain for work whose planning details were lost.
+   */
+  private LifecycleCheckpoint recoverCheckpoint(TableControlEnvelope envelope) {
+    long id = envelope.getTableId();
+    LifecycleCheckpoint initial = LifecycleCheckpoint.initial(envelope);
+    CommitReceipt receipt = receipts.loadOrGetReceipt(id);
+    List<ActionLaneEntry> activeLanes = lanes.loadOrGetActiveLanes(id);
+    List<VersionPin> activePins = pins.loadOrGetActivePins(id);
+    if (receipt.isBound()) {
+      long processId = receipt.getProcessId();
+      ActionLaneEntry lane =
+          activeLanes.stream()
+              .filter(entry -> entry.getProcessId() == processId)
+              .findFirst()
+              .orElse(null);
+      ControlPhase recovery =
+          receipt.isInFlight() ? ControlPhase.RECONCILING_COMMIT : ControlPhase.DRAINING;
+      return initial.recovered(
+          recovery,
+          processId,
+          descriptor(lane),
+          recoverPinnedVersion(activePins, processId),
+          ExecutionMode.OPTIMIZER_TASKS);
+    }
+    if (!activeLanes.isEmpty()) {
+      ActionLaneEntry lane = activeLanes.get(0);
+      long processId = lane.getProcessId();
+      boolean optimizer = OPTIMIZER_ENGINE.equals(lane.getExecutionEngine());
+      return initial.recovered(
+          optimizer ? ControlPhase.DRAINING : ControlPhase.EXECUTING,
+          processId,
+          descriptor(lane),
+          recoverPinnedVersion(activePins, processId),
+          optimizer ? ExecutionMode.OPTIMIZER_TASKS : ExecutionMode.EXTERNAL_ASYNC_ENGINE);
+    }
+    if (!activePins.isEmpty()) {
+      long processId = activePins.get(0).getProcessId();
+      return initial.recovered(
+          ControlPhase.DRAINING,
+          processId,
+          null,
+          recoverPinnedVersion(activePins, processId),
+          null);
+    }
+    return initial;
+  }
+
+  private static ActionDescriptor descriptor(ActionLaneEntry lane) {
+    return lane == null
+        ? null
+        : ActionDescriptor.builder(lane.getActionClass(), lane.getActionName(), lane.getUrgency())
+            .scopeKey(lane.getScopeKey())
+            .createdAtMillis(lane.getCreatedAt())
+            .build();
+  }
+
+  private static TableVersionStamp recoverPinnedVersion(List<VersionPin> pins, long processId) {
+    Map<String, Long> versions = new HashMap<>();
+    for (VersionPin pin : pins) {
+      if (pin.getProcessId() == processId) {
+        versions.put(pin.getVersionDomain(), pin.getPinnedVersionId());
+      }
+    }
+    return TableVersionStamp.of(versions, TableVersionStamp.UNKNOWN_ORDER, null);
+  }
+
+  ReconcileResult step(TableLifecycleController table) {
+    table.requireOwnership();
+    LifecycleCheckpoint current = table.checkpoint;
+    if (table.cancelRequested(current.processId)
+        && current.phase != ControlPhase.DRAINING
+        && current.phase != ControlPhase.RECONCILING_COMMIT) {
+      advance(table, current.at(ControlPhase.DRAINING));
+      return NEXT;
+    }
+    switch (current.phase) {
+      case IDLE:
+        if (!current.pendingSiblings
+            && !table.envelope.hasVersionChanged()
+            && !table.maintenanceDue.getAsBoolean()) {
+          table.recordIdleCheck();
+          return coldPatrol();
+        }
+        advance(table, current.evaluating(table.envelope));
+        return NEXT;
+      case EVALUATING:
+        return evaluate(table);
+      case PLANNING:
+        return plan(table);
+      case EXECUTING:
+        return execute(table);
+      case COMMITTING:
+      case RECONCILING_COMMIT:
+        return commit(table);
+      case DRAINING:
+        return drain(table);
+      default:
+        throw new IllegalStateException("Unexpected phase " + current.phase);
+    }
+  }
+
+  private ReconcileResult evaluate(TableLifecycleController table) {
+    LifecycleCheckpoint current = table.checkpoint;
+    long id = table.envelope.getTableId();
+    long now = System.currentTimeMillis();
+    AmoroTable<?> target = table.table.get();
+    List<VersionPin> activePins = pins.loadOrGetActivePins(id);
+    Map<ActionDescriptor, TableActionEvaluation> evaluations = new LinkedHashMap<>();
+    long delay = coldPatrolNanos;
+    boolean retry = false;
+    for (TableActionClass actionClass :
+        table.plugin.supportedActionClasses(table.runtime.getFormat())) {
+      ActionEvalContext context =
+          ActionEvalContext.builder(table.runtime, actionClass)
+              .table(target)
+              .activePins(activePins)
+              .observedVersion(stamp(current.observedBase, current.observedChange))
+              .lastReconciledVersion(stamp(current.reconciledBase, current.reconciledChange))
+              .evaluateTimeMillis(now)
+              .build();
+      for (TableActionEvaluation evaluation : table.plugin.evaluateAll(context)) {
+        if (evaluation.isNecessary() && !current.isResolved(evaluation.getDescriptor())) {
+          evaluations.putIfAbsent(evaluation.getDescriptor(), evaluation);
+        }
+        if (evaluation.isRetryable() || evaluation.getNextCheckDelayMillis() > 0) {
+          retry |= evaluation.isRetryable();
+          delay =
+              Math.min(delay, TimeUnit.MILLISECONDS.toNanos(evaluation.getNextCheckDelayMillis()));
+        }
+      }
+    }
+    ActionArbiter arbiter =
+        new ActionArbiter(table.plugin.conflictPolicy(table.runtime.getFormat()));
+    boolean evaluateAgain = retry;
+    ReconcileResult result =
+        transaction.execute(
+            id,
+            table.shardEpoch(),
+            target.id(),
+            session -> {
+              table.requireOwnership();
+              List<TableBlocker> blockers =
+                  blockers(session, target.id(), System.currentTimeMillis());
+              pins.evictCache(id);
+              lanes.evictCache(id);
+              Optional<ActionDescriptor> chosen =
+                  arbiter.selectNextRunnable(
+                      evaluations.keySet(),
+                      lanes.loadOrGetActiveLanes(id),
+                      blockers,
+                      pins.loadOrGetActivePins(id),
+                      System.currentTimeMillis());
+              if (!chosen.isPresent()) {
+                if (!evaluateAgain && evaluations.isEmpty()) {
+                  write(table, session, current.idle(true));
+                }
+                return null;
+              }
+              ActionDescriptor descriptor = chosen.get();
+              TableActionEvaluation evaluation = evaluations.get(descriptor);
+              long processId = processIds.getAsLong();
+              TableVersionStamp pin = evaluation.getPinVersion();
+              if (pin.getDomainVersions().isEmpty() && !pin.isEmpty()) {
+                // Retention protection needs exact domain identifiers.
+                return null;
+              }
+              // An unknown version timestamp gets the earliest retention floor.
+              long pinOrderMillis = Math.max(0L, pin.getRetentionOrderMillis());
+              pin.getDomainVersions()
+                  .forEach(
+                      (domain, version) ->
+                          pins.addPin(
+                              id,
+                              VersionPin.of(
+                                  processId,
+                                  descriptor.getActionClass(),
+                                  domain,
+                                  version,
+                                  pinOrderMillis,
+                                  now),
+                              table.shardEpoch()));
+              write(
+                  table,
+                  session,
+                  current.planning(
+                      processId, descriptor, pin, evaluateAgain || evaluations.size() > 1));
+              NestedSqlSession.registerAfterCommit(
+                  () -> table.checkpoint.analysis = evaluation.getReusableAnalysis());
+              return NEXT;
+            });
+    if (result != null) {
+      return result;
+    }
+    if (current.pendingSiblings && !evaluations.isEmpty()) {
+      delay = Math.min(delay, ACTIVE_PATROL_NANOS);
+    }
+    return ReconcileResult.after(TransitionResult.COMPLETED, delay);
+  }
+
+  private ReconcileResult plan(TableLifecycleController table) {
+    LifecycleCheckpoint current = table.checkpoint;
+    long id = table.envelope.getTableId();
+    AmoroTable<?> target = table.table.get();
+    TableActionPlan plan =
+        table.plugin.plan(
+            ActionPlanContext.builder(table.runtime, current.action)
+                .table(target)
+                .processId(current.processId)
+                .expectedPinnedVersion(current.pin)
+                .activePins(pins.loadOrGetActivePins(id))
+                .reusableAnalysis(current.analysis)
+                .build());
+    table.requireOwnership();
+    if (plan.isReady()
+        && (!current.action.equals(plan.getDescriptor())
+            || !current.pin.agreesWith(plan.getPinnedVersion())
+            || plan.getPlannedProcessId() != current.processId)) {
+      return discardPlan(table, true);
+    }
+    if (!plan.isReady()) {
+      return discardPlan(table, plan.isReplanRequired());
+    }
+    if (table.cancelRequested(current.processId)) {
+      advance(table, current.at(ControlPhase.DRAINING));
+      return NEXT;
+    }
+    ExternalAsyncJobSpec externalSpec = plan.getExternalJobSpec();
+    String engine = externalSpec == null ? OPTIMIZER_ENGINE : externalSpec.getExecutionEngine();
+    Map<String, String> parameters =
+        externalSpec == null ? Collections.emptyMap() : externalSpec.getParameters();
+    List<TaskRuntime<? extends StagedTaskDescriptor<? extends BaseOptimizingInput, ?, ?>>> tasks =
+        externalSpec == null ? taskRuntimes(id, current, plan) : Collections.emptyList();
+    transaction.execute(
+        id,
+        table.shardEpoch(),
+        target.id(),
+        session -> {
+          table.requireOwnership();
+          // Check again after planning. A blocker may have arrived while the format was reading
+          // files.
+          pins.evictCache(id);
+          lanes.evictCache(id);
+          List<VersionPin> otherPins =
+              pins.loadOrGetActivePins(id).stream()
+                  .filter(pin -> pin.getProcessId() != current.processId)
+                  .collect(Collectors.toList());
+          long now = System.currentTimeMillis();
+          ActionArbiter arbiter =
+              new ActionArbiter(table.plugin.conflictPolicy(table.runtime.getFormat()));
+          if (table.cancelRequested(current.processId)
+              || arbiter.rejectionReason(
+                      current.action,
+                      lanes.loadOrGetActiveLanes(id),
+                      blockers(session, target.id(), now),
+                      otherPins,
+                      now)
+                  != ActionArbiter.RejectionReason.NONE) {
+            write(table, session, current.at(ControlPhase.DRAINING));
+            return null;
+          }
+          getMapper(session, TableProcessMapper.class)
+              .insertProcessWithActionClass(
+                  id,
+                  current.processId,
+                  "",
+                  externalSpec == null ? ProcessStatus.RUNNING : ProcessStatus.PENDING,
+                  current.action.getActionName(),
+                  "executing",
+                  engine,
+                  0,
+                  now,
+                  parameters,
+                  Collections.emptyMap(),
+                  current.action.getActionClass().name());
+          lanes.registerLane(
+              id,
+              new ActionLaneEntry(
+                  current.processId,
+                  current.action.getActionClass(),
+                  current.action.getActionName(),
+                  current.action.getUrgency(),
+                  engine,
+                  current.action.getScopeKey(),
+                  current.action.getCreatedAtMillis()),
+              table.shardEpoch());
+          if (externalSpec == null) {
+            OptimizingProcessMapper mapper = getMapper(session, OptimizingProcessMapper.class);
+            mapper.insertInternalProcessState(
+                id,
+                current.processId,
+                baseVersion(current.pin),
+                changeVersion(current.pin),
+                plan.getFromSequence(),
+                plan.getToSequence());
+            mapper.insertTaskRuntimes(tasks);
+            TaskFilesPersistence.persistTaskInputs(current.processId, tasks);
+            receipts.bindEmpty(
+                id,
+                CommitReceipt.empty(current.processId, table.shardEpoch(), now),
+                table.shardEpoch());
+          }
+          write(table, session, current.executing(plan.getMode(), plan.isRequiresCentralCommit()));
+          NestedSqlSession.registerAfterCommit(
+              () -> {
+                table.requireOwnership();
+                if (externalSpec == null) {
+                  registerReady(table, tasks);
+                } else {
+                  startExternal(
+                      table, externalSpec.getPreparedProcess(), externalSpec.getMaxRetries());
+                }
+              });
+          return null;
+        });
+    return NEXT;
+  }
+
+  private ReconcileResult discardPlan(TableLifecycleController table, boolean retry) {
+    LifecycleCheckpoint current = table.checkpoint;
+    transaction.execute(
+        table.envelope.getTableId(),
+        table.shardEpoch(),
+        session -> {
+          releasePin(table, current);
+          write(
+              table,
+              session,
+              retry ? current.evaluating(table.envelope) : current.afterAction(true));
+          return null;
+        });
+    table.clearCancel(current.processId);
+    return retry
+        ? ReconcileResult.after(TransitionResult.COMPLETED, ACTIVE_PATROL_NANOS)
+        : settled(table);
+  }
+
+  private ReconcileResult execute(TableLifecycleController table) {
+    LifecycleCheckpoint current = table.checkpoint;
+    long id = table.envelope.getTableId();
+    TableProcessMeta process = loadProcess(current.processId);
+    if (current.mode == ExecutionMode.EXTERNAL_ASYNC_ENGINE) {
+      if (isTerminal(process.getStatus())) {
+        return finish(table, process.getStatus(), process.getFailMessage());
+      }
+      if (!external.isTracked(id, current.processId)) {
+        recoverExternal(table, process);
+      }
+      return activePatrol();
+    }
+    CommitReceipt receipt = receipts.loadOrGetReceipt(id);
+    if (receipt.isBound() && receipt.getShardEpoch() != table.shardEpoch()) {
+      advance(
+          table,
+          current.at(
+              receipt.isInFlight() ? ControlPhase.RECONCILING_COMMIT : ControlPhase.DRAINING));
+      return NEXT;
+    }
+    if (!ready.containsProcess(current.processId, table.shardEpoch())) {
+      restoreReady(table);
+    }
+    List<TaskRuntime.Status> statuses =
+        getAs(
+                OptimizingProcessMapper.class,
+                mapper ->
+                    mapper.selectOptimizeTaskMetasWithoutFailReasonByProcess(id, current.processId))
+            .stream()
+            .map(task -> task.getStatus())
+            .collect(Collectors.toList());
+    if (statuses.isEmpty()
+        || statuses.stream()
+            .anyMatch(
+                status ->
+                    status == TaskRuntime.Status.FAILED || status == TaskRuntime.Status.CANCELED)) {
+      advance(table, current.at(ControlPhase.DRAINING));
+      return NEXT;
+    }
+    if (statuses.stream().anyMatch(status -> status != TaskRuntime.Status.SUCCESS)) {
+      return activePatrol();
+    }
+    if (!current.requiresCommit) {
+      return finish(table, ProcessStatus.SUCCESS, null);
+    }
+    advance(table, current.at(ControlPhase.COMMITTING));
+    ready.removeProcess(current.processId, table.shardEpoch());
+    return NEXT;
+  }
+
+  private ReconcileResult commit(TableLifecycleController table) {
+    LifecycleCheckpoint current = table.checkpoint;
+    long id = table.envelope.getTableId();
+    long epoch = table.shardEpoch();
+    TableProcessMeta process = loadProcess(current.processId);
+    if (isTerminal(process.getStatus())) {
+      return finish(table, process.getStatus(), process.getFailMessage());
+    }
+    AmoroTable<?> target = table.table.get();
+    CommitPublicationProbe probe = table.plugin.publicationProbe(table.runtime.getFormat());
+    CommitReceipt receipt = receipts.loadOrGetReceipt(id);
+    CommitOutcome outcome;
+    if (current.phase == ControlPhase.RECONCILING_COMMIT || receipt.isInFlight()) {
+      outcome = commits.reconcileInFlightCommit(id, current.processId, epoch, target, probe);
+    } else {
+      if (receipt.isBound()
+          && (receipt.getShardEpoch() != epoch
+              || receipt.getState() == CommitReceipt.State.SEALED)) {
+        advance(table, current.at(ControlPhase.DRAINING));
+        return NEXT;
+      }
+      OptimizingProcessState state =
+          getAs(OptimizingProcessMapper.class, mapper -> mapper.getProcessState(current.processId));
+      List<StagedTaskDescriptor<?, ?, ?>> tasks =
+          loadTasks(id, current.processId).stream()
+              .filter(task -> task.getStatus() == TaskRuntime.Status.SUCCESS)
+              .map(TaskRuntime::getTaskDescriptor)
+              .collect(Collectors.toList());
+      ActionCommitContext context =
+          ActionCommitContext.builder(target, current.action)
+              .processId(current.processId)
+              .shardEpoch(epoch)
+              .commitToken(
+                  receipt.isBound()
+                      ? receipt.getCommitToken()
+                      : CommitReceipt.defaultCommitToken(current.processId))
+              .targetVersionId(state.getTargetSnapshotId())
+              .targetChangeVersionId(state.getTargetChangeSnapshotId())
+              .successTasks(tasks)
+              .fromSequence(state.getFromSequence())
+              .toSequence(state.getToSequence())
+              .build();
+      Optional<TableOptimizingCommitter> committer = table.plugin.createCommitter(context);
+      if (!committer.isPresent()) {
+        advance(table, current.at(ControlPhase.DRAINING));
+        return NEXT;
+      }
+      table.requireOwnership();
+      outcome =
+          commits.commit(
+              id,
+              current.processId,
+              epoch,
+              context.getCommitToken(),
+              target,
+              () -> {
+                table.requireOwnership();
+                return table.cancelRequested(current.processId);
+              },
+              committer.get(),
+              probe);
+    }
+    switch (outcome) {
+      case COMMITTED:
+        return finish(table, ProcessStatus.SUCCESS, null);
+      case RECONCILED_PUBLISHED:
+        table.recordProbeResolution();
+        return finish(table, ProcessStatus.SUCCESS, null);
+      case RECONCILED_NOT_PUBLISHED:
+        table.recordProbeResolution();
+        return finish(table, ProcessStatus.FAILED, "Commit publication ruled out");
+      case SEALED_ABORTED:
+        advance(table, current.at(ControlPhase.DRAINING));
+        return NEXT;
+      case RECONCILE_REQUIRED:
+      case INDETERMINATE_RETRY:
+        if (current.phase != ControlPhase.RECONCILING_COMMIT) {
+          advance(table, current.at(ControlPhase.RECONCILING_COMMIT));
+        }
+        throw RetryCommitProbe.INSTANCE;
+      default:
+        throw new IllegalStateException("Unknown commit outcome " + outcome);
+    }
+  }
+
+  private ReconcileResult drain(TableLifecycleController table) {
+    LifecycleCheckpoint current = table.checkpoint;
+    long id = table.envelope.getTableId();
+    TableProcessMeta process = loadProcess(current.processId);
+    if (current.mode == ExecutionMode.EXTERNAL_ASYNC_ENGINE
+        && process != null
+        && !isTerminal(process.getStatus())) {
+      if (!external.isTracked(id, current.processId)) {
+        recoverExternal(table, process);
+      }
+      external.cancelProcess(id, current.processId, "Lifecycle action canceled");
+      return activePatrol();
+    }
+    if (current.mode == ExecutionMode.OPTIMIZER_TASKS
+        && process != null
+        && !isTerminal(process.getStatus())) {
+      boolean reconcileCommit =
+          transaction.execute(
+              id,
+              table.shardEpoch(),
+              session -> {
+                table.requireOwnership();
+                receipts.evictCache(id);
+                CommitReceipt receipt = receipts.loadOrGetReceipt(id);
+                String token =
+                    receipt.isBound()
+                        ? receipt.getCommitToken()
+                        : CommitReceipt.defaultCommitToken(current.processId);
+                CommitOutcome sealed =
+                    commits.sealOnDrain(id, current.processId, table.shardEpoch(), token);
+                if (sealed == CommitOutcome.RECONCILE_REQUIRED) {
+                  write(table, session, current.at(ControlPhase.RECONCILING_COMMIT));
+                  return true;
+                }
+                getMapper(session, OptimizingProcessMapper.class)
+                    .cancelUnfinishedTasks(
+                        id,
+                        current.processId,
+                        System.currentTimeMillis(),
+                        "Lifecycle action drained");
+                finish(
+                    table,
+                    session,
+                    table.cancelRequested(current.processId)
+                        ? ProcessStatus.CANCELED
+                        : ProcessStatus.CLOSED,
+                    "Lifecycle action drained");
+                return false;
+              });
+      return reconcileCommit ? NEXT : settled(table);
+    }
+    return finish(
+        table,
+        process == null ? ProcessStatus.CLOSED : process.getStatus(),
+        "Lifecycle action drained");
+  }
+
+  private ReconcileResult finish(
+      TableLifecycleController table, ProcessStatus status, String reason) {
+    boolean resolved =
+        status == ProcessStatus.SUCCESS || table.cancelRequested(table.checkpoint.processId);
+    transaction.execute(
+        table.envelope.getTableId(),
+        table.shardEpoch(),
+        session -> {
+          finish(table, session, status, reason);
+          return null;
+        });
+    return resolved ? settled(table) : patrol(table);
+  }
+
+  private void finish(
+      TableLifecycleController table,
+      NestedSqlSession session,
+      ProcessStatus status,
+      String reason) {
+    table.requireOwnership();
+    LifecycleCheckpoint current = table.checkpoint;
+    long id = table.envelope.getTableId();
+    long epoch = table.shardEpoch();
+    TableProcessMapper mapper = getMapper(session, TableProcessMapper.class);
+    TableProcessMeta process = mapper.getProcessMeta(current.processId);
+    if (process != null && !isTerminal(process.getStatus())) {
+      if (mapper.updateProcessIfVersion(
+              id,
+              current.processId,
+              process.getExternalProcessIdentifier(),
+              status,
+              process.getProcessStage(),
+              process.getRetryNumber(),
+              System.currentTimeMillis(),
+              reason,
+              process.getProcessParameters(),
+              process.getSummary(),
+              process.getStateVersion())
+          != 1) {
+        throw new RuntimeStateConflictException(id, "table_process");
+      }
+    }
+    releasePin(table, current);
+    lanes.removeLane(id, current.processId, epoch);
+    receipts.evictCache(id);
+    CommitReceipt receipt = receipts.loadOrGetReceipt(id);
+    if (receipt.isBound() && receipt.getProcessId() == current.processId) {
+      if (receipt.getState() == CommitReceipt.State.EMPTY) {
+        receipts.markSealed(
+            id,
+            current.processId,
+            receipt.getShardEpoch(),
+            receipt.getCommitToken(),
+            System.currentTimeMillis(),
+            epoch);
+      }
+      receipts.clearTerminalReceipt(id, current.processId, receipt.getShardEpoch(), epoch);
+    }
+    write(
+        table,
+        session,
+        current.afterAction(
+            status == ProcessStatus.SUCCESS || table.cancelRequested(current.processId)));
+    NestedSqlSession.registerAfterCommit(
+        () -> {
+          ready.removeProcess(current.processId, table.shardEpoch());
+          table.clearCancel(current.processId);
+        });
+  }
+
+  private void releasePin(TableLifecycleController table, LifecycleCheckpoint current) {
+    if (!current.pin.isEmpty()) {
+      pins.removePin(table.envelope.getTableId(), current.processId, table.shardEpoch());
+    }
+  }
+
+  /** Database-backed scheduling callback for the ready ring. */
+  public boolean scheduleTask(
+      ReadyProcessRing.ProcessEntry entry, TaskRuntime<?> task, String token, int threadId) {
+    long now = System.currentTimeMillis();
+    Map<String, String> properties = task.nextScheduleProperties();
+    try {
+      return transaction.execute(
+          entry.getTableId(),
+          entry.getShardEpoch(),
+          session -> {
+            int rows =
+                getMapper(session, OptimizingProcessMapper.class)
+                    .scheduleTaskIfPlanned(
+                        entry.getProcessId(),
+                        task.getTaskId().getTaskId(),
+                        token,
+                        threadId,
+                        now,
+                        properties);
+            if (rows == 1) {
+              NestedSqlSession.registerAfterCommit(
+                  () -> task.projectScheduled(token, threadId, now, properties));
+            }
+            return rows == 1;
+          });
+    } catch (RuntimeStateConflictException staleOwner) {
+      ready.removeProcess(entry.getProcessId(), entry.getShardEpoch());
+      return false;
+    }
+  }
+
+  private void registerReady(TableLifecycleController table, List<? extends TaskRuntime<?>> tasks) {
+    LifecycleCheckpoint current = table.checkpoint;
+    Map<CapabilityTag, List<TaskRuntime<?>>> byCapability =
+        tasks.stream()
+            .filter(task -> task.getStatus() == TaskRuntime.Status.PLANNED)
+            .collect(
+                Collectors.groupingBy(
+                    task -> {
+                      Map<String, String> properties = task.getProperties();
+                      String property =
+                          properties == null ? null : properties.get(TaskProperties.CAPABILITY_TAG);
+                      return property == null
+                          ? current.action.getRequiredCapability()
+                          : CapabilityTag.of(property);
+                    }));
+    byCapability
+        .values()
+        .forEach(
+            batch -> batch.forEach(task -> task.getCompletedFuture().whenCompleted(table::wakeUp)));
+    ready.registerProcess(
+        table.envelope.getTableId(),
+        current.processId,
+        table.shardEpoch(),
+        table.envelope.getGroupName(),
+        current.action.getUrgency(),
+        1.0,
+        byCapability);
+  }
+
+  private void restoreReady(TableLifecycleController table) {
+    registerReady(table, loadTasks(table.envelope.getTableId(), table.checkpoint.processId));
+  }
+
+  private List<TaskRuntime<? extends StagedTaskDescriptor<? extends BaseOptimizingInput, ?, ?>>>
+      loadTasks(long tableId, long processId) {
+    List<TaskRuntime<? extends StagedTaskDescriptor<? extends BaseOptimizingInput, ?, ?>>> tasks =
+        getAs(
+            OptimizingProcessMapper.class, mapper -> mapper.selectTaskRuntimes(tableId, processId));
+    Map<Integer, BaseOptimizingInput> inputs = TaskFilesPersistence.loadTaskInputs(processId);
+    tasks.forEach(
+        task -> restoreInput(task.getTaskDescriptor(), inputs.get(task.getTaskId().getTaskId())));
+    return tasks;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static <I extends BaseOptimizingInput> void restoreInput(
+      StagedTaskDescriptor<I, ?, ?> task, BaseOptimizingInput input) {
+    task.setInput((I) input);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static List<
+          TaskRuntime<? extends StagedTaskDescriptor<? extends BaseOptimizingInput, ?, ?>>>
+      taskRuntimes(long tableId, LifecycleCheckpoint current, TableActionPlan plan) {
+    List<TaskRuntime<? extends StagedTaskDescriptor<? extends BaseOptimizingInput, ?, ?>>> tasks =
+        new ArrayList<>();
+    int nextTaskId = 1;
+    for (StagedTaskDescriptor<?, ?, ?> descriptor : plan.getTasks()) {
+      if (descriptor.getTableId() != tableId) {
+        throw new IllegalArgumentException("Optimizer task belongs to a different table");
+      }
+      if (!(descriptor.getInput() instanceof BaseOptimizingInput)) {
+        throw new IllegalArgumentException("Optimizer task requires BaseOptimizingInput");
+      }
+      tasks.add(
+          new TaskRuntime<>(
+              new OptimizingTaskId(current.processId, nextTaskId++),
+              (StagedTaskDescriptor<? extends BaseOptimizingInput, ?, ?>) descriptor));
+    }
+    return tasks;
+  }
+
+  private void recoverExternal(TableLifecycleController table, TableProcessMeta meta) {
+    // Recover by durable process ID and parameters. Resubmission requires the plugin's idempotent
+    // engine contract.
+    TableProcessStore store =
+        newExternalStore(table, meta, Action.register(meta.getProcessType()), 0);
+    TableProcess process =
+        table
+            .plugin
+            .recoverExternalAction(table.runtime, store)
+            .orElseThrow(
+                () ->
+                    new IllegalStateException(
+                        "External action cannot be recovered: " + meta.getProcessId()));
+    trackExternal(
+        table,
+        process,
+        store,
+        meta.getExecutionEngine(),
+        !meta.getExternalProcessIdentifier().isEmpty());
+  }
+
+  private void startExternal(TableLifecycleController table, TableProcess process, int retries) {
+    if (process == null) {
+      return; // The format can reconstruct the process from its durable parameters on the next
+      // step.
+    }
+    TableProcessMeta meta = loadProcess(table.checkpoint.processId);
+    trackExternal(
+        table,
+        process,
+        newExternalStore(table, meta, process.getAction(), retries),
+        meta.getExecutionEngine(),
+        false);
+  }
+
+  private void trackExternal(
+      TableLifecycleController table,
+      TableProcess process,
+      TableProcessStore store,
+      String engineName,
+      boolean adopt) {
+    ExecuteEngine engine =
+        Objects.requireNonNull(engines.apply(engineName), "Unknown external engine " + engineName);
+    long id = table.envelope.getTableId();
+    long pid = store.getProcessId();
+    if (adopt) {
+      external.adoptRecovered(
+          id, pid, process, store, engine, (tableId, processId, status) -> table.wakeUp());
+    } else {
+      external.trackAndSubmit(
+          id, pid, process, store, engine, (tableId, processId, status) -> table.wakeUp());
+    }
+  }
+
+  private TableProcessStore newExternalStore(
+      TableLifecycleController table, TableProcessMeta meta, Action action, int retries) {
+    return new DefaultTableProcessStore(meta.getProcessId(), table.runtime, meta, action, retries) {
+      @Override
+      public boolean tryTransitState(
+          ProcessStatus status,
+          ProcessEvent event,
+          String identifier,
+          String reason,
+          Map<String, String> parameters,
+          Map<String, String> summary) {
+        table.requireOwnership();
+        return transaction.execute(
+            meta.getTableId(),
+            table.shardEpoch(),
+            session ->
+                super.tryTransitState(status, event, identifier, reason, parameters, summary));
+      }
+    };
+  }
+
+  private TableProcessMeta loadProcess(long processId) {
+    return processId == 0
+        ? null
+        : getAs(TableProcessMapper.class, mapper -> mapper.getProcessMeta(processId));
+  }
+
+  private static boolean isTerminal(ProcessStatus status) {
+    return status == ProcessStatus.SUCCESS
+        || status == ProcessStatus.FAILED
+        || status == ProcessStatus.CLOSED
+        || status == ProcessStatus.CANCELED
+        || status == ProcessStatus.KILLED;
+  }
+
+  private static List<TableBlocker> blockers(
+      NestedSqlSession session, TableIdentifier id, long now) {
+    return getMapper(session, TableBlockerMapper.class)
+        .selectBlockers(id.getCatalog(), id.getDatabase(), id.getTableName(), now);
+  }
+
+  private void advance(TableLifecycleController table, LifecycleCheckpoint next) {
+    transaction.execute(
+        table.envelope.getTableId(),
+        table.shardEpoch(),
+        session -> {
+          table.requireOwnership();
+          write(table, session, next);
+          return null;
+        });
+  }
+
+  private void write(
+      TableLifecycleController table, NestedSqlSession session, LifecycleCheckpoint next) {
+    long id = table.envelope.getTableId();
+    TableRuntimeMapper mapper = getMapper(session, TableRuntimeMapper.class);
+    long version = table.checkpoint.version;
+    String encoded = next.encode();
+    if (version < 0) {
+      if (mapper.getCurrentState(id, STATE_KEY) != null) {
+        throw new RuntimeStateConflictException(id, STATE_KEY);
+      }
+      mapper.saveState(id, STATE_KEY, encoded);
+    } else if (mapper.setStateValueIfVersion(id, STATE_KEY, version, encoded) != 1) {
+      throw new RuntimeStateConflictException(id, STATE_KEY);
+    }
+    next.version = version + 1;
+    NestedSqlSession.registerAfterCommit(() -> project(table, next));
+  }
+
+  private static void project(TableLifecycleController table, LifecycleCheckpoint checkpoint) {
+    table.checkpoint = checkpoint;
+    TableControlEnvelope envelope = table.envelope;
+    for (TableActionClass actionClass : TableActionClass.values()) {
+      if (checkpoint.action != null && checkpoint.action.getActionClass() == actionClass) {
+        envelope.markActionActive(actionClass);
+      } else {
+        envelope.clearActionActive(actionClass);
+      }
+    }
+    envelope.setActiveProcessId(checkpoint.processId);
+    envelope.setMinPinnedVersionId(
+        checkpoint.pin.getDomainVersions().values().stream()
+            .mapToLong(Long::longValue)
+            .min()
+            .orElse(Long.MAX_VALUE));
+    envelope.reconcileVersions(checkpoint.reconciledBase, checkpoint.reconciledChange);
+    envelope.setPhase(checkpoint.phase);
+  }
+
+  private ReconcileResult coldPatrol() {
+    return ReconcileResult.after(TransitionResult.COMPLETED, coldPatrolNanos);
+  }
+
+  private ReconcileResult settled(TableLifecycleController table) {
+    return table.checkpoint.pendingSiblings ? NEXT : patrol(table);
+  }
+
+  private ReconcileResult patrol(TableLifecycleController table) {
+    return table.checkpoint.pendingSiblings || table.envelope.hasVersionChanged()
+        ? activePatrol()
+        : coldPatrol();
+  }
+
+  private static ReconcileResult activePatrol() {
+    return ReconcileResult.after(TransitionResult.COMPLETED, ACTIVE_PATROL_NANOS);
+  }
+
+  private static TableVersionStamp stamp(long base, long change) {
+    Map<String, Long> versions = new HashMap<>();
+    if (base >= 0) {
+      versions.put(TableVersionStamp.BASE_DOMAIN, base);
+    }
+    if (change >= 0) {
+      versions.put(TableVersionStamp.CHANGE_DOMAIN, change);
+    }
+    return TableVersionStamp.of(versions, TableVersionStamp.UNKNOWN_ORDER, null);
+  }
+
+  private static long baseVersion(TableVersionStamp stamp) {
+    return stamp
+        .versionOf(TableVersionStamp.BASE_DOMAIN)
+        .orElse(stamp.versionOf(TableVersionStamp.DEFAULT_DOMAIN).orElse(-1L));
+  }
+
+  private static long changeVersion(TableVersionStamp stamp) {
+    return stamp.versionOf(TableVersionStamp.CHANGE_DOMAIN).orElse(-1L);
+  }
+
+  static final class RetryCommitProbe extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+    private static final RetryCommitProbe INSTANCE = new RetryCommitProbe();
+
+    private RetryCommitProbe() {
+      super(null, null, false, false);
+    }
+  }
+}

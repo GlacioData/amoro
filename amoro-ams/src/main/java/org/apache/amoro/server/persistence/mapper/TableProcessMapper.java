@@ -278,6 +278,15 @@ public interface TableProcessMapper {
   List<Long> selectTableMaxProcessIds(@Param("tables") Collection<Long> tables);
 
   @Select(
+      "SELECT max(process_id) FROM table_process "
+          + "WHERE table_id in (#{tables::number[]}) "
+          + "AND (action_class IN ('REWRITE_DATA', 'BUILD_INDEX') "
+          + "OR (action_class IS NULL AND process_type IN ('MINOR', 'MAJOR', 'FULL'))) "
+          + "GROUP BY table_id")
+  @Lang(InListExtendedLanguageDriver.class)
+  List<Long> selectTableMaxOptimizingProcessIds(@Param("tables") Collection<Long> tables);
+
+  @Select(
       "SELECT process_id, table_id, external_process_identifier, status, process_type, process_stage, execution_engine, retry_number, "
           + "create_time, finish_time, fail_message, process_parameters, summary, state_version, action_class "
           + "FROM table_process WHERE table_id in (#{tableIds::number[]}) "

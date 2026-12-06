@@ -1106,11 +1106,11 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
     planningRetryDeadline = null;
     invalidateCurrentAnalysisKey();
     unregisterMetric();
-    store()
-        .synchronizedInvoke(
-            () -> {
-              Optional.ofNullable(optimizingProcess).ifPresent(process -> process.close(false));
-            });
+    // The process reference is volatile. Closing takes the process lock and may reenter the store.
+    OptimizingProcess processToClose = optimizingProcess;
+    if (processToClose != null) {
+      processToClose.close(false);
+    }
     super.dispose();
   }
 
