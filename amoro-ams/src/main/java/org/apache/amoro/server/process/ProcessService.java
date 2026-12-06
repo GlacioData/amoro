@@ -30,12 +30,14 @@ import org.apache.amoro.process.ProcessEvent;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.process.TableProcessStore;
+import org.apache.amoro.server.controlplane.sharding.TableRemovalCause;
 import org.apache.amoro.server.manager.AbstractPluginManager;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.persistence.PersistenceFailureReporter;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.process.executor.TableProcessExecutor;
+import org.apache.amoro.server.table.DefaultTableService;
 import org.apache.amoro.server.table.RuntimeHandlerChain;
 import org.apache.amoro.server.table.TableService;
 import org.apache.amoro.shade.guava32.com.google.common.annotations.VisibleForTesting;
@@ -50,6 +52,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -113,6 +116,10 @@ public class ProcessService extends PersistentBase {
    * @param process table process
    */
   public void register(TableRuntime tableRuntime, TableProcess process) {
+    if (tableService instanceof DefaultTableService
+        && !tableService.isCurrentRuntime(tableRuntime)) {
+      return;
+    }
     if (hasAliveTableProcess(tableRuntime, process.getAction())) {
       LOG.warn(
           "Detect alive table process exists for table runtime: {}, skip schedule {} action this time.",
@@ -286,7 +293,7 @@ public class ProcessService extends PersistentBase {
         return;
       }
       DefaultTableProcessStore store =
-          new DefaultTableProcessStore(tableRuntime, processMeta, scheduler.getAction());
+          new DetachableProcessStore(tableRuntime, processMeta, scheduler.getAction());
       try {
         TableProcess process = scheduler.recover(tableRuntime, store);
         PersistenceFailureReporter.throwIfStartupFailed();
@@ -350,6 +357,12 @@ public class ProcessService extends PersistentBase {
    * @param process table process
    */
   private void executeOrTraceProcess(TableProcessStore store, TableProcess process) {
+    TableProcessHolder holder =
+        getTableProcessInstances(process.getTableRuntime().getTableIdentifier())
+            .get(store.getProcessId());
+    if (holder == null || holder.getStore() != store) {
+      return;
+    }
     if (!isExecutable(store)) {
       LOG.info(
           "Table process {} with identifier {} may have been in canceling or canceled, cancel execute process.",
@@ -371,6 +384,9 @@ public class ProcessService extends PersistentBase {
     TableProcessExecutor executor = new TableProcessExecutor(process, store, executeEngine);
     executor.onProcessFinished(
         () -> {
+          if (holder.detached) {
+            return;
+          }
           ActionCoordinatorScheduler scheduler = null;
           if (process.getTableRuntime() != null) {
             scheduler =
@@ -425,7 +441,18 @@ public class ProcessService extends PersistentBase {
           }
         });
 
-    processExecutionPool.submit(executor);
+    synchronized (holder) {
+      if (holder.detached) {
+        return;
+      }
+      holder.execution =
+          processExecutionPool.submit(
+              () -> {
+                if (!holder.detached) {
+                  executor.run();
+                }
+              });
+    }
 
     LOG.info(
         "Submit table process {} to engine {}, process id:{}",
@@ -436,8 +463,21 @@ public class ProcessService extends PersistentBase {
 
   private void scheduleRetry(TableProcessStore store, TableProcess process) {
     try {
-      retrySchedulingPool.schedule(
-          () -> executeOrTraceProcess(store, process), RETRY_DELAY_SECONDS, TimeUnit.SECONDS);
+      TableProcessHolder holder =
+          getTableProcessInstances(process.getTableRuntime().getTableIdentifier())
+              .get(store.getProcessId());
+      if (holder == null || holder.getStore() != store) {
+        return;
+      }
+      synchronized (holder) {
+        if (!holder.detached) {
+          holder.retry =
+              retrySchedulingPool.schedule(
+                  () -> executeOrTraceProcess(store, process),
+                  RETRY_DELAY_SECONDS,
+                  TimeUnit.SECONDS);
+        }
+      }
     } catch (Throwable t) {
       LOG.warn(
           "Failed to schedule retry for process {}, giving up retry.", store.getProcessId(), t);
@@ -542,8 +582,7 @@ public class ProcessService extends PersistentBase {
                 processMeta.getCreateTime(),
                 processMeta.getProcessParameters(),
                 processMeta.getSummary()));
-    return new DefaultTableProcessStore(
-        process.getTableRuntime(), processMeta, process.getAction());
+    return new DetachableProcessStore(process.getTableRuntime(), processMeta, process.getAction());
   }
 
   /**
@@ -602,9 +641,18 @@ public class ProcessService extends PersistentBase {
       ServerTableIdentifier serverTableIdentifier,
       TableProcessStore store,
       TableProcess tableProcess) {
-    activeTableProcess
-        .computeIfAbsent(serverTableIdentifier, key -> new ConcurrentHashMap<>())
-        .put(store.getProcessId(), new TableProcessHolder(tableProcess, store));
+    activeTableProcess.compute(
+        serverTableIdentifier,
+        (key, processes) -> {
+          if (tableService instanceof DefaultTableService
+              && !tableService.isCurrentRuntime(tableProcess.getTableRuntime())) {
+            return processes;
+          }
+          Map<Long, TableProcessHolder> tracked =
+              processes == null ? new ConcurrentHashMap<>() : processes;
+          tracked.put(store.getProcessId(), new TableProcessHolder(tableProcess, store));
+          return tracked;
+        });
   }
 
   /**
@@ -738,6 +786,22 @@ public class ProcessService extends PersistentBase {
       }
     }
 
+    @Override
+    protected void handleTableRemoved(TableRuntime tableRuntime, TableRemovalCause cause) {
+      if (cause == TableRemovalCause.TABLE_DROPPED) {
+        handleTableRemoved(tableRuntime);
+        return;
+      }
+
+      Map<Long, TableProcessHolder> detached =
+          activeTableProcess.remove(tableRuntime.getTableIdentifier());
+      if (detached != null) {
+        detached.values().forEach(TableProcessHolder::detach);
+      }
+      findSchedulersByFormat(tableRuntime.getFormat())
+          .forEach(scheduler -> scheduler.handleTableRemoved(tableRuntime));
+    }
+
     /**
      * Initialize handler with all table runtimes.
      *
@@ -760,6 +824,25 @@ public class ProcessService extends PersistentBase {
     private final TableProcess process;
     private final TableProcessStore store;
 
+    private volatile boolean detached;
+    private Future<?> execution;
+    private Future<?> retry;
+
+    private synchronized void detach() {
+      detached = true;
+      if (store instanceof DetachableProcessStore) {
+        ((DetachableProcessStore) store).detach();
+      }
+      if (retry != null) {
+        retry.cancel(false);
+      }
+      if (execution != null) {
+        String externalId = store.getExternalProcessIdentifier();
+        // Preserve publication of the external identifier when submission is already in flight.
+        execution.cancel(externalId != null && !externalId.isEmpty());
+      }
+    }
+
     public TableProcessHolder(TableProcess process, TableProcessStore store) {
       this.process = process;
       this.store = store;
@@ -771,6 +854,36 @@ public class ProcessService extends PersistentBase {
 
     public TableProcessStore getStore() {
       return store;
+    }
+  }
+
+  private static final class DetachableProcessStore extends DefaultTableProcessStore {
+    private boolean detached;
+
+    private DetachableProcessStore(TableRuntime runtime, TableProcessMeta meta, Action action) {
+      super(runtime, meta, action);
+    }
+
+    private synchronized void detach() {
+      detached = true;
+    }
+
+    @Override
+    public synchronized boolean tryTransitState(
+        ProcessStatus status,
+        ProcessEvent event,
+        String externalId,
+        String reason,
+        Map<String, String> parameters,
+        Map<String, String> summary) {
+      if (detached && status != ProcessStatus.SUBMITTED) {
+        // The remote client may finish polling or surface interruption as an unchecked error.
+        // Leave both the terminal transition and completion hook to the successor.
+        throw new IllegalStateException("Local process tracking was detached: " + getProcessId());
+      }
+      boolean transitioned =
+          super.tryTransitState(status, event, externalId, reason, parameters, summary);
+      return transitioned && !detached;
     }
   }
 

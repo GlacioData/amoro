@@ -18,9 +18,15 @@
 
 package org.apache.amoro.server.resource;
 
+import org.apache.amoro.resource.Resource;
+import org.apache.amoro.resource.ResourceContainer;
 import org.apache.amoro.resource.ResourceManager;
+import org.apache.amoro.server.manager.AbstractOptimizerContainer;
+import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
 
 import java.util.List;
+import java.util.function.Consumer;
+import java.util.function.ToLongFunction;
 
 public interface OptimizerManager extends ResourceManager {
   List<OptimizerInstance> listOptimizers();
@@ -28,6 +34,35 @@ public interface OptimizerManager extends ResourceManager {
   List<OptimizerInstance> listOptimizers(String groupName);
 
   void deleteOptimizerAndResource(String groupName, String resourceId);
+
+  default AbstractOptimizerContainer optimizerContainer(String name) {
+    ResourceContainer container = Containers.get(name);
+    Preconditions.checkState(
+        container instanceof AbstractOptimizerContainer,
+        "Resource container %s cannot manage optimizers",
+        name);
+    return (AbstractOptimizerContainer) container;
+  }
+
+  default void requestOptimizerResource(Resource resource) {
+    new TwoPhaseResourceManager()
+        .requestResource(
+            resource,
+            System.currentTimeMillis(),
+            TwoPhaseResourceManager.DEFAULT_PROVISION_TIMEOUT_MS,
+            requested ->
+                optimizerContainer(requested.getContainerName()).requestResource(requested));
+  }
+
+  default void releaseOptimizerResource(String resourceId) {
+    new TwoPhaseResourceManager()
+        .releaseResource(resourceId, this::optimizerContainer, this::evictOptimizerTokens);
+  }
+
+  default void bindOptimizerRuntime(
+      Consumer<String> evictor, ToLongFunction<String> localTouchTime) {}
+
+  default void evictOptimizerTokens(List<String> tokens) {}
 
   boolean canDeleteResourceGroup(String name);
 }

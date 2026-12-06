@@ -20,19 +20,14 @@ package org.apache.amoro.server.dashboard.controller;
 
 import io.javalin.http.Context;
 import org.apache.amoro.resource.Resource;
-import org.apache.amoro.resource.ResourceContainer;
 import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.resource.ResourceType;
 import org.apache.amoro.server.dashboard.response.OkResponse;
-import org.apache.amoro.server.manager.AbstractOptimizerContainer;
-import org.apache.amoro.server.resource.Containers;
-import org.apache.amoro.server.resource.OptimizerInstance;
 import org.apache.amoro.server.resource.OptimizerManager;
 import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
 
-import java.util.List;
+import java.util.HashMap;
 import java.util.Map;
-import java.util.stream.Collectors;
 
 /** The controller that handles optimizer requests. */
 public class OptimizerController {
@@ -53,24 +48,7 @@ public class OptimizerController {
     Preconditions.checkArgument(
         !resourceId.isEmpty(), "resource id can not be empty, maybe it's a external optimizer");
 
-    List<OptimizerInstance> optimizerInstances =
-        optimizerManager.listOptimizers().stream()
-            .filter(e -> resourceId.equals(e.getResourceId()))
-            .collect(Collectors.toList());
-    Preconditions.checkState(
-        !optimizerInstances.isEmpty(),
-        String.format(
-            "The resource ID %s has not been indexed" + " to any optimizer.", resourceId));
-    Resource resource = optimizerManager.getResource(resourceId);
-    resource.getProperties().putAll(optimizerInstances.get(0).getProperties());
-    ResourceContainer rc = Containers.get(resource.getContainerName());
-    Preconditions.checkState(
-        rc instanceof AbstractOptimizerContainer,
-        "Cannot release optimizer on non-optimizer resource container %s.",
-        resource.getContainerName());
-    ((AbstractOptimizerContainer) rc).releaseResource(resource);
-
-    optimizerManager.deleteOptimizerAndResource(resource.getGroupName(), resourceId);
+    optimizerManager.releaseOptimizerResource(resourceId);
     ctx.json(OkResponse.of("Success to release optimizer"));
   }
 
@@ -83,17 +61,10 @@ public class OptimizerController {
     Resource resource =
         new Resource.Builder(
                 resourceGroup.getContainer(), resourceGroup.getName(), ResourceType.OPTIMIZER)
-            .setProperties(resourceGroup.getProperties())
+            .setProperties(new HashMap<>(resourceGroup.getProperties()))
             .setThreadCount(parallelism)
             .build();
-    ResourceContainer rc = Containers.get(resource.getContainerName());
-    Preconditions.checkState(
-        rc instanceof AbstractOptimizerContainer,
-        "Cannot create optimizer on non-optimizer resource container %s.",
-        resource.getContainerName());
-    ((AbstractOptimizerContainer) rc).requestResource(resource);
-
-    optimizerManager.createResource(resource);
+    optimizerManager.requestOptimizerResource(resource);
     ctx.json(OkResponse.of("success to create optimizer"));
   }
 }

@@ -33,10 +33,14 @@ import org.apache.amoro.server.catalog.CatalogManager;
 import org.apache.amoro.server.catalog.ExternalCatalog;
 import org.apache.amoro.server.catalog.InternalCatalog;
 import org.apache.amoro.server.catalog.ServerCatalog;
+import org.apache.amoro.server.controlplane.sharding.EpochShardCoordinator;
+import org.apache.amoro.server.controlplane.sharding.TableRemovalCause;
+import org.apache.amoro.server.ha.DataBaseHighAvailabilityContainer;
 import org.apache.amoro.server.ha.HighAvailabilityContainer;
 import org.apache.amoro.server.manager.MetricManager;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.persistence.BucketIdCount;
+import org.apache.amoro.server.persistence.BucketShardEpochMeta;
 import org.apache.amoro.server.persistence.PersistenceFailureReporter;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
@@ -58,6 +62,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.AbstractMap;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -87,6 +92,9 @@ public class DefaultTableService extends PersistentBase implements TableService 
   private final long externalCatalogRefreshingInterval;
 
   private final Map<Long, TableRuntime> tableRuntimeMap = new ConcurrentHashMap<>();
+  private final Map<Long, BucketShardEpochMeta> loadedShards = new ConcurrentHashMap<>();
+  private final EpochShardCoordinator shardCoordinator = new EpochShardCoordinator();
+  private volatile Map<String, BucketShardEpochMeta> ownedShards = Collections.emptyMap();
   private final SelfOptimizingTableMetrics selfOptimizingTableMetrics;
 
   private final ScheduledExecutorService tableExplorerScheduler =
@@ -184,9 +192,10 @@ public class DefaultTableService extends PersistentBase implements TableService 
             tableRuntime -> {
               try {
                 if (headHandler != null) {
-                  headHandler.fireTableRemoved(tableRuntime);
+                  headHandler.fireTableRemoved(tableRuntime, TableRemovalCause.TABLE_DROPPED);
                 }
                 tableRuntime.dispose();
+                loadedShards.remove(identifier.getId());
                 tableRuntimeMap.remove(
                     identifier.getId()); // remove only after successful operation
               } catch (Exception e) {
@@ -279,34 +288,34 @@ public class DefaultTableService extends PersistentBase implements TableService 
   }
 
   private void initializeInternal() {
-    List<TableRuntimeMeta> tableRuntimeMetaList;
-    if (isMasterSlaveMode && haContainer != null && bucketAssignStore != null) {
-      // In master-slave mode, load only tables assigned to this node
-      try {
-        updateAssignedBucketIds();
-        if (!assignedBucketIds.isEmpty()) {
-          tableRuntimeMetaList =
-              getAs(
-                  TableRuntimeMapper.class,
-                  mapper -> mapper.selectRuntimesByBucketIds(assignedBucketIds, false));
-          LOG.info(
-              "Master-slave mode: Loaded {} tables for assigned bucketIds: {}",
-              tableRuntimeMetaList.size(),
-              assignedBucketIds);
-        } else {
-          tableRuntimeMetaList = new ArrayList<>();
-          LOG.info("Master-slave mode: No bucketIds assigned to this node yet");
-        }
-      } catch (Exception e) {
-        PersistenceFailureReporter.record(PersistenceFailureReporter.Phase.STATEMENT, e);
-        PersistenceFailureReporter.throwIfStartupFailed();
-        LOG.error("Failed to load tables for assigned bucketIds in master-slave mode", e);
-        tableRuntimeMetaList = new ArrayList<>();
-      }
-    } else {
-      // Non-master-slave mode: load all tables
-      tableRuntimeMetaList = getAs(TableRuntimeMapper.class, TableRuntimeMapper::selectAllRuntimes);
+    if (tableExplorerExecutors == null) {
+      int threadCount =
+          serverConfiguration.getInteger(
+              AmoroManagementConf.REFRESH_EXTERNAL_CATALOGS_THREAD_COUNT);
+      int queueSize =
+          serverConfiguration.getInteger(AmoroManagementConf.REFRESH_EXTERNAL_CATALOGS_QUEUE_SIZE);
+      tableExplorerExecutors =
+          new ThreadPoolExecutor(
+              threadCount,
+              threadCount,
+              0,
+              TimeUnit.SECONDS,
+              new LinkedBlockingQueue<>(queueSize),
+              new ThreadFactoryBuilder()
+                  .setNameFormat("table-explorer-executor-%d")
+                  .setDaemon(true)
+                  .build());
     }
+    if (isMasterSlaveMode && haContainer != null && bucketAssignStore != null) {
+      syncBucketTables();
+      PersistenceFailureReporter.throwIfStartupFailed();
+      if (headHandler != null) {
+        headHandler.initialize(new ArrayList<>(tableRuntimeMap.values()));
+      }
+      return;
+    }
+    List<TableRuntimeMeta> tableRuntimeMetaList =
+        getAs(TableRuntimeMapper.class, TableRuntimeMapper::selectAllRuntimes);
 
     Map<Long, ServerTableIdentifier> identifierMap =
         getAs(TableMetaMapper.class, TableMetaMapper::selectAllTableIdentifiers).stream()
@@ -354,24 +363,6 @@ public class DefaultTableService extends PersistentBase implements TableService 
 
     if (headHandler != null) {
       headHandler.initialize(tableRuntimes);
-    }
-    if (tableExplorerExecutors == null) {
-      int threadCount =
-          serverConfiguration.getInteger(
-              AmoroManagementConf.REFRESH_EXTERNAL_CATALOGS_THREAD_COUNT);
-      int queueSize =
-          serverConfiguration.getInteger(AmoroManagementConf.REFRESH_EXTERNAL_CATALOGS_QUEUE_SIZE);
-      tableExplorerExecutors =
-          new ThreadPoolExecutor(
-              threadCount,
-              threadCount,
-              0,
-              TimeUnit.SECONDS,
-              new LinkedBlockingQueue<>(queueSize),
-              new ThreadFactoryBuilder()
-                  .setNameFormat("table-explorer-executor-%d")
-                  .setDaemon(true)
-                  .build());
     }
   }
 
@@ -448,177 +439,245 @@ public class DefaultTableService extends PersistentBase implements TableService 
     tableRuntimeMap.values().forEach(TableRuntime::unregisterMetric);
   }
 
-  /**
-   * Update assigned bucket IDs from AssignStore. This should be called periodically to refresh the
-   * bucket assignments.
-   */
-  private void updateAssignedBucketIds() {
-    if (haContainer == null || bucketAssignStore == null) {
-      LOG.warn(
-          "No assigned bucket ids found. check if haContainer == null or bucketAssignStore == null");
-      return;
-    }
-    try {
-      // Must use optimizingServiceServerInfo because AmsAssignService stores bucket assignments
-      // keyed by host:optimizingPort (from haContainer.getAliveNodes()), not host:tableServicePort.
-      AmsServerInfo currentServerInfo = haContainer.getOptimizingServiceServerInfo();
-      if (currentServerInfo == null) {
-        LOG.warn("Cannot get current server info, skip updating assigned bucketIds");
-        return;
-      }
-      List<String> newBucketIds = bucketAssignStore.getAssignments(currentServerInfo);
-      if (!newBucketIds.equals(assignedBucketIds)) {
-        LOG.info("Assigned bucketIds changed from {} to {}", assignedBucketIds, newBucketIds);
-        assignedBucketIds = new ArrayList<>(newBucketIds);
-      }
-    } catch (Exception e) {
-      PersistenceFailureReporter.record(PersistenceFailureReporter.Phase.STATEMENT, e);
-      PersistenceFailureReporter.throwIfStartupFailed();
-      LOG.error("Failed to update assigned bucketIds", e);
-    }
+  private String nodeKey(AmsServerInfo node) {
+    return node.getHost() + ":" + node.getThriftBindPort();
   }
 
-  /**
-   * Sync tables for assigned bucket IDs. This method is called periodically in master-slave mode.
-   */
-  private void syncBucketTables() {
+  private void refreshOwnedShards() throws Exception {
+    String clusterName = serverConfiguration.getString(AmoroManagementConf.HA_CLUSTER_NAME);
+    AmsServerInfo node = haContainer.getOptimizingServiceServerInfo();
+    if (node == null) {
+      return;
+    }
+    String localNodeKey = nodeKey(node);
+    List<BucketShardEpochMeta> current = shardCoordinator.getAssignments(clusterName);
+    if (haContainer.hasLeadership()) {
+      Map<String, Set<String>> requested = new HashMap<>();
+      bucketAssignStore
+          .getAllAssignments()
+          .forEach(
+              (server, buckets) ->
+                  buckets.forEach(
+                      bucket ->
+                          requested
+                              .computeIfAbsent(bucket, k -> new HashSet<>())
+                              .add(nodeKey(server))));
+      Map<String, BucketShardEpochMeta> byBucket =
+          current.stream()
+              .collect(Collectors.toMap(BucketShardEpochMeta::getBucketId, Function.identity()));
+      Set<String> buckets = new HashSet<>(byBucket.keySet());
+      buckets.addAll(requested.keySet());
+      for (String bucket : buckets) {
+        BucketShardEpochMeta assignment = byBucket.get(bucket);
+        String owner = assignment == null ? null : assignment.getOwnerNodeKey();
+        Set<String> candidates = requested.getOrDefault(bucket, Collections.emptySet());
+        // The legacy store publishes assignments one node at a time. Keep the existing owner
+        // during an overlapping write and hand off once the new assignment is unambiguous.
+        if (candidates.size() > 1) {
+          continue;
+        }
+        String nextOwner = candidates.isEmpty() ? null : candidates.iterator().next();
+        if (!Objects.equal(owner, nextOwner)) {
+          Runnable handoff =
+              () ->
+                  shardCoordinator.transferBucket(
+                      clusterName,
+                      bucket,
+                      owner,
+                      nextOwner,
+                      assignment == null ? 0 : assignment.getShardEpoch());
+          if (haContainer instanceof DataBaseHighAvailabilityContainer) {
+            ((DataBaseHighAvailabilityContainer) haContainer).runIfLeaseOwned(handoff);
+          } else if (haContainer.hasLeadership()) {
+            handoff.run();
+          }
+        }
+      }
+      current = shardCoordinator.getAssignments(clusterName);
+    }
+
+    Set<String> locallyAssigned = new HashSet<>(bucketAssignStore.getAssignments(node));
+    ownedShards =
+        current.stream()
+            .filter(shard -> locallyAssigned.contains(shard.getBucketId()))
+            .filter(shard -> localNodeKey.equals(shard.getOwnerNodeKey()))
+            .collect(Collectors.toMap(BucketShardEpochMeta::getBucketId, Function.identity()));
+    assignedBucketIds = new ArrayList<>(ownedShards.keySet());
+  }
+
+  public Collection<TableRuntime> localTableRuntimes() {
+    return Collections.unmodifiableCollection(tableRuntimeMap.values());
+  }
+
+  /** Checks the loaded incarnation against the authoritative bucket owner and epoch. */
+  public boolean ownsCurrentShard(TableRuntime runtime) {
+    if (!isCurrentRuntime(runtime)) {
+      return false;
+    }
+    BucketShardEpochMeta shard = loadedShards.get(runtime.getTableIdentifier().getId());
+    if (shard == null || !matchesOwnedShard(shard)) {
+      return false;
+    }
+    return shardCoordinator.verifyNodeOwnsBucket(
+            shard.getClusterName(),
+            shard.getBucketId(),
+            shard.getOwnerNodeKey(),
+            shard.getShardEpoch())
+        && isCurrentRuntime(runtime);
+  }
+
+  private boolean matchesOwnedShard(BucketShardEpochMeta loaded) {
+    BucketShardEpochMeta current = ownedShards.get(loaded.getBucketId());
+    return current != null && current.getShardEpoch() == loaded.getShardEpoch();
+  }
+
+  /** Reconcile local tables with the active bucket epochs, including an empty assignment. */
+  @VisibleForTesting
+  synchronized void syncBucketTables() {
     if (!isMasterSlaveMode || haContainer == null || bucketAssignStore == null) {
       return;
     }
     try {
-      updateAssignedBucketIds();
-      if (assignedBucketIds.isEmpty()) {
-        // In master-slave mode, if no bucketIds are assigned yet, it's normal during startup
-        // The AmsAssignService will assign bucketIds later
-        LOG.debug("No bucketIds assigned to this node yet, skip syncing tables (will retry later)");
-        return;
-      }
-
-      LOG.info("syncBucketTables assignedBucketIds:{}", assignedBucketIds);
-      // Load tables from database for assigned bucketIds
-      List<TableRuntimeMeta> tableRuntimeMetaList =
-          getAs(
-              TableRuntimeMapper.class,
-              mapper -> mapper.selectRuntimesByBucketIds(assignedBucketIds, false));
-
-      // Only the identifiers/states of the tables listed here are read below, so query them by
-      // table id instead of materializing every row cluster-wide. Empty id list must be
-      // short-circuited: the IN-list language driver renders invalid SQL for it (and with no
-      // runtimes both maps would never be accessed anyway).
-      List<Long> tableIds =
-          tableRuntimeMetaList.stream()
-              .map(TableRuntimeMeta::getTableId)
-              .collect(Collectors.toList());
-
-      Map<Long, ServerTableIdentifier> identifierMap =
-          tableIds.isEmpty()
-              ? Collections.emptyMap()
-              : getAs(TableMetaMapper.class, mapper -> mapper.selectTableIdentifiers(tableIds))
-                  .stream()
-                  .collect(Collectors.toMap(ServerTableIdentifier::getId, Function.identity()));
-
-      Map<Long, List<TableRuntimeState>> statesMap =
-          tableIds.isEmpty()
-              ? Collections.emptyMap()
-              : getAs(TableRuntimeMapper.class, mapper -> mapper.selectStatesByTableIds(tableIds))
-                  .stream()
-                  .collect(
-                      Collectors.toMap(
-                          TableRuntimeState::getTableId,
-                          Lists::newArrayList,
-                          (a, b) -> {
-                            a.addAll(b);
-                            return a;
-                          }));
-
-      // Snapshot the current in-memory table IDs for the removal-detection loop below.
-      // The "add" loop uses a live containsKey check so it does not rely on this snapshot.
-      Set<Long> currentTableIds = new HashSet<>(tableRuntimeMap.keySet());
-      Set<Long> dbTableIds =
-          tableRuntimeMetaList.stream()
-              .map(TableRuntimeMeta::getTableId)
-              .collect(Collectors.toSet());
-
-      // Add new tables
-      for (TableRuntimeMeta tableRuntimeMeta : tableRuntimeMetaList) {
-        Long tableId = tableRuntimeMeta.getTableId();
-        // Use a live containsKey check instead of the snapshot to guard against any concurrent
-        // addition (e.g. from exploreTableRuntimes running on a parallel thread).
-        if (tableRuntimeMap.containsKey(tableId)) {
-          continue;
-        }
-        ServerTableIdentifier identifier = identifierMap.get(tableId);
-        if (identifier == null) {
-          LOG.warn("No available table identifier found for table runtime meta id={}", tableId);
-          continue;
-        }
-        List<TableRuntimeState> states = statesMap.get(tableId);
-        // Use empty list if states is null to avoid NullPointerException
-        if (states == null) {
-          states = Collections.emptyList();
-        }
-        Optional<TableRuntime> tableRuntime =
-            createTableRuntime(identifier, tableRuntimeMeta, states);
-        if (tableRuntime.isPresent()) {
-          TableRuntime runtime = tableRuntime.get();
-          runtime.registerMetric(MetricManager.getInstance().getGlobalRegistry());
-          tableRuntimeMap.put(tableId, runtime);
-          selfOptimizingTableMetrics.register(runtime);
-          if (headHandler != null) {
-            AmoroTable<?> table = loadTable(identifier);
-            if (table != null) {
-              headHandler.fireTableAdded(table, runtime);
-            }
-          }
-          LOG.info("Added table {} for bucketId {}", tableId, tableRuntimeMeta.getBucketId());
+      refreshOwnedShards();
+      Set<Long> unseen = new HashSet<>(tableRuntimeMap.keySet());
+      for (Long tableId : unseen) {
+        BucketShardEpochMeta loaded = loadedShards.get(tableId);
+        if (loaded == null || !matchesOwnedShard(loaded)) {
+          unloadMigratedTable(tableId);
         }
       }
 
-      // Remove tables that are no longer assigned to this node
-      List<Long> tablesToRemove = new ArrayList<>();
-      for (Long tableId : currentTableIds) {
-        if (!dbTableIds.contains(tableId)) {
-          // Check if this table's bucketId is still assigned to this node
-          TableRuntime tableRuntime = tableRuntimeMap.get(tableId);
-          if (tableRuntime != null) {
-            // Get bucketId from database
-            TableRuntimeMeta meta =
-                getAs(TableRuntimeMapper.class, mapper -> mapper.selectRuntime(tableId));
-            if (meta != null && meta.getBucketId() != null) {
-              if (!assignedBucketIds.contains(meta.getBucketId())) {
-                tablesToRemove.add(tableId);
-              }
-            } else if (meta == null || meta.getBucketId() == null) {
-              // Table removed from database or bucketId is null
-              tablesToRemove.add(tableId);
-            }
-          }
+      List<String> buckets = new ArrayList<>(ownedShards.keySet());
+      long afterId = 0;
+      while (!buckets.isEmpty()) {
+        long cursor = afterId;
+        List<TableRuntimeMeta> page =
+            getAs(
+                TableRuntimeMapper.class,
+                mapper ->
+                    mapper.selectRuntimesByBucketIdsAfterId(
+                        buckets, false, cursor, EpochShardCoordinator.PAGE_SIZE));
+        page.forEach(meta -> unseen.remove(meta.getTableId()));
+        loadBucketPage(page);
+        if (page.size() < EpochShardCoordinator.PAGE_SIZE) {
+          break;
         }
+        afterId = page.get(page.size() - 1).getTableId();
       }
-
-      for (Long tableId : tablesToRemove) {
-        TableRuntime tableRuntime = tableRuntimeMap.get(tableId);
-        if (tableRuntime != null) {
-          try {
-            if (headHandler != null) {
-              headHandler.fireTableRemoved(tableRuntime);
-            }
-            // Only unload from memory; do NOT call dispose() which would delete the table from DB.
-            // This node is simply no longer responsible for the table (bucket reassigned or the
-            // runtime row was already cleaned up elsewhere). Deleting from DB here would destroy
-            // a live table managed by another node.
-            tableRuntime.unregisterMetric();
-            tableRuntimeMap.remove(tableId);
-            LOG.info(
-                "Unloaded table {} runtime from this node (bucket no longer assigned here)",
-                tableId);
-          } catch (Exception e) {
-            LOG.error("Error occurred while unloading tableRuntime of table {}", tableId, e);
-          }
-        }
-      }
+      unseen.forEach(this::unloadMigratedTable);
     } catch (Exception e) {
+      PersistenceFailureReporter.record(PersistenceFailureReporter.Phase.STATEMENT, e);
       LOG.error("Error during bucket table sync", e);
+    }
+  }
+
+  private void loadBucketPage(List<TableRuntimeMeta> page) {
+    List<Long> missingIds =
+        page.stream()
+            .map(TableRuntimeMeta::getTableId)
+            .filter(id -> !tableRuntimeMap.containsKey(id))
+            .collect(Collectors.toList());
+    if (missingIds.isEmpty()) {
+      return;
+    }
+
+    Map<Long, ServerTableIdentifier> identifiers =
+        getAs(TableMetaMapper.class, mapper -> mapper.selectTableIdentifiers(missingIds)).stream()
+            .collect(Collectors.toMap(ServerTableIdentifier::getId, Function.identity()));
+    Map<Long, List<TableRuntimeState>> states =
+        getAs(TableRuntimeMapper.class, mapper -> mapper.selectStatesByTableIds(missingIds))
+            .stream()
+            .collect(Collectors.groupingBy(TableRuntimeState::getTableId));
+
+    for (TableRuntimeMeta meta : page) {
+      Long tableId = meta.getTableId();
+      ServerTableIdentifier identifier = identifiers.get(tableId);
+      if (identifier == null) {
+        continue;
+      }
+
+      BucketShardEpochMeta shard = ownedShards.get(meta.getBucketId());
+      TableRuntimeMeta aligned = meta;
+      if (meta.getShardEpoch() != shard.getShardEpoch()) {
+        if (!shardCoordinator.alignRuntimeEpoch(meta, shard.getShardEpoch())) {
+          continue;
+        }
+        aligned = getAs(TableRuntimeMapper.class, mapper -> mapper.selectRuntime(tableId));
+        if (aligned == null || aligned.getShardEpoch() != shard.getShardEpoch()) {
+          continue;
+        }
+      }
+      try {
+        loadBucketRuntime(
+            identifier, aligned, states.getOrDefault(tableId, Collections.emptyList()), shard);
+      } catch (RuntimeException e) {
+        LOG.warn(
+            "Failed to load table {} for bucket {}; will retry on the next sync",
+            identifier,
+            shard.getBucketId(),
+            e);
+      }
+    }
+  }
+
+  private void loadBucketRuntime(
+      ServerTableIdentifier identifier,
+      TableRuntimeMeta meta,
+      List<TableRuntimeState> states,
+      BucketShardEpochMeta shard) {
+    boolean notify = headHandler != null && isInitialized();
+    AmoroTable<?> table = notify ? loadTable(identifier) : null;
+    if (notify && table == null) {
+      LOG.warn("No catalog table found for {}; will retry on the next sync", identifier);
+      return;
+    }
+    Optional<TableRuntime> created = createTableRuntime(identifier, meta, states);
+    if (!created.isPresent()) {
+      return;
+    }
+
+    Long tableId = meta.getTableId();
+    TableRuntime runtime = created.get();
+    // Handlers check local membership and shard ownership before adopting a table.
+    loadedShards.put(tableId, shard);
+    tableRuntimeMap.put(tableId, runtime);
+    try {
+      runtime.registerMetric(MetricManager.getInstance().getGlobalRegistry());
+      selfOptimizingTableMetrics.register(runtime);
+      if (notify) {
+        headHandler.fireTableAdded(table, runtime);
+      }
+    } catch (RuntimeException e) {
+      detachBucketRuntime(tableId, runtime);
+      throw e;
+    }
+  }
+
+  private void unloadMigratedTable(Long tableId) {
+    TableRuntime runtime = tableRuntimeMap.get(tableId);
+    if (runtime != null) {
+      detachBucketRuntime(tableId, runtime);
+      LOG.info("Unloaded table {} runtime after bucket migration", tableId);
+    }
+  }
+
+  private void detachBucketRuntime(Long tableId, TableRuntime runtime) {
+    if (!tableRuntimeMap.remove(tableId, runtime)) {
+      return;
+    }
+    loadedShards.remove(tableId);
+    try {
+      if (headHandler != null) {
+        headHandler.fireTableRemoved(runtime, TableRemovalCause.SHARD_MIGRATED);
+      }
+    } catch (RuntimeException e) {
+      LOG.warn("Failed to detach handlers for table {}", tableId, e);
+    } finally {
+      try {
+        runtime.unregisterMetric();
+      } catch (RuntimeException e) {
+        LOG.warn("Failed to unregister metrics for table {}", tableId, e);
+      }
     }
   }
 
@@ -1058,6 +1117,10 @@ public class DefaultTableService extends PersistentBase implements TableService 
           String assignedBucketId = assignBucketIdForTable();
           if (assignedBucketId != null) {
             meta.setBucketId(assignedBucketId);
+            meta.setShardEpoch(
+                shardCoordinator.getAuthoritativeEpoch(
+                    serverConfiguration.getString(AmoroManagementConf.HA_CLUSTER_NAME),
+                    assignedBucketId));
             LOG.info("Assigned bucketId {} to table {}", assignedBucketId, serverTableIdentifier);
           } else {
             LOG.warn(
@@ -1145,7 +1208,8 @@ public class DefaultTableService extends PersistentBase implements TableService 
                       tableRuntime -> {
                         try {
                           if (headHandler != null) {
-                            headHandler.fireTableRemoved(tableRuntime);
+                            headHandler.fireTableRemoved(
+                                tableRuntime, TableRemovalCause.TABLE_DROPPED);
                           }
                           tableRuntime.dispose();
                           tableRuntimeMap.remove(

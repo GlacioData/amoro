@@ -32,16 +32,17 @@ import org.apache.amoro.config.TableConfiguration;
 import org.apache.amoro.exception.ForbiddenException;
 import org.apache.amoro.exception.IllegalTaskStateException;
 import org.apache.amoro.exception.ObjectNotExistsException;
+import org.apache.amoro.exception.OptimizingClosedException;
 import org.apache.amoro.exception.PluginRetryAuthException;
+import org.apache.amoro.exception.TaskNotFoundException;
 import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.resource.Resource;
-import org.apache.amoro.resource.ResourceContainer;
 import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.resource.ResourceType;
 import org.apache.amoro.server.catalog.CatalogManager;
-import org.apache.amoro.server.dashboard.model.OptimizerResourceInfo;
+import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
+import org.apache.amoro.server.controlplane.sharding.TableRemovalCause;
 import org.apache.amoro.server.ha.HighAvailabilityContainer;
-import org.apache.amoro.server.manager.AbstractOptimizerContainer;
 import org.apache.amoro.server.optimizing.OptimizingOwnership;
 import org.apache.amoro.server.optimizing.OptimizingProcess;
 import org.apache.amoro.server.optimizing.OptimizingQueue;
@@ -54,30 +55,28 @@ import org.apache.amoro.server.persistence.mapper.ResourceMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.process.ProcessFactoryRouter;
 import org.apache.amoro.server.process.TableProcessMeta;
-import org.apache.amoro.server.resource.Containers;
 import org.apache.amoro.server.resource.OptimizerInstance;
 import org.apache.amoro.server.resource.OptimizerManager;
 import org.apache.amoro.server.resource.OptimizerThread;
 import org.apache.amoro.server.resource.QuotaProvider;
+import org.apache.amoro.server.resource.TwoPhaseResourceManager;
 import org.apache.amoro.server.table.DefaultTableRuntime;
+import org.apache.amoro.server.table.DefaultTableService;
 import org.apache.amoro.server.table.RuntimeHandlerChain;
 import org.apache.amoro.server.table.TableService;
 import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Sets;
 import org.apache.amoro.shade.guava32.com.google.common.util.concurrent.ThreadFactoryBuilder;
-import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.NotNull;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.time.Duration;
+import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -87,6 +86,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -107,8 +108,22 @@ public class DefaultOptimizingService extends StatedPersistentBase
   private final long groupMinParallelismCheckInterval;
   private final int groupMaxKeepingAttempts;
   private final long optimizerTouchTimeout;
-  private final long taskAckTimeout;
-  private final long taskExecuteTimeout;
+  private static final int TOUCH_BATCH_SIZE = 256;
+  private static final long DEFAULT_TOUCH_FLUSH_INTERVAL_MS = 2000;
+  private final long touchFlushIntervalMs;
+  private final TaskTimeoutReaper taskTimeoutReaper;
+  private final TwoPhaseResourceManager resourceLifecycle = new TwoPhaseResourceManager();
+  private final Map<String, Long> dirtyTouchTimes = new ConcurrentHashMap<>();
+  private final Map<OptimizingQueue, ReentrantReadWriteLock> dispatchLocks =
+      new ConcurrentHashMap<>();
+  private final Object optimizerRegistryLock = new Object();
+  private final ScheduledExecutorService maintenance =
+      Executors.newScheduledThreadPool(
+          3,
+          new ThreadFactoryBuilder()
+              .setNameFormat("optimizer-maintenance-%d")
+              .setDaemon(true)
+              .build());
   private final int maxPlanningParallelism;
   private final long pollingTimeout;
   private final boolean breakQuotaLimit;
@@ -140,10 +155,13 @@ public class DefaultOptimizingService extends StatedPersistentBase
       List<ProcessFactory> processFactories) {
     this.optimizerTouchTimeout =
         serviceConfig.getDurationInMillis(AmoroManagementConf.OPTIMIZER_HB_TIMEOUT);
-    this.taskAckTimeout =
+    this.touchFlushIntervalMs =
+        Math.max(1, Math.min(DEFAULT_TOUCH_FLUSH_INTERVAL_MS, optimizerTouchTimeout / 4));
+    long taskAckTimeout =
         serviceConfig.getDurationInMillis(AmoroManagementConf.OPTIMIZER_TASK_ACK_TIMEOUT);
-    this.taskExecuteTimeout =
+    long taskExecuteTimeout =
         serviceConfig.getDurationInMillis(AmoroManagementConf.OPTIMIZER_TASK_EXECUTE_TIMEOUT);
+    this.taskTimeoutReaper = new TaskTimeoutReaper(taskAckTimeout, taskExecuteTimeout);
     this.refreshGroupInterval =
         serviceConfig.getDurationInMillis(AmoroManagementConf.OPTIMIZING_REFRESH_GROUP_INTERVAL);
     this.maxPlanningParallelism =
@@ -160,6 +178,12 @@ public class DefaultOptimizingService extends StatedPersistentBase
     this.tableService = tableService;
     this.catalogManager = catalogManager;
     this.optimizerManager = optimizerManager;
+    optimizerManager.bindOptimizerRuntime(
+        this::evictOptimizerNow,
+        token -> {
+          OptimizerInstance local = authOptimizers.get(token);
+          return local == null ? 0L : local.getTouchTime();
+        });
     this.bucketAssignStore = bucketAssignStore;
     this.haContainer = haContainer;
     this.isMasterSlaveMode =
@@ -188,7 +212,6 @@ public class DefaultOptimizingService extends StatedPersistentBase
   private void loadOptimizingQueues(List<DefaultTableRuntime> tableRuntimeList) {
     List<ResourceGroup> optimizerGroups =
         getAs(ResourceMapper.class, ResourceMapper::selectResourceGroups);
-    List<OptimizerInstance> optimizers = getAs(OptimizerMapper.class, OptimizerMapper::selectAll);
     Map<String, List<DefaultTableRuntime>> groupToTableRuntimes =
         tableRuntimeList.stream().collect(Collectors.groupingBy(TableRuntime::getGroupName));
     optimizerGroups.forEach(
@@ -208,7 +231,9 @@ public class DefaultOptimizingService extends StatedPersistentBase
           optimizingQueueByGroup.put(groupName, optimizingQueue);
           optimizerGroupKeeper.keepInTouch(groupName, 1);
         });
-    optimizers.forEach(optimizer -> registerOptimizer(optimizer, false));
+    synchronized (optimizerRegistryLock) {
+      getAs(OptimizerMapper.class, OptimizerMapper::selectAll).forEach(this::registerOptimizer);
+    }
     // Avoid keeping the tables in processing/pending status forever in below cases:
     // 1) Resource group does not exist
     // 2) The AMS restarts after the tables disable self-optimizing but before the optimizing
@@ -233,24 +258,35 @@ public class DefaultOptimizingService extends StatedPersistentBase
         });
   }
 
-  private void registerOptimizer(OptimizerInstance optimizer, boolean needPersistent) {
-    if (needPersistent) {
-      doAs(OptimizerMapper.class, mapper -> mapper.insertOptimizer(optimizer));
+  private void registerOptimizer(OptimizerInstance optimizer) {
+    OptimizingQueue queue = optimizingQueueByGroup.get(optimizer.getGroupName());
+    if (queue != null) {
+      queue.addOptimizer(optimizer);
+      optimizingQueueByToken.put(optimizer.getToken(), queue);
+      authOptimizers.put(optimizer.getToken(), optimizer);
+      optimizerKeeper.keepInTouch(optimizer);
     }
-
-    OptimizingQueue optimizingQueue = optimizingQueueByGroup.get(optimizer.getGroupName());
-    optimizingQueue.addOptimizer(optimizer);
-    authOptimizers.put(optimizer.getToken(), optimizer);
-    optimizingQueueByToken.put(optimizer.getToken(), optimizingQueue);
-    optimizerKeeper.keepInTouch(optimizer);
   }
 
   private void unregisterOptimizer(String token) {
     doAs(OptimizerMapper.class, mapper -> mapper.deleteOptimizer(token));
-    OptimizingQueue optimizingQueue = optimizingQueueByToken.remove(token);
-    OptimizerInstance optimizer = authOptimizers.remove(token);
-    if (optimizingQueue != null) {
-      optimizingQueue.removeOptimizer(optimizer);
+    evictOptimizerNow(token);
+  }
+
+  public void evictOptimizerNow(String token) {
+    OptimizerInstance optimizer;
+    OptimizingQueue queue;
+    synchronized (optimizerRegistryLock) {
+      optimizer = authOptimizers.remove(token);
+      queue = optimizingQueueByToken.remove(token);
+      dirtyTouchTimes.remove(token);
+      if (queue != null && optimizer != null) {
+        queue.removeOptimizer(optimizer);
+      }
+    }
+    if (queue != null) {
+      reapQueue(
+          queue, activeShardProcesses(), task -> token.equals(task.getToken()), token::equals);
     }
   }
 
@@ -263,9 +299,60 @@ public class DefaultOptimizingService extends StatedPersistentBase
 
   @Override
   public void touch(String authToken) {
-    OptimizerInstance optimizer = getAuthenticatedOptimizer(authToken).touch();
-    LOG.debug("Optimizer {} touch time: {}", optimizer.getToken(), optimizer.getTouchTime());
-    doAs(OptimizerMapper.class, mapper -> mapper.updateTouchTime(optimizer.getToken()));
+    Preconditions.checkArgument(authToken != null, "authToken can not be null");
+    if (authOptimizers.computeIfPresent(
+            authToken,
+            (token, optimizer) -> {
+              dirtyTouchTimes.merge(token, optimizer.touch().getTouchTime(), Math::max);
+              return optimizer;
+            })
+        == null) {
+      throw new PluginRetryAuthException("Optimizer has not been authenticated");
+    }
+  }
+
+  public synchronized void flushPendingTouchesNow() {
+    Map<String, Long> pending = new HashMap<>();
+    dirtyTouchTimes.forEach(
+        (token, time) -> {
+          if (dirtyTouchTimes.remove(token, time)) {
+            pending.put(token, time);
+          }
+        });
+    if (pending.isEmpty()) {
+      return;
+    }
+    try {
+      doAs(
+          OptimizerMapper.class,
+          mapper -> {
+            Map<String, Long> batch = new HashMap<>();
+            for (Map.Entry<String, Long> touch : pending.entrySet()) {
+              batch.put(touch.getKey(), touch.getValue());
+              if (batch.size() == TOUCH_BATCH_SIZE) {
+                mapper.updateTouchTimes(batch);
+                batch.clear();
+              }
+            }
+            if (!batch.isEmpty()) {
+              mapper.updateTouchTimes(batch);
+            }
+          });
+    } catch (RuntimeException e) {
+      pending.forEach(
+          (token, time) ->
+              authOptimizers.computeIfPresent(
+                  token,
+                  (key, optimizer) -> {
+                    dirtyTouchTimes.merge(key, time, Math::max);
+                    return optimizer;
+                  }));
+      throw e;
+    }
+  }
+
+  private ReentrantReadWriteLock dispatchLock(OptimizingQueue queue) {
+    return dispatchLocks.computeIfAbsent(queue, ignored -> new ReentrantReadWriteLock(true));
   }
 
   private OptimizerInstance getAuthenticatedOptimizer(String authToken) {
@@ -277,35 +364,60 @@ public class DefaultOptimizingService extends StatedPersistentBase
   @Override
   public OptimizingTask pollTask(String authToken, int threadId) {
     LOG.debug("Optimizer {} (threadId {}) try polling task", authToken, threadId);
-    OptimizerThread optimizerThread = getAuthenticatedOptimizer(authToken).getThread(threadId);
     OptimizingQueue queue = getQueueByToken(authToken);
-    TaskRuntime<?> task = queue.pollTask(optimizerThread, pollingTimeout, breakQuotaLimit);
-    if (task != null) {
-      LOG.debug("OptimizerThread {} polled task {}", optimizerThread, task.getTaskId());
-      return task.extractProtocolTask();
+    Lock lock = dispatchLock(queue).readLock();
+    lock.lock();
+    try {
+      OptimizerThread thread = getAuthenticatedOptimizer(authToken).getThread(threadId);
+      TaskRuntime<?> task = queue.pollTask(thread, pollingTimeout, breakQuotaLimit);
+      if (task != null) {
+        try {
+          getAuthenticatedOptimizer(authToken);
+        } catch (PluginRetryAuthException revoked) {
+          // Eviction can scan before this poll schedules its task.
+          try {
+            queue.retryTask(task);
+          } catch (RuntimeException retryFailure) {
+            LOG.warn(
+                "Failed to requeue task {} after optimizer eviction",
+                task.getTaskId(),
+                retryFailure);
+            revoked.addSuppressed(retryFailure);
+          }
+          throw revoked;
+        }
+        return task.extractProtocolTask();
+      }
+      return null;
+    } finally {
+      lock.unlock();
     }
-    return null;
   }
 
   @Override
   public void ackTask(String authToken, int threadId, OptimizingTaskId taskId) {
-    LOG.info("Ack task {} by optimizer {} (threadId {})", taskId, authToken, threadId);
     OptimizingQueue queue = getQueueByToken(authToken);
-    queue.ackTask(taskId, getAuthenticatedOptimizer(authToken).getThread(threadId));
+    Lock lock = dispatchLock(queue).readLock();
+    lock.lock();
+    try {
+      queue.ackTask(taskId, getAuthenticatedOptimizer(authToken).getThread(threadId));
+    } finally {
+      lock.unlock();
+    }
   }
 
   @Override
   public void completeTask(String authToken, OptimizingTaskResult taskResult) {
-    LOG.info(
-        "Optimizer {} (threadId {}) complete task {} (status: {})",
-        authToken,
-        taskResult.getThreadId(),
-        taskResult.getTaskId(),
-        taskResult.getErrorMessage() == null ? "SUCCESS" : "FAIL");
     OptimizingQueue queue = getQueueByToken(authToken);
-    OptimizerThread thread =
-        getAuthenticatedOptimizer(authToken).getThread(taskResult.getThreadId());
-    queue.completeTask(thread, taskResult);
+    Lock lock = dispatchLock(queue).readLock();
+    lock.lock();
+    try {
+      OptimizerThread thread =
+          getAuthenticatedOptimizer(authToken).getThread(taskResult.getThreadId());
+      queue.completeTask(thread, taskResult);
+    } finally {
+      lock.unlock();
+    }
   }
 
   @Override
@@ -328,7 +440,10 @@ public class DefaultOptimizingService extends StatedPersistentBase
 
     OptimizingQueue queue = getQueueByGroup(registerInfo.getGroupName());
     OptimizerInstance optimizer = new OptimizerInstance(registerInfo, queue.getContainerName());
-    registerOptimizer(optimizer, true);
+    synchronized (optimizerRegistryLock) {
+      resourceLifecycle.authenticate(optimizer);
+      registerOptimizer(optimizer);
+    }
     return optimizer.getToken();
   }
 
@@ -452,6 +567,11 @@ public class DefaultOptimizingService extends StatedPersistentBase
       if (!isMasterSlaveMode) {
         return OptimizingOwnership.OWNED;
       }
+      if (tableService instanceof DefaultTableService) {
+        return ((DefaultTableService) tableService).ownsCurrentShard(tableRuntime)
+            ? OptimizingOwnership.OWNED
+            : OptimizingOwnership.NOT_OWNED;
+      }
       if (bucketAssignStore == null || haContainer == null) {
         return OptimizingOwnership.UNKNOWN;
       }
@@ -476,6 +596,14 @@ public class DefaultOptimizingService extends StatedPersistentBase
   }
 
   public void dispose() {
+    maintenance.shutdown();
+    optimizerKeeper.dispose();
+    optimizerGroupKeeper.dispose();
+    try {
+      flushPendingTouchesNow();
+    } catch (RuntimeException e) {
+      LOG.warn("Failed to flush optimizer heartbeats on shutdown", e);
+    }
     planExecutor.shutdown();
     // shutdown sync group first, stop syncing group
     optimizingConfigWatcher.dispose();
@@ -491,12 +619,11 @@ public class DefaultOptimizingService extends StatedPersistentBase
                 LOG.warn("Error closing ProcessFactory '{}': {}", factory.name(), e.getMessage());
               }
             });
-    optimizerKeeper.dispose();
-    optimizerGroupKeeper.dispose();
     tableHandlerChain.dispose();
     optimizingQueueByGroup.clear();
     optimizingQueueByToken.clear();
     authOptimizers.clear();
+    dispatchLocks.clear();
   }
 
   @Override
@@ -564,12 +691,17 @@ public class DefaultOptimizingService extends StatedPersistentBase
 
     @Override
     public void handleTableRemoved(TableRuntime runtime) {
+      handleTableRemoved(runtime, TableRemovalCause.TABLE_DROPPED);
+    }
+
+    @Override
+    protected void handleTableRemoved(TableRuntime runtime, TableRemovalCause cause) {
       DefaultTableRuntime tableRuntime = (DefaultTableRuntime) runtime;
       OptimizingOwnership ownership = currentOwnership(tableRuntime);
       getOptionalQueueByGroup(tableRuntime.getGroupName())
           .ifPresent(
               queue -> {
-                if (ownership == OptimizingOwnership.OWNED) {
+                if (cause == TableRemovalCause.TABLE_DROPPED) {
                   queue.releaseTable(tableRuntime);
                 } else {
                   queue.detachTable(tableRuntime);
@@ -596,6 +728,7 @@ public class DefaultOptimizingService extends StatedPersistentBase
               tr.setMaxInputSizePerThreadResolver(
                   DefaultOptimizingService.this::getMaxInputSizePerThread));
       loadOptimizingQueues(defaultRuntimes);
+      startMaintenance();
       optimizerKeeper.start();
       optimizerGroupKeeper.start();
       optimizingConfigWatcher.start();
@@ -617,11 +750,6 @@ public class DefaultOptimizingService extends StatedPersistentBase
       this.lastTouchTime = optimizer.getTouchTime();
     }
 
-    public boolean tryKeeping() {
-      return Objects.equals(optimizerInstance, authOptimizers.get(optimizerInstance.getToken()))
-          && lastTouchTime != optimizerInstance.getTouchTime();
-    }
-
     @Override
     public long getDelay(@NotNull TimeUnit unit) {
       return unit.convert(
@@ -637,10 +765,6 @@ public class DefaultOptimizingService extends StatedPersistentBase
 
     public String getToken() {
       return optimizerInstance.getToken();
-    }
-
-    public OptimizingQueue getQueue() {
-      return optimizingQueueByGroup.get(optimizerInstance.getGroupName());
     }
 
     public OptimizerInstance getOptimizer() {
@@ -684,8 +808,14 @@ public class DefaultOptimizingService extends StatedPersistentBase
           wasLeader = isLeader;
 
           if (isLeader) {
-            T keepingTask = suspendingQueue.take();
-            this.processTask(keepingTask);
+            T keepingTask = suspendingQueue.poll(syncInterval, TimeUnit.MILLISECONDS);
+            if (keepingTask != null) {
+              if (isMasterSlaveMode && !haContainer.hasLeadership()) {
+                suspendingQueue.offer(keepingTask);
+              } else {
+                processTask(keepingTask);
+              }
+            }
           } else {
             // Not leader: let subclass handle follower state (e.g. sync optimizer list from DB)
             onFollowerTick(syncInterval);
@@ -694,6 +824,10 @@ public class DefaultOptimizingService extends StatedPersistentBase
         } catch (Throwable t) {
           if (!stopped) {
             LOG.error("{} has encountered a problem.", this.getClass().getSimpleName(), t);
+            try {
+              Thread.sleep(1000);
+            } catch (InterruptedException ignored) {
+            }
           }
         }
       }
@@ -722,21 +856,28 @@ public class DefaultOptimizingService extends StatedPersistentBase
     @Override
     protected void processTask(OptimizerKeepingTask keepingTask) {
       String token = keepingTask.getToken();
-      boolean isExpired = !keepingTask.tryKeeping();
-      if (isExpired) {
-        LOG.info("Optimizer {} has been expired, unregister it", keepingTask.getOptimizer());
-        unregisterOptimizer(token);
+      OptimizerInstance optimizer = keepingTask.getOptimizer();
+      if (authOptimizers.get(token) != optimizer) {
+        return;
       }
-      Optional.ofNullable(keepingTask.getQueue())
-          .ifPresent(
-              queue ->
-                  queue
-                      .collectTasks(buildSuspendingPredication(authOptimizers.keySet()))
-                      .forEach(task -> retryTask(task, queue)));
-      if (!isExpired) {
-        LOG.debug("Optimizer {} is being touched, keep it", keepingTask.getOptimizer());
-        keepInTouch(keepingTask.getOptimizer());
+      long cutoff = System.currentTimeMillis() - optimizerTouchTimeout;
+      if (optimizer.getTouchTime() <= cutoff) {
+        long deleted =
+            updateAs(
+                OptimizerMapper.class,
+                mapper -> mapper.deleteIfExpired(token, new Timestamp(cutoff)));
+        if (deleted != 0) {
+          evictOptimizerNow(token);
+          return;
+        }
+        Timestamp persisted = getAs(OptimizerMapper.class, mapper -> mapper.selectTouchTime(token));
+        if (persisted == null) {
+          evictOptimizerNow(token);
+          return;
+        }
+        optimizer.setTouchTime(persisted.getTime());
       }
+      keepInTouch(optimizer);
     }
 
     @Override
@@ -747,128 +888,137 @@ public class DefaultOptimizingService extends StatedPersistentBase
 
     @Override
     protected void onBecomeLeader() {
-      LOG.info(
-          "Became leader, starting heartbeat monitoring for {} inherited optimizers",
-          authOptimizers.size());
-      // All optimizers in authOptimizers were loaded from DB by the follower sync loop.
-      // Their touchTime reflects the latest DB-persisted heartbeat, which is the correct
-      // baseline for the new leader's expiry detection.
-      authOptimizers.values().forEach(this::keepInTouch);
+      synchronized (optimizerRegistryLock) {
+        loadOptimizersFromDatabase();
+        suspendingQueue.clear();
+        authOptimizers.values().forEach(this::keepInTouch);
+      }
     }
 
-    /**
-     * Load optimizer information from database. This is used in master-slave mode for follower
-     * nodes to sync optimizer state from database. This method performs incremental updates by
-     * comparing database state with local authOptimizers, only adding new optimizers and removing
-     * missing ones.
-     */
     private void loadOptimizersFromDatabase() {
-      try {
-        List<OptimizerInstance> dbOptimizers =
-            getAs(OptimizerMapper.class, OptimizerMapper::selectAll);
-
-        Map<String, OptimizerInstance> dbOptimizersByToken = new HashMap<>();
-        for (OptimizerInstance optimizer : dbOptimizers) {
-          String token = optimizer.getToken();
-          if (token != null) {
-            dbOptimizersByToken.put(token, optimizer);
-          }
-        }
-
-        Set<String> localTokens = new HashSet<>(authOptimizers.keySet());
-        Set<String> dbTokens = new HashSet<>(dbOptimizersByToken.keySet());
-        Set<String> tokensToAdd = new HashSet<>(dbTokens);
-        tokensToAdd.removeAll(localTokens);
-
-        Set<String> tokensToRemove = new HashSet<>(localTokens);
-        tokensToRemove.removeAll(dbTokens);
-
-        for (String token : tokensToAdd) {
-          OptimizerInstance optimizer = dbOptimizersByToken.get(token);
-          if (optimizer != null) {
-            registerOptimizerWithoutPersist(optimizer);
-            LOG.debug("Added optimizer {} from database", token);
-          }
-        }
-
-        for (String token : tokensToRemove) {
-          removeOptimizerFromLocal(token);
-          LOG.debug("Removed optimizer {} (not in database)", token);
-        }
-
-        LOG.debug(
-            "Synced optimizers from database: total={}, added={}, removed={}, current={}",
-            dbOptimizersByToken.size(),
-            tokensToAdd.size(),
-            tokensToRemove.size(),
-            authOptimizers.size());
-      } catch (Exception e) {
-        LOG.error("Failed to load optimizers from database", e);
+      List<String> revoked;
+      synchronized (optimizerRegistryLock) {
+        Map<String, OptimizerInstance> persisted =
+            getAs(OptimizerMapper.class, OptimizerMapper::selectAll).stream()
+                .collect(Collectors.toMap(OptimizerInstance::getToken, optimizer -> optimizer));
+        persisted.forEach(
+            (token, dbOptimizer) -> {
+              OptimizerInstance local = authOptimizers.get(token);
+              if (local == null) {
+                registerOptimizer(dbOptimizer);
+              } else {
+                local.setTouchTime(dbOptimizer.getTouchTime());
+              }
+            });
+        revoked =
+            authOptimizers.keySet().stream()
+                .filter(token -> !persisted.containsKey(token))
+                .collect(Collectors.toList());
       }
-    }
-
-    private void registerOptimizerWithoutPersist(OptimizerInstance optimizer) {
-      OptimizingQueue optimizingQueue = optimizingQueueByGroup.get(optimizer.getGroupName());
-      if (optimizingQueue == null) {
-        LOG.warn(
-            "Cannot register optimizer {}: optimizing queue for group {} not found",
-            optimizer.getToken(),
-            optimizer.getGroupName());
-        return;
-      }
-      optimizingQueue.addOptimizer(optimizer);
-      authOptimizers.put(optimizer.getToken(), optimizer);
-      optimizingQueueByToken.put(optimizer.getToken(), optimizingQueue);
-    }
-
-    private void removeOptimizerFromLocal(String token) {
-      OptimizingQueue optimizingQueue = optimizingQueueByToken.remove(token);
-      OptimizerInstance optimizer = authOptimizers.remove(token);
-      if (optimizingQueue != null && optimizer != null) {
-        optimizingQueue.removeOptimizer(optimizer);
-      }
-    }
-
-    private void retryTask(TaskRuntime<?> task, OptimizingQueue queue) {
-      if (isTaskExecTimeout(task)) {
-        LOG.warn(
-            "Task {} has been suspended in ACK state for {} (start time: {}), put it to retry queue, optimizer {}. (Note: The task may have finished executing, but ams did not receive the COMPLETE message from the optimizer.)",
-            task.getTaskId(),
-            Duration.ofMillis(taskExecuteTimeout),
-            task.getStartTime(),
-            task.getResourceDesc());
-      } else {
-        LOG.info(
-            "Task {} is suspending, since it's optimizer is expired, put it to retry queue, optimizer {}",
-            task.getTaskId(),
-            task.getResourceDesc());
-      }
-      // optimizing task of suspending optimizer would not be counted for retrying
-      try {
-        queue.retryTask(task);
-      } catch (IllegalTaskStateException e) {
-        LOG.error(
-            "Retry task {} failed due to {}, will check it in next round",
-            task.getTaskId(),
-            e.getMessage());
-      }
-    }
-
-    private Predicate<TaskRuntime<?>> buildSuspendingPredication(Set<String> activeTokens) {
-      return task ->
-          StringUtils.isNotBlank(task.getToken())
-                  && !activeTokens.contains(task.getToken())
-                  && task.getStatus() != TaskRuntime.Status.SUCCESS
-              || task.getStatus() == TaskRuntime.Status.SCHEDULED
-                  && task.getStartTime() + taskAckTimeout < System.currentTimeMillis()
-              || isTaskExecTimeout(task);
+      revoked.forEach(DefaultOptimizingService.this::evictOptimizerNow);
     }
   }
 
-  private boolean isTaskExecTimeout(TaskRuntime<?> task) {
-    return task.getStatus() == TaskRuntime.Status.ACKED
-        && taskExecuteTimeout > 0
-        && task.getStartTime() + taskExecuteTimeout < System.currentTimeMillis();
+  private void startMaintenance() {
+    scheduleMaintenance(this::flushPendingTouchesNow, touchFlushIntervalMs);
+    scheduleMaintenance(this::reapTimedOutTasks, 1000);
+    scheduleMaintenance(
+        () -> {
+          if (!isMasterSlaveMode || haContainer.hasLeadership()) {
+            resourceLifecycle.reapExpiredContainerResources(
+                System.currentTimeMillis(),
+                optimizerManager::optimizerContainer,
+                optimizerManager::evictOptimizerTokens);
+          }
+        },
+        5000);
+  }
+
+  private void scheduleMaintenance(Runnable operation, long intervalMs) {
+    maintenance.scheduleWithFixedDelay(
+        () -> {
+          try {
+            operation.run();
+          } catch (RuntimeException e) {
+            LOG.warn("Optimizer maintenance failed", e);
+          }
+        },
+        intervalMs,
+        intervalMs,
+        TimeUnit.MILLISECONDS);
+  }
+
+  private void reapTimedOutTasks() {
+    Map<String, Boolean> deadTokens = new HashMap<>();
+    Predicate<String> deadToken =
+        token ->
+            !authOptimizers.containsKey(token)
+                && deadTokens.computeIfAbsent(
+                    token,
+                    key ->
+                        getAs(OptimizerMapper.class, mapper -> mapper.selectTouchTime(key))
+                            == null);
+    Map<Long, DefaultTableRuntime> runtimesByProcess = activeShardProcesses();
+    optimizingQueueByGroup
+        .values()
+        .forEach(queue -> reapQueue(queue, runtimesByProcess, task -> true, deadToken));
+  }
+
+  private Map<Long, DefaultTableRuntime> activeShardProcesses() {
+    Map<Long, DefaultTableRuntime> runtimesByProcess = new HashMap<>();
+    if (isMasterSlaveMode && tableService instanceof DefaultTableService) {
+      for (TableRuntime runtime : ((DefaultTableService) tableService).localTableRuntimes()) {
+        if (runtime instanceof DefaultTableRuntime) {
+          DefaultTableRuntime local = (DefaultTableRuntime) runtime;
+          OptimizingProcess process = local.getOptimizingProcess();
+          if (process != null) {
+            runtimesByProcess.put(process.getProcessId(), local);
+          }
+        }
+      }
+    }
+    return runtimesByProcess;
+  }
+
+  private void reapQueue(
+      OptimizingQueue queue,
+      Map<Long, DefaultTableRuntime> runtimesByProcess,
+      Predicate<TaskRuntime<?>> filter,
+      Predicate<String> deadToken) {
+    Predicate<TaskRuntime<?>> owned =
+        task -> {
+          if (!isMasterSlaveMode) {
+            return true;
+          }
+          DefaultTableRuntime runtime = runtimesByProcess.get(task.getTaskId().getProcessId());
+          return runtime != null && currentOwnership(runtime) == OptimizingOwnership.OWNED;
+        };
+    List<TaskRuntime<?>> tasks =
+        queue.collectTasks(
+            filter.and(
+                task ->
+                    !isMasterSlaveMode
+                        || runtimesByProcess.containsKey(task.getTaskId().getProcessId())));
+    taskTimeoutReaper.reap(
+        tasks,
+        System.currentTimeMillis(),
+        owned,
+        deadToken,
+        (task, guard) -> {
+          Lock lock = dispatchLock(queue).writeLock();
+          lock.lock();
+          try {
+            if (filter.test(task) && guard.test(task)) {
+              queue.retryTask(task);
+            }
+          } catch (IllegalTaskStateException
+              | OptimizingClosedException
+              | TaskNotFoundException e) {
+            LOG.debug("Task {} changed during timeout reaping", task.getTaskId(), e);
+          } finally {
+            lock.unlock();
+          }
+        });
   }
 
   private class OptimizingConfigWatcher implements Runnable {
@@ -950,14 +1100,8 @@ public class DefaultOptimizingService extends StatedPersistentBase
     }
 
     public int tryKeeping(ResourceGroup resourceGroup) {
-      List<OptimizerInstance> optimizers = optimizerManager.listOptimizers(groupName);
-      OptimizerResourceInfo optimizerResourceInfo = new OptimizerResourceInfo();
-      optimizers.forEach(
-          e -> {
-            optimizerResourceInfo.addOccupationCore(e.getThreadCount());
-            optimizerResourceInfo.addOccupationMemory(e.getMemoryMb());
-          });
-      return getMinParallelism(resourceGroup) - optimizerResourceInfo.getOccupationCore();
+      return getMinParallelism(resourceGroup)
+          - resourceLifecycle.countEffectiveResourceThreads(groupName, System.currentTimeMillis());
     }
 
     public ResourceGroup getResourceGroup() {
@@ -1046,16 +1190,14 @@ public class DefaultOptimizingService extends StatedPersistentBase
       Resource resource =
           new Resource.Builder(
                   resourceGroup.getContainer(), resourceGroup.getName(), ResourceType.OPTIMIZER)
-              .setProperties(resourceGroup.getProperties())
+              .setProperties(new HashMap<>(resourceGroup.getProperties()))
               .setThreadCount(requiredCores)
               .build();
       try {
         // Containers.get throws for an unknown container name; it must stay inside the try so
         // the finally-block keepInTouch still re-queues the group - otherwise a single lookup
         // failure silently removes the group from scale-out monitoring until restart.
-        ResourceContainer rc = Containers.get(resource.getContainerName());
-        ((AbstractOptimizerContainer) rc).requestResource(resource);
-        optimizerManager.createResource(resource);
+        optimizerManager.requestOptimizerResource(resource);
       } finally {
         keepInTouch(resourceGroup.getName(), keepingTask.getAttempts() + 1);
       }

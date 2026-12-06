@@ -27,6 +27,7 @@ import org.apache.ibatis.annotations.Results;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
+import java.sql.Timestamp;
 import java.util.List;
 
 /**
@@ -39,6 +40,27 @@ import java.util.List;
  * UPDATE for server info.
  */
 public interface HaLeaseMapper {
+
+  @Select(
+      "<script><choose>"
+          + "<when test='_databaseId == &quot;derby&quot;'>VALUES CURRENT_TIMESTAMP</when>"
+          + "<when test='_databaseId == &quot;mysql&quot;'>SELECT CURRENT_TIMESTAMP(3)</when>"
+          + "<when test='_databaseId == &quot;postgres&quot;'>SELECT clock_timestamp()</when>"
+          + "<otherwise>SELECT CURRENT_TIMESTAMP</otherwise>"
+          + "</choose></script>")
+  Timestamp selectCurrentDbTime();
+
+  default long selectCurrentDbTimeMillis() {
+    return selectCurrentDbTime().getTime();
+  }
+
+  @Select(
+      "SELECT cluster_name, service_name, node_id, node_ip, server_info_json, "
+          + "lease_expire_ts, version, updated_at FROM ha_lease "
+          + "WHERE cluster_name = #{clusterName} AND service_name = #{serviceName} FOR UPDATE")
+  @ResultMap("HaLeaseMetaMap")
+  HaLeaseMeta lockLease(
+      @Param("clusterName") String clusterName, @Param("serviceName") String serviceName);
 
   /**
    * Insert a lease row. If the primary key already exists, the caller may ignore the exception.

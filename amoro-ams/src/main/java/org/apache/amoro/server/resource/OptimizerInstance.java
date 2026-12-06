@@ -42,8 +42,12 @@ public class OptimizerInstance extends Resource {
   }
 
   public OptimizerInstance touch() {
-    touchTime = System.currentTimeMillis();
+    setTouchTime(System.currentTimeMillis());
     return this;
+  }
+
+  public synchronized void setTouchTime(long time) {
+    touchTime = Math.max(touchTime, time);
   }
 
   public String getToken() {

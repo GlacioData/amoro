@@ -33,6 +33,8 @@ import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
 import org.apache.amoro.table.TableProperties;
 
 import java.util.List;
+import java.util.function.Consumer;
+import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
 
 /**
@@ -48,6 +50,8 @@ public class DefaultOptimizerManager extends PersistentBase implements Optimizer
 
   protected final Configurations serverConfiguration;
   private final CatalogManager catalogManager;
+  private volatile Consumer<String> tokenEvictor = token -> {};
+  private volatile ToLongFunction<String> localTouchTime = token -> 0L;
 
   public DefaultOptimizerManager(
       Configurations serverConfiguration, CatalogManager catalogManager) {
@@ -60,15 +64,28 @@ public class DefaultOptimizerManager extends PersistentBase implements Optimizer
   }
 
   @Override
+  public void bindOptimizerRuntime(
+      Consumer<String> evictor, ToLongFunction<String> localTouchTime) {
+    this.tokenEvictor = evictor;
+    this.localTouchTime = localTouchTime;
+  }
+
+  @Override
+  public void evictOptimizerTokens(List<String> tokens) {
+    tokens.forEach(tokenEvictor);
+  }
+
+  @Override
   public List<OptimizerInstance> listOptimizers() {
-    return getAs(OptimizerMapper.class, OptimizerMapper::selectAll);
+    List<OptimizerInstance> optimizers = getAs(OptimizerMapper.class, OptimizerMapper::selectAll);
+    optimizers.forEach(
+        optimizer -> optimizer.setTouchTime(localTouchTime.applyAsLong(optimizer.getToken())));
+    return optimizers;
   }
 
   @Override
   public List<OptimizerInstance> listOptimizers(String group) {
-    List<OptimizerInstance> authOptimizers =
-        getAs(OptimizerMapper.class, OptimizerMapper::selectAll);
-    return authOptimizers.stream()
+    return listOptimizers().stream()
         .filter(optimizer -> optimizer.getGroupName().equals(group))
         .collect(Collectors.toList());
   }

@@ -22,6 +22,7 @@ import org.apache.amoro.AmoroTable;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
 import org.apache.amoro.config.TableConfiguration;
+import org.apache.amoro.server.controlplane.sharding.TableRemovalCause;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
 import org.slf4j.Logger;
@@ -117,6 +118,20 @@ public abstract class RuntimeHandlerChain {
     }
   }
 
+  public final void fireTableRemoved(TableRuntime tableRuntime, TableRemovalCause cause) {
+    if (!initialized) {
+      return;
+    }
+
+    if (next != null) {
+      next.fireTableRemoved(tableRuntime, cause);
+    }
+
+    if (formatSupported(tableRuntime.getFormat())) {
+      doSilently(() -> handleTableRemoved(tableRuntime, cause));
+    }
+  }
+
   public final void dispose() {
     if (next != null) {
       next.dispose();
@@ -147,6 +162,10 @@ public abstract class RuntimeHandlerChain {
   protected abstract void handleTableAdded(AmoroTable<?> table, TableRuntime tableRuntime);
 
   protected abstract void handleTableRemoved(TableRuntime tableRuntime);
+
+  protected void handleTableRemoved(TableRuntime tableRuntime, TableRemovalCause cause) {
+    handleTableRemoved(tableRuntime);
+  }
 
   protected abstract void initHandler(List<TableRuntime> tableRuntimeList);
 

@@ -45,14 +45,8 @@ import java.util.concurrent.locks.ReentrantLock;
 /**
  * High availability (HA) container backed by a Database lease (RDBMS lock).
  *
- * <p>Core mechanics: - fixed-rate heartbeat to acquire/renew the lease - optimistic row version
- * plus expiration timestamp - leader election: first successful acquire becomes the leader; losing
- * the lease demotes the node - persistence via PersistentBase and HaLeaseMetaMapper - concurrency
- * guard using AtomicBoolean flags; once the lease is revoked, leadership is not re-gained
- *
- * <p>Reference to Hudi AnalogousZkClient (for alignment only, no System.exit): - await/signal:
- * waitLeaderShip() condition wait and signal on leadership gain - heartbeat: scheduled
- * acquire/renew - losing leadership: demote and countDown follower latch, no System.exit
+ * <p>Each heartbeat registers node liveness and acquires or renews a versioned lease using the
+ * database clock. A node that loses its lease can compete again on the next tick.
  */
 public class DataBaseHighAvailabilityContainer extends PersistentBase
     implements HighAvailabilityContainer {
@@ -65,10 +59,10 @@ public class DataBaseHighAvailabilityContainer extends PersistentBase
   private final Configurations serviceConfig;
   private final ScheduledExecutorService executor;
   private final AtomicBoolean isLeader = new AtomicBoolean(false);
-  /** Prevent re-gaining leadership once the lease is lost. */
-  private final AtomicBoolean leadershipRevoked = new AtomicBoolean(false);
+  private boolean closed;
 
   private volatile CountDownLatch followerLatch;
+  private final ThreadLocal<CountDownLatch> awaitedLeadership = new ThreadLocal<>();
 
   private final Lock leaderLock = new ReentrantLock();
   private final Condition leaderCondition = leaderLock.newCondition();
@@ -86,6 +80,11 @@ public class DataBaseHighAvailabilityContainer extends PersistentBase
   private volatile Integer leaseVersion = null;
 
   public DataBaseHighAvailabilityContainer(Configurations serviceConfig) {
+    this(serviceConfig, Executors.newSingleThreadScheduledExecutor());
+  }
+
+  DataBaseHighAvailabilityContainer(
+      Configurations serviceConfig, ScheduledExecutorService executor) {
     this.serviceConfig = serviceConfig;
     this.clusterName = serviceConfig.getString(AmoroManagementConf.HA_CLUSTER_NAME);
 
@@ -108,10 +107,10 @@ public class DataBaseHighAvailabilityContainer extends PersistentBase
     this.tableServiceServerInfo = buildServerInfo(nodeIp, tableThriftPort, restPort);
     this.optimizingServiceServerInfo = buildServerInfo(nodeIp, optimizingThriftPort, restPort);
 
-    this.executor = Executors.newSingleThreadScheduledExecutor();
+    this.executor = executor;
     // Heartbeat similar to AnalogousZkClient: fixed-rate renewal with initial acquire attempt
     this.executor.scheduleAtFixedRate(
-        new HeartbeatRunnable(), 5, Math.max(1, heartbeatIntervalSeconds), TimeUnit.SECONDS);
+        this::heartbeat, 5, Math.max(1, heartbeatIntervalSeconds), TimeUnit.SECONDS);
   }
 
   /** Blocks until leadership is acquired and server info is written for both services. */
@@ -123,6 +122,7 @@ public class DataBaseHighAvailabilityContainer extends PersistentBase
       while (!isLeader.get()) {
         leaderCondition.await();
       }
+      awaitedLeadership.set(followerLatch);
     } finally {
       leaderLock.unlock();
     }
@@ -133,17 +133,22 @@ public class DataBaseHighAvailabilityContainer extends PersistentBase
   @Override
   public void waitFollowerShip() throws InterruptedException {
     LOG.info("Waiting to become the follower of AMS (Database lease)");
-    if (followerLatch != null) {
-      followerLatch.await();
+    CountDownLatch latch = awaitedLeadership.get();
+    awaitedLeadership.remove();
+    if (latch == null) {
+      latch = followerLatch;
+    }
+    if (latch != null) {
+      latch.await();
     }
     LOG.info("Became the follower of AMS (Database lease)");
   }
 
   @Override
-  public void registerAndElect() throws Exception {
+  public synchronized void registerAndElect() throws Exception {
     boolean isMasterSlaveMode =
         serviceConfig.getBoolean(AmoroManagementConf.HA_USE_MASTER_SLAVE_MODE);
-    if (!isMasterSlaveMode) {
+    if (closed || !isMasterSlaveMode) {
       LOG.debug("Master-slave mode is not enabled, skip node registration");
       return;
     }
@@ -170,7 +175,7 @@ public class DataBaseHighAvailabilityContainer extends PersistentBase
    * are preserved.
    */
   private void upsertNodeHeartbeat() {
-    long now = System.currentTimeMillis();
+    long now = dbNow();
     String nodeKey = getNodeKey();
     String serverInfoJson = JacksonUtil.toJSONString(optimizingServiceServerInfo);
     try {
@@ -186,7 +191,7 @@ public class DataBaseHighAvailabilityContainer extends PersistentBase
             mapper ->
                 mapper.insert(
                     new BucketAssignmentMeta(
-                        clusterName, nodeKey, serverInfoJson, null, now, now)));
+                        clusterName, nodeKey, serverInfoJson, "[]", now, now)));
       }
     } catch (Exception e) {
       LOG.error("Failed to upsert node heartbeat for nodeKey={}", nodeKey, e);
@@ -211,137 +216,135 @@ public class DataBaseHighAvailabilityContainer extends PersistentBase
 
   /** Closes the heartbeat executor safely and removes this node's registration row. */
   @Override
-  public void close() {
+  public synchronized void close() {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    executor.shutdown();
+    onLeaderLost();
+    // Every open container heartbeats, including in single-leader mode.
     try {
-      if (executor != null && !executor.isShutdown()) {
-        executor.shutdown();
+      String nodeKey = getNodeKey();
+      doAs(BucketAssignMapper.class, mapper -> mapper.deleteByNode(clusterName, nodeKey));
+      LOG.info("Unregistered AMS node from bucket_assignments: nodeKey={}", nodeKey);
+    } catch (Exception e) {
+      LOG.warn("Failed to unregister node from bucket_assignments on close", e);
+    }
+  }
+
+  /** Serializes a leadership-only write with lease acquisition on other nodes. */
+  public void runIfLeaseOwned(Runnable operation) {
+    if (!hasLeadership()) {
+      return;
+    }
+    doAs(
+        HaLeaseMapper.class,
+        mapper -> {
+          HaLeaseMeta lease = mapper.lockLease(clusterName, AMS_SERVICE);
+          if (lease != null
+              && nodeId.equals(lease.getNodeId())
+              && lease.getLeaseExpireTs() > mapper.selectCurrentDbTimeMillis()) {
+            operation.run();
+          }
+        });
+  }
+
+  private long dbNow() {
+    return getAs(HaLeaseMapper.class, HaLeaseMapper::selectCurrentDbTimeMillis);
+  }
+
+  synchronized void heartbeat() {
+    if (closed) {
+      return;
+    }
+    try {
+      try {
+        upsertNodeHeartbeat();
+      } catch (Exception e) {
+        LOG.warn("Failed to refresh node heartbeat in bucket_assignments", e);
+      }
+
+      if (isLeader.get()) {
+        if (!tryRenewLease()) {
+          onLeaderLost();
+        }
+      } else if (tryAcquireLease()) {
+        onLeaderGained(dbNow());
       }
     } catch (Exception e) {
-      LOG.error("Close Database HighAvailabilityContainer failed", e);
-    }
-    // Remove this node from bucket_assignments so the leader immediately stops seeing it
-    // as alive without waiting for the heartbeat TTL to expire.
-    boolean isMasterSlaveMode =
-        serviceConfig.getBoolean(AmoroManagementConf.HA_USE_MASTER_SLAVE_MODE);
-    if (isMasterSlaveMode) {
-      try {
-        String nodeKey = getNodeKey();
-        doAs(BucketAssignMapper.class, mapper -> mapper.deleteByNode(clusterName, nodeKey));
-        LOG.info("Unregistered AMS node from bucket_assignments: nodeKey={}", nodeKey);
-      } catch (Exception e) {
-        LOG.warn("Failed to unregister node from bucket_assignments on close", e);
+      if (isLeader.get()) {
+        onLeaderLost();
       }
+      LOG.warn("Database HA heartbeat failed", e);
     }
   }
 
-  private class HeartbeatRunnable implements Runnable {
-    @Override
-    public void run() {
-      try {
-        long now = System.currentTimeMillis();
-        long newExpireTs = now + TimeUnit.SECONDS.toMillis(ttlSeconds);
-
-        if (leadershipRevoked.get()) {
-          // Lease already revoked; skip any subsequent leadership path
-          return;
-        }
-
-        // Each node independently refreshes its own heartbeat in bucket_assignments so that
-        // getAliveNodes() can correctly detect liveness without relying on ha_lease.
-        try {
-          upsertNodeHeartbeat();
-        } catch (Exception e) {
-          LOG.warn("Failed to refresh node heartbeat in bucket_assignments", e);
-        }
-
-        if (!isLeader.get()) {
-          // First attempt to acquire the lease (similar to candidate/await)
-          boolean success = tryAcquireLease(newExpireTs, now);
-          LOG.info(
-              "Try to acquire AMS lease: success={}, cluster={}, nodeId={}, nodeIp={}",
-              success,
-              clusterName,
-              nodeId,
-              nodeIp);
-          if (success) {
-            // On leadership gained: signal waiters and write server info for both services
-            onLeaderGained(now);
-          }
-        } else {
-          // Leader renew (similar to renew lease)
-          boolean renewed = tryRenewLease(newExpireTs, now);
-          LOG.info(
-              "Try to renew AMS lease: success={}, cluster={}, nodeId={}",
-              renewed,
-              clusterName,
-              nodeId);
-          if (!renewed && isLeader.get()) {
-            // Leadership lost: demote; no System.exit
-            onLeaderLost();
-          }
-        }
-      } catch (Throwable t) {
-        LOG.error("Database HA heartbeat failed", t);
-      }
+  private boolean tryAcquireLease() {
+    HaLeaseMeta previous =
+        getAs(HaLeaseMapper.class, mapper -> mapper.selectLease(clusterName, AMS_SERVICE));
+    if (previous == null) {
+      long now = dbNow();
+      // Another candidate can create the expired placeholder first.
+      doAsIgnoreError(
+          HaLeaseMapper.class,
+          mapper ->
+              mapper.insertIfAbsent(
+                  new HaLeaseMeta(clusterName, AMS_SERVICE, nodeId, nodeIp, "", 0L, 0, now)));
     }
-  }
 
-  private boolean tryAcquireLease(long newExpireTs, long now) {
-    // Insert lease row if absent (idempotent) to ensure existence
-    doAsIgnoreError(
-        HaLeaseMapper.class,
-        mapper ->
-            mapper.insertIfAbsent(
-                new HaLeaseMeta(
-                    clusterName, AMS_SERVICE, nodeId, nodeIp, "", newExpireTs, 0, now)));
-
-    // Acquire when the lease is expired or free
-    int affected =
+    long version =
         updateAs(
-                HaLeaseMapper.class,
-                mapper ->
-                    mapper.acquireLease(
-                        clusterName,
-                        AMS_SERVICE,
-                        nodeId,
-                        nodeIp,
-                        JacksonUtil.toJSONString(tableServiceServerInfo),
-                        newExpireTs,
-                        now))
-            .intValue();
-    if (affected == 1) {
-      // Read current version
-      HaLeaseMeta lease =
-          getAs(HaLeaseMapper.class, mapper -> mapper.selectLease(clusterName, AMS_SERVICE));
-      leaseVersion = lease != null ? lease.getVersion() : 0;
-      return true;
+            HaLeaseMapper.class,
+            mapper -> {
+              HaLeaseMeta lease = mapper.lockLease(clusterName, AMS_SERVICE);
+              if (lease == null) {
+                return -1;
+              }
+              long now = mapper.selectCurrentDbTimeMillis();
+              int updated =
+                  mapper.acquireLease(
+                      clusterName,
+                      AMS_SERVICE,
+                      nodeId,
+                      nodeIp,
+                      JacksonUtil.toJSONString(tableServiceServerInfo),
+                      now + TimeUnit.SECONDS.toMillis(ttlSeconds),
+                      now);
+              return updated == 1 ? lease.getVersion() + 1 : -1;
+            });
+    if (version < 0) {
+      return false;
     }
-    return false;
+    leaseVersion = Math.toIntExact(version);
+    return true;
   }
 
-  private boolean tryRenewLease(long newExpireTs, long now) {
-    if (leaseVersion == null) {
-      HaLeaseMeta lease =
-          getAs(HaLeaseMapper.class, mapper -> mapper.selectLease(clusterName, AMS_SERVICE));
-      leaseVersion = lease != null ? lease.getVersion() : 0;
-    }
-    int affected =
+  private boolean tryRenewLease() {
+    long affected =
         updateAs(
-                HaLeaseMapper.class,
-                mapper ->
-                    mapper.renewLease(
-                        clusterName, AMS_SERVICE, nodeId, leaseVersion, newExpireTs, now))
-            .intValue();
+            HaLeaseMapper.class,
+            mapper -> {
+              mapper.lockLease(clusterName, AMS_SERVICE);
+              long now = mapper.selectCurrentDbTimeMillis();
+              return mapper.renewLease(
+                  clusterName,
+                  AMS_SERVICE,
+                  nodeId,
+                  leaseVersion,
+                  now + TimeUnit.SECONDS.toMillis(ttlSeconds),
+                  now);
+            });
     if (affected == 1) {
-      leaseVersion = leaseVersion + 1;
+      leaseVersion++;
       return true;
     }
     return false;
   }
 
   private void onLeaderGained(long now) {
-    isLeader.set(true);
     followerLatch = new CountDownLatch(1);
+    isLeader.set(true);
 
     // Equivalent to AnalogousZkClient.signalAll()
     leaderLock.lock();
@@ -389,8 +392,8 @@ public class DataBaseHighAvailabilityContainer extends PersistentBase
         "Current node as leader is disconnected or lost the lease, cluster={}, nodeId={}",
         clusterName,
         nodeId);
-    leadershipRevoked.set(true);
     isLeader.set(false);
+    leaseVersion = null;
     if (followerLatch != null) {
       followerLatch.countDown();
     }
@@ -409,7 +412,7 @@ public class DataBaseHighAvailabilityContainer extends PersistentBase
     // stores one row per node; node_heartbeat_ts is updated exclusively by the owning node
     // so the leader's refreshLastUpdateTime calls cannot mask a dead node's staleness.
     try {
-      long cutoff = System.currentTimeMillis() - TimeUnit.SECONDS.toMillis(ttlSeconds);
+      long cutoff = dbNow() - TimeUnit.SECONDS.toMillis(ttlSeconds);
       List<BucketAssignmentMeta> rows =
           getAs(BucketAssignMapper.class, mapper -> mapper.selectAllByCluster(clusterName));
       for (BucketAssignmentMeta meta : rows) {

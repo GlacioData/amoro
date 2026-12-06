@@ -30,7 +30,9 @@ import org.apache.ibatis.annotations.Results;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
+import java.sql.Timestamp;
 import java.util.List;
+import java.util.Map;
 
 /** optimize mapper. */
 @Mapper
@@ -49,12 +51,33 @@ public interface OptimizerMapper {
   @Update("UPDATE optimizer SET touch_time = CURRENT_TIMESTAMP WHERE token = #{token}")
   void updateTouchTime(@Param("token") String token);
 
+  @Update(
+      "<script><bind name='timeType' value='_databaseId == &quot;mysql&quot; ? &quot;DATETIME(3)&quot; : &quot;TIMESTAMP&quot;'/>"
+          + "UPDATE optimizer SET touch_time = CASE "
+          + "<foreach collection='touches' index='token' item='time'>"
+          + "WHEN token = #{token} AND touch_time &lt; #{time,"
+          + "typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter} "
+          + "THEN CAST(#{time,typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter} AS ${timeType}) "
+          + "</foreach>"
+          + "ELSE touch_time END WHERE token IN "
+          + "<foreach collection='touches' index='token' item='time' open='(' separator=',' close=')'>"
+          + "#{token}</foreach></script>")
+  int updateTouchTimes(@Param("touches") Map<String, Long> touches);
+
+  @Delete("DELETE FROM optimizer WHERE token = #{token} AND touch_time <= #{cutoff}")
+  int deleteIfExpired(@Param("token") String token, @Param("cutoff") Timestamp cutoff);
+
+  @Select("SELECT touch_time FROM optimizer WHERE token = #{token}")
+  Timestamp selectTouchTime(@Param("token") String token);
+
   @Delete("DELETE FROM optimizer WHERE token = #{token}")
   void deleteOptimizer(@Param("token") String token);
 
   @Select(
       "SELECT token, resource_id, group_name, container_name, start_time, touch_time,"
-          + "thread_count, total_memory, properties FROM optimizer")
+          + "thread_count, total_memory, properties FROM optimizer o WHERE NOT EXISTS "
+          + "(SELECT 1 FROM resource r WHERE r.resource_id = o.resource_id "
+          + "AND r.resource_status IN ('DRAINING', 'RELEASED'))")
   @Results({
     @Result(property = "token", column = "token"),
     @Result(property = "resourceId", column = "resource_id"),
