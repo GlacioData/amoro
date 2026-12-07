@@ -22,7 +22,6 @@ import org.apache.amoro.Action;
 import org.apache.amoro.AmoroTable;
 import org.apache.amoro.api.BlockableOperation;
 import org.apache.amoro.api.OptimizingTaskId;
-import org.apache.amoro.controlplane.TerminalState;
 import org.apache.amoro.controlplane.TransitionResult;
 import org.apache.amoro.controlplane.spi.ActionCommitContext;
 import org.apache.amoro.controlplane.spi.ActionDescriptor;
@@ -905,7 +904,7 @@ public final class TableTransitions extends PersistentBase {
                     runtime.publishManagedProcess(view);
                     try {
                       table.requireOwnership();
-                    } catch (TerminalState lost) {
+                    } catch (RuntimeException lost) {
                       runtime.detachOptimizingProcess(view);
                       process.detach();
                       throw lost;
@@ -939,6 +938,7 @@ public final class TableTransitions extends PersistentBase {
         table.envelope.getTableId(),
         table.shardEpoch(),
         session -> {
+          table.requireOwnership();
           releasePin(table, current);
           LifecycleCheckpoint next =
               retry

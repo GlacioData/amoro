@@ -105,6 +105,8 @@ import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.MockedConstruction;
@@ -120,18 +122,49 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 
 class TestControlPlaneProductionCutover {
+  private static final AtomicLong RUN_SEQ = new AtomicLong(System.nanoTime());
+  private Object previousMetrics;
+
+  @BeforeEach
+  void resetSharedFixtures() throws Exception {
+    ControlPlaneDerbyFixture.clearAll();
+    previousMetrics = swapMetricManager(null);
+  }
+
+  @AfterEach
+  void restoreSharedFixtures() throws Exception {
+    try {
+      MetricManager.dispose();
+    } finally {
+      try {
+        swapMetricManager(previousMetrics);
+      } finally {
+        previousMetrics = null;
+        ControlPlaneDerbyFixture.clearAll();
+      }
+    }
+  }
+
+  private static Object swapMetricManager(Object next) throws ReflectiveOperationException {
+    java.lang.reflect.Field field = MetricManager.class.getDeclaredField("INSTANCE");
+    field.setAccessible(true);
+    Object previous = field.get(null);
+    field.set(null, next);
+    return previous;
+  }
+
   @Test
   void productionRpcCompactsRealPaimonTable(@TempDir Path warehouse) throws Exception {
     ControlPlaneDerbyFixture.clearAll();
     ControlPlaneDerbyFixture derby = new ControlPlaneDerbyFixture();
     ServerTableIdentifier tableId = derby.createTable("cutover", TableFormat.PAIMON, 0);
-    ResourceGroup group = new ResourceGroup.Builder("default", "local").build();
-    ResourceGroup movedGroup = new ResourceGroup.Builder("cutover-moved", "local").build();
-    derby.write(ResourceMapper.class, mapper -> mapper.insertResourceGroup(group));
-    derby.write(ResourceMapper.class, mapper -> mapper.insertResourceGroup(movedGroup));
+    long seq = RUN_SEQ.incrementAndGet();
+    ResourceGroup group = new ResourceGroup.Builder("cutover-paimon-" + seq, "local").build();
+    ResourceGroup movedGroup = new ResourceGroup.Builder("cutover-moved-" + seq, "local").build();
     LifecycleProbe probe = new LifecycleProbe(tableId.getId());
     SqlSessionFactoryProvider.getInstance().get().getConfiguration().addInterceptor(probe);
     try (Catalog catalog = TestPaimonOptimizingE2E.fsCatalog(warehouse)) {
@@ -139,7 +172,8 @@ class TestControlPlaneProductionCutover {
       Identifier nativeId = Identifier.create("db1", "cutover");
       catalog.alterTable(
           nativeId,
-          Collections.singletonList(
+          Arrays.asList(
+              SchemaChange.setOption(TableProperties.SELF_OPTIMIZING_GROUP, group.getName()),
               SchemaChange.setOption(TableProperties.SELF_OPTIMIZING_MIN_PLAN_INTERVAL, "600000")),
           false);
       PaimonTable table = new PaimonTable(tableId.getIdentifier(), catalog.getTable(nativeId));
@@ -174,6 +208,8 @@ class TestControlPlaneProductionCutover {
           new DefaultOptimizingService(
               config, catalogs, manager, tables, null, null, Collections.singletonList(factory));
       try {
+        derby.write(ResourceMapper.class, mapper -> mapper.insertResourceGroup(group));
+        derby.write(ResourceMapper.class, mapper -> mapper.insertResourceGroup(movedGroup));
         tables.addHandlerChain(service.getTableRuntimeHandler());
         tables.initialize();
         DefaultTableRuntime runtime = (DefaultTableRuntime) tables.getRuntime(tableId.getId());
@@ -406,6 +442,7 @@ class TestControlPlaneProductionCutover {
         tables.dispose();
       }
     } finally {
+      probe.active = false;
       ControlPlaneDerbyFixture.clearAll();
     }
   }
@@ -415,13 +452,14 @@ class TestControlPlaneProductionCutover {
     ControlPlaneDerbyFixture.clearAll();
     ControlPlaneDerbyFixture derby = new ControlPlaneDerbyFixture();
     ServerTableIdentifier id = derby.createTable("cutover_iceberg", TableFormat.ICEBERG, 0);
-    ResourceGroup group = new ResourceGroup.Builder("default", "local").build();
-    derby.write(ResourceMapper.class, mapper -> mapper.insertResourceGroup(group));
+    ResourceGroup group =
+        new ResourceGroup.Builder("cutover-iceberg-" + RUN_SEQ.incrementAndGet(), "local").build();
     HadoopTables catalog = new HadoopTables(new Configuration());
     String location = warehouse.resolve("iceberg").toUri().toString();
     Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()));
     Map<String, String> properties = new HashMap<>();
     properties.put(TableProperties.ENABLE_SELF_OPTIMIZING, "true");
+    properties.put(TableProperties.SELF_OPTIMIZING_GROUP, group.getName());
     properties.put(TableProperties.SELF_OPTIMIZING_MINOR_TRIGGER_FILE_CNT, "2");
     org.apache.iceberg.Table raw =
         catalog.create(schema, PartitionSpec.unpartitioned(), properties, location);
@@ -488,6 +526,7 @@ class TestControlPlaneProductionCutover {
       java.lang.reflect.Method initialize =
           AmoroServiceContainer.class.getDeclaredMethod("initializeOptimizingService");
       initialize.setAccessible(true);
+      derby.write(ResourceMapper.class, mapper -> mapper.insertResourceGroup(group));
       initialize.invoke(container);
       DefaultTableService tables = (DefaultTableService) container.getTableService();
       java.lang.reflect.Field optimizing =
@@ -624,6 +663,7 @@ class TestControlPlaneProductionCutover {
     private final AtomicInteger selects = new AtomicInteger();
     private volatile Thread queryThread;
     private volatile boolean captureDropOrder;
+    private volatile boolean active = true;
     private final List<String> dropStatements = new CopyOnWriteArrayList<>();
 
     private LifecycleProbe(long tableId) {
@@ -632,6 +672,9 @@ class TestControlPlaneProductionCutover {
 
     @Override
     public Object intercept(Invocation invocation) throws Throwable {
+      if (!active) {
+        return invocation.proceed();
+      }
       if ("query".equals(invocation.getMethod().getName())) {
         if (Thread.currentThread() == queryThread) {
           selects.incrementAndGet();

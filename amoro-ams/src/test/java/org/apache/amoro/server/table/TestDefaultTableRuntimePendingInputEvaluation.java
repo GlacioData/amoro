@@ -40,7 +40,9 @@ import org.apache.amoro.server.optimizing.OptimizingProcess;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.table.health.TableAnalysisKey;
 import org.apache.amoro.table.health.TableHealthDetails;
+import org.junit.After;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.Collections;
@@ -51,12 +53,41 @@ import java.util.Optional;
 public class TestDefaultTableRuntimePendingInputEvaluation extends AMSTableTestBase {
 
   private static final int MAX_PENDING_PARTITIONS = 7;
+  private DefaultTableRuntime isolatedRuntime;
 
   public TestDefaultTableRuntimePendingInputEvaluation() {
     super(
         new BasicCatalogTestHelper(TableFormat.ICEBERG),
         new BasicTableTestHelper(true, false),
         true);
+  }
+
+  @Before
+  public void isolateRuntimeFromControlPlane() {
+    DefaultTableRuntime managed = super.getDefaultTableRuntime(serverTableIdentifier().getId());
+    // Wait for the startup evaluation triggered by exploreTableRuntimes() to settle before
+    // detaching so background mailbox work cannot race with direct DefaultTableRuntimeStore tests.
+    managed.requestManagedEvaluationAndAwait(5_000L);
+    optimizingService().controlPlane().detach(managed);
+    DefaultTableRuntimeStore store = (DefaultTableRuntimeStore) managed.store();
+    store.setRuntimeHandler(null);
+    isolatedRuntime = new DefaultTableRuntime(store, managed::loadTable);
+    isolatedRuntime.completeEmptyProcess();
+  }
+
+  @After
+  public void clearIsolatedRuntime() {
+    isolatedRuntime = null;
+  }
+
+  @Override
+  protected DefaultTableRuntime getDefaultTableRuntime(long tableId) {
+    if (isolatedRuntime != null
+        && serverTableIdentifier() != null
+        && tableId == serverTableIdentifier().getId()) {
+      return isolatedRuntime;
+    }
+    return super.getDefaultTableRuntime(tableId);
   }
 
   @Test

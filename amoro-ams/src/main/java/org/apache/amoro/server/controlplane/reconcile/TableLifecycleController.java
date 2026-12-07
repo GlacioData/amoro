@@ -111,6 +111,7 @@ public final class TableLifecycleController implements Controller {
   }
 
   private volatile CompletableFuture<ReconcileResult> pending;
+  private volatile boolean terminated;
   volatile boolean retiring;
   BooleanSupplier optimizingBlocked = () -> false;
 
@@ -194,6 +195,7 @@ public final class TableLifecycleController implements Controller {
     if (envelope.isDetached()
         || envelope.getShardEpoch() != shardEpoch
         || localShardEpoch.getAsLong() != shardEpoch) {
+      terminated = true;
       settleAllEvaluationRequests();
       throw TerminalState.INSTANCE;
     }
@@ -211,6 +213,7 @@ public final class TableLifecycleController implements Controller {
         return Either.right(
             ReconcileResult.after(TransitionResult.COMPLETED, TimeUnit.SECONDS.toNanos(1)));
       }
+      terminated = true;
       settleAllEvaluationRequests();
       throw TerminalState.INSTANCE;
     }
@@ -318,8 +321,19 @@ public final class TableLifecycleController implements Controller {
         && (checkpoint == null || checkpoint.phase == ControlPhase.IDLE);
   }
 
+  public boolean hasLiveProgressingState() {
+    CompletableFuture<ReconcileResult> inflight = pending;
+    return !terminated && (inflight == null || !inflight.isCompletedExceptionally());
+  }
+
+  public boolean isTransitionActive() {
+    CompletableFuture<ReconcileResult> inflight = pending;
+    return invoking.get() || (inflight != null && !inflight.isDone());
+  }
+
   private Either<ControlFailure, ReconcileResult> failure(Throwable failure) {
     if (failure instanceof TerminalState) {
+      terminated = true;
       settleAllEvaluationRequests();
       throw TerminalState.INSTANCE;
     }
@@ -330,6 +344,7 @@ public final class TableLifecycleController implements Controller {
     if (failure instanceof RuntimeStateConflictException) {
       requireShardOwnership();
       if (tableOwnership.get() == OptimizingOwnership.NOT_OWNED) {
+        terminated = true;
         settleAllEvaluationRequests();
         throw TerminalState.INSTANCE;
       }

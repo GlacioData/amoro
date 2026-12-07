@@ -239,12 +239,17 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     if (previous != null
         && previous.runtime == runtime
         && previous.group == group
-        && !previous.envelope.isDetached()) {
-      if (recoverSynchronously) {
-        settlePreviousConfiguration(runtime, group);
+        && !previous.envelope.isDetached()
+        && previous.envelope.getShardEpoch() == runtime.shardEpoch()) {
+      if (!recoverSynchronously) {
+        refresh(runtime);
+        return;
       }
-      refresh(runtime);
-      return;
+      if (isActivelyManaged(previous)) {
+        settlePreviousConfiguration(runtime, group);
+        refresh(runtime);
+        return;
+      }
     }
     TableControlEnvelope envelope =
         new TableControlEnvelope(identifier.getId(), formats.register(runtime.getFormat().name()));
@@ -317,6 +322,26 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     } else {
       mailbox.registerAndWake(envelope);
     }
+  }
+
+  private boolean isActivelyManaged(Registration previous) {
+    if (previous.envelope.isDetached() || !previous.controller.hasLiveProgressingState()) {
+      return false;
+    }
+    if (previous.controller.isTransitionActive()
+        || planning.isPlanning(previous.envelope.getTableId())) {
+      return true;
+    }
+    ControlPhase phase = previous.envelope.getPhase();
+    if (phase == ControlPhase.PLANNING) {
+      return false;
+    }
+    long pid = previous.envelope.getActiveProcessId();
+    if (pid > 0) {
+      return previous.group.process(pid) != null
+          || external.isTracked(previous.envelope.getTableId(), pid);
+    }
+    return true;
   }
 
   private OptimizingRecoveryCoordinator.Result recover(

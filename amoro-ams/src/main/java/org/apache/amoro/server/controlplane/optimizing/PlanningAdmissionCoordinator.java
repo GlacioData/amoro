@@ -163,6 +163,10 @@ public final class PlanningAdmissionCoordinator {
     return slots == null ? 0 : slots.available();
   }
 
+  public boolean isPlanning(long tableId) {
+    return planningTables.containsKey(tableId);
+  }
+
   private static final class SlotLimit {
     private int limit;
     private int active;

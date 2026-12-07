@@ -28,7 +28,7 @@ import static org.mockito.Mockito.when;
 
 import com.sun.management.ThreadMXBean;
 import org.apache.amoro.ServerTableIdentifier;
-import org.apache.amoro.TableRuntime;
+import org.apache.amoro.TableFormat;
 import org.apache.amoro.api.OptimizingTaskId;
 import org.apache.amoro.controlplane.Either;
 import org.apache.amoro.controlplane.TransitionResult;
@@ -40,10 +40,19 @@ import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.ProcessStatusInfo;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.process.TableProcessStore;
+import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator;
 import org.apache.amoro.server.controlplane.dispatch.ReadyProcessRing;
+import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
 import org.apache.amoro.server.controlplane.envelope.ConfigProfilePool;
 import org.apache.amoro.server.controlplane.envelope.FormatCodeRegistry;
 import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
+import org.apache.amoro.server.controlplane.optimizing.ManagedProcessFinalizer;
+import org.apache.amoro.server.controlplane.optimizing.ManagedReadyProcessRing;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingRecoveryCoordinator;
+import org.apache.amoro.server.controlplane.optimizing.OwnerReconciler;
+import org.apache.amoro.server.controlplane.optimizing.PlanningAdmissionCoordinator;
+import org.apache.amoro.server.controlplane.optimizing.PlanningMemoryBudget;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
 import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
 import org.apache.amoro.server.controlplane.persistence.VersionPinStore;
@@ -53,8 +62,11 @@ import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker
 import org.apache.amoro.server.controlplane.scheduler.BoundedAsyncStagePools;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler.ReconcileResult;
+import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.SqlSessionFactoryProvider;
+import org.apache.amoro.server.persistence.TableRuntimeMeta;
+import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.ibatis.executor.Executor;
 import org.apache.ibatis.mapping.MappedStatement;
 import org.apache.ibatis.plugin.Interceptor;
@@ -66,6 +78,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryMXBean;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -79,7 +92,9 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 class TestControlPlaneHundredThousandTableScale {
   private static final int TABLES = 100_000;
@@ -98,11 +113,24 @@ class TestControlPlaneHundredThousandTableScale {
   }
 
   @Test
-  void measuresAllocatedAndResidentUpperBoundWithStartupScatter() {
+  void measuresAllocatedAndResidentUpperBoundWithStartupScatter() throws Exception {
     ThreadMXBean heap = (ThreadMXBean) ManagementFactory.getThreadMXBean();
     assertTrue(heap.isThreadAllocatedMemorySupported());
     heap.setThreadAllocatedMemoryEnabled(true);
     long threadId = Thread.currentThread().getId();
+    // Warm up classes and pre-allocate per-table runtime projection sinks before measuring envelope
+    // delta.
+    ConfigProfilePool warmupPool = new ConfigProfilePool();
+    warmupPool.intern(Collections.singletonMap("warmup", "1"));
+    RuntimeProjectionSink warmupSink = new RuntimeProjectionSink();
+    TableControlEnvelope warmupEnvelope = new TableControlEnvelope(0L, (byte) 0);
+    warmupEnvelope.setGroupName(GROUP);
+    warmupEnvelope.bindRuntimeProjection(warmupSink::publishControlProjection);
+    RuntimeProjectionSink[] projectionSinks = new RuntimeProjectionSink[TABLES];
+    for (int i = 0; i < TABLES; i++) {
+      projectionSinks[i] = new RuntimeProjectionSink();
+    }
+    long retainedBefore = settledUsedHeapBytes();
     try (SingleFlightMailBoxScheduler scheduler = offlineClockScheduler()) {
       long start = heap.getThreadAllocatedBytes(threadId);
       ConfigProfilePool pool = new ConfigProfilePool();
@@ -112,8 +140,12 @@ class TestControlPlaneHundredThousandTableScale {
             Collections.singletonMap(
                 "self-optimizing.target-size", Long.toString(1024L * (i + 1))));
       }
-      List<TableControlEnvelope> envelopes = registerTables(scheduler, pool, profiles);
+      List<TableControlEnvelope> envelopes = buildEnvelopes(pool, profiles, projectionSinks);
+      long envelopeBytes = heap.getThreadAllocatedBytes(threadId) - start;
+      scheduler.registerAndScatter(envelopes, TimeUnit.MINUTES.toNanos(1));
       long bytes = heap.getThreadAllocatedBytes(threadId) - start;
+      long retainedAfter = settledUsedHeapBytes();
+      long retainedBytes = Math.max(0L, retainedAfter - retainedBefore);
       assertEquals(PROFILES, pool.uniqueProfileCount());
       assertEquals(TABLES, scheduler.envelopeCount());
       assertTrue(scheduler.queuedCount() > 0 && scheduler.queuedCount() <= TABLES);
@@ -127,40 +159,87 @@ class TestControlPlaneHundredThousandTableScale {
       metric("registered_tables", TABLES, "tables");
       metric("profiles", pool.uniqueProfileCount(), "profiles");
       metric("startup_queue", scheduler.queuedCount(), "slots");
+      metric("envelope_allocation", envelopeBytes, "bytes");
+      metric("envelope_alloc_per_table", (double) envelopeBytes / TABLES, "B/table");
       metric("cohort_allocation", bytes, "bytes");
       metric("cohort_allocation_per_table", (double) bytes / TABLES, "B/table");
+      metric("retained_heap_delta", retainedBytes, "bytes");
+      metric("retained_heap_per_table", (double) retainedBytes / TABLES, "B/table");
+      long sixtyFourMiB = 64L * 1024L * 1024L;
       assertTrue(
-          bytes <= 64_000_000L && bytes <= 512L * TABLES, "Cohort allocated bytes: " + bytes);
+          envelopeBytes <= sixtyFourMiB && envelopeBytes <= 384L * TABLES,
+          "Envelope allocated bytes: " + envelopeBytes);
+      assertTrue(
+          bytes <= sixtyFourMiB && bytes <= 384L * TABLES, "Cohort allocated bytes: " + bytes);
+      assertTrue(
+          retainedBytes <= sixtyFourMiB && retainedBytes <= 384L * TABLES,
+          "Retained heap bytes: " + retainedBytes);
     }
   }
 
   @Test
-  void coldPatrolExecutesZeroDatabaseWrites() {
+  void coldPatrolExecutesZeroDatabaseWrites() throws Exception {
     ControlPlaneDerbyFixture derby = new ControlPlaneDerbyFixture();
     WriteCounter counter = new WriteCounter();
     SqlSessionFactoryProvider.getInstance().get().getConfiguration().addInterceptor(counter);
+    long coldPatrolNanos = TimeUnit.MINUTES.toNanos(1);
+    AtomicLong virtualNanos = new AtomicLong(0L);
+    Map<Long, TableLifecycleController> controllersById = new ConcurrentHashMap<>();
     try (BoundedAsyncStagePools pools = new BoundedAsyncStagePools(1, 1, 1, 16, 1, 16);
-        AsyncExternalActionTracker tracker = tracker(pools)) {
+        AsyncExternalActionTracker tracker = tracker(pools);
+        SingleFlightMailBoxScheduler scheduler =
+            new SingleFlightMailBoxScheduler(
+                4,
+                envelope -> {
+                  TableLifecycleController controller = controllersById.get(envelope.getTableId());
+                  return controller == null
+                      ? Either.right(ReconcileResult.of(TransitionResult.COMPLETED))
+                      : controller.reconcile(envelope);
+                },
+                virtualNanos::get,
+                new long[] {TimeUnit.MILLISECONDS.toNanos(10)})) {
+      VersionPinStore pins = new VersionPinStore();
+      ActionLaneStore lanes = new ActionLaneStore();
+      CommitReceiptStore receipts = new CommitReceiptStore();
+      FencedCommitCoordinator commits = new FencedCommitCoordinator(receipts, pins, lanes);
+      ManagedReadyProcessRing ready = new ManagedReadyProcessRing();
+      PlanningMemoryBudget budget = new PlanningMemoryBudget(16L * 1024L * 1024L);
+      PlanningAdmissionCoordinator planning = new PlanningAdmissionCoordinator(budget, ready);
+      OwnerReconciler owners = new OwnerReconciler(receipts, System::currentTimeMillis);
+      ManagedProcessFinalizer finalizer =
+          new ManagedProcessFinalizer(commits, receipts, pins, lanes);
+      OptimizingRecoveryCoordinator recovery =
+          new OptimizingRecoveryCoordinator(
+              ready, budget, receipts, finalizer, System::currentTimeMillis);
+      OptimizingGroupCoordinator group =
+          new OptimizingGroupCoordinator(
+              GROUP,
+              new OptimizingGroupCoordinator.Config(4, 1, 3, 0, false, null),
+              planning,
+              ready,
+              owners,
+              recovery,
+              new TaskTimeoutReaper(60_000L, 60_000L),
+              commits,
+              finalizer);
       TableTransitions transitions =
           new TableTransitions(
-              new VersionPinStore(),
-              new ActionLaneStore(),
-              new CommitReceiptStore(),
-              new ReadyProcessRing(),
-              tracker,
-              pools,
-              engine -> null,
-              TimeUnit.MINUTES.toNanos(1));
-      TableRuntime runtime = mock(TableRuntime.class);
+              pins, lanes, receipts, commits, tracker, pools, engine -> null, coldPatrolNanos);
+      DefaultTableRuntime runtime = mock(DefaultTableRuntime.class);
+      when(runtime.getFormat()).thenReturn(TableFormat.ICEBERG);
+      when(runtime.getOptimizingStatus()).thenReturn(OptimizingStatus.IDLE);
       FormatLifecyclePlugin plugin = mock(FormatLifecyclePlugin.class);
       List<TableLifecycleController> controllers = new ArrayList<>();
+      List<TableControlEnvelope> envelopes = new ArrayList<>();
       for (int i = 0; i < 100; i++) {
+        final int tableIndex = i;
         ServerTableIdentifier id = derby.createTable("scale-cold-patrol-" + i, 1);
         TableControlEnvelope envelope = new TableControlEnvelope(id.getId(), (byte) 1);
         envelope.setShardEpoch(1);
+        envelope.setGroupName(GROUP);
         envelope.observeVersions(42, -1);
         envelope.reconcileVersions(42, -1);
-        controllers.add(
+        TableLifecycleController controller =
             new TableLifecycleController(
                 envelope,
                 runtime,
@@ -170,25 +249,39 @@ class TestControlPlaneHundredThousandTableScale {
                 },
                 () -> 1L,
                 () -> false,
-                ignored -> {},
-                transitions));
+                e -> scheduler.wakeUp(e, 0L),
+                transitions);
+        controller.bindOptimizingGroup(
+            group,
+            null,
+            // Exercise both disabled (TableTransitions:447) and enabled idle patrol branches.
+            () -> tableIndex % 2 != 0);
+        controllers.add(controller);
+        controllersById.put(id.getId(), controller);
+        envelopes.add(envelope);
       }
       counter.writes = new AtomicInteger();
       try {
-        for (int i = 0; i < 100; i++) {
-          for (TableLifecycleController controller : controllers) {
-            assertTrue(controller.reconcile().isRight());
-          }
+        int patrolCycles = 50;
+        scheduler.registerAndScatter(envelopes, 0L);
+        awaitIdleChecks(scheduler, controllers, controllers.size());
+        for (int cycle = 1; cycle <= patrolCycles; cycle++) {
+          virtualNanos.addAndGet(coldPatrolNanos);
+          scheduler.signalTimeAdvanced();
+          awaitIdleChecks(scheduler, controllers, (cycle + 1L) * controllers.size());
         }
+        long expectedChecks = (patrolCycles + 1L) * controllers.size();
         long checks =
             controllers.stream().mapToLong(TableLifecycleController::zeroWriteIdleChecks).sum();
-        assertEquals(10_000, checks);
+        assertEquals(expectedChecks, checks);
+        assertEquals(expectedChecks, scheduler.totalReconcileCount());
         metric("cold_tables_patrolled", controllers.size(), "tables");
         metric("idle_reconciles", checks, "reconciles");
         metric("idle_db_writes", counter.writes.get(), "writes");
         assertEquals(0, counter.writes.get());
       } finally {
         counter.writes = null;
+        group.close();
       }
     }
   }
@@ -367,6 +460,15 @@ class TestControlPlaneHundredThousandTableScale {
       SingleFlightMailBoxScheduler scheduler,
       ConfigProfilePool pool,
       List<Map<String, String>> profiles) {
+    List<TableControlEnvelope> envelopes = buildEnvelopes(pool, profiles, null);
+    scheduler.registerAndScatter(envelopes, TimeUnit.MINUTES.toNanos(1));
+    return envelopes;
+  }
+
+  private static List<TableControlEnvelope> buildEnvelopes(
+      ConfigProfilePool pool,
+      List<Map<String, String>> profiles,
+      RuntimeProjectionSink[] projectionSinks) {
     FormatCodeRegistry formats = new FormatCodeRegistry();
     byte[] codes = {
       formats.register("ICEBERG"),
@@ -380,10 +482,56 @@ class TestControlPlaneHundredThousandTableScale {
       TableControlEnvelope envelope = new TableControlEnvelope(i + 1, codes[i % codes.length]);
       envelope.setConfigProfileId(pool.intern(profiles.get(i % profiles.size())));
       envelope.setGroupName(GROUP);
+      if (projectionSinks != null) {
+        envelope.bindRuntimeProjection(projectionSinks[i]::publishControlProjection);
+      }
       envelopes.add(envelope);
     }
-    scheduler.registerAndScatter(envelopes, TimeUnit.MINUTES.toNanos(1));
     return envelopes;
+  }
+
+  private static final class RuntimeProjectionSink {
+    private TableRuntimeMeta latest;
+
+    void publishControlProjection(TableRuntimeMeta meta) {
+      this.latest = meta;
+    }
+  }
+
+  private static void awaitIdleChecks(
+      SingleFlightMailBoxScheduler scheduler,
+      List<TableLifecycleController> controllers,
+      long expectedChecks) {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+    while (System.nanoTime() < deadline) {
+      long checks =
+          controllers.stream().mapToLong(TableLifecycleController::zeroWriteIdleChecks).sum();
+      if (checks >= expectedChecks
+          && scheduler.activeWorkerCount() == 0
+          && scheduler.queuedCount() == controllers.size()) {
+        return;
+      }
+      LockSupport.parkNanos(TimeUnit.MICROSECONDS.toNanos(200));
+    }
+    long checks =
+        controllers.stream().mapToLong(TableLifecycleController::zeroWriteIdleChecks).sum();
+    assertEquals(expectedChecks, checks);
+    assertEquals(controllers.size(), scheduler.queuedCount());
+  }
+
+  private static long settledUsedHeapBytes() throws InterruptedException {
+    MemoryMXBean memory = ManagementFactory.getMemoryMXBean();
+    long previous = Long.MAX_VALUE;
+    for (int i = 0; i < 4; i++) {
+      memory.gc();
+      Thread.sleep(25);
+      long used = memory.getHeapMemoryUsage().getUsed();
+      if (i > 0 && Math.abs(used - previous) < 256 * 1024L) {
+        return used;
+      }
+      previous = used;
+    }
+    return memory.getHeapMemoryUsage().getUsed();
   }
 
   private static SingleFlightMailBoxScheduler offlineClockScheduler() {

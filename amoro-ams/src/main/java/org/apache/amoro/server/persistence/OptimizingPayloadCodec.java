@@ -39,6 +39,7 @@ import java.util.HashSet;
 import java.util.Objects;
 import java.util.ServiceLoader;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
@@ -54,8 +55,7 @@ public final class OptimizingPayloadCodec {
   private static final int JAVA_VERSION_FIRST = 0x00;
   private static final int JAVA_VERSION_SECOND = 0x05;
 
-  private static volatile long defaultMaxUncompressedBytes =
-      AmoroManagementConf.SELF_OPTIMIZING_MAX_PAYLOAD_UNCOMPRESSED_BYTES.defaultValue();
+  private static final AtomicLong DEFAULT_MAX_UNCOMPRESSED_BYTES = new AtomicLong(-1L);
 
   private OptimizingPayloadCodec() {}
 
@@ -64,11 +64,18 @@ public final class OptimizingPayloadCodec {
     if (maxUncompressedBytes <= 0) {
       throw new IllegalArgumentException("The uncompressed payload limit must be positive");
     }
-    defaultMaxUncompressedBytes = maxUncompressedBytes;
+    DEFAULT_MAX_UNCOMPRESSED_BYTES.set(maxUncompressedBytes);
   }
 
   public static long defaultMaxUncompressedBytes() {
-    return defaultMaxUncompressedBytes;
+    long configured = DEFAULT_MAX_UNCOMPRESSED_BYTES.get();
+    if (configured > 0) {
+      return configured;
+    }
+    long resolved =
+        AmoroManagementConf.SELF_OPTIMIZING_MAX_PAYLOAD_UNCOMPRESSED_BYTES.defaultValue();
+    DEFAULT_MAX_UNCOMPRESSED_BYTES.compareAndSet(-1L, resolved);
+    return DEFAULT_MAX_UNCOMPRESSED_BYTES.get();
   }
 
   /**
@@ -97,7 +104,7 @@ public final class OptimizingPayloadCodec {
    */
   public static <T> T decode(byte[] content) {
     try {
-      return decode(content, defaultMaxUncompressedBytes);
+      return decode(content, defaultMaxUncompressedBytes());
     } catch (InvalidClassException e) {
       if (!DefaultAllowlist.HAS_PROVIDERS
           && e.classname != null
@@ -192,7 +199,7 @@ public final class OptimizingPayloadCodec {
     if (content == null) {
       return 0;
     }
-    long limit = defaultMaxUncompressedBytes;
+    long limit = defaultMaxUncompressedBytes();
     boolean compressed = isGzip(content);
     if (!compressed && !isJavaSerialization(content)) {
       throw new OptimizingPayloadException(UNKNOWN_FORMAT, describe(content));
