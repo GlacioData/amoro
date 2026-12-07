@@ -226,6 +226,8 @@ CREATE TABLE `task_runtime`
     `rewrite_output`            longblob DEFAULT NULL COMMENT 'rewrite files output',
     `metrics_summary`           text COMMENT 'metrics summary',
     `properties`                mediumtext COMMENT 'task properties',
+    `attempt_id`                BIGINT NOT NULL DEFAULT 0 COMMENT 'Monotonic task dispatch attempt id',
+    `timeout_retry_count`       INT NOT NULL DEFAULT 0 COMMENT 'Task timeout retry count',
     `update_time`               timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (`process_id`, `task_id`),
     KEY  `table_index` (`table_id`, `process_id`)
@@ -299,7 +301,8 @@ CREATE TABLE `table_blocker` (
   `prev_blocker_id` bigint(20) NOT NULL DEFAULT -1 COMMENT 'prev blocker id when created',
   `update_time` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`blocker_id`),
-  UNIQUE KEY `uq_prev` (`catalog_name`,`db_name`,`table_name`, `prev_blocker_id`)
+  UNIQUE KEY `uq_prev` (`catalog_name`,`db_name`,`table_name`, `prev_blocker_id`),
+  KEY `idx_blocker_expiration` (`expiration_time`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='Table blockers' ROW_FORMAT=DYNAMIC;
 
 CREATE TABLE `http_session` (

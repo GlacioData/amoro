@@ -18,8 +18,6 @@
 
 package org.apache.amoro.utils;
 
-import org.apache.iceberg.util.PropertyUtil;
-
 import java.util.Map;
 
 /** PropertyUtil compatible with legacy properties */

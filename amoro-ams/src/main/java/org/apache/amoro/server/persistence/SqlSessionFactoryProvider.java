@@ -72,6 +72,17 @@ public class SqlSessionFactoryProvider {
     }
     Environment environment = new Environment("develop", transactionFactory, dataSource);
     Configuration configuration = new Configuration(environment);
+
+    // Resolve databaseId before registering annotated mappers so MyBatis binds dialect-specific
+    // annotations (e.g. @Select(databaseId = "mysql"/"postgres")) at addMapper() time.
+    DatabaseIdProvider provider = new VendorDatabaseIdProvider();
+    Properties properties = new Properties();
+    properties.setProperty("MySQL", "mysql");
+    properties.setProperty("PostgreSQL", "postgres");
+    properties.setProperty("Derby", "derby");
+    provider.setProperties(properties);
+    configuration.setDatabaseId(provider.getDatabaseId(dataSource));
+
     configuration.addMapper(TableMetaMapper.class);
     configuration.addMapper(OptimizingProcessMapper.class);
     configuration.addMapper(CatalogMetaMapper.class);
@@ -92,13 +103,6 @@ public class SqlSessionFactoryProvider {
     interceptor.setProperties(interceptorProperties);
     configuration.addInterceptor(interceptor);
 
-    DatabaseIdProvider provider = new VendorDatabaseIdProvider();
-    Properties properties = new Properties();
-    properties.setProperty("MySQL", "mysql");
-    properties.setProperty("PostgreSQL", "postgres");
-    properties.setProperty("Derby", "derby");
-    provider.setProperties(properties);
-    configuration.setDatabaseId(provider.getDatabaseId(dataSource));
     if (sqlSessionFactory == null) {
       synchronized (this) {
         if (sqlSessionFactory == null) {

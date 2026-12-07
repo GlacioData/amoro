@@ -458,6 +458,27 @@ public class AmoroManagementConf {
           .withDescription(
               "Allow the table to break the quota limit when the resource is sufficient.");
 
+  public static final ConfigOption<Integer> SELF_OPTIMIZING_MAX_TIMEOUT_RETRY_COUNT =
+      ConfigOptions.key("self-optimizing.max-timeout-retry-count")
+          .intType()
+          .defaultValue(3)
+          .withDescription("Maximum number of timeout retries before failing an optimizing task.");
+
+  public static final ConfigOption<Long> SELF_OPTIMIZING_MAX_PAYLOAD_UNCOMPRESSED_BYTES =
+      ConfigOptions.key("self-optimizing.max-payload-uncompressed-bytes")
+          .longType()
+          .defaultValue(128L * 1024 * 1024)
+          .withDescription(
+              "Maximum uncompressed byte size allowed when decoding an optimizing task payload.");
+
+  public static final ConfigOption<Double> SELF_OPTIMIZING_MEMORY_BUDGET_RATIO =
+      ConfigOptions.key("self-optimizing.memory-budget-ratio")
+          .doubleType()
+          .defaultValue(0.15d)
+          .withDescription(
+              "Fraction of JVM max heap memory reserved for node-global optimizing planning"
+                  + " analysis and payload budget.");
+
   /** @deprecated Use {@link #PROCESS_HISTORY_DATA_KEEP_TIME} instead. */
   @Deprecated
   public static final ConfigOption<Integer> PROCESS_HISTORY_DATA_KEEP_DAYS =

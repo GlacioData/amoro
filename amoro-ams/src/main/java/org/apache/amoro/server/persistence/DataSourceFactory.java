@@ -38,7 +38,6 @@ import java.nio.file.Paths;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
-import java.time.Duration;
 
 /** Factory to help create data source */
 public class DataSourceFactory {
@@ -66,18 +65,23 @@ public class DataSourceFactory {
     dataSource.setRollbackOnReturn(true);
     dataSource.setValidationQueryTimeout(2);
     dataSource.setFastFailValidation(true);
+    int maxIdle = config.getInteger(AmoroManagementConf.DB_CONNECT_MAX_IDLE);
     dataSource.setMaxTotal(config.getInteger(AmoroManagementConf.DB_CONNECT_MAX_TOTAL));
-    dataSource.setMaxIdle(config.getInteger(AmoroManagementConf.DB_CONNECT_MAX_IDLE));
+    dataSource.setMaxIdle(maxIdle);
     dataSource.setMinIdle(0);
     dataSource.setMaxWaitMillis(config.getLong(AmoroManagementConf.DB_CONNECT_MAX_WAIT_MILLIS));
     dataSource.setLogAbandoned(true);
     dataSource.setRemoveAbandonedOnBorrow(true);
     dataSource.setRemoveAbandonedTimeout(60);
-    dataSource.setTimeBetweenEvictionRunsMillis(Duration.ofMillis(10 * 60 * 1000L).toMillis());
-    dataSource.setTestOnBorrow(true);
-    dataSource.setTestWhileIdle(BaseObjectPoolConfig.DEFAULT_TEST_WHILE_IDLE);
-    dataSource.setMinEvictableIdleTimeMillis(1000);
-    dataSource.setNumTestsPerEvictionRun(BaseObjectPoolConfig.DEFAULT_NUM_TESTS_PER_EVICTION_RUN);
+    // Per Apache Commons DBCP2 BasicDataSource configuration docs
+    // (https://commons.apache.org/proper/commons-dbcp/configuration.html), validate idle
+    // connections asynchronously via JDBC Connection.isValid(validationQueryTimeout) instead of
+    // paying a synchronous round-trip on every borrow.
+    dataSource.setTestOnBorrow(false);
+    dataSource.setTestWhileIdle(true);
+    dataSource.setTimeBetweenEvictionRunsMillis(30_000L);
+    dataSource.setMinEvictableIdleTimeMillis(60_000L);
+    dataSource.setNumTestsPerEvictionRun(Math.max(3, maxIdle));
     dataSource.setTestOnReturn(BaseObjectPoolConfig.DEFAULT_TEST_ON_RETURN);
     dataSource.setSoftMinEvictableIdleTimeMillis(
         BaseObjectPoolConfig.DEFAULT_SOFT_MIN_EVICTABLE_IDLE_TIME.toMillis());

@@ -30,6 +30,8 @@ public final class Action {
   private static final int MAX_NAME_LENGTH = 32;
   private static final Map<String, Action> registeredActions = new ConcurrentHashMap<>();
 
+  public static final Action SYSTEM = register("system");
+
   private final String name;
 
   public static Action register(String name) {

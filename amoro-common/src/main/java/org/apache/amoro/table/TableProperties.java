@@ -18,9 +18,6 @@
 
 package org.apache.amoro.table;
 
-import static org.apache.iceberg.TableProperties.DEFAULT_NAME_MAPPING;
-import static org.apache.iceberg.TableProperties.FORMAT_VERSION;
-
 import org.apache.amoro.properties.CatalogMetaProperties;
 import org.apache.amoro.properties.HiveTableProperties;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Sets;
@@ -30,6 +27,9 @@ import java.util.Set;
 
 /** Reserved mixed-format table properties list. */
 public class TableProperties {
+
+  private static final String DEFAULT_NAME_MAPPING = "schema.name-mapping.default";
+  private static final String FORMAT_VERSION = "format-version";
 
   private TableProperties() {}
 
@@ -52,7 +52,7 @@ public class TableProperties {
   /** table watermark related properties */
   public static final String TABLE_EVENT_TIME_FIELD = "table.event-time-field";
 
-  public static final String TABLE_EVENT_TIME_FIELD_DEFAULT = WatermarkGenerator.INGEST_TIME;
+  public static final String TABLE_EVENT_TIME_FIELD_DEFAULT = "_ingest_time";
 
   public static final String TABLE_WATERMARK_ALLOWED_LATENESS =
       "table.watermark-allowed-lateness-second";
@@ -64,8 +64,7 @@ public class TableProperties {
 
   public static final String TABLE_EVENT_TIME_NUMBER_FORMAT =
       "table.event-time-field.datetime-number-format";
-  public static final String TABLE_EVENT_TIME_NUMBER_FORMAT_DEFAULT =
-      WatermarkGenerator.EVENT_TIME_TIMESTAMP_MS;
+  public static final String TABLE_EVENT_TIME_NUMBER_FORMAT_DEFAULT = "TIMESTAMP_MS";
 
   public static final String WATERMARK_TABLE = "watermark.table";
 
@@ -280,11 +279,9 @@ public class TableProperties {
   public static final String CHANGE_FILE_FORMAT = "change.write.format";
   public static final String CHANGE_FILE_FORMAT_DEFAULT = FILE_FORMAT_PARQUET;
 
-  public static final String DEFAULT_FILE_FORMAT =
-      org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
+  public static final String DEFAULT_FILE_FORMAT = "write.format.default";
 
-  public static final String DEFAULT_FILE_FORMAT_DEFAULT =
-      org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT_DEFAULT;
+  public static final String DEFAULT_FILE_FORMAT_DEFAULT = "parquet";
 
   public static final String BASE_FILE_INDEX_HASH_BUCKET = "base.file-index.hash-bucket";
   public static final int BASE_FILE_INDEX_HASH_BUCKET_DEFAULT = 4;
@@ -292,21 +289,16 @@ public class TableProperties {
   public static final String CHANGE_FILE_INDEX_HASH_BUCKET = "change.file-index.hash-bucket";
   public static final int CHANGE_FILE_INDEX_HASH_BUCKET_DEFAULT = 4;
 
-  public static final String WRITE_TARGET_FILE_SIZE_BYTES =
-      org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES;
+  public static final String WRITE_TARGET_FILE_SIZE_BYTES = "write.target-file-size-bytes";
   public static final long WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT = 134217728; // 128 MB
 
   public static final String UPSERT_ENABLED = "write.upsert.enabled";
   public static final boolean UPSERT_ENABLED_DEFAULT = false;
 
-  public static final String WRITE_DISTRIBUTION_MODE =
-      org.apache.iceberg.TableProperties.WRITE_DISTRIBUTION_MODE;
-  public static final String WRITE_DISTRIBUTION_MODE_NONE =
-      org.apache.iceberg.TableProperties.WRITE_DISTRIBUTION_MODE_NONE;
-  public static final String WRITE_DISTRIBUTION_MODE_HASH =
-      org.apache.iceberg.TableProperties.WRITE_DISTRIBUTION_MODE_HASH;
-  public static final String WRITE_DISTRIBUTION_MODE_RANGE =
-      org.apache.iceberg.TableProperties.WRITE_DISTRIBUTION_MODE_RANGE;
+  public static final String WRITE_DISTRIBUTION_MODE = "write.distribution-mode";
+  public static final String WRITE_DISTRIBUTION_MODE_NONE = "none";
+  public static final String WRITE_DISTRIBUTION_MODE_HASH = "hash";
+  public static final String WRITE_DISTRIBUTION_MODE_RANGE = "range";
   public static final String WRITE_DISTRIBUTION_MODE_DEFAULT = WRITE_DISTRIBUTION_MODE_HASH;
 
   public static final String WRITE_DISTRIBUTION_HASH_MODE = "write.distribution.hash-mode";
@@ -319,14 +311,13 @@ public class TableProperties {
   public static final String BASE_REFRESH_INTERVAL = "base.refresh-interval";
   public static final long BASE_REFRESH_INTERVAL_DEFAULT = -1L;
 
-  public static final String SPLIT_SIZE = org.apache.iceberg.TableProperties.SPLIT_SIZE;
+  public static final String SPLIT_SIZE = "read.split.target-size";
   public static final long SPLIT_SIZE_DEFAULT = 134217728; // 128 MB
 
-  public static final String SPLIT_LOOKBACK = org.apache.iceberg.TableProperties.SPLIT_LOOKBACK;
+  public static final String SPLIT_LOOKBACK = "read.split.planning-lookback";
   public static final int SPLIT_LOOKBACK_DEFAULT = 10;
 
-  public static final String SPLIT_OPEN_FILE_COST =
-      org.apache.iceberg.TableProperties.SPLIT_OPEN_FILE_COST;
+  public static final String SPLIT_OPEN_FILE_COST = "read.split.open-file-cost";
   public static final long SPLIT_OPEN_FILE_COST_DEFAULT = 4 * 1024 * 1024; // 4MB
 
   /** log store related properties */

@@ -138,6 +138,214 @@ public interface OptimizingProcessMapper {
       @Param("endTime") long endTime,
       @Param("failReason") String failReason);
 
+  /**
+   * Transitions a {@code PLANNED} task to {@code SCHEDULED} when {@code attempt_id} matches {@code
+   * nextAttemptId - 1}. Must run after {@link TableRuntimeMapper#lockTableRuntimeAtEpoch}.
+   */
+  @Update(
+      "<script>"
+          + "<bind name='expectedAttemptId' value='nextAttemptId - 1L'/>"
+          + "UPDATE task_runtime SET status = 'SCHEDULED', attempt_id = #{nextAttemptId}, "
+          + "optimizer_token = #{token, jdbcType=VARCHAR}, "
+          + "thread_id = #{threadId, jdbcType=INTEGER}, "
+          + "start_time = #{startTime, typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter}, "
+          + "properties = <choose><when test='properties != null'>"
+          + "#{properties, typeHandler=org.apache.amoro.server.persistence.converter.Map2StringConverter}"
+          + "</when><otherwise>NULL</otherwise></choose> "
+          + "WHERE process_id = #{processId} AND task_id = #{taskId} "
+          + "AND status = 'PLANNED' AND attempt_id = #{expectedAttemptId}"
+          + "</script>")
+  int scheduleTaskFenced(
+      @Param("processId") long processId,
+      @Param("taskId") int taskId,
+      @Param("token") String token,
+      @Param("threadId") int threadId,
+      @Param("nextAttemptId") long nextAttemptId,
+      @Param("startTime") long startTime,
+      @Param("properties") Map<String, String> properties);
+
+  /**
+   * Transitions a {@code SCHEDULED} task to {@code ACKED} for the matching optimizer attempt. Must
+   * run after {@link TableRuntimeMapper#lockTableRuntimeAtEpoch}.
+   */
+  @Update(
+      "UPDATE task_runtime SET status = 'ACKED' "
+          + "WHERE process_id = #{processId} AND task_id = #{taskId} "
+          + "AND status = 'SCHEDULED' "
+          + "AND optimizer_token = #{token, jdbcType=VARCHAR} "
+          + "AND thread_id = #{threadId, jdbcType=INTEGER} "
+          + "AND attempt_id = #{expectedAttemptId}")
+  int ackTaskFenced(
+      @Param("processId") long processId,
+      @Param("taskId") int taskId,
+      @Param("token") String token,
+      @Param("threadId") int threadId,
+      @Param("expectedAttemptId") long expectedAttemptId);
+
+  /**
+   * Completes an {@code ACKED} task for the matching optimizer attempt. Nullable payload, summary,
+   * and failure columns emit literal SQL {@code NULL} when absent so PostgreSQL {@code BYTEA} and
+   * Derby never receive incompatible JDBC null types. Must run after {@link
+   * TableRuntimeMapper#lockTableRuntimeAtEpoch}.
+   */
+  @Update(
+      "<script>"
+          + "UPDATE task_runtime SET status = #{targetStatus}, optimizer_token = NULL, thread_id = -1, "
+          + "end_time = #{endTime, typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter}, "
+          + "cost_time = #{costTime}, retry_num = #{retryNum}, "
+          + "rewrite_output = <choose><when test='rewriteOutput != null'>"
+          + "#{rewriteOutput, jdbcType=BLOB, "
+          + "typeHandler=org.apache.amoro.server.persistence.converter.Object2ByteArrayConvert}"
+          + "</when><otherwise>NULL</otherwise></choose>, "
+          + "metrics_summary = <choose><when test='metricsSummary != null'>"
+          + "#{metricsSummary, "
+          + "typeHandler=org.apache.amoro.server.persistence.converter.TaskDescriptorSummaryConverter}"
+          + "</when><otherwise>NULL</otherwise></choose>, "
+          + "fail_reason = <choose><when test='failReason != null'>"
+          + "#{failReason, jdbcType=LONGVARCHAR}"
+          + "</when><otherwise>NULL</otherwise></choose> "
+          + "WHERE process_id = #{processId} AND task_id = #{taskId} "
+          + "AND status = 'ACKED' "
+          + "AND optimizer_token = #{token, jdbcType=VARCHAR} "
+          + "AND thread_id = #{threadId, jdbcType=INTEGER} "
+          + "AND attempt_id = #{expectedAttemptId}"
+          + "</script>")
+  int completeTaskFenced(
+      @Param("processId") long processId,
+      @Param("taskId") int taskId,
+      @Param("token") String token,
+      @Param("threadId") int threadId,
+      @Param("expectedAttemptId") long expectedAttemptId,
+      @Param("targetStatus") TaskRuntime.Status targetStatus,
+      @Param("endTime") long endTime,
+      @Param("costTime") long costTime,
+      @Param("retryNum") int retryNum,
+      @Param("rewriteOutput") Object rewriteOutput,
+      @Param("metricsSummary") Object metricsSummary,
+      @Param("failReason") String failReason);
+
+  /**
+   * Atomically transitions a failed {@code ACKED} task back to {@code PLANNED} for in-budget
+   * execution retry, clearing optimizer ownership and timestamps while persisting {@code
+   * cost_time}, {@code retry_num}, {@code metrics_summary}, and {@code fail_reason}. Must run after
+   * {@link TableRuntimeMapper#lockTableRuntimeAtEpoch}.
+   */
+  @Update(
+      "<script>"
+          + "UPDATE task_runtime SET status = 'PLANNED', optimizer_token = NULL, thread_id = -1, "
+          + "start_time = NULL, end_time = NULL, rewrite_output = NULL, "
+          + "cost_time = #{costTime}, retry_num = #{retryNum}, "
+          + "metrics_summary = <choose><when test='metricsSummary != null'>"
+          + "#{metricsSummary, "
+          + "typeHandler=org.apache.amoro.server.persistence.converter.TaskDescriptorSummaryConverter}"
+          + "</when><otherwise>NULL</otherwise></choose>, "
+          + "fail_reason = <choose><when test='failReason != null'>"
+          + "#{failReason, jdbcType=LONGVARCHAR}"
+          + "</when><otherwise>NULL</otherwise></choose> "
+          + "WHERE process_id = #{processId} AND task_id = #{taskId} "
+          + "AND status = 'ACKED' "
+          + "AND optimizer_token = #{token, jdbcType=VARCHAR} "
+          + "AND thread_id = #{threadId, jdbcType=INTEGER} "
+          + "AND attempt_id = #{expectedAttemptId}"
+          + "</script>")
+  int completeAndRetryTaskFenced(
+      @Param("processId") long processId,
+      @Param("taskId") int taskId,
+      @Param("token") String token,
+      @Param("threadId") int threadId,
+      @Param("expectedAttemptId") long expectedAttemptId,
+      @Param("costTime") long costTime,
+      @Param("retryNum") int retryNum,
+      @Param("metricsSummary") Object metricsSummary,
+      @Param("failReason") String failReason);
+
+  /**
+   * Resets a {@code SCHEDULED} or {@code ACKED} task back to {@code PLANNED}, optionally
+   * incrementing {@code timeout_retry_count}. Clears timestamp columns to {@code NULL} (matching
+   * {@link Long2TsConverter} for non-positive epoch timestamps across Derby, MySQL 5.7, and
+   * PostgreSQL). Must run after {@link TableRuntimeMapper#lockTableRuntimeAtEpoch}.
+   */
+  @Update(
+      "<script>"
+          + "<bind name='timeoutDelta' value='incrementTimeoutRetry ? 1 : 0'/>"
+          + "UPDATE task_runtime SET status = 'PLANNED', optimizer_token = NULL, thread_id = -1, "
+          + "start_time = NULL, end_time = NULL, fail_reason = NULL, "
+          + "timeout_retry_count = timeout_retry_count + #{timeoutDelta} "
+          + "WHERE process_id = #{processId} AND task_id = #{taskId} "
+          + "AND status IN ('SCHEDULED', 'ACKED') AND attempt_id = #{expectedAttemptId}"
+          + "</script>")
+  int resetTaskFenced(
+      @Param("processId") long processId,
+      @Param("taskId") int taskId,
+      @Param("expectedAttemptId") long expectedAttemptId,
+      @Param("incrementTimeoutRetry") boolean incrementTimeoutRetry);
+
+  /**
+   * Fails a {@code SCHEDULED} or {@code ACKED} task that exhausted its timeout retry budget. Must
+   * run after {@link TableRuntimeMapper#lockTableRuntimeAtEpoch}.
+   */
+  @Update(
+      "<script>"
+          + "UPDATE task_runtime SET status = 'FAILED', optimizer_token = NULL, thread_id = -1, "
+          + "end_time = #{endTime, typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter}, "
+          + "timeout_retry_count = timeout_retry_count + 1, "
+          + "fail_reason = <choose><when test='failReason != null'>"
+          + "#{failReason, jdbcType=LONGVARCHAR}"
+          + "</when><otherwise>NULL</otherwise></choose> "
+          + "WHERE process_id = #{processId} AND task_id = #{taskId} "
+          + "AND status IN ('SCHEDULED', 'ACKED') AND attempt_id = #{expectedAttemptId}"
+          + "</script>")
+  int failTimedOutTaskFenced(
+      @Param("processId") long processId,
+      @Param("taskId") int taskId,
+      @Param("expectedAttemptId") long expectedAttemptId,
+      @Param("endTime") long endTime,
+      @Param("failReason") String failReason);
+
+  /**
+   * Batch-cancels all unfinished tasks of a process in a single statement, clearing optimizer
+   * ownership. Must run after {@link TableRuntimeMapper#lockTableRuntimeAtEpoch}.
+   */
+  @Update(
+      "<script>"
+          + "UPDATE task_runtime SET status = 'CANCELED', optimizer_token = NULL, thread_id = -1, "
+          + "end_time = #{finishTime, typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter}, "
+          + "fail_reason = <choose><when test='failReason != null'>"
+          + "#{failReason, jdbcType=LONGVARCHAR}"
+          + "</when><otherwise>NULL</otherwise></choose> "
+          + "WHERE table_id = #{tableId} AND process_id = #{processId} "
+          + "AND status IN ('PLANNED', 'SCHEDULED', 'ACKED')"
+          + "</script>")
+  int cancelUnfinishedTasksFenced(
+      @Param("tableId") long tableId,
+      @Param("processId") long processId,
+      @Param("finishTime") long finishTime,
+      @Param("failReason") String failReason);
+
+  /**
+   * Idempotently raises {@code attempt_id} to align legacy {@code properties["task-attempt-id"]}
+   * values before taking over an in-flight process.
+   */
+  @Update(
+      "UPDATE task_runtime SET attempt_id = #{attemptId} "
+          + "WHERE process_id = #{processId} AND task_id = #{taskId} "
+          + "AND attempt_id < #{attemptId}")
+  int backfillTaskAttemptId(
+      @Param("processId") long processId,
+      @Param("taskId") int taskId,
+      @Param("attemptId") long attemptId);
+
+  @Select(
+      "SELECT attempt_id FROM task_runtime "
+          + "WHERE process_id = #{processId} AND task_id = #{taskId}")
+  Long selectTaskAttemptId(@Param("processId") long processId, @Param("taskId") int taskId);
+
+  @Select(
+      "SELECT timeout_retry_count FROM task_runtime "
+          + "WHERE process_id = #{processId} AND task_id = #{taskId}")
+  Integer selectTaskTimeoutRetryCount(
+      @Param("processId") long processId, @Param("taskId") int taskId);
+
   /** Optimizing TaskRuntime operation below */
   @Insert({
     "<script>",

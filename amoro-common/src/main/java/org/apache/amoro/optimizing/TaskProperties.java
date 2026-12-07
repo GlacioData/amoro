@@ -60,6 +60,9 @@ public class TaskProperties {
 
   public static final String MOVE_FILE_TO_HIVE_LOCATION = "move-files-to-hive-location";
 
+  /** Full partition display string preserved in task properties when the DB label is truncated. */
+  public static final String PARTITION_DISPLAY = "paimon.partition-display";
+
   public static String getProcessId(Map<String, String> properties) {
     String processId = properties.get(PROCESS_ID);
     if (processId == null || processId.trim().isEmpty()) {

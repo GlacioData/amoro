@@ -20,6 +20,7 @@ package org.apache.amoro.maintainer;
 
 import org.apache.amoro.config.TableConfiguration;
 
+import java.util.Collections;
 import java.util.Set;
 
 /**
@@ -60,4 +61,14 @@ public interface TableMaintainerContext {
    * @return set of Hive location paths, or empty set if not a Hive table
    */
   Set<String> getHiveLocationPaths();
+
+  /**
+   * Returns active pinned version IDs held by in-flight control-plane actions that maintenance
+   * expiration must retain.
+   *
+   * @return set of pinned version IDs, or an empty set if none are pinned
+   */
+  default Set<Long> getPinnedVersionIds() {
+    return Collections.emptySet();
+  }
 }

@@ -91,7 +91,7 @@ import java.util.stream.Collectors;
 
 /** Seven-state lifecycle. Each durable transition publishes its envelope only after commit. */
 public final class TableTransitions extends PersistentBase {
-  static final String STATE_KEY = "table_lifecycle";
+  public static final String STATE_KEY = "table_lifecycle";
   private static final String OPTIMIZER_ENGINE = "AMORO";
   private static final ReconcileResult NEXT = ReconcileResult.of(TransitionResult.UNCOMPLETED);
   private static final long ACTIVE_PATROL_NANOS = TimeUnit.SECONDS.toNanos(1);

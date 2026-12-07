@@ -82,6 +82,40 @@ public interface TableRuntimeMapper {
   @Update("UPDATE table_runtime SET shard_epoch = shard_epoch WHERE table_id = #{tableId}")
   void lockRuntimeRow(@Param("tableId") long tableId);
 
+  /**
+   * Locks the runtime row only when the table is still owned at the expected shard epoch. Callers
+   * must assert {@code affectedRows == 1} inside the same transaction before mutating child rows.
+   *
+   * <p>Uses {@code SELECT 1 ... FOR UPDATE} on MySQL and PostgreSQL so MySQL Connector/J {@code
+   * useAffectedRows=true} never misreports a matched lock as {@code 0}, and a no-op {@code UPDATE}
+   * on Derby (where {@code FOR UPDATE} cursors release row locks under read-committed scans).
+   */
+  default int lockTableRuntimeAtEpoch(long tableId, long expectedShardEpoch) {
+    Integer locked = lockTableRuntimeAtEpochInternal(tableId, expectedShardEpoch);
+    return locked == null ? 0 : locked;
+  }
+
+  @Select(
+      value =
+          "SELECT 1 FROM "
+              + TABLE_NAME
+              + " WHERE table_id = #{tableId} AND shard_epoch = #{expectedShardEpoch} FOR UPDATE",
+      databaseId = "mysql")
+  @Select(
+      value =
+          "SELECT 1 FROM "
+              + TABLE_NAME
+              + " WHERE table_id = #{tableId} AND shard_epoch = #{expectedShardEpoch} FOR UPDATE",
+      databaseId = "postgres")
+  @Update(
+      "UPDATE "
+          + TABLE_NAME
+          + " SET shard_epoch = shard_epoch "
+          + "WHERE table_id = #{tableId} AND shard_epoch = #{expectedShardEpoch}")
+  @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+  Integer lockTableRuntimeAtEpochInternal(
+      @Param("tableId") long tableId, @Param("expectedShardEpoch") long expectedShardEpoch);
+
   @Select("SELECT shard_epoch FROM table_runtime WHERE table_id = #{tableId}")
   Long selectShardEpoch(@Param("tableId") long tableId);
 

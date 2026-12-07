@@ -125,6 +125,41 @@ class TestControlPlanePersistenceStores {
           + "    summary          CLOB(64m)\n"
           + ");\n";
 
+  // Pre-009 definitions of task_runtime and table_blocker altered by the 008 -> 009 upgrade.
+  private static final String DERBY_008_OPTIMIZING_TABLES =
+      "CREATE TABLE task_runtime (\n"
+          + "    process_id      BIGINT NOT NULL,\n"
+          + "    task_id         INT NOT NULL,\n"
+          + "    retry_num       INT,\n"
+          + "    table_id        BIGINT NOT NULL,\n"
+          + "    partition_data  VARCHAR(128),\n"
+          + "    create_time     TIMESTAMP,\n"
+          + "    start_time      TIMESTAMP,\n"
+          + "    end_time        TIMESTAMP,\n"
+          + "    cost_time       BIGINT,\n"
+          + "    status          VARCHAR(16),\n"
+          + "    fail_reason     VARCHAR(4096),\n"
+          + "    optimizer_token VARCHAR(50),\n"
+          + "    thread_id       INT,\n"
+          + "    rewrite_output  BLOB,\n"
+          + "    metrics_summary CLOB(64m),\n"
+          + "    properties      CLOB(64m),\n"
+          + "    CONSTRAINT task_runtime_pk PRIMARY KEY (process_id, task_id)\n"
+          + ");\n"
+          + "\n"
+          + "CREATE TABLE table_blocker (\n"
+          + "    blocker_id        BIGINT NOT NULL GENERATED ALWAYS AS IDENTITY (START WITH 1, INCREMENT BY 1),\n"
+          + "    catalog_name      VARCHAR(64) NOT NULL,\n"
+          + "    db_name           VARCHAR(128) NOT NULL,\n"
+          + "    table_name        VARCHAR(256) NOT NULL,\n"
+          + "    operations        VARCHAR(128) NOT NULL,\n"
+          + "    create_time       TIMESTAMP DEFAULT NULL,\n"
+          + "    expiration_time   TIMESTAMP DEFAULT NULL,\n"
+          + "    properties        CLOB(64m),\n"
+          + "    prev_blocker_id   BIGINT NOT NULL DEFAULT -1,\n"
+          + "    CONSTRAINT table_blocker_pk PRIMARY KEY (blocker_id)\n"
+          + ");\n";
+
   private static final DerbyFixture DERBY = new DerbyFixture();
   private final Database database = new Database();
 
@@ -192,6 +227,61 @@ class TestControlPlanePersistenceStores {
           assertNull(row.getObject(2));
         }
       }
+    }
+  }
+
+  @Test
+  void optimizingControlPlaneDerbyMigrationUpgradesExisting008Schema() throws Exception {
+    UnpooledDataSource dataSource =
+        new UnpooledDataSource(
+            "org.apache.derby.jdbc.EmbeddedDriver",
+            "jdbc:derby:memory:optimizing-control-plane-migration;create=true",
+            null,
+            null);
+    try (Connection conn = dataSource.getConnection()) {
+      try (Reader baseline = new StringReader(DERBY_BASELINE);
+          Reader controlPlane008 =
+              Resources.getResourceAsReader("derby/upgrade-control-plane-1.0.x.sql");
+          Reader optimizingTables = new StringReader(DERBY_008_OPTIMIZING_TABLES)) {
+        runScript(conn, baseline);
+        runScript(conn, controlPlane008);
+        runScript(conn, optimizingTables);
+      }
+      try (Statement sql = conn.createStatement()) {
+        sql.executeUpdate(
+            "INSERT INTO task_runtime (process_id, task_id, retry_num, table_id, status)"
+                + " VALUES (2, 1, 0, 1, 'PLANNED')");
+      }
+      try (Reader migration009 =
+          Resources.getResourceAsReader("derby/upgrade-optimizing-control-plane-1.0.x.sql")) {
+        runScript(conn, migration009);
+      }
+      try (Statement sql = conn.createStatement();
+          ResultSet row =
+              sql.executeQuery(
+                  "SELECT attempt_id, timeout_retry_count FROM task_runtime"
+                      + " WHERE process_id = 2 AND task_id = 1")) {
+        assertTrue(row.next());
+        assertEquals(0L, row.getLong(1));
+        assertFalse(row.wasNull());
+        assertEquals(0, row.getInt(2));
+        assertFalse(row.wasNull());
+      }
+      boolean foundBlockerExpirationIndex = false;
+      try (ResultSet indexes =
+          conn.getMetaData().getIndexInfo(null, null, "TABLE_BLOCKER", false, false)) {
+        while (indexes.next()) {
+          String indexName = indexes.getString("INDEX_NAME");
+          String columnName = indexes.getString("COLUMN_NAME");
+          if ("IDX_BLOCKER_EXPIRATION".equalsIgnoreCase(indexName)
+              && "EXPIRATION_TIME".equalsIgnoreCase(columnName)) {
+            foundBlockerExpirationIndex = true;
+            break;
+          }
+        }
+      }
+      assertTrue(foundBlockerExpirationIndex, "Expected idx_blocker_expiration on table_blocker");
+      conn.commit();
     }
   }
 

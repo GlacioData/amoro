@@ -317,6 +317,8 @@ CREATE TABLE task_runtime
     rewrite_output BYTEA,
     metrics_summary TEXT,
     properties TEXT,
+    attempt_id BIGINT NOT NULL DEFAULT 0,
+    timeout_retry_count INT NOT NULL DEFAULT 0,
     PRIMARY KEY (process_id, task_id)
 );
 CREATE INDEX task_runtime_index ON task_runtime (table_id, process_id);
@@ -338,6 +340,8 @@ COMMENT ON COLUMN task_runtime.thread_id IS 'Job ID';
 COMMENT ON COLUMN task_runtime.rewrite_output IS 'Rewrite files output';
 COMMENT ON COLUMN task_runtime.metrics_summary IS 'Metrics summary';
 COMMENT ON COLUMN task_runtime.properties IS 'Task properties';
+COMMENT ON COLUMN task_runtime.attempt_id IS 'Monotonic task dispatch attempt id';
+COMMENT ON COLUMN task_runtime.timeout_retry_count IS 'Task timeout retry count';
 
 CREATE TABLE table_process_state
 (
@@ -429,6 +433,7 @@ CREATE TABLE table_blocker
     prev_blocker_id BIGSERIAL NOT NULL
 );
 CREATE UNIQUE INDEX uq_prev ON table_blocker (catalog_name, db_name, table_name, prev_blocker_id);
+CREATE INDEX idx_blocker_expiration ON table_blocker (expiration_time);
 
 COMMENT ON TABLE table_blocker IS 'Table blockers';
 COMMENT ON COLUMN table_blocker.blocker_id IS 'Blocker unique ID';

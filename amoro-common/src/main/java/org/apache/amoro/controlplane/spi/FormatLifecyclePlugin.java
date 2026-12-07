@@ -21,6 +21,8 @@ package org.apache.amoro.controlplane.spi;
 import org.apache.amoro.ActivePlugin;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
+import org.apache.amoro.config.Configurations;
+import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.process.ExecuteEngine;
 import org.apache.amoro.process.RecoverProcessFailedException;
@@ -151,4 +153,34 @@ public interface FormatLifecyclePlugin extends ActivePlugin {
    * produce {@link ExecutionMode#EXTERNAL_ASYNC_ENGINE} plans.
    */
   default void availableExecuteEngines(Collection<ExecuteEngine> allAvailableEngines) {}
+
+  /**
+   * Whether the format supports replaying a commit during recovery after an AMS restart or shard
+   * takeover without re-executing completed tasks.
+   */
+  default boolean supportsRecoveryCommitReplay() {
+    return false;
+  }
+
+  /**
+   * Whether in-flight processes of the given {@link OptimizingType} must be sealed and replanned
+   * upon recovery rather than resuming partially completed tasks.
+   */
+  default boolean supportsReplanOnRecovery(OptimizingType type) {
+    return false;
+  }
+
+  /**
+   * Whether the format supports read-only reconciliation of previously completed outputs when a
+   * FULL process is sealed during recovery.
+   */
+  default boolean supportsReadOnlyFullReconciliation() {
+    return false;
+  }
+
+  /**
+   * Initializes format-specific server runtime resources (such as thread pools or system
+   * properties) from AMS {@code serverConfigs} during startup.
+   */
+  default void initializeServerRuntime(Configurations serverConfigs) {}
 }

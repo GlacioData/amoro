@@ -67,7 +67,13 @@ public class TestDataSourceFactory {
     try (BasicDataSource ds =
         (BasicDataSource) DataSourceFactory.createDataSource(mysqlConfig(url))) {
       assertEquals(url, ds.getUrl());
-      assertTrue(ds.getTestOnBorrow());
+      assertFalse(ds.getTestOnBorrow());
+      assertTrue(ds.getTestWhileIdle());
+      assertEquals(30_000L, ds.getTimeBetweenEvictionRunsMillis());
+      assertEquals(60_000L, ds.getMinEvictableIdleTimeMillis());
+      assertEquals(
+          Math.max(3, AmoroManagementConf.DB_CONNECT_MAX_IDLE.defaultValue()),
+          ds.getNumTestsPerEvictionRun());
       assertEquals(2, ds.getValidationQueryTimeout());
       assertNull(ds.getValidationQuery());
       assertTrue(ds.getFastFailValidation());

@@ -27,6 +27,7 @@ import org.apache.amoro.exception.RuntimeStateConflictException;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
 import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
 import org.apache.amoro.server.controlplane.persistence.VersionPinStore;
+import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.persistence.NestedSqlSession;
 import org.apache.amoro.server.persistence.PersistentBase;
@@ -44,7 +45,9 @@ import org.apache.amoro.table.TableSummary;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.math.BigDecimal;
 import java.util.ArrayDeque;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
@@ -62,6 +65,15 @@ import java.util.stream.Collectors;
 public class DefaultTableRuntimeStore extends PersistentBase implements TableRuntimeStore {
   private static final Logger LOG = LoggerFactory.getLogger(DefaultTableRuntimeStore.class);
 
+  /** Control-plane state keys preserved across runtime initialization. */
+  public static final Set<String> PROTECTED_STATE_KEYS =
+      Collections.unmodifiableSet(
+          Sets.newHashSet(
+              TableTransitions.STATE_KEY,
+              VersionPinStore.STATE_KEY,
+              CommitReceiptStore.STATE_KEY,
+              ActionLaneStore.STATE_KEY));
+
   // An operation may reenter this lock from synchronizedInvoke. Releasing only the operation's
   // hold does not make handler invocation safe: handlers enter OptimizingQueue/process locks,
   // while process paths acquire the locks in the opposite process-lock -> table-lock direction.
@@ -75,6 +87,8 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
   private final NestedSqlSession.TransactionLocal<RuntimeProjection> pendingProjection =
       new NestedSqlSession.TransactionLocal<>();
   private final Map<String, TableRuntimeState> states = new ConcurrentHashMap<>();
+  private final Map<String, ParsedStateEntry> parsedStates = new ConcurrentHashMap<>();
+  private volatile CachedTableConfiguration cachedTableConfiguration;
 
   private TableRuntimeHandler runtimeHandler;
   private TableRuntime tableRuntime;
@@ -116,6 +130,35 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
     return currentMeta().getTableConfig();
   }
 
+  /**
+   * Returns a cached parsed {@link TableConfiguration} for the committed table configuration,
+   * re-parsing only when the underlying table config changes.
+   */
+  public TableConfiguration getTableConfiguration() {
+    RuntimeProjection pending = pendingProjection.get();
+    if (pending != null && pending.meta != null) {
+      return resolveTableConfiguration(pending.meta.getTableConfig());
+    }
+    Map<String, String> currentConfig = meta.getTableConfig();
+    CachedTableConfiguration cached = cachedTableConfiguration;
+    if (cached != null && cached.sourceConfig == currentConfig) {
+      return cached.configuration;
+    }
+    TableConfiguration parsed =
+        TableConfigurations.parseTableConfig(
+            currentConfig == null ? Collections.emptyMap() : currentConfig);
+    cachedTableConfiguration = new CachedTableConfiguration(currentConfig, parsed);
+    return parsed;
+  }
+
+  private TableConfiguration resolveTableConfiguration(Map<String, String> config) {
+    CachedTableConfiguration cached = cachedTableConfiguration;
+    if (cached != null && Objects.equals(cached.sourceConfig, config)) {
+      return cached.configuration;
+    }
+    return TableConfigurations.parseTableConfig(config == null ? Collections.emptyMap() : config);
+  }
+
   @Override
   public int getStatusCode() {
     return currentMeta().getStatusCode();
@@ -127,11 +170,44 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
   }
 
   @Override
+  @SuppressWarnings("unchecked")
   public <T> T getState(StateKey<T> key) {
     Preconditions.checkNotNull(key, "TableRuntime state key cannot be null");
-    TableRuntimeState tableState = currentState(key.getKey());
+    String stateKey = key.getKey();
+    RuntimeProjection pending = pendingProjection.get();
+    if (pending != null && pending.states.containsKey(stateKey)) {
+      TableRuntimeState pendingState = pending.states.get(stateKey);
+      Preconditions.checkNotNull(pendingState, "TableRuntime state %s not initialized", key);
+      return key.deserialize(pendingState.getStateValue());
+    }
+    TableRuntimeState tableState = states.get(stateKey);
     Preconditions.checkNotNull(tableState, "TableRuntime state %s not initialized", key);
-    return key.deserialize(tableState.getStateValue());
+    ParsedStateEntry cached = parsedStates.get(stateKey);
+    if (cached != null && cached.matches(key, tableState)) {
+      return (T) cached.parsedValue;
+    }
+    T parsed = key.deserialize(tableState.getStateValue());
+    if (isCacheableImmutableValue(parsed)) {
+      parsedStates.put(
+          stateKey,
+          new ParsedStateEntry(
+              key, tableState.getStateValue(), tableState.getStateVersion(), parsed));
+    }
+    return parsed;
+  }
+
+  private static boolean isCacheableImmutableValue(Object value) {
+    if (value == null) {
+      return true;
+    }
+    Class<?> type = value.getClass();
+    return type == String.class
+        || type == Long.class
+        || type == Integer.class
+        || type == Boolean.class
+        || type == Double.class
+        || type == BigDecimal.class
+        || value instanceof Enum<?>;
   }
 
   private TableRuntimeMeta currentMeta() {
@@ -182,7 +258,7 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
     Preconditions.checkState(!NestedSqlSession.hasActiveSession(), "transaction must be closed");
     OptimizingStatus previous = OptimizingStatus.ofCode(meta.getStatusCode());
     publishMeta(committed);
-    committedStates.forEach(state -> states.put(state.getStateKey(), state));
+    committedStates.forEach(this::publishStateLocked);
     TableRuntimeHandler handler = runtimeHandler;
     TableRuntime runtime = tableRuntime;
     if (handler != null && runtime != null && previous != OptimizingStatus.IDLE) {
@@ -190,12 +266,64 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
     }
   }
 
+  /**
+   * Publishes an already committed state snapshot (e.g. {@code process_id}) into the store's
+   * in-memory cache. Validates {@code tableId}, rejects version regressions, and stores a private
+   * defensive copy under {@code tableLock}.
+   *
+   * @return {@code true} if published, {@code false} if rejected as a version regression.
+   */
+  public boolean publishCommittedState(TableRuntimeState committedState) {
+    Preconditions.checkNotNull(committedState, "committedState must not be null.");
+    Preconditions.checkState(!NestedSqlSession.hasActiveSession(), "transaction must be closed");
+    tableLock.lock();
+    try {
+      return publishStateLocked(committedState);
+    } finally {
+      tableLock.unlock();
+    }
+  }
+
+  private boolean publishStateLocked(TableRuntimeState incoming) {
+    Preconditions.checkState(tableLock.isHeldByCurrentThread(), "runtime lock is required");
+    Preconditions.checkNotNull(incoming, "committedState must not be null.");
+    Preconditions.checkArgument(
+        incoming.getTableId() == tableIdentifier.getId(),
+        "State tableId %s does not match store tableId %s",
+        incoming.getTableId(),
+        tableIdentifier.getId());
+    String stateKey = incoming.getStateKey();
+    Preconditions.checkNotNull(stateKey, "stateKey must not be null.");
+    TableRuntimeState existing = states.get(stateKey);
+    if (existing != null && incoming.getStateVersion() < existing.getStateVersion()) {
+      return false;
+    }
+    states.put(stateKey, copyState(incoming));
+    parsedStates.remove(stateKey);
+    return true;
+  }
+
+  private static TableRuntimeState copyState(TableRuntimeState source) {
+    TableRuntimeState copy = new TableRuntimeState();
+    copy.setStateId(source.getStateId());
+    copy.setTableId(source.getTableId());
+    copy.setStateKey(source.getStateKey());
+    copy.setStateValue(source.getStateValue());
+    copy.setStateVersion(source.getStateVersion());
+    return copy;
+  }
+
   private void publishMeta(TableRuntimeMeta committed) {
+    Map<String, String> previousConfig = meta.getTableConfig();
+    Map<String, String> nextConfig = committed.getTableConfig();
     meta.setGroupName(committed.getGroupName());
     meta.setStatusCode(committed.getStatusCode());
     meta.setStatusCodeUpdateTime(committed.getStatusCodeUpdateTime());
     meta.setTableSummary(committed.getTableSummary());
-    meta.setTableConfig(committed.getTableConfig());
+    if (!Objects.equals(previousConfig, nextConfig)) {
+      meta.setTableConfig(nextConfig == null ? new HashMap<>() : new HashMap<>(nextConfig));
+      cachedTableConfiguration = null;
+    }
     meta.setBucketId(committed.getBucketId());
     meta.setShardEpoch(committed.getShardEpoch());
     meta.setStateVersion(committed.getStateVersion());
@@ -266,7 +394,8 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
     requiredStates.forEach(
         key -> {
           if (stateMap.containsKey(key.getKey())) {
-            states.put(key.getKey(), stateMap.get(key.getKey()));
+            states.put(key.getKey(), copyState(stateMap.get(key.getKey())));
+            parsedStates.remove(key.getKey());
             stateMap.remove(key.getKey());
           } else {
             try {
@@ -293,14 +422,13 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
                     TableRuntimeMapper.class,
                     m -> m.getState(tableIdentifier.getId(), key.getKey()));
             Preconditions.checkNotNull(state, "State %s initialize failed", key.getKey());
-            states.put(key.getKey(), state);
+            states.put(key.getKey(), copyState(state));
+            parsedStates.remove(key.getKey());
           }
         });
 
     // These rows are owned by the control-plane stores, not the format runtime's state keys.
-    stateMap.remove(VersionPinStore.STATE_KEY);
-    stateMap.remove(CommitReceiptStore.STATE_KEY);
-    stateMap.remove(ActionLaneStore.STATE_KEY);
+    PROTECTED_STATE_KEYS.forEach(stateMap::remove);
     if (!stateMap.isEmpty()) {
       LOG.warn("Found {} useless runtime states for {}", stateMap.size(), tableIdentifier);
       stateMap.forEach(
@@ -325,6 +453,38 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
     return false;
   }
 
+  private static final class CachedTableConfiguration {
+    private final Map<String, String> sourceConfig;
+    private final TableConfiguration configuration;
+
+    private CachedTableConfiguration(
+        Map<String, String> sourceConfig, TableConfiguration configuration) {
+      this.sourceConfig = sourceConfig;
+      this.configuration = configuration;
+    }
+  }
+
+  private static final class ParsedStateEntry {
+    private final StateKey<?> key;
+    private final String rawValue;
+    private final long stateVersion;
+    private final Object parsedValue;
+
+    private ParsedStateEntry(
+        StateKey<?> key, String rawValue, long stateVersion, Object parsedValue) {
+      this.key = key;
+      this.rawValue = rawValue;
+      this.stateVersion = stateVersion;
+      this.parsedValue = parsedValue;
+    }
+
+    private boolean matches(StateKey<?> requestedKey, TableRuntimeState state) {
+      return key == requestedKey
+          && stateVersion == state.getStateVersion()
+          && Objects.equals(rawValue, state.getStateValue());
+    }
+  }
+
   private static final class RuntimeProjection {
     private TableRuntimeMeta meta;
     private final Map<String, TableRuntimeState> states = new HashMap<>();
@@ -339,6 +499,7 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
     private final Map<String, Long> expectedVersions = new HashMap<>();
     private final Map<String, String> oldStates = new HashMap<>();
     private boolean metaOperation = false;
+    private boolean metaDirty = false;
 
     private final List<BiConsumer<TableRuntimeHandler, TableRuntime>> handlerCallbacks =
         Lists.newArrayList();
@@ -370,6 +531,7 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
           () -> {
             String newGroupName = updater.apply(oldMeta.getGroupName());
             oldMeta.setGroupName(newGroupName);
+            metaDirty = true;
           });
       metaOperation = true;
       return this;
@@ -382,6 +544,7 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
             OptimizingStatus originalStatus = OptimizingStatus.ofCode(oldMeta.getStatusCode());
             Integer originalStatusCode = oldMeta.getStatusCode();
             Integer newStatusCode = updater.apply(originalStatusCode);
+            metaDirty = true;
             if (Objects.equals(originalStatusCode, newStatusCode)) {
               return;
             }
@@ -397,11 +560,16 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
     public TableRuntimeOperation updateTableConfig(Consumer<Map<String, String>> updater) {
       operations.add(
           () -> {
-            TableConfiguration oldConfiguration =
-                TableConfigurations.parseTableConfig(oldMeta.getTableConfig());
-            Map<String, String> tableConfig = oldMeta.getTableConfig();
-            updater.accept(tableConfig);
-            oldMeta.setTableConfig(tableConfig);
+            Map<String, String> oldConfig = oldMeta.getTableConfig();
+            Map<String, String> newConfig =
+                oldConfig == null ? new HashMap<>() : new HashMap<>(oldConfig);
+            updater.accept(newConfig);
+            if (Objects.equals(oldConfig, newConfig)) {
+              return;
+            }
+            TableConfiguration oldConfiguration = resolveTableConfiguration(oldConfig);
+            oldMeta.setTableConfig(newConfig);
+            metaDirty = true;
             handlerCallbacks.add(
                 (handler, runtime) -> handler.handleTableChanged(runtime, oldConfiguration));
           });
@@ -416,6 +584,7 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
             TableSummary summary = oldMeta.getTableSummary();
             updater.accept(summary);
             oldMeta.setTableSummary(summary);
+            metaDirty = true;
           });
       metaOperation = true;
       return this;
@@ -428,8 +597,12 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
         boolean unlockOnCompletion = false;
         try {
           initializeWorkingSnapshot();
+          metaDirty = false;
           handlerCallbacks.clear();
           operations.forEach(Runnable::run);
+          if (!metaDirty && stateKeys.isEmpty()) {
+            return;
+          }
           RuntimeProjection projection = persist(session);
           if (session.isNested()) {
             stageProjection(projection);
@@ -485,7 +658,7 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
     private RuntimeProjection persist(NestedSqlSession session) {
       TableRuntimeMapper mapper = getMapper(session, TableRuntimeMapper.class);
       RuntimeProjection projection = new RuntimeProjection();
-      if (metaOperation) {
+      if (metaDirty) {
         long version = oldMeta.getStateVersion();
         if (mapper.updateRuntimeIfVersion(oldMeta, oldMeta.getShardEpoch(), version) != 1) {
           throw new RuntimeStateConflictException(tableIdentifier.getId(), "table_runtime");
@@ -531,7 +704,7 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
       if (projection.meta != null) {
         publishMeta(projection.meta);
       }
-      states.putAll(projection.states);
+      projection.states.values().forEach(DefaultTableRuntimeStore.this::publishStateLocked);
     }
 
     private Runnable runtimeHandlerCallback() {

@@ -199,6 +199,8 @@ CREATE TABLE task_runtime (
     rewrite_output  BLOB,
     metrics_summary CLOB,
     properties      CLOB,
+    attempt_id      BIGINT NOT NULL DEFAULT 0,
+    timeout_retry_count INT NOT NULL DEFAULT 0,
     CONSTRAINT task_runtime_pk PRIMARY KEY (process_id, task_id)
 );
 
@@ -259,6 +261,7 @@ CREATE TABLE table_blocker (
   PRIMARY KEY (blocker_id),
   CONSTRAINT prev_uq UNIQUE (catalog_name, db_name, table_name, prev_blocker_id)
 );
+CREATE INDEX idx_blocker_expiration ON table_blocker (expiration_time);
 
 CREATE TABLE http_session (
     session_id    VARCHAR(120) NOT NULL,

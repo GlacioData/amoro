@@ -110,6 +110,9 @@ table td:last-child, table th:last-child { width: 40%; word-break: break-all; }
 | self-optimizing.break-quota-limit-enabled | true | Allow the table to break the quota limit when the resource is sufficient. |
 | self-optimizing.commit-manifest-io-thread-count | 10 | Sets the size of the worker pool. The worker pool limits the number of tasks concurrently processing manifests in the base table implementation across all concurrent commit operations. |
 | self-optimizing.commit-thread-count | 10 | The number of threads that self-optimizing uses to submit results. |
+| self-optimizing.max-payload-uncompressed-bytes | 134217728 | Maximum uncompressed byte size allowed when decoding an optimizing task payload. |
+| self-optimizing.max-timeout-retry-count | 3 | Maximum number of timeout retries before failing an optimizing task. |
+| self-optimizing.memory-budget-ratio | 0.15 | Fraction of JVM max heap memory reserved for node-global optimizing planning analysis and payload budget. |
 | self-optimizing.plan-manifest-io-thread-count | 10 | Sets the size of the worker pool. The worker pool limits the number of tasks concurrently processing manifests in the base table implementation across all concurrent planning operations. |
 | self-optimizing.refresh-group-interval | 30 s | Optimizer group refresh interval. |
 | self-optimizing.runtime-data-expire-interval | 1 h | Interval between self-optimizing runtime data expiration runs. |
