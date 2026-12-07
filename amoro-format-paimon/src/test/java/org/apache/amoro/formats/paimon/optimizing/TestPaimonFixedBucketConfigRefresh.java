@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.apache.amoro.config.OptimizingConfig;
+import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.formats.paimon.PaimonCatalog;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.optimizing.commit.PaimonTableCommit;
@@ -57,8 +58,8 @@ import java.util.stream.Collectors;
 class TestPaimonFixedBucketConfigRefresh {
   @ParameterizedTest
   @ValueSource(strings = {"supported", "clustering", "dv"})
-  void publishedPlannerInputSurvivesDdlWhileNextRoundUsesCurrentPolicy(
-      String mode, @TempDir Path warehouse) throws Exception {
+  void unpublishedCommitRequiresCurrentCapabilities(String mode, @TempDir Path warehouse)
+      throws Exception {
     try (PaimonFixedBucketTestSupport fixture =
         new PaimonFixedBucketTestSupport(
             warehouse,
@@ -89,8 +90,8 @@ class TestPaimonFixedBucketConfigRefresh {
         changes.add(SchemaChange.setOption("clustering.columns", "hm"));
         changes.add(SchemaChange.setOption("clustering.incremental", "true"));
       } else if ("dv".equals(mode)) {
-        // Paimon ac223f47, schema/SchemaManager.java:1209-1229 requires this native opt-in;
-        // the separate forbidden-change test keeps the default prohibition covered.
+        // A persisted DV mode change requires the native opt-in.
+        // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/schema/SchemaManager.java#L1209-L1229
         changes.add(SchemaChange.setOption("deletion-vectors.enabled", "true"));
       }
       fixture.catalog.alterTable(fixture.identifier, changes, false);
@@ -104,7 +105,7 @@ class TestPaimonFixedBucketConfigRefresh {
               .key());
 
       // Paimon ac223f47, table/AbstractFileStoreTable.java:382-393 retains old options in
-      // copyWithLatestSchema. A new catalog load must govern only the next planning round.
+      // copyWithLatestSchema. A new catalog load exposes the options for the next plan.
       PaimonOptimizingPlanner nextPlanner = planner(refreshed, 302L, oldAnalysis);
       OptimizingPlanResult<PaimonCompactionTask> nextPlan = nextPlanner.plan();
       if ("supported".equals(mode)) {
@@ -149,22 +150,24 @@ class TestPaimonFixedBucketConfigRefresh {
           message.compactIncrement().compactAfter().stream()
               .allMatch(file -> file.schemaId() == bound.schemaId()));
       task.setOutputBytes(bytes(output));
-      new PaimonTableCommit(
+      PaimonTableCommit committer =
+          new PaimonTableCommit(
               nativeTable,
               Collections.singletonList(task),
               recovered.getCommitUser(),
-              recovered.getCommitIdentifier())
-          .commit();
+              recovered.getCommitIdentifier());
+      if (!"supported".equals(mode)) {
+        for (CommitMode commitMode : CommitMode.values()) {
+          assertThrows(OptimizingCommitException.class, () -> committer.commit(commitMode));
+        }
+        assertEquals(oldPlan.getTargetSnapshotId(), fixture.table.latestSnapshot().get().id());
+        assertEquals(rows, fixture.snapshotRows());
+        return;
+      }
+      committer.commit();
       long committed = fixture.table.latestSnapshot().get().id();
       Set<String> live = liveFiles(fixture);
-      // Paimon ac223f47, table/sink/TableCommitImpl.java:277-290 filters persisted identity.
-      // Replaying the published result must not rebind to the now unsupported/current writer.
-      new PaimonTableCommit(
-              nativeTable,
-              Collections.singletonList(task),
-              recovered.getCommitUser(),
-              recovered.getCommitIdentifier())
-          .commit(CommitMode.RECOVERY_REPLAY);
+      committer.commit(CommitMode.RECOVERY_REPLAY);
       assertEquals(committed, fixture.table.latestSnapshot().get().id());
       assertEquals(live, liveFiles(fixture));
       assertEquals(rows, fixture.snapshotRows());

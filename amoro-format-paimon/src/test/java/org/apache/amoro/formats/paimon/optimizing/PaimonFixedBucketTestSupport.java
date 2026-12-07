@@ -18,7 +18,14 @@
 
 package org.apache.amoro.formats.paimon.optimizing;
 
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 import org.apache.amoro.formats.paimon.PaimonCatalogFactory;
+import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.optimizing.commit.PaimonTableCommit;
+import org.apache.amoro.optimizing.OptimizingType;
+import org.apache.amoro.table.TableIdentifier;
+import org.apache.amoro.utils.SerializationUtil;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
@@ -33,14 +40,18 @@ import org.apache.paimon.operation.BaseAppendFileStoreWrite;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
+import org.apache.paimon.table.CatalogEnvironment;
+import org.apache.paimon.table.ExpireSnapshotsImpl;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.sink.CommitMessageSerializer;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataTypes;
 
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -49,10 +60,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /** Real fixed-bucket files shared by native-contract and later Amoro adaptation tests. */
 final class PaimonFixedBucketTestSupport implements AutoCloseable {
+  static final String COMMIT_USER = "fixed-commit-test";
+  static final long COMMIT_IDENTIFIER = 101L;
+
   final Catalog catalog;
   final Identifier identifier = Identifier.create("db", "fixed_append");
   final AppendOnlyFileStoreTable table;
@@ -211,6 +226,10 @@ final class PaimonFixedBucketTestSupport implements AutoCloseable {
   }
 
   List<String> snapshotRows() throws Exception {
+    return snapshotRows(table);
+  }
+
+  static List<String> snapshotRows(AppendOnlyFileStoreTable table) throws Exception {
     List<String> result = new ArrayList<>();
     ReadBuilder read = table.newReadBuilder();
     // Use the public snapshot scan too; direct file reads alone cannot verify publication.
@@ -230,6 +249,75 @@ final class PaimonFixedBucketTestSupport implements AutoCloseable {
     }
     Collections.sort(result);
     return result;
+  }
+
+  static PaimonFixedBucketTestSupport fixture(Path warehouse) throws Exception {
+    PaimonFixedBucketTestSupport fixture = new PaimonFixedBucketTestSupport(warehouse, true, true);
+    fixture.append(0, 1);
+    fixture.append(1, 1);
+    return fixture;
+  }
+
+  static PaimonCompactionInput input(
+      AppendOnlyFileStoreTable table,
+      List<ManifestEntry> selected,
+      String commitUser,
+      long commitIdentifier) {
+    PaimonTable wrapper = new PaimonTable(TableIdentifier.of("test", "db", "fixed_append"), table);
+    PaimonFixedBucketTask fixed =
+        PaimonFixedBucketTask.from(
+            wrapper,
+            selected,
+            table.latestSnapshot().get().id(),
+            OptimizingType.MINOR,
+            PaimonAppendRewriteOptions.from(wrapper.properties()));
+    return PaimonCompactionInput.forFixedBucket(wrapper, fixed, commitUser, "", commitIdentifier);
+  }
+
+  static PaimonCompactionTask execute(PaimonCompactionInput input) throws Exception {
+    PaimonCompactionTask task = new PaimonCompactionTask(1L, "", input, Collections.emptyMap());
+    setOutput(task, new PaimonCompactionExecutor(input).execute());
+    return task;
+  }
+
+  static void setOutput(PaimonCompactionTask task, PaimonCompactionOutput output) {
+    ByteBuffer buffer = SerializationUtil.simpleSerialize(output);
+    byte[] bytes = new byte[buffer.remaining()];
+    buffer.get(bytes);
+    task.setOutputBytes(bytes);
+  }
+
+  static CommitMessageImpl message(PaimonCompactionTask task) throws Exception {
+    PaimonCompactionOutput output = task.getOutput();
+    return (CommitMessageImpl)
+        new CommitMessageSerializer()
+            .deserialize(output.getCommitMessageVersion(), output.getCommitMessageBytes());
+  }
+
+  static PaimonTableCommit committer(
+      AppendOnlyFileStoreTable table, List<PaimonCompactionTask> tasks) {
+    return new PaimonTableCommit(table, tasks, COMMIT_USER, COMMIT_IDENTIFIER);
+  }
+
+  static Set<String> liveFileNames(PaimonFixedBucketTestSupport fixture) {
+    return fixture.units().values().stream()
+        .flatMap(List::stream)
+        .map(ManifestEntry::fileName)
+        .collect(Collectors.toSet());
+  }
+
+  static void expireBefore(AppendOnlyFileStoreTable table, long retainedSnapshot) {
+    // Paimon reference: ac223f47, paimon-core/src/main/java/org/apache/paimon/
+    // table/ExpireSnapshotsImpl.java:155-277. Real expiration removes obsolete data and manifests;
+    // an exact end-exclusive snapshot makes the race deterministic without wall-clock sleeps.
+    ExpireSnapshotsImpl expire = (ExpireSnapshotsImpl) table.newExpireSnapshots();
+    assertTrue(
+        expire.expireUntil(table.snapshotManager().earliestSnapshotId(), retainedSnapshot) > 0);
+  }
+
+  static AppendOnlyFileStoreTable withEnvironment(
+      AppendOnlyFileStoreTable table, CatalogEnvironment env) {
+    return new AppendOnlyFileStoreTable(table.fileIO(), table.location(), table.schema(), env);
   }
 
   @Override
