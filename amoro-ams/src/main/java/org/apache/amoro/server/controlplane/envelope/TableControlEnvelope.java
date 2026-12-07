@@ -19,13 +19,16 @@
 package org.apache.amoro.server.controlplane.envelope;
 
 import org.apache.amoro.controlplane.spi.TableActionClass;
+import org.apache.amoro.optimizing.OptimizingType;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingStatusProjector;
+import org.apache.amoro.server.optimizing.OptimizingStatus;
 
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
-import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** Compact per-table state. Durable fields are projected by callers after persistence commits. */
 public final class TableControlEnvelope {
@@ -40,8 +43,7 @@ public final class TableControlEnvelope {
   private static final Map<String, String> GROUP_NAMES = new ConcurrentHashMap<>();
   private static final AtomicIntegerFieldUpdater<TableControlEnvelope> ACTION_MASK =
       AtomicIntegerFieldUpdater.newUpdater(TableControlEnvelope.class, "activeActionMask");
-  private static final AtomicLongFieldUpdater<TableControlEnvelope> SPEC_GENERATION =
-      AtomicLongFieldUpdater.newUpdater(TableControlEnvelope.class, "specGeneration");
+  private static final AtomicLong MANAGED_GENERATION = new AtomicLong();
   private static final AtomicIntegerFieldUpdater<TableControlEnvelope> SCHEDULER_ID =
       AtomicIntegerFieldUpdater.newUpdater(TableControlEnvelope.class, "schedulerId");
 
@@ -51,8 +53,18 @@ public final class TableControlEnvelope {
   private volatile long shardEpoch;
   private volatile long stateVersion;
   private volatile long specGeneration;
+  private boolean managedGeneration;
   private volatile ControlPhase phase = ControlPhase.IDLE;
+  private volatile OptimizingType optimizingType;
+  private volatile int pendingUrgency;
+  private volatile OptimizingStatus projectedStatus =
+      OptimizingStatusProjector.project(ControlPhase.IDLE, null, 0);
   private volatile long activeProcessId;
+  private volatile int pendingFileCount;
+  private volatile long pendingBytes;
+  private volatile long lastPlanTimeMs;
+  private volatile long lastOptimizingTimeMs;
+  private volatile double quotaOccupancy;
   private volatile long observedVersionId = -1L;
   private volatile long observedChangeVersionId = -1L;
   private volatile long lastReconciledVersionId = -1L;
@@ -94,7 +106,7 @@ public final class TableControlEnvelope {
     return shardEpoch;
   }
 
-  public void setShardEpoch(long shardEpoch) {
+  public synchronized void setShardEpoch(long shardEpoch) {
     this.shardEpoch = shardEpoch;
   }
 
@@ -110,16 +122,93 @@ public final class TableControlEnvelope {
     return specGeneration;
   }
 
-  public long incrementSpecGeneration() {
-    return SPEC_GENERATION.incrementAndGet(this);
+  public synchronized long incrementSpecGeneration() {
+    specGeneration = managedGeneration ? MANAGED_GENERATION.incrementAndGet() : specGeneration + 1;
+    return specGeneration;
+  }
+
+  /** Allocates a node-wide generation so replacement envelopes cannot reuse detached leases. */
+  public synchronized long useManagedSpecGeneration() {
+    if (!managedGeneration) {
+      managedGeneration = true;
+      specGeneration =
+          MANAGED_GENERATION.updateAndGet(current -> Math.max(current, specGeneration) + 1);
+    }
+    return specGeneration;
   }
 
   public ControlPhase getPhase() {
     return phase;
   }
 
-  public void setPhase(ControlPhase phase) {
+  public synchronized void setPhase(ControlPhase phase) {
+    projectOptimizingState(phase, optimizingType, pendingUrgency);
+  }
+
+  public synchronized void projectOptimizingState(
+      ControlPhase phase, OptimizingType type, int urgency) {
     this.phase = Objects.requireNonNull(phase, "phase");
+    this.optimizingType = type;
+    this.pendingUrgency = urgency;
+    this.projectedStatus = OptimizingStatusProjector.project(phase, type, urgency);
+  }
+
+  /** Publishes a committed process projection only while its envelope lease is current. */
+  public synchronized boolean projectManagedProcess(
+      long generation, long epoch, long pid, ControlPhase next, OptimizingType type) {
+    if (specGeneration != generation || shardEpoch != epoch || isDetached()) {
+      return false;
+    }
+    activeProcessId = pid;
+    projectOptimizingState(next, type, 0);
+    return true;
+  }
+
+  public OptimizingType getOptimizingType() {
+    return optimizingType;
+  }
+
+  public int getPendingUrgency() {
+    return pendingUrgency;
+  }
+
+  public OptimizingStatus getProjectedStatus() {
+    return projectedStatus;
+  }
+
+  public int getPendingFileCount() {
+    return pendingFileCount;
+  }
+
+  public long getPendingBytes() {
+    return pendingBytes;
+  }
+
+  public long getLastPlanTimeMs() {
+    return lastPlanTimeMs;
+  }
+
+  public void updatePlanningSummary(int fileCount, long bytes, long planTimeMs) {
+    pendingFileCount = fileCount;
+    pendingBytes = bytes;
+    lastPlanTimeMs = planTimeMs;
+  }
+
+  public void updateDispatchPriority(long lastOptimizingTimeMs, double quotaOccupancy) {
+    this.lastOptimizingTimeMs = lastOptimizingTimeMs;
+    this.quotaOccupancy = quotaOccupancy;
+  }
+
+  public long getLastOptimizingTimeMs() {
+    return lastOptimizingTimeMs;
+  }
+
+  public double getQuotaOccupancy() {
+    return quotaOccupancy;
+  }
+
+  public long getLastOptimizedVersionId() {
+    return lastReconciledVersionId;
   }
 
   public long getActiveProcessId() {

@@ -25,6 +25,8 @@ import org.apache.amoro.controlplane.spi.ExecutionMode;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.optimizing.FormatTableAnalysis;
+import org.apache.amoro.optimizing.OptimizingType;
+import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.server.controlplane.envelope.ControlPhase;
 import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
 import org.apache.amoro.server.persistence.TableRuntimeState;
@@ -53,6 +55,11 @@ final class LifecycleCheckpoint {
   final ExecutionMode mode;
   final boolean requiresCommit;
   final boolean pendingSiblings;
+  boolean cancelRequested;
+  boolean commitOnCancel;
+  boolean recoveryReplay;
+  OptimizingType optimizingType;
+  ProcessStatus commitStatus = ProcessStatus.SUCCESS;
   private final Set<String> resolvedActions;
   FormatTableAnalysis analysis;
 
@@ -121,19 +128,26 @@ final class LifecycleCheckpoint {
   }
 
   LifecycleCheckpoint at(ControlPhase next) {
-    return new LifecycleCheckpoint(
-        next,
-        processId,
-        action,
-        pin,
-        observedBase,
-        observedChange,
-        reconciledBase,
-        reconciledChange,
-        mode,
-        requiresCommit,
-        pendingSiblings,
-        resolvedActions);
+    LifecycleCheckpoint nextCheckpoint =
+        new LifecycleCheckpoint(
+            next,
+            processId,
+            action,
+            pin,
+            observedBase,
+            observedChange,
+            reconciledBase,
+            reconciledChange,
+            mode,
+            requiresCommit,
+            pendingSiblings,
+            resolvedActions);
+    nextCheckpoint.cancelRequested = cancelRequested;
+    nextCheckpoint.commitOnCancel = commitOnCancel;
+    nextCheckpoint.recoveryReplay = recoveryReplay;
+    nextCheckpoint.optimizingType = optimizingType;
+    nextCheckpoint.commitStatus = commitStatus;
+    return nextCheckpoint;
   }
 
   LifecycleCheckpoint evaluating(TableControlEnvelope envelope) {
@@ -246,6 +260,21 @@ final class LifecycleCheckpoint {
     json.put("reconciledBase", reconciledBase);
     json.put("reconciledChange", reconciledChange);
     json.set("pin", JSON.valueToTree(pin));
+    if (cancelRequested) {
+      json.put("cancelRequested", true);
+    }
+    if (commitOnCancel) {
+      json.put("commitOnCancel", true);
+    }
+    if (optimizingType != null) {
+      json.put("optimizingType", optimizingType.name());
+    }
+    if (recoveryReplay) {
+      json.put("recoveryReplay", true);
+    }
+    if (commitStatus != ProcessStatus.SUCCESS) {
+      json.put("commitStatus", commitStatus.name());
+    }
     if (pendingSiblings) {
       json.put("pendingSiblings", true);
     }
@@ -305,6 +334,15 @@ final class LifecycleCheckpoint {
               json.path("requiresCommit").asBoolean(),
               json.path("pendingSiblings").asBoolean(),
               completed);
+      checkpoint.cancelRequested = json.path("cancelRequested").asBoolean(false);
+      checkpoint.recoveryReplay = json.path("recoveryReplay").asBoolean(false);
+      checkpoint.commitOnCancel = json.path("commitOnCancel").asBoolean(false);
+      if (json.has("optimizingType")) {
+        checkpoint.optimizingType = OptimizingType.valueOf(json.get("optimizingType").asText());
+      }
+      if (json.has("commitStatus")) {
+        checkpoint.commitStatus = ProcessStatus.valueOf(json.get("commitStatus").asText());
+      }
       checkpoint.version = state.getStateVersion();
       return checkpoint;
     } catch (Exception failure) {
