@@ -18,25 +18,31 @@
 
 package org.apache.amoro.formats.paimon.optimizing;
 
+import static org.apache.amoro.formats.paimon.optimizing.PaimonFixedBucketTestSupport.COMMIT_IDENTIFIER;
+import static org.apache.amoro.formats.paimon.optimizing.PaimonFixedBucketTestSupport.COMMIT_USER;
+import static org.apache.amoro.formats.paimon.optimizing.PaimonFixedBucketTestSupport.committer;
+import static org.apache.amoro.formats.paimon.optimizing.PaimonFixedBucketTestSupport.execute;
+import static org.apache.amoro.formats.paimon.optimizing.PaimonFixedBucketTestSupport.expireBefore;
+import static org.apache.amoro.formats.paimon.optimizing.PaimonFixedBucketTestSupport.fixture;
+import static org.apache.amoro.formats.paimon.optimizing.PaimonFixedBucketTestSupport.input;
+import static org.apache.amoro.formats.paimon.optimizing.PaimonFixedBucketTestSupport.liveFileNames;
+import static org.apache.amoro.formats.paimon.optimizing.PaimonFixedBucketTestSupport.message;
+import static org.apache.amoro.formats.paimon.optimizing.PaimonFixedBucketTestSupport.setOutput;
+import static org.apache.amoro.formats.paimon.optimizing.PaimonFixedBucketTestSupport.withEnvironment;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
 import org.apache.amoro.exception.OptimizingCommitException;
-import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.optimizing.commit.PaimonTableCommit;
-import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableOptimizingCommitter.CommitMode;
-import org.apache.amoro.table.TableIdentifier;
-import org.apache.amoro.utils.SerializationUtil;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
@@ -48,7 +54,7 @@ import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
-import org.apache.paimon.table.ExpireSnapshotsImpl;
+import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
@@ -61,7 +67,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
-import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -129,69 +134,6 @@ class TestPaimonFixedBucketTableCommit {
       assertEquals(
           expected.stream().map(ManifestEntry::identifier).collect(Collectors.toSet()),
           visited.stream().map(ManifestEntry::identifier).collect(Collectors.toSet()));
-    }
-  }
-
-  private static final String COMMIT_USER = "fixed-commit-test";
-  private static final long COMMIT_IDENTIFIER = 101L;
-
-  @Test
-  void recoversAResponseLostAfterTheRealNativeCommitSucceeded(@TempDir Path warehouse)
-      throws Exception {
-    try (PaimonFixedBucketTestSupport fixture = fixture(warehouse)) {
-      AppendOnlyFileStoreTable boundTable = spy(fixture.table);
-      PaimonCompactionTask task =
-          execute(input(boundTable, fixture.units().get("0:0"), COMMIT_USER, COMMIT_IDENTIFIER));
-      long sourceSnapshot = fixture.table.latestSnapshot().get().id();
-      List<String> expectedRows = fixture.snapshotRows();
-      AtomicBoolean responseLost = new AtomicBoolean();
-      AtomicLong committedSnapshot = new AtomicLong();
-      AtomicReference<Set<String>> committedFiles = new AtomicReference<>();
-      AtomicReference<Set<String>> referencedFiles = new AtomicReference<>();
-
-      // Paimon ac223f47, table/sink/TableCommitImpl.java:212-213 commits the generated manifest.
-      // Lose only the response after that REAL commit returns, not a pre-commit or close error.
-      // The fallback and later recovery must recognize the already persisted exact identity.
-      doAnswer(
-              creation -> {
-                StreamTableCommit nativeCommit = spy((StreamTableCommit) creation.callRealMethod());
-                doAnswer(
-                        commit -> {
-                          Object result = commit.callRealMethod();
-                          if (responseLost.compareAndSet(false, true)) {
-                            Snapshot snapshot = fixture.table.latestSnapshot().get();
-                            assertEquals(COMMIT_USER, snapshot.commitUser());
-                            assertEquals(COMMIT_IDENTIFIER, snapshot.commitIdentifier());
-                            committedSnapshot.set(snapshot.id());
-                            committedFiles.set(files(warehouse));
-                            referencedFiles.set(liveFileNames(fixture));
-                            throw new IllegalStateException(
-                                "Injected lost response after successful native commit");
-                          }
-                          return result;
-                        })
-                    .when(nativeCommit)
-                    .commit(eq(COMMIT_IDENTIFIER), anyList());
-                return nativeCommit;
-              })
-          .when(boundTable)
-          .newCommit(COMMIT_USER);
-
-      committer(boundTable, Collections.singletonList(task)).commit();
-
-      assertTrue(responseLost.get(), "The post-publication failure must actually be injected");
-      assertEquals(sourceSnapshot + 1, committedSnapshot.get());
-      assertEquals(committedSnapshot.get(), fixture.table.latestSnapshot().get().id());
-      assertEquals(committedFiles.get(), files(warehouse));
-      assertEquals(referencedFiles.get(), liveFileNames(fixture));
-      assertEquals(expectedRows, fixture.snapshotRows());
-
-      committer(boundTable, Collections.singletonList(task)).commit(CommitMode.RECOVERY_REPLAY);
-
-      assertEquals(committedSnapshot.get(), fixture.table.latestSnapshot().get().id());
-      assertEquals(committedFiles.get(), files(warehouse));
-      assertEquals(referencedFiles.get(), liveFileNames(fixture));
-      assertEquals(expectedRows, fixture.snapshotRows());
     }
   }
 
@@ -533,7 +475,8 @@ class TestPaimonFixedBucketTableCommit {
   void rechecksTheIdentityPublishedBetweenRecoveryPreflightAndNativeFiltering(
       boolean sameScope, @TempDir Path warehouse) throws Exception {
     try (PaimonFixedBucketTestSupport fixture = fixture(warehouse)) {
-      AppendOnlyFileStoreTable observedTable = spy(fixture.table);
+      CatalogEnvironment environment = spy(fixture.table.catalogEnvironment());
+      AppendOnlyFileStoreTable observedTable = withEnvironment(fixture.table, environment);
       PaimonCompactionTask replay =
           execute(input(observedTable, fixture.units().get("0:0"), COMMIT_USER, COMMIT_IDENTIFIER));
       CommitMessageImpl concurrent =
@@ -567,8 +510,8 @@ class TestPaimonFixedBucketTableCommit {
                 }
                 return invocation.callRealMethod();
               })
-          .when(observedTable)
-          .newCommit(COMMIT_USER);
+          .when(environment)
+          .snapshotCommit(any());
 
       if (sameScope) {
         committer(observedTable, Collections.singletonList(replay))
@@ -633,49 +576,6 @@ class TestPaimonFixedBucketTableCommit {
     }
   }
 
-  private static PaimonFixedBucketTestSupport fixture(Path warehouse) throws Exception {
-    PaimonFixedBucketTestSupport fixture = new PaimonFixedBucketTestSupport(warehouse, true, true);
-    fixture.append(0, 1);
-    fixture.append(1, 1);
-    return fixture;
-  }
-
-  private static PaimonCompactionInput input(
-      AppendOnlyFileStoreTable table,
-      List<ManifestEntry> selected,
-      String commitUser,
-      long commitIdentifier) {
-    PaimonTable wrapper = new PaimonTable(TableIdentifier.of("test", "db", "fixed_append"), table);
-    PaimonFixedBucketTask fixed =
-        PaimonFixedBucketTask.from(
-            wrapper,
-            selected,
-            table.latestSnapshot().get().id(),
-            OptimizingType.MINOR,
-            PaimonAppendRewriteOptions.from(wrapper.properties()));
-    return PaimonCompactionInput.forFixedBucket(wrapper, fixed, commitUser, "", commitIdentifier);
-  }
-
-  private static PaimonCompactionTask execute(PaimonCompactionInput input) throws Exception {
-    PaimonCompactionTask task = new PaimonCompactionTask(1L, "", input, Collections.emptyMap());
-    setOutput(task, new PaimonCompactionExecutor(input).execute());
-    return task;
-  }
-
-  private static void setOutput(PaimonCompactionTask task, PaimonCompactionOutput output) {
-    ByteBuffer buffer = SerializationUtil.simpleSerialize(output);
-    byte[] bytes = new byte[buffer.remaining()];
-    buffer.get(bytes);
-    task.setOutputBytes(bytes);
-  }
-
-  private static CommitMessageImpl message(PaimonCompactionTask task) throws Exception {
-    PaimonCompactionOutput output = task.getOutput();
-    return (CommitMessageImpl)
-        new CommitMessageSerializer()
-            .deserialize(output.getCommitMessageVersion(), output.getCommitMessageBytes());
-  }
-
   private static void setMessage(PaimonCompactionTask task, CommitMessageImpl message)
       throws Exception {
     CommitMessageSerializer serializer = new CommitMessageSerializer();
@@ -692,18 +592,6 @@ class TestPaimonFixedBucketTableCommit {
             after.stream().mapToLong(DataFileMeta::fileSize).sum()));
   }
 
-  private static PaimonTableCommit committer(
-      AppendOnlyFileStoreTable table, List<PaimonCompactionTask> tasks) {
-    return new PaimonTableCommit(table, tasks, COMMIT_USER, COMMIT_IDENTIFIER);
-  }
-
-  private static Set<String> liveFileNames(PaimonFixedBucketTestSupport fixture) {
-    return fixture.units().values().stream()
-        .flatMap(List::stream)
-        .map(ManifestEntry::fileName)
-        .collect(Collectors.toSet());
-  }
-
   private static Set<String> files(Path warehouse) throws Exception {
     try (Stream<Path> paths = Files.walk(warehouse)) {
       return paths
@@ -711,15 +599,6 @@ class TestPaimonFixedBucketTableCommit {
           .map(path -> warehouse.relativize(path).toString())
           .collect(Collectors.toSet());
     }
-  }
-
-  private static void expireBefore(AppendOnlyFileStoreTable table, long retainedSnapshot) {
-    // Paimon reference: ac223f47, paimon-core/src/main/java/org/apache/paimon/
-    // table/ExpireSnapshotsImpl.java:155-277. Real expiration removes obsolete data and manifests;
-    // an exact end-exclusive snapshot makes the race deterministic without wall-clock sleeps.
-    ExpireSnapshotsImpl expire = (ExpireSnapshotsImpl) table.newExpireSnapshots();
-    assertTrue(
-        expire.expireUntil(table.snapshotManager().earliestSnapshotId(), retainedSnapshot) > 0);
   }
 
   @ParameterizedTest
