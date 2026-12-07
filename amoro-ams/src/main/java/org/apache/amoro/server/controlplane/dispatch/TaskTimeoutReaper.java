@@ -19,6 +19,8 @@
 package org.apache.amoro.server.controlplane.dispatch;
 
 import org.apache.amoro.optimizing.TaskProperties;
+import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcess;
+import org.apache.amoro.server.controlplane.optimizing.ManagedTask;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.optimizing.TaskRuntime.Status;
 
@@ -34,6 +36,19 @@ public final class TaskTimeoutReaper {
   public TaskTimeoutReaper(long ackTimeoutMs, long executeTimeoutMs) {
     this.ackTimeoutMs = ackTimeoutMs;
     this.executeTimeoutMs = executeTimeoutMs;
+  }
+
+  public void reap(
+      ManagedOptimizingProcess process,
+      long now,
+      int maxTimeoutRetryCount,
+      Predicate<String> deadToken) {
+    for (ManagedTask.Attempt attempt : process.inFlightTasks()) {
+      if (shouldRetry(attempt.status, attempt.token, attempt.startTime, now, deadToken)) {
+        process.timeoutReset(
+            attempt.taskId, attempt.status, attempt.attemptId, now, maxTimeoutRetryCount);
+      }
+    }
   }
 
   public void reap(
@@ -61,9 +76,13 @@ public final class TaskTimeoutReaper {
   }
 
   private boolean shouldRetry(TaskRuntime<?> task, long now, Predicate<String> deadToken) {
-    String token = task.getToken();
-    long timeout = task.getStatus() == Status.SCHEDULED ? ackTimeoutMs : executeTimeoutMs;
-    return (timeout > 0 && task.getStartTime() > 0 && now - task.getStartTime() >= timeout)
+    return shouldRetry(task.getStatus(), task.getToken(), task.getStartTime(), now, deadToken);
+  }
+
+  private boolean shouldRetry(
+      Status status, String token, long start, long now, Predicate<String> deadToken) {
+    long timeout = status == Status.SCHEDULED ? ackTimeoutMs : executeTimeoutMs;
+    return (timeout > 0 && start > 0 && now - start >= timeout)
         || (token != null && deadToken.test(token));
   }
 

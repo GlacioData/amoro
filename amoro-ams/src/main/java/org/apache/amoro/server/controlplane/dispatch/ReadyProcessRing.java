@@ -20,6 +20,7 @@ package org.apache.amoro.server.controlplane.dispatch;
 
 import org.apache.amoro.controlplane.spi.ActionUrgency;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.server.controlplane.optimizing.ManagedReadyProcessRing;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.NestedSqlSession;
 
@@ -39,6 +40,12 @@ import java.util.concurrent.atomic.LongAdder;
 
 /** Capability-partitioned ready queues. A reservation leaves its task queued until DB commit. */
 public final class ReadyProcessRing {
+  private final ManagedReadyProcessRing managed = new ManagedReadyProcessRing();
+
+  public ManagedReadyProcessRing managed() {
+    return managed;
+  }
+
   private final Map<RingKey, PartitionRing> partitions = new ConcurrentHashMap<>();
   private final Map<String, AtomicLong> groupClocks = new ConcurrentHashMap<>();
   private final Map<Long, ProcessEntry> processes = new ConcurrentHashMap<>();

@@ -30,6 +30,7 @@ import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
 import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
 import org.apache.amoro.server.controlplane.persistence.VersionPinStore;
+import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
 import org.apache.amoro.server.persistence.NestedSqlSession;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.mapper.TableBlockerMapper;
@@ -106,12 +107,14 @@ public final class FencedCommitCoordinator extends PersistentBase {
               id,
               session -> {
                 TableProcessMeta process = process(session, tableId, processId);
-                if (process.getStatus() != ProcessStatus.RUNNING) {
-                  return terminalOutcome(process);
-                }
                 CommitReceipt receipt = freshReceipt(tableId);
                 if (receipt.isBound() && receipt.getProcessId() != processId) {
                   throw new RuntimeStateConflictException(tableId, CommitReceiptStore.STATE_KEY);
+                }
+                if (process.getStatus() != ProcessStatus.RUNNING) {
+                  return receipt.getState() == State.COMMITTED
+                      ? CommitOutcome.COMMITTED
+                      : terminalOutcome(process);
                 }
                 switch (receipt.getState()) {
                   case IN_FLIGHT:
@@ -123,20 +126,21 @@ public final class FencedCommitCoordinator extends PersistentBase {
                   default:
                     break;
                 }
-                if (receipt.isBound() && receipt.getShardEpoch() != shardEpoch) {
-                  throw new RuntimeStateConflictException(tableId, CommitReceiptStore.STATE_KEY);
-                }
+                long intentEpoch = receipt.isBound() ? receipt.getShardEpoch() : shardEpoch;
                 long now = clock.getAsLong();
                 if (draining.getAsBoolean()
+                    || TableTransitions.blocksManagedCommit(session, tableId, processId)
                     || TableBlocker.conflict(
                         BlockableOperation.OPTIMIZE,
                         getMapper(session, TableBlockerMapper.class)
                             .selectBlockers(
                                 id.getCatalog(), id.getDatabase(), id.getTableName(), now))) {
-                  receipts.markSealed(tableId, processId, shardEpoch, commitToken, now, shardEpoch);
+                  receipts.markSealed(
+                      tableId, processId, intentEpoch, commitToken, now, shardEpoch);
                   return CommitOutcome.SEALED_ABORTED;
                 }
-                receipts.markInFlight(tableId, processId, shardEpoch, commitToken, now, shardEpoch);
+                receipts.markInFlight(
+                    tableId, processId, intentEpoch, commitToken, now, shardEpoch);
                 return null;
               });
       if (admission != null) {
@@ -186,6 +190,11 @@ public final class FencedCommitCoordinator extends PersistentBase {
         && receipt.getState() == State.SEALED) {
       return CommitOutcome.SEALED_ABORTED;
     }
+    if (receipt.isBound()
+        && receipt.getProcessId() == processId
+        && receipt.getState() == State.COMMITTED) {
+      return CommitOutcome.COMMITTED;
+    }
     if (!receipt.isInFlight() || receipt.getProcessId() != processId) {
       return terminalOutcome(
           getAs(TableProcessMapper.class, mapper -> mapper.getProcessMeta(processId)));
@@ -231,8 +240,12 @@ public final class FencedCommitCoordinator extends PersistentBase {
           }
           if (receipt.getState() == State.EMPTY) {
             long intentEpoch = receipt.isBound() ? receipt.getShardEpoch() : shardEpoch;
+            String token = receipt.isBound() ? receipt.getCommitToken() : commitToken;
+            if (token == null) {
+              token = CommitReceipt.defaultCommitToken(processId);
+            }
             receipts.markSealed(
-                tableId, processId, intentEpoch, commitToken, clock.getAsLong(), shardEpoch);
+                tableId, processId, intentEpoch, token, clock.getAsLong(), shardEpoch);
           }
           return CommitOutcome.SEALED_ABORTED;
         });
@@ -249,6 +262,11 @@ public final class FencedCommitCoordinator extends PersistentBase {
             return terminalOutcome(process);
           }
           CommitReceipt receipt = freshReceipt(tableId);
+          if (receipt.isBound()
+              && receipt.getProcessId() == processId
+              && receipt.getState() == State.COMMITTED) {
+            return CommitOutcome.COMMITTED;
+          }
           if (!receipt.isInFlight() || receipt.getProcessId() != processId) {
             throw new RuntimeStateConflictException(tableId, CommitReceiptStore.STATE_KEY);
           }
@@ -265,7 +283,10 @@ public final class FencedCommitCoordinator extends PersistentBase {
                   tableId,
                   processId,
                   process.getExternalProcessIdentifier(),
-                  published ? ProcessStatus.SUCCESS : ProcessStatus.FAILED,
+                  published
+                      ? TableTransitions.committedStatus(session, tableId, processId)
+                      : TableTransitions.unpublishedStatus(
+                          session, tableId, processId, ProcessStatus.FAILED),
                   "committing",
                   process.getRetryNumber(),
                   now,
@@ -278,7 +299,9 @@ public final class FencedCommitCoordinator extends PersistentBase {
           }
           pins.removePin(tableId, processId, shardEpoch);
           lanes.removeLane(tableId, processId, shardEpoch);
-          receipts.clearTerminalReceipt(tableId, processId, intentEpoch, shardEpoch);
+          if (!TableTransitions.hasManagedCheckpoint(session, tableId, processId)) {
+            receipts.clearTerminalReceipt(tableId, processId, intentEpoch, shardEpoch);
+          }
           return outcome;
         });
   }
