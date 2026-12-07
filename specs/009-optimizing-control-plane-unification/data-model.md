@@ -123,7 +123,7 @@ erDiagram
 同步更新**初始化脚本**（`ams-{mysql,postgres,derby}-init.sql`）与**增量升级脚本**（`upgrade-control-plane-1.0.x.sql`），仅需 **2 项纯增量 DDL**（零停机、向前兼容）：
 
 1. **`table_blocker` 过期时间索引**：
-   - MySQL / Derby：`CREATE INDEX idx_blocker_expiration ON table_blocker (expiration_time);`
+   - MySQL 5.7 / Derby：`CREATE INDEX idx_blocker_expiration ON table_blocker (expiration_time);`（严禁使用 MySQL 8 专属 `CREATE INDEX IF NOT EXISTS` 或 `ALGORITHM=INSTANT` 语法，确保 Docker MySQL 5.7 实机直接执行通过）
    - PostgreSQL：初始化脚本用 `CREATE INDEX idx_blocker_expiration ON table_blocker (expiration_time);`；增量升级脚本遵循 008 规范使用 `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_blocker_expiration ON table_blocker (expiration_time);`。
 2. **`task_runtime` 64 位尝试世代与超时重试计数列**：
    - `attempt_id BIGINT NOT NULL DEFAULT 0`（对齐 `TaskRuntime` 既有 `long` 尝试号；升级接管前由 `OptimizingRecoveryCoordinator` 对全部非终态任务执行幂等回填 `attempt_id = MAX(attempt_id, parseLong(properties["task-attempt-id"]))`）

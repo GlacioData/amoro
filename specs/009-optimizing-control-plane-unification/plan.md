@@ -59,8 +59,10 @@
    - 移除组级公平 `dispatchLock`（BUG-02）与 `OptimizingCommitGuard` 持 DB 连接跨远端提交；删除 2,988 行 `OptimizingQueue.java` 与 `TableProcessExecutor` 阻塞 `Thread.sleep` 旧路径；修复改组指标错注旧组（BUG-07）与 `completeProcess` 提前置空内存句柄（BUG-03）。
 6. **`PR-13`（7 项缺陷混沌回归、反序列化安全、存量三库升级验证与全契约兼容验收）**：
    - 在 Java 11 下构建 `TestOptimizingUnificationChaosRegression`（覆盖 BUG-01~07、毒丸超时收敛、脱离重挂重叠规划与 MVCC 失权写拦截）、`TestOptimizingPayloadCodecSecurity`（Zip Bomb 与非白名单类拦截）、`TestOptimizingRecoveryCoordinator`（含存量 `attempt_id` 回填与三库恢复）、Thrift RPC 零破坏回归、`OptimizingStatus` 投影一致性测试及第三方 `ProcessFactory` 桥接回归测试。
-7. **`PR-14`（Java 11 百倍性能 / IO / 堆内存基准门禁与证据报告）**：
-   - 运行 `TestOptimizingThroughputAndMemoryBudgetBenchmark` 与 `TestControlPlaneHundredThousandTableScale`，量化验收 `SC-004` ~ `SC-006`，同步维持 5 套 TLA+ 规约 0 报错并输出实测对比报告。
+7. **`PR-14`（Java 11 百倍性能 / IO / 堆内存基准、本地全量单元回归、Docker MySQL 5.7 + 真实 Paimon 端到端实测与汇报）**：
+   - 执行全受影响模块的本地 Java 11 单元测试回归；
+   - 运行 `TestOptimizingThroughputAndMemoryBudgetBenchmark` 与 `TestControlPlaneHundredThousandTableScale`，量化验收 `SC-004` ~ `SC-006`，同步维持 5 套 TLA+ 规约 0 报错；
+   - 启动本地 Docker `mysql:5.7` 部署实库（验证 `ams-mysql-init.sql` 与增量升级脚本在 MySQL 5.7 下零语法兼容问题），本地启动真实 AMS 与 `StandaloneOptimizer`，创建并写入真实 Apache Paimon 表触发完整自优化合并，全程观测状态机流转、校验性能与数据准确性，并交付完整测试报告（`e2e-mysql57-paimon-test-report.md`）。
 
 ---
 

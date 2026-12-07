@@ -109,3 +109,33 @@ specs/009-optimizing-control-plane-unification/tla/verify-optimizing-tla.sh
 | 远端湖表提交期间持 DB 连接时长 | 秒~分钟级（`OptimizingCommitGuard`） | **0 ms** |
 | `100,000` 空闲表常驻堆内存 | `1–3 GB`（`10–30 KB/表`） | **≤ 64 MB**（单表 **≤ 384 B**，降 **30–100×**） |
 | 在途分析/载荷内存预算 | 无上限（可 OOM + 3× 解压放大） | 严格 **≤ 节点全局配置预算**，空闲后泄漏 **= 0 B** |
+
+---
+
+## 6. 验收门禁五：本地全量单元回归 + Docker MySQL 5.7 实机部署 + 真实 Apache Paimon 自优化端到端观测
+
+1. **全受影响模块本地 Java 11 单元测试回归**：
+   ```bash
+   ./mvnw test -pl amoro-common,amoro-format-lance,amoro-format-iceberg,amoro-format-mixed/amoro-mixed-hive,amoro-format-paimon,amoro-ams,amoro-optimizer/amoro-optimizer-common,amoro-optimizer/amoro-optimizer-standalone \
+     -Pskip-dashboard-build
+   ```
+2. **启动本地 Docker MySQL 5.7 并初始化 009 Schema**：
+   ```bash
+   docker run -d --name amoro-009-mysql57 \
+     -e MYSQL_ROOT_PASSWORD=amoro \
+     -e MYSQL_DATABASE=amoro \
+     -p 3307:3306 mysql:5.7 \
+     --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+
+   # 导入最新初始化 DDL，核验 MySQL 5.7 零语法错误
+   docker exec -i amoro-009-mysql57 mysql -uroot -pamoro amoro < amoro-ams/src/main/resources/mysql/ams-mysql-init.sql
+   ```
+3. **本地启动 AMS 与 StandaloneOptimizer 并接入 Apache Paimon 表**：
+   - 将本地 `conf/config.yaml` 数据源指向 `jdbc:mysql://127.0.0.1:3307/amoro`（验证 `testWhileIdle=true`、MySQL 5.7 `lockTableRuntimeAtEpoch` 与 `idx_blocker_expiration` 生效）。
+   - 启动 `AmoroServiceContainer`（HTTP `1630` / Thrift `1260` & `1261`）与 `StandaloneOptimizer`（`-a thrift://127.0.0.1:1261 -p 2 -g local`）。
+   - 在本地 Paimon Warehouse Catalog 下创建并写入多批次小文件的 Apache Paimon 表（覆盖 Append 与 Primary-Key 表场景）。
+4. **状态机流转、性能与数据准确性全程观测与汇报**：
+   - 实时采集 MySQL 5.7 中 `table_runtime`（`status_code` / `state_version` / `shard_epoch`）、`table_runtime_state`（`table_lifecycle` / `version_pins` / `commit_receipt`）、`table_process`、`task_runtime`（`status` / `attempt_id` / `timeout_retry_count`）及 AMS REST `/api/ams/v1/tables/.../optimizing-processes` 响应；
+   - 确认状态机完整经历 `IDLE -> EVALUATING -> IDLE(PENDING) -> PLANNING -> EXECUTING -> COMMITTING -> IDLE` 且与 `OptimizingStatus` 单向投影 100% 吻合；
+   - 核对优化前后 Paimon 表文件数收敛、总行数与主键/列值校验和 100% 一致、空闲阶段 MySQL 5.7 写入 QPS 归零、以及 `pollTask` / 规划 / 提交延迟数据；
+   - 汇总全部本地单测回归、基准数据、状态机观测轨迹与准确性核验结论至 `specs/009-optimizing-control-plane-unification/e2e-mysql57-paimon-test-report.md` 汇报审阅。
