@@ -171,6 +171,12 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
     return currentMeta().getStatusCodeUpdateTime();
   }
 
+  /** @return a defensive snapshot of the committed runtime summary, if initialized. */
+  public TableSummary getTableSummary() {
+    TableSummary summary = currentMeta().getTableSummary();
+    return summary == null ? null : summary.copy();
+  }
+
   @Override
   public <T> T getState(StateKey<T> key) {
     Preconditions.checkNotNull(key, "TableRuntime state key cannot be null");

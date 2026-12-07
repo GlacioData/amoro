@@ -57,6 +57,7 @@ import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.controlplane.spi.VersionPin;
 import org.apache.amoro.exception.PersistenceException;
+import org.apache.amoro.optimizing.FormatTableAnalysis;
 import org.apache.amoro.optimizing.RewriteFilesInput;
 import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
@@ -66,9 +67,18 @@ import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.ProcessStatusInfo;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.server.controlplane.ControlPlaneDerbyFixture;
+import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator;
 import org.apache.amoro.server.controlplane.dispatch.ReadyProcessRing;
+import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
 import org.apache.amoro.server.controlplane.envelope.ControlPhase;
 import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
+import org.apache.amoro.server.controlplane.optimizing.ManagedProcessFinalizer;
+import org.apache.amoro.server.controlplane.optimizing.ManagedReadyProcessRing;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingRecoveryCoordinator;
+import org.apache.amoro.server.controlplane.optimizing.OwnerReconciler;
+import org.apache.amoro.server.controlplane.optimizing.PlanningAdmissionCoordinator;
+import org.apache.amoro.server.controlplane.optimizing.PlanningMemoryBudget;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneEntry;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
 import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
@@ -79,12 +89,26 @@ import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxSchedul
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler.ReconcileResult;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.NestedSqlSession;
+import org.apache.amoro.server.persistence.SqlSessionFactoryProvider;
+import org.apache.amoro.server.persistence.TableRuntimeMeta;
 import org.apache.amoro.server.persistence.TableRuntimeState;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableBlockerMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
 import org.apache.amoro.server.process.TableProcessMeta;
+import org.apache.amoro.server.table.DefaultTableRuntime;
+import org.apache.amoro.server.table.DefaultTableRuntimeStore;
 import org.apache.amoro.server.table.blocker.TableBlocker;
+import org.apache.amoro.table.FormatPendingInput;
+import org.apache.amoro.table.StateKey;
+import org.apache.amoro.table.health.TableAnalysisKey;
+import org.apache.amoro.table.health.TableHealthDetails;
+import org.apache.ibatis.executor.statement.StatementHandler;
+import org.apache.ibatis.mapping.MappedStatement;
+import org.apache.ibatis.plugin.Interceptor;
+import org.apache.ibatis.plugin.Intercepts;
+import org.apache.ibatis.plugin.Invocation;
+import org.apache.ibatis.plugin.Signature;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.junit.jupiter.api.AfterEach;
@@ -93,6 +117,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -730,6 +756,396 @@ class TestTableLifecycleController {
     assertNull(derby.process(processId));
   }
 
+  @Test
+  void managedIdleEvaluationNoOpExecutesZeroDatabaseWritesAndReconcilesNewSnapshots()
+      throws Exception {
+    IdleWriteSpy writeSpy = IdleWriteSpy.register();
+    ServerTableIdentifier managedId =
+        derby.createTable("managed-idle-zero-write", TableFormat.PAIMON, EPOCH);
+    TableRuntimeMeta meta =
+        derby.read(TableRuntimeMapper.class, mapper -> mapper.selectRuntime(managedId.getId()));
+    List<StateKey<?>> requiredStates = new ArrayList<>(DefaultTableRuntime.REQUIRED_STATES);
+    requiredStates.add(DefaultTableRuntime.DEFAULT_PENDING_INPUT_KEY);
+    DefaultTableRuntimeStore runtimeStore =
+        new DefaultTableRuntimeStore(managedId, meta, requiredStates, Collections.emptyList());
+
+    AtomicLong currentSnapshot = new AtomicLong(41L);
+    @SuppressWarnings("unchecked")
+    AmoroTable<Object> managedTarget = mock(AmoroTable.class);
+    when(managedTarget.id()).thenReturn(managedId.getIdentifier());
+    when(managedTarget.format()).thenReturn(TableFormat.PAIMON);
+    when(managedTarget.properties())
+        .thenReturn(Collections.singletonMap("self-optimizing.group", "group"));
+    when(managedTarget.currentAnalysisKey(any()))
+        .thenAnswer(invocation -> Optional.of(idleAnalysisKey(managedId, currentSnapshot.get())));
+
+    DefaultTableRuntime managedRuntime = new DefaultTableRuntime(runtimeStore, () -> managedTarget);
+    runtimeStore.setTableRuntime(managedRuntime);
+    managedRuntime.enableManagedLifecycle();
+    managedRuntime.refresh(managedTarget);
+
+    TableControlEnvelope managedEnvelope = new TableControlEnvelope(managedId.getId(), (byte) 1);
+    managedEnvelope.setShardEpoch(EPOCH);
+    managedEnvelope.setGroupName("group");
+    managedEnvelope.observeVersions(41L, -1L);
+    managedEnvelope.bindRuntimeProjection(runtimeStore::publishControlProjection);
+    managedEnvelope.bindRuntimeProcessProjection(managedRuntime::publishManagedProcessId);
+
+    FencedCommitCoordinator commits = new FencedCommitCoordinator(receipts, pins, lanes);
+    ManagedReadyProcessRing managedReady = new ManagedReadyProcessRing();
+    PlanningMemoryBudget budget = new PlanningMemoryBudget(16L * 1024L * 1024L);
+    PlanningAdmissionCoordinator planning = new PlanningAdmissionCoordinator(budget, managedReady);
+    OwnerReconciler owners = new OwnerReconciler(receipts, System::currentTimeMillis);
+    ManagedProcessFinalizer finalizer = new ManagedProcessFinalizer(commits, receipts, pins, lanes);
+    OptimizingRecoveryCoordinator recovery =
+        new OptimizingRecoveryCoordinator(
+            managedReady, budget, receipts, finalizer, System::currentTimeMillis);
+    OptimizingGroupCoordinator managedGroup =
+        new OptimizingGroupCoordinator(
+            "group",
+            new OptimizingGroupCoordinator.Config(2, 1, 3, 0, false, null),
+            planning,
+            managedReady,
+            owners,
+            recovery,
+            new TaskTimeoutReaper(60_000L, 60_000L),
+            commits,
+            finalizer);
+
+    AtomicInteger evalAllCalls = new AtomicInteger();
+    AtomicBoolean managedDue = new AtomicBoolean();
+    FormatLifecyclePlugin managedPlugin = mock(FormatLifecyclePlugin.class);
+    when(managedPlugin.supportedActionClasses(TableFormat.PAIMON))
+        .thenReturn(Collections.singleton(TableActionClass.REWRITE_DATA));
+    when(managedPlugin.conflictPolicy(TableFormat.PAIMON)).thenCallRealMethod();
+    when(managedPlugin.evaluateAll(any()))
+        .thenAnswer(
+            invocation -> {
+              evalAllCalls.incrementAndGet();
+              long snap = currentSnapshot.get();
+              FormatTableAnalysis reusable =
+                  idleAnalysis(managedId, idleAnalysisKey(managedId, snap), snap);
+              return Collections.singletonList(
+                  TableActionEvaluation.notNecessary(
+                      TableVersionStamp.singleDomain(snap, 100L), 10L, reusable));
+            });
+
+    TableTransitions managedTransitions =
+        new TableTransitions(
+            pins,
+            lanes,
+            receipts,
+            commits,
+            external,
+            pools,
+            name -> engine,
+            TimeUnit.MINUTES.toNanos(1));
+    AtomicReference<TableLifecycleController> managedBinding = new AtomicReference<>();
+    AtomicReference<Throwable> managedFailure = new AtomicReference<>();
+    try (SingleFlightMailBoxScheduler managedScheduler =
+        new SingleFlightMailBoxScheduler(
+            1,
+            scheduled -> {
+              try {
+                Either<ControlFailure, ReconcileResult> outcome =
+                    managedBinding.get().reconcile(scheduled);
+                if (outcome.isLeft() && outcome.getLeft().getCause() != null) {
+                  managedFailure.set(outcome.getLeft().getCause());
+                }
+                return outcome;
+              } catch (Throwable failure) {
+                managedFailure.set(failure);
+                throw failure;
+              }
+            },
+            System::nanoTime,
+            new long[] {TimeUnit.MILLISECONDS.toNanos(10)})) {
+      TableLifecycleController managedController =
+          new TableLifecycleController(
+              managedEnvelope,
+              managedRuntime,
+              managedPlugin,
+              () -> managedTarget,
+              localEpoch::get,
+              () -> managedDue.getAndSet(false),
+              e -> managedScheduler.wakeUp(e, 0),
+              managedTransitions);
+      managedController.bindOptimizingGroup(managedGroup, null, () -> true);
+      managedBinding.set(managedController);
+      managedRuntime.bindManagedEvaluation(
+          () -> {
+            managedDue.set(true);
+            managedController.beginEvaluationRequest();
+            managedScheduler.wakeUp(managedEnvelope, 0);
+          },
+          timeoutMillis -> {
+            managedDue.set(true);
+            long targetVersion = managedController.beginEvaluationRequest();
+            managedScheduler.wakeUp(managedEnvelope, 0);
+            return managedController.awaitEvaluationRequest(targetVersion, timeoutMillis);
+          });
+
+      // Step 1: First evaluation of snapshot 41 persists summary + reconciledBase=41 once.
+      managedScheduler.registerAndWake(managedEnvelope);
+      awaitCondition(
+          managedEnvelope,
+          managedFailure,
+          () ->
+              managedEnvelope.getLastReconciledVersionId() == 41L
+                  && managedEnvelope.getPhase() == ControlPhase.IDLE);
+
+      long runtimeVersionAt41 =
+          derby
+              .read(TableRuntimeMapper.class, m -> m.selectRuntime(managedId.getId()))
+              .getStateVersion();
+      TableRuntimeState lifecycleStateAt41 =
+          derby.read(
+              TableRuntimeMapper.class,
+              m -> m.getState(managedId.getId(), TableTransitions.STATE_KEY));
+      assertNotNull(lifecycleStateAt41);
+      long lifecycleVersionAt41 = lifecycleStateAt41.getStateVersion();
+
+      // Step 2: 50 repeated idle evaluations (25 via requestManagedEvaluation + 25 timer due) must
+      // perform ZERO DB writes and keep both table_runtime and table_lifecycle versions unchanged.
+      writeSpy.resetAndEnable();
+      evalAllCalls.set(0);
+      try {
+        for (int i = 0; i < 25; i++) {
+          assertTrue(managedRuntime.requestManagedEvaluationAndAwait(5_000L));
+          awaitCondition(
+              managedEnvelope,
+              managedFailure,
+              () -> managedEnvelope.getPhase() == ControlPhase.IDLE);
+        }
+        int afterRequests = evalAllCalls.get();
+        assertTrue(afterRequests >= 25, "Expected >= 25 evaluation passes, got " + afterRequests);
+        for (int i = 0; i < 25; i++) {
+          int before = evalAllCalls.get();
+          managedDue.set(true);
+          managedScheduler.wakeUp(managedEnvelope, 0);
+          awaitCondition(
+              managedEnvelope,
+              managedFailure,
+              () -> evalAllCalls.get() > before && managedEnvelope.getPhase() == ControlPhase.IDLE);
+        }
+        // Also let nextCheckDelayMillis (10 ms) auto-trigger evaluateAfterMs without manual
+        // wakeups.
+        int autoTimerTarget = evalAllCalls.get() + 5;
+        awaitCondition(
+            managedEnvelope,
+            managedFailure,
+            () ->
+                evalAllCalls.get() >= autoTimerTarget
+                    && managedEnvelope.getPhase() == ControlPhase.IDLE);
+        assertTrue(evalAllCalls.get() >= 55);
+        assertEquals(0, writeSpy.executorUpdateCount());
+        assertEquals(0, writeSpy.statementUpdateCount());
+      } finally {
+        writeSpy.disable();
+      }
+      assertEquals(
+          runtimeVersionAt41,
+          derby
+              .read(TableRuntimeMapper.class, m -> m.selectRuntime(managedId.getId()))
+              .getStateVersion());
+      assertEquals(
+          lifecycleVersionAt41,
+          derby
+              .read(
+                  TableRuntimeMapper.class,
+                  m -> m.getState(managedId.getId(), TableTransitions.STATE_KEY))
+              .getStateVersion());
+
+      // Step 3: A genuinely new snapshot (42) returning notNecessary persists reconciledBase=42
+      // once, then 25 subsequent idle timer re-evaluations on snapshot 42 perform ZERO DB writes.
+      writeSpy.resetAndEnable();
+      evalAllCalls.set(0);
+      try {
+        currentSnapshot.set(42L);
+        managedRuntime.refresh(managedTarget);
+        managedEnvelope.observeVersions(42L, -1L);
+        assertTrue(managedRuntime.requestManagedEvaluationAndAwait(5_000L));
+        awaitCondition(
+            managedEnvelope,
+            managedFailure,
+            () ->
+                managedEnvelope.getLastReconciledVersionId() == 42L
+                    && managedEnvelope.getPhase() == ControlPhase.IDLE);
+        assertEquals(
+            lifecycleVersionAt41 + 1L,
+            derby
+                .read(
+                    TableRuntimeMapper.class,
+                    m -> m.getState(managedId.getId(), TableTransitions.STATE_KEY))
+                .getStateVersion());
+        long runtimeVersionAt42 =
+            derby
+                .read(TableRuntimeMapper.class, m -> m.selectRuntime(managedId.getId()))
+                .getStateVersion();
+        long lifecycleVersionAt42 = lifecycleVersionAt41 + 1L;
+        assertEquals(runtimeVersionAt41 + 1L, runtimeVersionAt42);
+
+        writeSpy.resetAndEnable();
+        evalAllCalls.set(0);
+        for (int i = 0; i < 25; i++) {
+          assertTrue(managedRuntime.requestManagedEvaluationAndAwait(5_000L));
+          awaitCondition(
+              managedEnvelope,
+              managedFailure,
+              () -> managedEnvelope.getPhase() == ControlPhase.IDLE);
+        }
+        assertTrue(evalAllCalls.get() >= 25);
+        assertEquals(0, writeSpy.executorUpdateCount());
+        assertEquals(0, writeSpy.statementUpdateCount());
+        assertEquals(
+            runtimeVersionAt42,
+            derby
+                .read(TableRuntimeMapper.class, m -> m.selectRuntime(managedId.getId()))
+                .getStateVersion());
+        assertEquals(
+            lifecycleVersionAt42,
+            derby
+                .read(
+                    TableRuntimeMapper.class,
+                    m -> m.getState(managedId.getId(), TableTransitions.STATE_KEY))
+                .getStateVersion());
+      } finally {
+        writeSpy.disable();
+      }
+    } finally {
+      managedGroup.close();
+    }
+  }
+
+  private static TableAnalysisKey idleAnalysisKey(ServerTableIdentifier id, long snapshotId) {
+    return new TableAnalysisKey(
+        String.valueOf(id.getId()),
+        TableFormat.PAIMON,
+        snapshotId,
+        TableAnalysisKey.NO_CHANGE_SNAPSHOT,
+        1L,
+        "fp",
+        "test-health-v1",
+        TableAnalysisKey.NO_BASELINE,
+        TableAnalysisKey.NO_BASELINE_TIME);
+  }
+
+  private static FormatTableAnalysis idleAnalysis(
+      ServerTableIdentifier id, TableAnalysisKey key, long fileCount) {
+    FormatPendingInput input =
+        new FormatPendingInput() {
+          @Override
+          public long getDataFileSize() {
+            return fileCount * 1024L;
+          }
+
+          @Override
+          public int getDataFileCount() {
+            return (int) fileCount;
+          }
+
+          @Override
+          public int getHealthScore() {
+            return 100;
+          }
+
+          @Override
+          public int getTotalFileCount() {
+            return (int) fileCount;
+          }
+
+          @Override
+          public long getTotalFileSize() {
+            return fileCount * 1024L;
+          }
+        };
+    TableHealthDetails details =
+        new TableHealthDetails(
+            key.getFormulaVersion(),
+            key.getSnapshotId(),
+            null,
+            key.getSchemaId(),
+            key.getScoringConfigFingerprint(),
+            key.encoded(),
+            Collections.emptyList(),
+            Collections.singletonMap("tableId", String.valueOf(id.getId())),
+            Collections.emptyList());
+    return new FormatTableAnalysis() {
+      @Override
+      public TableAnalysisKey key() {
+        return key;
+      }
+
+      @Override
+      public FormatPendingInput pendingInput() {
+        return input;
+      }
+
+      @Override
+      public TableHealthDetails healthDetails() {
+        return details;
+      }
+    };
+  }
+
+  @Intercepts({
+    @Signature(
+        type = org.apache.ibatis.executor.Executor.class,
+        method = "update",
+        args = {MappedStatement.class, Object.class}),
+    @Signature(
+        type = StatementHandler.class,
+        method = "update",
+        args = {Statement.class})
+  })
+  public static final class IdleWriteSpy implements Interceptor {
+    private static final IdleWriteSpy INSTANCE = new IdleWriteSpy();
+    private final AtomicBoolean active = new AtomicBoolean();
+    private final AtomicInteger executorUpdates = new AtomicInteger();
+    private final AtomicInteger statementUpdates = new AtomicInteger();
+
+    static IdleWriteSpy register() {
+      org.apache.ibatis.session.Configuration config =
+          SqlSessionFactoryProvider.getInstance().get().getConfiguration();
+      synchronized (IdleWriteSpy.class) {
+        if (config.getInterceptors().stream().noneMatch(i -> i instanceof IdleWriteSpy)) {
+          config.addInterceptor(INSTANCE);
+        }
+      }
+      return INSTANCE;
+    }
+
+    void resetAndEnable() {
+      executorUpdates.set(0);
+      statementUpdates.set(0);
+      active.set(true);
+    }
+
+    void disable() {
+      active.set(false);
+    }
+
+    int executorUpdateCount() {
+      return executorUpdates.get();
+    }
+
+    int statementUpdateCount() {
+      return statementUpdates.get();
+    }
+
+    @Override
+    public Object intercept(Invocation invocation) throws Throwable {
+      if (active.get()) {
+        if (invocation.getTarget() instanceof StatementHandler) {
+          statementUpdates.incrementAndGet();
+        } else {
+          executorUpdates.incrementAndGet();
+        }
+      }
+      return invocation.proceed();
+    }
+  }
+
   private void start() {
     envelope.observeVersions(41, -1);
     assertTrue(scheduler.register(envelope));
@@ -785,6 +1201,14 @@ class TestTableLifecycleController {
   }
 
   private void await(BooleanSupplier condition) throws InterruptedException {
+    awaitCondition(envelope, lastFailure, condition);
+  }
+
+  private void awaitCondition(
+      TableControlEnvelope targetEnvelope,
+      AtomicReference<Throwable> failureRef,
+      BooleanSupplier condition)
+      throws InterruptedException {
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
     while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
       Thread.sleep(5);
@@ -792,10 +1216,10 @@ class TestTableLifecycleController {
     if (!condition.getAsBoolean()) {
       throw new AssertionError(
           "Lifecycle transition timed out: "
-              + envelope.diagnosticSnapshot()
+              + targetEnvelope.diagnosticSnapshot()
               + ", visited="
               + visited,
-          lastFailure.get());
+          failureRef.get());
     }
   }
 }

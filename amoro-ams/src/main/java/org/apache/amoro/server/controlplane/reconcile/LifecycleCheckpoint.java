@@ -63,6 +63,7 @@ final class LifecycleCheckpoint {
   private final Set<String> resolvedActions;
   FormatTableAnalysis analysis;
   boolean forceEvaluation;
+  boolean persistedEvaluating;
   long evaluationRequestVersion;
 
   private LifecycleCheckpoint(
@@ -354,6 +355,7 @@ final class LifecycleCheckpoint {
         checkpoint.commitStatus = ProcessStatus.valueOf(json.get("commitStatus").asText());
       }
       checkpoint.version = state.getStateVersion();
+      checkpoint.persistedEvaluating = checkpoint.phase == ControlPhase.EVALUATING;
       return checkpoint;
     } catch (Exception failure) {
       throw new IllegalStateException(

@@ -386,7 +386,13 @@ public final class TableTransitions extends PersistentBase {
       if (table.retiring) {
         if (current.processId == 0) {
           if (current.phase != ControlPhase.IDLE) {
-            advance(table, current.idle(true));
+            if (table.group != null
+                && current.phase == ControlPhase.EVALUATING
+                && !current.persistedEvaluating) {
+              settleIdleInMemory(table, current.idle(false), current.version);
+            } else {
+              advance(table, current.idle(true));
+            }
           }
           return ReconcileResult.of(TransitionResult.COMPLETED);
         }
@@ -478,7 +484,13 @@ public final class TableTransitions extends PersistentBase {
           LifecycleCheckpoint evaluating = current.evaluating(table.envelope);
           evaluating.forceEvaluation = table.group != null && due;
           evaluating.evaluationRequestVersion = observedEvalRequest;
-          advance(table, evaluating);
+          if (table.group != null) {
+            evaluating.version = current.version;
+            evaluating.persistedEvaluating = false;
+            project(table, evaluating);
+          } else {
+            advance(table, evaluating);
+          }
           settleEvalRequest = false;
           return NEXT;
         case EVALUATING:
@@ -554,6 +566,26 @@ public final class TableTransitions extends PersistentBase {
             .setLatestEvaluatedNeedOptimizing(!evaluations.isEmpty());
       }
       boolean evaluateAgain = retry;
+      boolean optimizingAllowed = table.group == null || table.optimizingAllowed.getAsBoolean();
+      boolean alreadyReconciledIdle =
+          table.group != null
+              && !current.persistedEvaluating
+              && optimizingAllowed
+              && !evaluateAgain
+              && evaluations.isEmpty()
+              && current.observedBase == current.reconciledBase
+              && current.observedChange == current.reconciledChange
+              && !current.pendingSiblings
+              && isPendingSummaryCleared((DefaultTableRuntime) table.runtime)
+              && ((DefaultTableRuntime) table.runtime).getOptimizingStatus()
+                  == OptimizingStatus.IDLE;
+      if (alreadyReconciledIdle) {
+        settleIdleInMemory(table, current.idle(true), current.version);
+        table.recordIdleCheck();
+        return table.envelope.hasVersionChanged()
+            ? NEXT
+            : ReconcileResult.after(TransitionResult.COMPLETED, delay);
+      }
       ReconcileResult result =
           transaction.execute(
               id,
@@ -633,10 +665,25 @@ public final class TableTransitions extends PersistentBase {
       if (result != null) {
         return result;
       }
+      if (table.group != null
+          && !current.persistedEvaluating
+          && table.checkpoint.phase == ControlPhase.EVALUATING) {
+        settleIdleInMemory(table, current.idle(false), current.version);
+        if (!evaluations.isEmpty() && delay >= coldPatrolNanos) {
+          delay = ACTIVE_PATROL_NANOS;
+        }
+        if (delay > 0L && delay < coldPatrolNanos) {
+          long delayMillis = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(delay));
+          table.evaluateAfterMs =
+              Math.min(table.evaluateAfterMs, System.currentTimeMillis() + delayMillis);
+        }
+      }
       if (current.pendingSiblings && !evaluations.isEmpty()) {
         delay = Math.min(delay, ACTIVE_PATROL_NANOS);
       }
-      return ReconcileResult.after(TransitionResult.COMPLETED, delay);
+      return table.envelope.hasVersionChanged()
+          ? NEXT
+          : ReconcileResult.after(TransitionResult.COMPLETED, delay);
     } finally {
       table.settleEvaluationRequest(current.evaluationRequestVersion);
     }
@@ -1071,9 +1118,22 @@ public final class TableTransitions extends PersistentBase {
     CommitPublicationProbe probe = table.plugin.publicationProbe(table.runtime.getFormat());
     AtomicReference<ProcessStatus> completed = new AtomicReference<>();
     AtomicLong terminalWriteStart = new AtomicLong();
+    java.util.concurrent.atomic.AtomicBoolean probeRecorded =
+        new java.util.concurrent.atomic.AtomicBoolean();
     FencedCommitCoordinator.TerminalWriter finishPublication =
         (session, status, reason) -> {
           terminalWriteStart.set(System.nanoTime());
+          completed.set(finish(table, session, status, reason));
+        };
+    FencedCommitCoordinator.TerminalWriter finishProbe =
+        (session, status, reason) -> {
+          terminalWriteStart.set(System.nanoTime());
+          NestedSqlSession.registerAfterCommit(
+              () -> {
+                if (probeRecorded.compareAndSet(false, true)) {
+                  table.recordProbeResolution();
+                }
+              });
           completed.set(finish(table, session, status, reason));
         };
     CommitOutcome outcome;
@@ -1082,7 +1142,7 @@ public final class TableTransitions extends PersistentBase {
       if (current.phase == ControlPhase.RECONCILING_COMMIT || receipt.isInFlight()) {
         outcome =
             commits.reconcileInFlightCommit(
-                id, current.processId, epoch, target, probe, finishPublication);
+                id, current.processId, epoch, target, probe, finishProbe);
       } else {
         if (!current.requiresCommit && current.action != null && !current.recoveryReplay) {
           return finish(table, current.commitStatus, null);
@@ -1208,8 +1268,9 @@ public final class TableTransitions extends PersistentBase {
       }
     }
     if (completed.get() != null) {
-      if (outcome == CommitOutcome.RECONCILED_PUBLISHED
-          || outcome == CommitOutcome.RECONCILED_NOT_PUBLISHED) {
+      if ((outcome == CommitOutcome.RECONCILED_PUBLISHED
+              || outcome == CommitOutcome.RECONCILED_NOT_PUBLISHED)
+          && probeRecorded.compareAndSet(false, true)) {
         table.recordProbeResolution();
       }
       return completed.get() == ProcessStatus.SUCCESS || current.cancelRequested
@@ -2002,6 +2063,7 @@ public final class TableTransitions extends PersistentBase {
       throw new RuntimeStateConflictException(id, STATE_KEY);
     }
     next.version = version + 1;
+    next.persistedEvaluating = next.phase == ControlPhase.EVALUATING;
     NestedSqlSession.registerAfterCommit(() -> project(table, next));
     projectStatusCode(
         session,
@@ -2016,6 +2078,23 @@ public final class TableTransitions extends PersistentBase {
 
   long coldPatrolNanos() {
     return coldPatrolNanos;
+  }
+
+  private static boolean isPendingSummaryCleared(DefaultTableRuntime runtime) {
+    try {
+      TableSummary summary = runtime.getCurrentTableSummary();
+      return summary == null
+          || (summary.getPendingFileCount() == 0 && summary.getPendingFileSize() == 0L);
+    } catch (RuntimeException unavailable) {
+      return true;
+    }
+  }
+
+  private static void settleIdleInMemory(
+      TableLifecycleController table, LifecycleCheckpoint settled, long preservedVersion) {
+    settled.version = preservedVersion;
+    settled.persistedEvaluating = false;
+    project(table, settled);
   }
 
   private static void project(TableLifecycleController table, LifecycleCheckpoint checkpoint) {

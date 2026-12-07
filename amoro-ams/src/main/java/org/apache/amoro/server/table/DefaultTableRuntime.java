@@ -282,6 +282,13 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
     return OptimizingStatus.ofCode(getStatusCode());
   }
 
+  /** @return a defensive snapshot of the current persisted table summary, if available. */
+  public TableSummary getCurrentTableSummary() {
+    return store() instanceof DefaultTableRuntimeStore
+        ? ((DefaultTableRuntimeStore) store()).getTableSummary()
+        : null;
+  }
+
   /**
    * Notify the optimizing metrics after a status-code update has been committed to the store.
    * Invoked from the store's status-change handler callback; no-op when the committed update didn't
@@ -414,8 +421,14 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
               if (!Objects.equals(currentAnalysisKey, analysis.key())) {
                 return;
               }
-              persistFullTableSummary(
-                  analysis.pendingInput(), analysis.healthDetails(), clearPendingSummary);
+              if (tableSummaryChanged(
+                  getCurrentTableSummary(),
+                  analysis.pendingInput(),
+                  analysis.healthDetails(),
+                  clearPendingSummary)) {
+                persistFullTableSummary(
+                    analysis.pendingInput(), analysis.healthDetails(), clearPendingSummary);
+              }
               if (recordRuntimeHealth(analysis)) {
                 refreshSummaryMetrics(analysis.pendingInput(), analysis);
               }
@@ -1564,6 +1577,31 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
               summary.setPendingFileCount(0);
             })
         .commit();
+  }
+
+  private boolean tableSummaryChanged(
+      TableSummary existing,
+      FormatPendingInput tableSummary,
+      TableHealthDetails healthDetails,
+      boolean clearPendingSummary) {
+    if (existing == null) {
+      return true;
+    }
+    TableSummary candidate = existing.copy();
+    updateFullSummary(candidate, tableSummary, healthDetails);
+    if (clearPendingSummary) {
+      candidate.setPendingFileSize(0L);
+      candidate.setPendingFileCount(0);
+    }
+    return existing.getTotalFileSize() != candidate.getTotalFileSize()
+        || existing.getTotalFileCount() != candidate.getTotalFileCount()
+        || existing.getHealthScore() != candidate.getHealthScore()
+        || existing.getSmallFileScore() != candidate.getSmallFileScore()
+        || existing.getEqualityDeleteScore() != candidate.getEqualityDeleteScore()
+        || existing.getPositionalDeleteScore() != candidate.getPositionalDeleteScore()
+        || existing.getPendingFileSize() != candidate.getPendingFileSize()
+        || existing.getPendingFileCount() != candidate.getPendingFileCount()
+        || !Objects.equals(existing.getHealthDetails(), candidate.getHealthDetails());
   }
 
   private void updateFullSummary(

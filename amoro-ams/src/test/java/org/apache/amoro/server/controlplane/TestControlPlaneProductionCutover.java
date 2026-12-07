@@ -328,8 +328,7 @@ class TestControlPlaneProductionCutover {
         assertEquals(Snapshot.CommitKind.COMPACT, snapshot.commitKind());
         assertTrue(runtime.getLastOptimizedSnapshotId() >= 0L);
         assertEquals(
-            Arrays.asList("EVALUATING", "PENDING", "PLANNING", "EXECUTING", "COMMITTING", "IDLE"),
-            probe.phases);
+            Arrays.asList("PENDING", "PLANNING", "EXECUTING", "COMMITTING", "IDLE"), probe.phases);
         assertEquals(
             1L, gauge(OptimizerGroupMetrics.OPTIMIZER_GROUP_IDLE_TABLES.getName(), groupTag));
 

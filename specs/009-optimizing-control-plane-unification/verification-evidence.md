@@ -21,7 +21,7 @@
 
 - **Branch**: `feat/ams-optimizing-control-plane`
 - **Verification Runtime**: Oracle JDK `11.0.28+12-LTS-279` (macOS aarch64), Maven `3.9.11` (offline reactor `-o -B -ntp`)
-- **Source Compatibility**: Strict JDK 8 stdlib API compliance (`0` JDK 9+ stdlib leaks across all `257` existing/added `.java` files in `50443105a..working`; `0` missing Apache License 2.0 headers; `0` Checkstyle violations across all modules)
+- **Source Compatibility**: Strict JDK 8 stdlib API compliance (`0` JDK 9+ stdlib leaks across all `258` existing/added `.java` files in `50443105a..working`; `0` missing Apache License 2.0 headers; `0` Checkstyle violations across all modules)
 
 ---
 
@@ -76,23 +76,23 @@ bash specs/009-optimizing-control-plane-unification/tla/verify-optimizing-tla.sh
 
 ## 4. Gate 4 — 100k-Table Performance, IO & Memory Budget Benchmarks (JDK 11)
 
-Measured post-final-edit by `TestOptimizingThroughputAndMemoryBudgetBenchmark` (`6/6 PASS` in `2.846 s`) and `TestControlPlaneHundredThousandTableScale` (`4/4 PASS` in `1.518 s`):
+Measured post-final-edit by `TestOptimizingThroughputAndMemoryBudgetBenchmark` (`6/6 PASS` in `2.82 s`) and `TestControlPlaneHundredThousandTableScale` (`4/4 PASS` in `0.925 s`):
 
 | Dimension | Legacy Baseline (`OptimizingQueue`) | Spec 009 Hard Gate | Real Measured Result (JDK 11.0.28) | Improvement |
 | :--- | :--- | :--- | :--- | :--- |
-| **100,000 idle tables retained heap** | `1–3 GB` (`10–30 KB/table`) | `<= 64 MiB` (`<= 384 B/table`) | **`24,407,696 B` (`244.08 B/table`, allocated `324.41 B/table`)**; scale suite: **`32,576,608 B` (`325.77 B/table`, allocated `359.38 B/table`)** | **40×–122× lower memory** |
-| **Idle patrol DB writes & steady reads** | `~3,333 writes/s + ~8,333 reads/s` | `0` DB writes (`>= 100×` drop) | **`0` DB writes, `0` JDBC writes, `0` steady DB reads** across `5,100` idle reconciles | **∞ / >100× IO reduction** |
-| **100k tables / 1,000 ready `pollTask` P99** | Worst-case `3,000 ms` (fair lock + `tryLock(10ms)`) | `< 10 ms` (`>= 100×` faster) | **P50 `0.5900 ms`, P95 `2.4328 ms`, P99 `7.1157 ms`** (`2.9497 ms` in scale suite); **`5,416.03 polls/s`**, **`16,248.08 ops/s`** | **420×–1,017× lower P99** |
+| **100,000 idle tables retained heap** | `1–3 GB` (`10–30 KB/table`) | `<= 64 MiB` (`<= 384 B/table`) | **`24,404,544 B` (`244.05 B/table`, allocated `324.41 B/table`)**; scale suite: **`32,575,792 B` (`325.76 B/table`, allocated `359.38 B/table`)** | **40×–122× lower memory** |
+| **Idle patrol DB writes & steady reads** | `~3,333 writes/s + ~8,333 reads/s` | `0` DB writes (`>= 100×` drop) | **`0` DB writes, `0` JDBC writes, `0` steady DB reads** across `5,100` idle reconciles + **0 DB writes** on 55+ timer/`requestManagedEvaluation` no-op cycles (`TestTableLifecycleController`) | **∞ / >100× IO reduction** |
+| **100k tables / 1,000 ready `pollTask` P99** | Worst-case `3,000 ms` (fair lock + `tryLock(10ms)`) | `< 10 ms` (`>= 100×` faster) | **P50 `0.6710 ms`, P95 `3.2086 ms`, P99 `6.9039 ms`** (`3.0584 ms` in scale suite); **`4,375.99 polls/s`**, **`13,127.97 ops/s`** | **434×–980× lower P99** |
 | **Batch cancel `M = 500` tasks SQL count** | `500` per-row `UPDATE` SQLs | `1` fenced batch `UPDATE` SQL | **`1` SQL** (`m4_batch_cancel_sql_count = 1`, `m4_batch_cancel_jdbc_count = 1`; `3` total process lifecycle updates) | **500× fewer task-cancel SQLs** |
-| **DB connection hold during remote commit** | Seconds–minutes (`OptimizingCommitGuard`) | `0 ms` | **`0.0000 ms`**, `0` active conns, `0` DBCP2 `getNumActive()` observed during `269.87 ms` remote commit | **100% eliminated** |
-| **`PlanningMemoryBudget` & 48 MiB streaming codec** | Unbounded OOM + 3× `unGzip` heap spike | `<=` node budget, `0 B` leak, bounded stream | **Peak `476,561 B <= 2 MiB`**, **`0 B` leak** (analysis/payload/total across real `OptimizingGroupCoordinator` waves); `48 MiB` GZIP (`142,178 B` compressed) decoded in **`31,456 B` decode alloc / `3,145,728 B` heap** inside `-Xmx32m` subprocess | **>50×–100× decode peak drop** |
-| **External maintenance tracking (500 jobs)** | 500 sleeping threads (`Thread.sleep`) | 0 sleeping threads | **500/500 completed in `210.32 ms`** with `0` blocking sleep threads | **∞ thread reduction** |
+| **DB connection hold during remote commit** | Seconds–minutes (`OptimizingCommitGuard`) | `0 ms` | **`0.0000 ms`**, `0` active conns, `0` DBCP2 `getNumActive()` observed during `272.19 ms` remote commit | **100% eliminated** |
+| **`PlanningMemoryBudget` & 48 MiB streaming codec** | Unbounded OOM + 3× `unGzip` heap spike | `<=` node budget, `0 B` leak, bounded stream | **Peak `463,312 B <= 2 MiB`**, **`0 B` leak** (analysis/payload/total across real `OptimizingGroupCoordinator` waves); `48 MiB` GZIP (`142,178 B` compressed) decoded in **`31,432 B` decode alloc / `3,145,728 B` heap** inside `-Xmx32m` subprocess | **>50×–100× decode peak drop** |
+| **External maintenance tracking (500 jobs)** | 500 sleeping threads (`Thread.sleep`) | 0 sleeping threads | **500/500 completed in `235.70 ms`** with `0` blocking sleep threads | **∞ thread reduction** |
 
 ---
 
-## 5. Gate 5A — Full 8-Module Local Java 11 Unit Test Regression (Phase 1 Baseline + Post-Final-Edit Targeted Re-Verification)
+## 5. Gate 5A — Full 8-Module Local Java 11 Unit Test Regression (Phase 1 Baseline + Post-Final-Edit Re-Verification)
 
-Post-final-edit re-verification after the `OptimizingControlPlaneRuntime` / `PR-14` follow-up fixes passed **`302/302`** targeted tests with **`0` failures / `0` errors / `0` skipped** (`91/91` across the 8 gate suites, `8/8` `TestLanceFormatLifecyclePlugin`, `191/191` across 20 control-plane/optimizing suites, and `12/12` `TestOptimizingRecoveryWithMySQL`) and `0` Checkstyle violations. The full 8-module unfiltered Phase 1 sweep executed prior to the follow-up pass:
+Post-final-edit re-verification after the live MySQL 5.7 zero-write idle `IDLE -> EVALUATING -> IDLE` + `TableSummary` deduplication fixes passed **`255/255`** tests with **`0` failures / `0` errors / `0` skipped** (`235/235` across the 19 `amoro-ams` suites + `8/8` `TestLanceFormatLifecyclePlugin` + `12/12` `TestOptimizingRecoveryWithMySQL`) and `0` Checkstyle violations across all 6+ reactor modules. The full 8-module unfiltered Phase 1 sweep executed prior to the follow-up passes:
 
 | Module | Tests Run | Passed | Failed | Errors | Skipped | Status |
 | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
