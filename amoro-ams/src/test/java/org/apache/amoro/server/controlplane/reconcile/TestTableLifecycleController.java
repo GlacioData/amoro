@@ -102,7 +102,9 @@ import org.apache.amoro.server.table.blocker.TableBlocker;
 import org.apache.amoro.table.FormatPendingInput;
 import org.apache.amoro.table.StateKey;
 import org.apache.amoro.table.health.TableAnalysisKey;
+import org.apache.amoro.table.health.TableHealthComponent;
 import org.apache.amoro.table.health.TableHealthDetails;
+import org.apache.amoro.table.health.TableHealthStructure;
 import org.apache.ibatis.executor.statement.StatementHandler;
 import org.apache.ibatis.mapping.MappedStatement;
 import org.apache.ibatis.plugin.Interceptor;
@@ -813,6 +815,7 @@ class TestTableLifecycleController {
             finalizer);
 
     AtomicInteger evalAllCalls = new AtomicInteger();
+    AtomicLong evaluatedAtMillis = new AtomicLong(1_000L);
     AtomicBoolean managedDue = new AtomicBoolean();
     FormatLifecyclePlugin managedPlugin = mock(FormatLifecyclePlugin.class);
     when(managedPlugin.supportedActionClasses(TableFormat.PAIMON))
@@ -824,7 +827,12 @@ class TestTableLifecycleController {
               evalAllCalls.incrementAndGet();
               long snap = currentSnapshot.get();
               FormatTableAnalysis reusable =
-                  idleAnalysis(managedId, idleAnalysisKey(managedId, snap), snap);
+                  idleAnalysis(
+                      managedId,
+                      idleAnalysisKey(managedId, snap),
+                      snap,
+                      evaluatedAtMillis.incrementAndGet(),
+                      "0");
               return Collections.singletonList(
                   TableActionEvaluation.notNecessary(
                       TableVersionStamp.singleDomain(snap, 100L), 10L, reusable));
@@ -940,6 +948,14 @@ class TestTableLifecycleController {
         assertTrue(evalAllCalls.get() >= 55);
         assertEquals(0, writeSpy.executorUpdateCount());
         assertEquals(0, writeSpy.statementUpdateCount());
+        assertTrue(
+            managedRuntime
+                    .getRuntimeHealthSnapshot()
+                    .get()
+                    .getHealthDetails()
+                    .getStructure()
+                    .getEvaluatedAtMillis()
+                >= 1_055L);
       } finally {
         writeSpy.disable();
       }
@@ -957,7 +973,9 @@ class TestTableLifecycleController {
               .getStateVersion());
 
       // Step 3: A genuinely new snapshot (42) returning notNecessary persists reconciledBase=42
-      // once, then 25 subsequent idle timer re-evaluations on snapshot 42 perform ZERO DB writes.
+      // once, then 25 subsequent idle timer re-evaluations on snapshot 42 with brand-new
+      // TableHealthDetails/TableHealthStructure instances and advancing evaluatedAtMillis perform
+      // ZERO DB writes and leave table_runtime.state_version unchanged.
       writeSpy.resetAndEnable();
       evalAllCalls.set(0);
       try {
@@ -984,6 +1002,13 @@ class TestTableLifecycleController {
                 .getStateVersion();
         long lifecycleVersionAt42 = lifecycleVersionAt41 + 1L;
         assertEquals(runtimeVersionAt41 + 1L, runtimeVersionAt42);
+        long evaluatedAt42 =
+            managedRuntime
+                .getRuntimeHealthSnapshot()
+                .get()
+                .getHealthDetails()
+                .getStructure()
+                .getEvaluatedAtMillis();
 
         writeSpy.resetAndEnable();
         evalAllCalls.set(0);
@@ -997,6 +1022,14 @@ class TestTableLifecycleController {
         assertTrue(evalAllCalls.get() >= 25);
         assertEquals(0, writeSpy.executorUpdateCount());
         assertEquals(0, writeSpy.statementUpdateCount());
+        assertTrue(
+            managedRuntime
+                    .getRuntimeHealthSnapshot()
+                    .get()
+                    .getHealthDetails()
+                    .getStructure()
+                    .getEvaluatedAtMillis()
+                > evaluatedAt42);
         assertEquals(
             runtimeVersionAt42,
             derby
@@ -1008,6 +1041,40 @@ class TestTableLifecycleController {
                 .read(
                     TableRuntimeMapper.class,
                     m -> m.getState(managedId.getId(), TableTransitions.STATE_KEY))
+                .getStateVersion());
+
+        // Step 4: A semantic change inside TableHealthStructure (affectedUnits) DOES persist once,
+        // while subsequent no-op updates differing only in evaluatedAtMillis execute ZERO writes.
+        FormatTableAnalysis semanticChange =
+            idleAnalysis(
+                managedId,
+                idleAnalysisKey(managedId, 42L),
+                42L,
+                evaluatedAtMillis.incrementAndGet(),
+                "1");
+        assertTrue(managedRuntime.updateTableSummaryIfCurrent(semanticChange));
+        assertTrue(writeSpy.executorUpdateCount() >= 1);
+        assertEquals(
+            runtimeVersionAt42 + 1L,
+            derby
+                .read(TableRuntimeMapper.class, m -> m.selectRuntime(managedId.getId()))
+                .getStateVersion());
+
+        writeSpy.resetAndEnable();
+        FormatTableAnalysis repeatSemantic =
+            idleAnalysis(
+                managedId,
+                idleAnalysisKey(managedId, 42L),
+                42L,
+                evaluatedAtMillis.incrementAndGet(),
+                "1");
+        assertTrue(managedRuntime.updateTableSummaryIfCurrent(repeatSemantic));
+        assertEquals(0, writeSpy.executorUpdateCount());
+        assertEquals(0, writeSpy.statementUpdateCount());
+        assertEquals(
+            runtimeVersionAt42 + 1L,
+            derby
+                .read(TableRuntimeMapper.class, m -> m.selectRuntime(managedId.getId()))
                 .getStateVersion());
       } finally {
         writeSpy.disable();
@@ -1031,7 +1098,11 @@ class TestTableLifecycleController {
   }
 
   private static FormatTableAnalysis idleAnalysis(
-      ServerTableIdentifier id, TableAnalysisKey key, long fileCount) {
+      ServerTableIdentifier id,
+      TableAnalysisKey key,
+      long fileCount,
+      long evaluatedAtMillis,
+      String affectedUnits) {
     FormatPendingInput input =
         new FormatPendingInput() {
           @Override
@@ -1059,17 +1130,42 @@ class TestTableLifecycleController {
             return fileCount * 1024L;
           }
         };
+    TableHealthStructure structure =
+        new TableHealthStructure(
+            "APPEND",
+            "COMPLETE",
+            evaluatedAtMillis,
+            9_000L,
+            Long.toString(fileCount),
+            affectedUnits,
+            "0",
+            Collections.singletonList(
+                new TableHealthStructure.Band(
+                    "SIZE_0",
+                    "0",
+                    "1024",
+                    Long.toString(fileCount),
+                    Long.toString(fileCount * 1024L),
+                    null)),
+            Collections.emptyList());
     TableHealthDetails details =
         new TableHealthDetails(
-            key.getFormulaVersion(),
-            key.getSnapshotId(),
-            null,
-            key.getSchemaId(),
-            key.getScoringConfigFingerprint(),
-            key.encoded(),
-            Collections.emptyList(),
-            Collections.singletonMap("tableId", String.valueOf(id.getId())),
-            Collections.emptyList());
+                key.getFormulaVersion(),
+                key.getSnapshotId(),
+                null,
+                key.getSchemaId(),
+                key.getScoringConfigFingerprint(),
+                key.encoded(),
+                Collections.singletonList(
+                    new TableHealthComponent(
+                        "SMALL_FILE",
+                        100,
+                        100,
+                        "MIN",
+                        Collections.singletonMap("files", Long.toString(fileCount)))),
+                Collections.singletonMap("tableId", String.valueOf(id.getId())),
+                Collections.emptyList())
+            .withStructure(structure);
     return new FormatTableAnalysis() {
       @Override
       public TableAnalysisKey key() {

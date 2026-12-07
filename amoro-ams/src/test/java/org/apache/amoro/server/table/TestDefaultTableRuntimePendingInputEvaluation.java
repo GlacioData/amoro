@@ -39,7 +39,9 @@ import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.server.optimizing.OptimizingProcess;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.table.health.TableAnalysisKey;
+import org.apache.amoro.table.health.TableHealthComponent;
 import org.apache.amoro.table.health.TableHealthDetails;
+import org.apache.amoro.table.health.TableHealthStructure;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -47,6 +49,7 @@ import org.junit.Test;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -756,6 +759,231 @@ public class TestDefaultTableRuntimePendingInputEvaluation extends AMSTableTestB
     when(process.getPlanTime()).thenReturn(planTime);
     when(process.getStatus()).thenReturn(ProcessStatus.SUCCESS);
     return process;
+  }
+
+  @Test
+  public void testHealthDetailsSemanticallyEqualIgnoresEvaluatedAtMillis() {
+    TableHealthStructure baseStructure =
+        new TableHealthStructure(
+            "APPEND",
+            "COMPLETE",
+            1_000L,
+            9_000L,
+            "10",
+            "2",
+            "1",
+            Collections.singletonList(
+                new TableHealthStructure.Band("SIZE_0", "0", "1024", "10", "10240", "2")),
+            Collections.singletonList(
+                new TableHealthStructure.Problem(
+                    "p=1", 0, "SMALL_FILES", "SEVERE", "10", "10240", "2", null)));
+    List<TableHealthComponent> components =
+        Collections.singletonList(
+            new TableHealthComponent(
+                "SMALL_FILE", 80, 100, "MIN", Collections.singletonMap("files", "10")));
+    Map<String, String> metrics = Collections.singletonMap("files", "10");
+    List<String> reasons = Collections.singletonList("SMALL_FILES");
+    TableHealthDetails baseline =
+        new TableHealthDetails("v3", 10L, 11L, 1L, "fp", "key-10", components, metrics, reasons)
+            .withStructure(baseStructure);
+
+    TableHealthDetails advancedTimestamp =
+        new TableHealthDetails("v3", 10L, 11L, 1L, "fp", "key-10", components, metrics, reasons)
+            .withStructure(
+                new TableHealthStructure(
+                    "APPEND",
+                    "COMPLETE",
+                    99_999L,
+                    9_000L,
+                    "10",
+                    "2",
+                    "1",
+                    Collections.singletonList(
+                        new TableHealthStructure.Band("SIZE_0", "0", "1024", "10", "10240", "2")),
+                    Collections.singletonList(
+                        new TableHealthStructure.Problem(
+                            "p=1", 0, "SMALL_FILES", "SEVERE", "10", "10240", "2", null))));
+
+    Assert.assertTrue(DefaultTableRuntime.healthDetailsSemanticallyEqual(null, null));
+    Assert.assertFalse(DefaultTableRuntime.healthDetailsSemanticallyEqual(baseline, null));
+    Assert.assertFalse(DefaultTableRuntime.healthDetailsSemanticallyEqual(null, baseline));
+    Assert.assertTrue(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(baseline, advancedTimestamp));
+    Assert.assertNotEquals(baseline, advancedTimestamp);
+
+    // Every semantic field difference in TableHealthDetails and TableHealthStructure must return
+    // false.
+    Assert.assertFalse(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(baseline, baseline.withStructure(null)));
+    Assert.assertFalse(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(
+            baseline,
+            new TableHealthDetails("v4", 10L, 11L, 1L, "fp", "key-10", components, metrics, reasons)
+                .withStructure(baseStructure)));
+    Assert.assertFalse(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(
+            baseline,
+            new TableHealthDetails("v3", 11L, 11L, 1L, "fp", "key-10", components, metrics, reasons)
+                .withStructure(baseStructure)));
+    Assert.assertFalse(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(
+            baseline,
+            new TableHealthDetails("v3", 10L, 12L, 1L, "fp", "key-10", components, metrics, reasons)
+                .withStructure(baseStructure)));
+    Assert.assertFalse(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(
+            baseline,
+            new TableHealthDetails("v3", 10L, 11L, 2L, "fp", "key-10", components, metrics, reasons)
+                .withStructure(baseStructure)));
+    Assert.assertFalse(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(
+            baseline,
+            new TableHealthDetails(
+                    "v3", 10L, 11L, 1L, "fp2", "key-10", components, metrics, reasons)
+                .withStructure(baseStructure)));
+    Assert.assertFalse(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(
+            baseline,
+            new TableHealthDetails("v3", 10L, 11L, 1L, "fp", "key-11", components, metrics, reasons)
+                .withStructure(baseStructure)));
+    Assert.assertFalse(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(
+            baseline,
+            new TableHealthDetails(
+                    "v3", 10L, 11L, 1L, "fp", "key-10", Collections.emptyList(), metrics, reasons)
+                .withStructure(baseStructure)));
+    Assert.assertFalse(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(
+            baseline,
+            new TableHealthDetails(
+                    "v3", 10L, 11L, 1L, "fp", "key-10", components, Collections.emptyMap(), reasons)
+                .withStructure(baseStructure)));
+    Assert.assertFalse(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(
+            baseline,
+            new TableHealthDetails(
+                    "v3",
+                    10L,
+                    11L,
+                    1L,
+                    "fp",
+                    "key-10",
+                    components,
+                    metrics,
+                    Collections.emptyList())
+                .withStructure(baseStructure)));
+    Assert.assertFalse(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(
+            baseline,
+            baseline.withStructure(
+                new TableHealthStructure(
+                    "APPEND",
+                    "COMPLETE",
+                    1_000L,
+                    9_001L,
+                    "10",
+                    "2",
+                    "1",
+                    baseStructure.getBands(),
+                    baseStructure.getProblems()))));
+    Assert.assertFalse(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(
+            baseline,
+            baseline.withStructure(
+                new TableHealthStructure(
+                    "PRIMARY_KEY",
+                    "COMPLETE",
+                    1_000L,
+                    9_000L,
+                    "10",
+                    "2",
+                    "1",
+                    baseStructure.getBands(),
+                    baseStructure.getProblems()))));
+    Assert.assertFalse(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(
+            baseline,
+            baseline.withStructure(
+                new TableHealthStructure(
+                    "APPEND",
+                    "PARTIAL",
+                    1_000L,
+                    9_000L,
+                    "10",
+                    "2",
+                    "1",
+                    baseStructure.getBands(),
+                    baseStructure.getProblems()))));
+    Assert.assertFalse(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(
+            baseline,
+            baseline.withStructure(
+                new TableHealthStructure(
+                    "APPEND",
+                    "COMPLETE",
+                    1_000L,
+                    9_000L,
+                    "11",
+                    "2",
+                    "1",
+                    baseStructure.getBands(),
+                    baseStructure.getProblems()))));
+    Assert.assertFalse(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(
+            baseline,
+            baseline.withStructure(
+                new TableHealthStructure(
+                    "APPEND",
+                    "COMPLETE",
+                    1_000L,
+                    9_000L,
+                    "10",
+                    "3",
+                    "1",
+                    baseStructure.getBands(),
+                    baseStructure.getProblems()))));
+    Assert.assertFalse(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(
+            baseline,
+            baseline.withStructure(
+                new TableHealthStructure(
+                    "APPEND",
+                    "COMPLETE",
+                    1_000L,
+                    9_000L,
+                    "10",
+                    "2",
+                    "2",
+                    baseStructure.getBands(),
+                    baseStructure.getProblems()))));
+    Assert.assertFalse(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(
+            baseline,
+            baseline.withStructure(
+                new TableHealthStructure(
+                    "APPEND",
+                    "COMPLETE",
+                    1_000L,
+                    9_000L,
+                    "10",
+                    "2",
+                    "1",
+                    Collections.emptyList(),
+                    baseStructure.getProblems()))));
+    Assert.assertFalse(
+        DefaultTableRuntime.healthDetailsSemanticallyEqual(
+            baseline,
+            baseline.withStructure(
+                new TableHealthStructure(
+                    "APPEND",
+                    "COMPLETE",
+                    1_000L,
+                    9_000L,
+                    "10",
+                    "2",
+                    "1",
+                    baseStructure.getBands(),
+                    Collections.emptyList()))));
   }
 
   private FormatTableAnalysis publishAnalysis(DefaultTableRuntime runtime, TableAnalysisKey key) {

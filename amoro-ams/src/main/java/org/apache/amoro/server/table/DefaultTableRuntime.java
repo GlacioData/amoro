@@ -50,6 +50,7 @@ import org.apache.amoro.table.TableRuntimeStore.TableRuntimeOperation;
 import org.apache.amoro.table.TableSummary;
 import org.apache.amoro.table.health.TableAnalysisKey;
 import org.apache.amoro.table.health.TableHealthDetails;
+import org.apache.amoro.table.health.TableHealthStructure;
 import org.apache.amoro.table.health.TableHealthSupport;
 import org.apache.amoro.utils.SnowflakeIdGenerator;
 import org.slf4j.Logger;
@@ -1601,7 +1602,46 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
         || existing.getPositionalDeleteScore() != candidate.getPositionalDeleteScore()
         || existing.getPendingFileSize() != candidate.getPendingFileSize()
         || existing.getPendingFileCount() != candidate.getPendingFileCount()
-        || !Objects.equals(existing.getHealthDetails(), candidate.getHealthDetails());
+        || !healthDetailsSemanticallyEqual(
+            existing.getHealthDetails(), candidate.getHealthDetails());
+  }
+
+  static boolean healthDetailsSemanticallyEqual(TableHealthDetails a, TableHealthDetails b) {
+    if (a == b) {
+      return true;
+    }
+    if (a == null || b == null) {
+      return false;
+    }
+    return Objects.equals(a.getFormulaVersion(), b.getFormulaVersion())
+        && Objects.equals(a.getSnapshotId(), b.getSnapshotId())
+        && Objects.equals(a.getChangeSnapshotId(), b.getChangeSnapshotId())
+        && Objects.equals(a.getSchemaId(), b.getSchemaId())
+        && Objects.equals(a.getScoringConfigFingerprint(), b.getScoringConfigFingerprint())
+        && Objects.equals(a.getEvaluationKey(), b.getEvaluationKey())
+        && Objects.equals(a.getComponents(), b.getComponents())
+        && Objects.equals(a.getMetrics(), b.getMetrics())
+        && Objects.equals(a.getReasonCodes(), b.getReasonCodes())
+        && healthStructureSemanticallyEqual(a.getStructure(), b.getStructure());
+  }
+
+  private static boolean healthStructureSemanticallyEqual(
+      TableHealthStructure a, TableHealthStructure b) {
+    if (a == b) {
+      return true;
+    }
+    if (a == null || b == null) {
+      return false;
+    }
+    // evaluatedAtMillis is volatile wall-clock observation time and must not dirty table_summary.
+    return a.getSnapshotTimeMillis() == b.getSnapshotTimeMillis()
+        && Objects.equals(a.getTableShape(), b.getTableShape())
+        && Objects.equals(a.getAvailability(), b.getAvailability())
+        && Objects.equals(a.getTotalUnits(), b.getTotalUnits())
+        && Objects.equals(a.getAffectedUnits(), b.getAffectedUnits())
+        && Objects.equals(a.getSevereUnits(), b.getSevereUnits())
+        && Objects.equals(a.getBands(), b.getBands())
+        && Objects.equals(a.getProblems(), b.getProblems());
   }
 
   private void updateFullSummary(
