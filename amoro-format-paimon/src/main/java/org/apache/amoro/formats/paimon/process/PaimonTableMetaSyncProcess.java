@@ -1,0 +1,160 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.amoro.formats.paimon.process;
+
+import org.apache.amoro.Action;
+import org.apache.amoro.AmoroTable;
+import org.apache.amoro.PaimonActions;
+import org.apache.amoro.TableRuntime;
+import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.PaimonTableCreationTime;
+import org.apache.amoro.maintainer.ExternalTableMetadataSnapshot;
+import org.apache.amoro.maintainer.ExternalTableMetadataSyncer;
+import org.apache.amoro.process.LocalExecutionEngine;
+import org.apache.amoro.process.LocalProcess;
+import org.apache.amoro.process.TableProcess;
+import org.apache.amoro.table.descriptor.AMSColumnInfo;
+import org.apache.amoro.utils.JacksonUtil;
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.table.FileStoreTable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+
+/**
+ * Local maintenance process that synchronizes Paimon table metadata, schema, bucket topology, and
+ * creation time into AMS via {@link ExternalTableMetadataSyncer}.
+ */
+public class PaimonTableMetaSyncProcess extends TableProcess implements LocalProcess {
+
+  private static final Logger LOG = LoggerFactory.getLogger(PaimonTableMetaSyncProcess.class);
+
+  public PaimonTableMetaSyncProcess(TableRuntime tableRuntime) {
+    super(tableRuntime, new LocalExecutionEngine());
+  }
+
+  @Override
+  public void run() {
+    AmoroTable<?> amoroTable = tableRuntime.loadTable();
+    Object originalTable = amoroTable.originalTable();
+    if (!(originalTable instanceof FileStoreTable)) {
+      LOG.warn(
+          "Skip table metadata sync for {}, unsupported table type {}",
+          tableRuntime.getTableIdentifier(),
+          originalTable == null ? "null" : originalTable.getClass().getName());
+      return;
+    }
+
+    FileStoreTable fileStoreTable = (FileStoreTable) originalTable;
+    syncCreationTime(amoroTable, fileStoreTable);
+    try {
+      // Trigger Paimon lazy refresh before extracting the latest snapshot and metadata.
+      amoroTable.currentSnapshot();
+
+      ExternalTableMetadataSnapshot snapshot = buildMetadataSnapshot(amoroTable, fileStoreTable);
+      ExternalTableMetadataSyncer.syncWithRegistered(snapshot);
+      LOG.info("Synced table metadata for {}", tableRuntime.getTableIdentifier());
+    } catch (Throwable t) {
+      LOG.error("Failed to sync table metadata for {}", tableRuntime.getTableIdentifier(), t);
+      throw t;
+    }
+  }
+
+  private void syncCreationTime(AmoroTable<?> amoroTable, FileStoreTable table) {
+    try {
+      PaimonTableCreationTime creationTime =
+          ((PaimonTable) amoroTable).doAs(() -> PaimonTableCreationTime.read(table));
+      tableRuntime.updateState(PaimonTableCreationTime.KEY, previous -> creationTime);
+    } catch (Exception e) {
+      // Ancillary metadata must not prevent the rest of the synchronization from completing.
+      LOG.warn("Unable to sync schema creation time for {}", tableRuntime.getTableIdentifier(), e);
+    }
+  }
+
+  @Override
+  public String tag() {
+    return LocalExecutionEngine.TABLE_META_SYNC_POOL;
+  }
+
+  @Override
+  public Action getAction() {
+    return PaimonActions.SYNC_TABLE_META;
+  }
+
+  @Override
+  public Map<String, String> getProcessParameters() {
+    return Collections.emptyMap();
+  }
+
+  @Override
+  public Map<String, String> getSummary() {
+    return Collections.emptyMap();
+  }
+
+  private ExternalTableMetadataSnapshot buildMetadataSnapshot(
+      AmoroTable<?> amoroTable, FileStoreTable fileStoreTable) {
+    String tableLocation = fileStoreTable.location().toString();
+    String baseLocation = fileStoreTable.store().pathFactory().dataFilePath().toString();
+    String changeLocation = null;
+    try {
+      changeLocation = fileStoreTable.store().changelogManager().changelogDirectory().toString();
+    } catch (Exception e) {
+      LOG.debug("No changelog directory for {}", tableRuntime.getTableIdentifier());
+    }
+
+    String primaryKey =
+        fileStoreTable.primaryKeys().isEmpty()
+            ? null
+            : String.join(",", fileStoreTable.primaryKeys());
+    String schemaJson = JacksonUtil.toJSONString(extractSchema(fileStoreTable));
+    Snapshot snapshot = fileStoreTable.store().snapshotManager().latestSnapshot();
+    String snapshotId = snapshot == null ? null : String.valueOf(snapshot.id());
+    CoreOptions coreOptions = CoreOptions.fromMap(fileStoreTable.options());
+
+    return ExternalTableMetadataSnapshot.builder(tableRuntime.getTableIdentifier())
+        .tableLocation(tableLocation)
+        .baseLocation(baseLocation)
+        .changeLocation(changeLocation)
+        .primaryKey(primaryKey)
+        .properties(amoroTable.properties())
+        .schemaJson(schemaJson)
+        .bucketMode(fileStoreTable.bucketMode().toString())
+        .numBuckets(coreOptions.bucket())
+        .snapshotId(snapshotId)
+        .tableComment(fileStoreTable.comment().orElse(null))
+        .build();
+  }
+
+  private List<AMSColumnInfo> extractSchema(FileStoreTable fileStoreTable) {
+    return fileStoreTable.rowType().getFields().stream()
+        .map(
+            field ->
+                new AMSColumnInfo(
+                    field.name(),
+                    field.type().asSQLString(),
+                    !field.type().isNullable(),
+                    field.description()))
+        .collect(Collectors.toList());
+  }
+}

@@ -38,6 +38,7 @@ import org.apache.amoro.config.Configurations;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.controlplane.spi.VersionPin;
+import org.apache.amoro.formats.iceberg.maintainer.IcebergTableMaintainer;
 import org.apache.amoro.maintainer.OptimizingInfo;
 import org.apache.amoro.optimizing.MetricsSummary;
 import org.apache.amoro.optimizing.RewriteStageTask;
@@ -57,6 +58,7 @@ import org.apache.amoro.server.table.DefaultTableManager;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.server.table.DerbyPersistence;
 import org.apache.amoro.server.table.TableOptimizingQuery;
+import org.apache.amoro.table.TableIdentifier;
 import org.apache.amoro.table.TableRuntimeStore;
 import org.apache.amoro.table.TableSummary;
 import org.apache.ibatis.session.SqlSession;
@@ -66,7 +68,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Modifier;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
@@ -145,17 +149,25 @@ class TestLegacySafetyFixes {
     stubSnapshot(iceberg, 900L, 100L);
     stubSnapshot(iceberg, 100L, 200L);
     stubSnapshot(iceberg, 45L, 300L);
-    OptimizingInfo pinned =
-        new DefaultTableMaintainerContext(runtime, null, pins).getOptimizingInfo();
+    DefaultTableMaintainerContext pinnedContext = new DefaultTableMaintainerContext(runtime, pins);
+    OptimizingInfo pinned = pinnedContext.getOptimizingInfo();
+    IcebergTableMaintainer maintainer =
+        new IcebergTableMaintainer(
+            iceberg, TableIdentifier.of("test", "db", "pins"), pinnedContext);
+
+    assertEquals(new HashSet<>(Arrays.asList(900L, 100L)), pinnedContext.getPinnedVersionIds());
+    when(runtime.getOptimizingStatus()).thenReturn(OptimizingStatus.PLANNING);
+    assertTrue(pinned.isProcessing());
+    assertEquals(45L, pinned.getTargetSnapshotId());
+    assertEquals(100L, maintainer.fetchOptimizingPlanSnapshotTime(iceberg));
 
     // Snapshot IDs are opaque. The oldest pin is the one with the earliest retention order.
     for (OptimizingStatus status :
-        new OptimizingStatus[] {
-          OptimizingStatus.PLANNING, OptimizingStatus.MINOR_OPTIMIZING, OptimizingStatus.COMMITTING
-        }) {
+        new OptimizingStatus[] {OptimizingStatus.MINOR_OPTIMIZING, OptimizingStatus.COMMITTING}) {
       when(runtime.getOptimizingStatus()).thenReturn(status);
       assertTrue(pinned.isProcessing());
       assertEquals(900L, pinned.getTargetSnapshotId());
+      assertEquals(100L, maintainer.fetchOptimizingPlanSnapshotTime(iceberg));
     }
   }
 

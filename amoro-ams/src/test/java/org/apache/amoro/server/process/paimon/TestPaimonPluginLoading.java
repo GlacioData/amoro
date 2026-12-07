@@ -48,15 +48,16 @@ import java.util.stream.StreamSupport;
  * <ul>
  *   <li>{@code amoro-format-paimon}'s {@code PaimonProcessFactory} (optimizing) — name {@code
  *       "paimon"}.
- *   <li>{@code amoro-ams}'s {@code PaimonMaintainProcessFactory} (sync-meta / maintenance) — name
- *       {@code "paimon-maintain"}.
+ *   <li>{@code amoro-format-paimon}'s {@code PaimonMaintainProcessFactory} (sync-meta /
+ *       maintenance) — name {@code "paimon-maintain"}.
  * </ul>
  *
- * <p>Both jars land on AMS's runtime classpath (the AMS pom depends on {@code amoro-format-paimon}
- * in compile scope), so a single {@link ServiceLoader#load(Class)} call will discover <em>both</em>
+ * <p>Both factories are registered in {@code amoro-format-paimon}'s {@code META-INF/services},
+ * which lands on AMS's runtime classpath (the AMS pom depends on {@code amoro-format-paimon} in
+ * compile scope), so a single {@link ServiceLoader#load(Class)} call will discover <em>both</em>
  * implementations. {@code AbstractPluginManager.addToFoundedPlugin(...)} then rejects two plugins
  * reporting the same {@code name()} but different classes with an {@link IllegalStateException}. If
- * anyone reverts {@link PaimonMaintainProcessFactory#PLUGIN_NAME} back to {@code "paimon"} the
+ * anyone reverts {@code PaimonMaintainProcessFactory#PLUGIN_NAME} back to {@code "paimon"} the
  * {@code distinctPluginNames()} assertion below will fail fast at build time — well before AMS
  * startup would blow up.
  */

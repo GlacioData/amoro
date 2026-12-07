@@ -28,9 +28,9 @@ import org.apache.amoro.server.persistence.converter.Map2StringConverter;
 import org.apache.amoro.server.persistence.converter.MapLong2StringConverter;
 import org.apache.amoro.server.persistence.converter.Object2ByteArrayConvert;
 import org.apache.amoro.server.persistence.converter.OptimizingTaskSummaryConverter;
-import org.apache.amoro.server.persistence.converter.PaimonFullReconciliationOutputConverter;
 import org.apache.amoro.server.persistence.converter.TaskDescriptorSummaryConverter;
 import org.apache.amoro.server.persistence.converter.TaskDescriptorTypeConverter;
+import org.apache.amoro.server.persistence.converter.TolerantTaskOutputConverter;
 import org.apache.amoro.server.persistence.extension.InListExtendedLanguageDriver;
 import org.apache.ibatis.annotations.Delete;
 import org.apache.ibatis.annotations.Insert;
@@ -413,7 +413,7 @@ public interface OptimizingProcessMapper {
         @Result(
             property = "taskDescriptor.output",
             column = "reconciliation_output",
-            typeHandler = PaimonFullReconciliationOutputConverter.class),
+            typeHandler = TolerantTaskOutputConverter.class),
         @Result(
             property = "taskDescriptor.summary",
             column = "metrics_summary",

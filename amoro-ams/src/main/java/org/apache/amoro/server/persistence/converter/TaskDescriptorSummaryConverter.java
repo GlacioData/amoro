@@ -51,12 +51,12 @@ public class TaskDescriptorSummaryConverter implements TypeHandler<Object> {
 
   @Override
   public Object getResult(ResultSet rs, String columnName) throws SQLException {
-    return parse(rs.getString(columnName), TaskDescriptorRecoveryTypes.readFactoryImpl(rs));
+    return parse(rs.getString(columnName), TaskRecoveryRegistry.readFactoryImpl(rs));
   }
 
   @Override
   public Object getResult(ResultSet rs, int columnIndex) throws SQLException {
-    return parse(rs.getString(columnIndex), TaskDescriptorRecoveryTypes.readFactoryImpl(rs));
+    return parse(rs.getString(columnIndex), TaskRecoveryRegistry.readFactoryImpl(rs));
   }
 
   @Override
@@ -70,7 +70,7 @@ public class TaskDescriptorSummaryConverter implements TypeHandler<Object> {
     if (jsonString == null || jsonString.trim().isEmpty()) {
       return null;
     }
-    Class<?> summaryClass = TaskDescriptorRecoveryTypes.resolve(factoryImpl).summaryClass();
+    Class<?> summaryClass = TaskRecoveryRegistry.instance().resolve(factoryImpl).summaryClass();
     try {
       return MAPPER.readValue(jsonString, summaryClass);
     } catch (JsonProcessingException e) {

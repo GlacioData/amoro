@@ -27,12 +27,12 @@ import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.controlplane.spi.VersionPin;
 import org.apache.amoro.data.FileNameRules;
 import org.apache.amoro.formats.iceberg.controlplane.VersionPinRetentionGuard;
+import org.apache.amoro.formats.iceberg.spi.MixedHiveExtensionLoader;
 import org.apache.amoro.maintainer.MaintainerMetrics;
 import org.apache.amoro.maintainer.TableMaintainer;
 import org.apache.amoro.maintainer.TableMaintainerContext;
 import org.apache.amoro.scan.TableEntriesScan;
 import org.apache.amoro.shade.guava32.com.google.common.annotations.VisibleForTesting;
-import org.apache.amoro.shade.guava32.com.google.common.base.Strings;
 import org.apache.amoro.shade.guava32.com.google.common.collect.ImmutableMap;
 import org.apache.amoro.shade.guava32.com.google.common.collect.ImmutableSet;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Iterables;
@@ -44,6 +44,7 @@ import org.apache.amoro.table.KeyedTable;
 import org.apache.amoro.table.MixedTable;
 import org.apache.amoro.table.UnkeyedTable;
 import org.apache.amoro.utils.MixedTableUtil;
+import org.apache.amoro.utils.TableFileUtil;
 import org.apache.amoro.utils.TablePropertyUtil;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.collections.MapUtils;
@@ -52,13 +53,13 @@ import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFiles;
 import org.apache.iceberg.FileContent;
+import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.io.CloseableIterable;
-import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.StructLikeMap;
 import org.slf4j.Logger;
@@ -72,6 +73,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -85,10 +87,6 @@ import java.util.stream.Stream;
 public class MixedTableMaintainer implements TableMaintainer {
 
   private static final Logger LOG = LoggerFactory.getLogger(MixedTableMaintainer.class);
-
-  public static final Set<Type.TypeID> DATA_EXPIRATION_FIELD_TYPES =
-      Sets.newHashSet(
-          Type.TypeID.TIMESTAMP, Type.TypeID.STRING, Type.TypeID.LONG, Type.TypeID.DATE);
 
   private final MixedTable mixedTable;
   private final TableMaintainerContext context;
@@ -362,36 +360,7 @@ public class MixedTableMaintainer implements TableMaintainer {
    */
   protected boolean isValidDataExpirationField(
       DataExpirationConfig config, Types.NestedField field, String name) {
-    return config.isEnabled()
-        && config.getRetentionTime() > 0
-        && validateExpirationField(field, name, config.getExpirationField());
-  }
-
-  private static boolean validateExpirationField(
-      Types.NestedField field, String name, String expirationField) {
-    if (Strings.isNullOrEmpty(expirationField) || null == field) {
-      LOG.warn(
-          String.format(
-              "Field(%s) used to determine data expiration is illegal for table(%s)",
-              expirationField, name));
-      return false;
-    }
-    Type.TypeID typeID = field.type().typeId();
-    if (!DATA_EXPIRATION_FIELD_TYPES.contains(typeID)) {
-      LOG.warn(
-          String.format(
-              "Table(%s) field(%s) type(%s) is not supported for data expiration, please use the "
-                  + "following types: %s",
-              name,
-              expirationField,
-              typeID.name(),
-              DATA_EXPIRATION_FIELD_TYPES.stream()
-                  .map(Enum::name)
-                  .collect(Collectors.joining(", "))));
-      return false;
-    }
-
-    return true;
+    return IcebergTableMaintainer.isValidDataExpirationField(config, field, name);
   }
 
   /** Inner class for maintaining change table of mixed table. */
@@ -414,26 +383,26 @@ public class MixedTableMaintainer implements TableMaintainer {
     @Override
     @VisibleForTesting
     public void expireSnapshots(long mustOlderThan, int minCount) {
-      expireFiles(mustOlderThan);
-      super.expireSnapshots(mustOlderThan, minCount);
+      expireSnapshots(mustOlderThan, minCount, Collections.emptyList());
     }
 
     @Override
     @VisibleForTesting
     public void expireSnapshots(
         long mustOlderThan, int minCount, @Nullable Collection<VersionPin> activePins) {
+      Collection<VersionPin> effectivePins = resolveActivePins(activePins);
       long protectedOlderThan =
           VersionPinRetentionGuard.effectiveExpireOlderThan(
-              table, mustOlderThan, activePins, protectedVersionDomains());
+              table, mustOlderThan, effectivePins, protectedVersionDomains());
       if (!VersionPinRetentionGuard.canSafelyExpireSnapshots(
-          table, protectedOlderThan, activePins, protectedVersionDomains())) {
+          table, protectedOlderThan, effectivePins, protectedVersionDomains())) {
         LOG.info(
             "Defer change-table snapshot expiration for table {} because active VersionPins cannot be proven safe against branch/ref retention policies",
             table.name());
         return;
       }
-      expireFiles(protectedOlderThan);
-      super.expireSnapshots(protectedOlderThan, minCount, activePins);
+      expireFiles(protectedOlderThan, effectivePins);
+      super.expireSnapshots(protectedOlderThan, minCount, effectivePins);
     }
 
     @Override
@@ -446,26 +415,27 @@ public class MixedTableMaintainer implements TableMaintainer {
       if (!expireSnapshotEnabled()) {
         return Maps.newHashMap();
       }
+      Collection<VersionPin> effectivePins = resolveActivePins(activePins);
       long now = System.currentTimeMillis();
       long ttlCutoff =
           VersionPinRetentionGuard.effectiveExpireOlderThan(
-              table, now - getSnapshotsKeepTime(), activePins, protectedVersionDomains());
-      long mustOlderCutoff = mustOlderThan(now, activePins);
+              table, now - getSnapshotsKeepTime(), effectivePins, protectedVersionDomains());
+      long mustOlderCutoff = mustOlderThan(now, effectivePins);
       long safetyCutoff = Math.min(ttlCutoff, mustOlderCutoff);
       if (!VersionPinRetentionGuard.canSafelyExpireSnapshots(
-          table, safetyCutoff, activePins, protectedVersionDomains())) {
+          table, safetyCutoff, effectivePins, protectedVersionDomains())) {
         LOG.info(
             "Defer change-table snapshot expiration for table {} because active VersionPins cannot be proven safe against branch/ref retention policies",
             table.name());
         return Maps.newHashMap();
       }
-      expireFiles(ttlCutoff);
+      expireFiles(ttlCutoff, effectivePins);
       int cleaned =
           expireSnapshots(
               mustOlderCutoff,
               context.getTableConfiguration().getSnapshotMinCount(),
               expireSnapshotNeedToExcludeFiles(),
-              activePins);
+              effectivePins);
       return ImmutableMap.of("snapshot-files-cleaned", String.valueOf(cleaned));
     }
 
@@ -488,11 +458,62 @@ public class MixedTableMaintainer implements TableMaintainer {
     }
 
     public void expireFiles(long ttlPoint) {
-      List<IcebergFileEntry> expiredDataFileEntries = getExpiredDataFileEntries(ttlPoint);
+      expireFiles(ttlPoint, Collections.emptyList());
+    }
+
+    public void expireFiles(long ttlPoint, @Nullable Collection<VersionPin> activePins) {
+      Collection<VersionPin> effectivePins = resolveActivePins(activePins);
+      long protectedTtl =
+          VersionPinRetentionGuard.effectiveExpireOlderThan(
+              table, ttlPoint, effectivePins, protectedVersionDomains());
+      Set<Long> protectedSnapshotIds =
+          collectProtectedSnapshotIds(effectivePins, protectedVersionDomains());
+      Set<String> protectedFilePaths = collectProtectedFilePaths(protectedSnapshotIds);
+      List<IcebergFileEntry> expiredDataFileEntries =
+          getExpiredDataFileEntries(protectedTtl, protectedSnapshotIds, protectedFilePaths);
       deleteChangeFile(expiredDataFileEntries);
     }
 
-    private List<IcebergFileEntry> getExpiredDataFileEntries(long ttlPoint) {
+    private Set<Long> collectProtectedSnapshotIds(
+        @Nullable Collection<VersionPin> pins, Collection<String> domains) {
+      if (pins == null || pins.isEmpty() || domains == null || domains.isEmpty()) {
+        return Collections.emptySet();
+      }
+      Set<Long> ids = new HashSet<>();
+      for (VersionPin pin : pins) {
+        if (pin != null && domains.contains(pin.getVersionDomain())) {
+          ids.add(pin.getPinnedVersionId());
+        }
+      }
+      return ids;
+    }
+
+    private Set<String> collectProtectedFilePaths(Set<Long> protectedSnapshotIds) {
+      if (protectedSnapshotIds.isEmpty()) {
+        return Collections.emptySet();
+      }
+      Set<String> protectedPaths = new HashSet<>();
+      for (Long pinnedId : protectedSnapshotIds) {
+        Snapshot pinned = findSnapshot(unkeyedTable, pinnedId);
+        if (pinned == null) {
+          throw new IllegalStateException(
+              "Cannot resolve pinned snapshot " + pinnedId + " in " + unkeyedTable.name());
+        }
+        try (CloseableIterable<FileScanTask> tasks =
+            unkeyedTable.newScan().useSnapshot(pinnedId).planFiles()) {
+          for (FileScanTask task : tasks) {
+            protectedPaths.add(TableFileUtil.getUriPath(task.file().path().toString()));
+          }
+        } catch (IOException e) {
+          throw new UncheckedIOException(
+              "Failed to inspect pinned snapshot " + pinnedId + " in " + unkeyedTable.name(), e);
+        }
+      }
+      return protectedPaths;
+    }
+
+    private List<IcebergFileEntry> getExpiredDataFileEntries(
+        long ttlPoint, Set<Long> protectedSnapshotIds, Set<String> protectedFilePaths) {
       TableEntriesScan entriesScan =
           TableEntriesScan.builder(unkeyedTable).includeFileContent(FileContent.DATA).build();
       List<IcebergFileEntry> changeTTLFileEntries = new ArrayList<>();
@@ -500,6 +521,13 @@ public class MixedTableMaintainer implements TableMaintainer {
       try (CloseableIterable<IcebergFileEntry> entries = entriesScan.entries()) {
         entries.forEach(
             entry -> {
+              if (protectedSnapshotIds.contains(entry.getSnapshotId())) {
+                return;
+              }
+              String filePath = TableFileUtil.getUriPath(entry.getFile().path().toString());
+              if (protectedFilePaths.contains(filePath)) {
+                return;
+              }
               Snapshot snapshot = unkeyedTable.snapshot(entry.getSnapshotId());
               if (snapshot == null || snapshot.timestampMillis() < ttlPoint) {
                 changeTTLFileEntries.add(entry);
@@ -608,8 +636,11 @@ public class MixedTableMaintainer implements TableMaintainer {
 
     public BaseTableMaintainer(UnkeyedTable unkeyedTable, TableMaintainerContext context) {
       super(unkeyedTable, mixedTable.id(), context);
-      // Get Hive location paths from context, no longer depends on HiveLocationUtil
-      this.hiveFiles = context.getHiveLocationPaths();
+      Set<String> contextHivePaths = context.getHiveLocationPaths();
+      this.hiveFiles =
+          (contextHivePaths != null && !contextHivePaths.isEmpty())
+              ? contextHivePaths
+              : MixedHiveExtensionLoader.getHiveLocations(mixedTable);
     }
 
     @Override

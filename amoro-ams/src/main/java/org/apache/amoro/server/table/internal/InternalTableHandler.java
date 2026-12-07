@@ -33,7 +33,7 @@ public interface InternalTableHandler<OP> extends Closeable {
   TableMetadata tableMetadata();
 
   /**
-   * Table operations object. like {@link org.apache.iceberg.TableOperations}
+   * Format-specific table operations object.
    *
    * @return table operations
    */
@@ -46,7 +46,7 @@ public interface InternalTableHandler<OP> extends Closeable {
    */
   void dropTable(boolean purge);
 
-  /** Release resource like {@link org.apache.iceberg.io.FileIO} */
+  /** Release resources such as file I/O handles. */
   @Override
   default void close() {}
 }

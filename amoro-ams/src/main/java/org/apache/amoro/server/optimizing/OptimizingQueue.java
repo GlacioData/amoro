@@ -25,13 +25,13 @@ import org.apache.amoro.TableFormat;
 import org.apache.amoro.api.BlockableOperation;
 import org.apache.amoro.api.OptimizingTaskId;
 import org.apache.amoro.api.OptimizingTaskResult;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
 import org.apache.amoro.exception.OptimizingClosedException;
 import org.apache.amoro.exception.OptimizingCommitSkippedException;
 import org.apache.amoro.exception.PersistenceException;
 import org.apache.amoro.exception.TaskNotFoundException;
 import org.apache.amoro.optimizing.BaseOptimizingInput;
 import org.apache.amoro.optimizing.FormatTableAnalysis;
-import org.apache.amoro.optimizing.MetricsSummary;
 import org.apache.amoro.optimizing.OptimizingPlanResult;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
@@ -53,7 +53,7 @@ import org.apache.amoro.server.persistence.OptimizingProcessState;
 import org.apache.amoro.server.persistence.PersistenceFailureReporter;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.TaskFilesPersistence;
-import org.apache.amoro.server.persistence.converter.TaskDescriptorRecoveryTypes;
+import org.apache.amoro.server.persistence.converter.TaskRecoveryRegistry;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableBlockerMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
@@ -70,6 +70,7 @@ import org.apache.amoro.server.table.OptimizingOwnerConflictException;
 import org.apache.amoro.server.table.blocker.TableBlocker;
 import org.apache.amoro.shade.guava32.com.google.common.annotations.VisibleForTesting;
 import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
+import org.apache.amoro.shade.guava32.com.google.common.collect.ImmutableList;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Lists;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Maps;
 import org.apache.amoro.table.TableIdentifier;
@@ -88,6 +89,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -116,6 +118,8 @@ public class OptimizingQueue extends PersistentBase {
           ProcessStatus.SUBMITTED,
           ProcessStatus.RUNNING,
           ProcessStatus.CANCELING);
+  private static final List<FormatLifecyclePlugin> LIFECYCLE_PLUGINS =
+      ImmutableList.copyOf(ServiceLoader.load(FormatLifecyclePlugin.class));
 
   private final QuotaProvider quotaProvider;
   private final Queue<TableOptimizingProcess> tableQueue = new LinkedTransferQueue<>();
@@ -659,7 +663,8 @@ public class OptimizingQueue extends PersistentBase {
 
   private boolean isPersistedPaimonCommitReplay(
       DefaultTableRuntime tableRuntime, TableProcessMeta processMeta) {
-    if (tableRuntime.getFormat() != TableFormat.PAIMON
+    if (!supportsLifecycleCapability(
+            tableRuntime.getFormat(), FormatLifecyclePlugin::supportsRecoveryCommitReplay)
         || tableRuntime.getOptimizingStatus() != OptimizingStatus.COMMITTING
         || processMeta == null
         || processMeta.getStatus() != ProcessStatus.RUNNING) {
@@ -707,16 +712,26 @@ public class OptimizingQueue extends PersistentBase {
       OptimizingStatus recoveredOptimizingStatus,
       ProcessStatus processStatus,
       boolean allTasksPrepared) {
-    // Apache Paimon release-1.4.2 (ac223f47d916f4c8e9c07fd1745db448e4e7d0d8)
-    // TableCommitImpl#filterAndCommit first calls FileStoreCommitImpl#filterCommitted. Therefore a
-    // fully restored COMMITTING Paimon process alone may enter RECOVERY_REPLAY; the format
-    // committer must retain persisted commitUser/processId and use filterAndCommit for idempotency.
-    return format == TableFormat.PAIMON
+    return supportsLifecycleCapability(format, FormatLifecyclePlugin::supportsRecoveryCommitReplay)
             && recoveredOptimizingStatus == OptimizingStatus.COMMITTING
             && processStatus == ProcessStatus.RUNNING
             && allTasksPrepared
         ? CommitMode.RECOVERY_REPLAY
         : CommitMode.NORMAL;
+  }
+
+  private static boolean supportsLifecycleCapability(
+      TableFormat format, Predicate<FormatLifecyclePlugin> check) {
+    if (format == null) {
+      return false;
+    }
+    for (FormatLifecyclePlugin plugin : LIFECYCLE_PLUGINS) {
+      if (plugin.supportedFormats().contains(format)
+          || plugin.supportsManagedCommitRecovery(format)) {
+        return check.test(plugin);
+      }
+    }
+    return false;
   }
 
   private void resetTableForRecovery(
@@ -1845,7 +1860,8 @@ public class OptimizingQueue extends PersistentBase {
         // A sealed Paimon FULL process can recover exact publication evidence without task output.
         boolean reconcileFull =
             !resume
-                && format == TableFormat.PAIMON
+                && supportsLifecycleCapability(
+                    format, FormatLifecyclePlugin::supportsReadOnlyFullReconciliation)
                 && replanOnRecovery
                 && recoveredOptimizingStatus == OptimizingStatus.COMMITTING;
         loadTaskRuntimes(reconcileFull);
@@ -2623,17 +2639,16 @@ public class OptimizingQueue extends PersistentBase {
     }
 
     @Override
-    public MetricsSummary getSummary() {
-      // Route through StagedTaskDescriptor.toMetricsSummary() so non-Iceberg descriptors (e.g.
-      // PaimonCompactionTask) contribute to the aggregate without OptimizingQueue needing to know
-      // their concrete type. MetricsSummary#aggregate handles the mixed list.
+    public TaskMetricsSummary getSummary() {
+      // Route through StagedTaskDescriptor.toMetricsSummary() so all format descriptors
+      // contribute to the format-neutral TaskMetricsSummary aggregate.
       List<TaskMetricsSummary> taskSummaries =
           taskMap.values().stream()
               .map(TaskRuntime::getTaskDescriptor)
               .map(StagedTaskDescriptor::toMetricsSummary)
               .collect(Collectors.toList());
 
-      return MetricsSummary.aggregate(taskSummaries);
+      return TaskMetricsSummary.aggregate(taskSummaries);
     }
 
     private long committingStartTime() {
@@ -2860,15 +2875,9 @@ public class OptimizingQueue extends PersistentBase {
 
     /**
      * Back-fill {@link TaskProperties#TASK_EXECUTOR_FACTORY_IMPL} on descriptors restored from
-     * pre-0.9 Iceberg rows whose {@code properties} column predates the multi-format refactor.
+     * legacy rows via {@link TaskRecoveryRegistry#legacyDefaultExecutorFactory(TableFormat)}.
      *
-     * <p>The injection is format-driven via {@link LegacyExecutorFactoryDefaults}: Iceberg /
-     * Mixed-Iceberg / Mixed-Hive get their canonical executor factory class name; Paimon and
-     * unknown formats are logged and skipped (Paimon planners always emit the key, so a missing
-     * entry for Paimon indicates a corrupted row the optimizer cannot safely resume).
-     *
-     * <p>Idempotent: rows that already carry the key are untouched, so new-format rows co-located
-     * with legacy Iceberg rows in the same process still work.
+     * <p>Idempotent: rows that already carry the key are untouched.
      */
     private void injectLegacyExecutorFactoryDefaults(
         List<TaskRuntime<? extends StagedTaskDescriptor<? extends BaseOptimizingInput, ?, ?>>>
@@ -2885,8 +2894,9 @@ public class OptimizingQueue extends PersistentBase {
           continue;
         }
         String defaultImpl =
-            LegacyExecutorFactoryDefaults.resolveDefaultExecutorFactoryImpl(
-                tableRuntime.getFormat());
+            TaskRecoveryRegistry.instance()
+                .legacyDefaultExecutorFactory(tableRuntime.getFormat())
+                .orElse(null);
         if (defaultImpl == null) {
           continue;
         }
@@ -2937,7 +2947,7 @@ public class OptimizingQueue extends PersistentBase {
           taskRuntime : taskRuntimes) {
         BaseOptimizingInput input = inputs.get(taskRuntime.getTaskId().getTaskId());
         try {
-          TaskDescriptorRecoveryTypes.validateRecoveredTask(
+          TaskRecoveryRegistry.validateRecoveredTask(
               taskRuntime.getTaskDescriptor(),
               input,
               tableRuntime.getFormat(),

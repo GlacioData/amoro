@@ -147,10 +147,8 @@ public abstract class RuntimeHandlerChain {
     }
   }
 
-  // Currently, paimon is unsupported
   protected boolean formatSupported(TableFormat format) {
-    return format.in(
-        TableFormat.ICEBERG, TableFormat.MIXED_ICEBERG, TableFormat.MIXED_HIVE, TableFormat.PAIMON);
+    return format != null && TableFormatSupports.instance().runtimeSupport(format).isPresent();
   }
 
   protected abstract void handleStatusChanged(

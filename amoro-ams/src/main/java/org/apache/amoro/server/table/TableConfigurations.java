@@ -26,25 +26,19 @@ import org.apache.amoro.config.TagConfiguration;
 import org.apache.amoro.properties.HiveTableProperties;
 import org.apache.amoro.shade.guava32.com.google.common.annotations.VisibleForTesting;
 import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
-import org.apache.amoro.shade.guava32.com.google.common.collect.Sets;
 import org.apache.amoro.table.TableProperties;
 import org.apache.amoro.utils.CompatiblePropertyUtil;
 import org.apache.amoro.utils.PropertyUtil;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.iceberg.types.Type;
-import org.apache.iceberg.types.Types;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.time.temporal.ChronoUnit;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 
-/** Util class to help create table configuration for mixed-format and iceberg table. */
+/** Util class to help parse format-agnostic table configuration properties. */
 public class TableConfigurations {
 
-  private static final Logger LOG = LoggerFactory.getLogger(TableConfigurations.class);
+  private static final String GC_ENABLED_PROPERTY = "gc.enabled";
 
   /**
    * Parse table configuration from table properties
@@ -118,8 +112,7 @@ public class TableConfigurations {
   @VisibleForTesting
   public static DataExpirationConfig parseDataExpirationConfig(Map<String, String> properties) {
     boolean gcEnabled =
-        CompatiblePropertyUtil.propertyAsBoolean(
-            properties, org.apache.iceberg.TableProperties.GC_ENABLED, true);
+        CompatiblePropertyUtil.propertyAsBoolean(properties, GC_ENABLED_PROPERTY, true);
     DataExpirationConfig config =
         new DataExpirationConfig()
             .setEnabled(
@@ -172,50 +165,6 @@ public class TableConfigurations {
       throw new IllegalArgumentException(
           String.format("Unable to expire data since: %s", since), e);
     }
-  }
-
-  /**
-   * Check if the given field is valid for data expiration.
-   *
-   * @param config data expiration config
-   * @param field table nested field
-   * @param name table name
-   * @return true if field is valid
-   */
-  public static boolean isValidDataExpirationField(
-      DataExpirationConfig config, Types.NestedField field, String name) {
-    return config.isEnabled()
-        && config.getRetentionTime() > 0
-        && validateExpirationField(field, name, config.getExpirationField());
-  }
-
-  public static final Set<Type.TypeID> DATA_EXPIRATION_FIELD_TYPES =
-      Sets.newHashSet(
-          Type.TypeID.TIMESTAMP, Type.TypeID.STRING, Type.TypeID.LONG, Type.TypeID.DATE);
-
-  private static boolean validateExpirationField(
-      Types.NestedField field, String name, String expirationField) {
-    if (StringUtils.isBlank(expirationField) || null == field) {
-      LOG.warn(
-          String.format(
-              "Field(%s) used to determine data expiration is illegal for table(%s)",
-              expirationField, name));
-      return false;
-    }
-    Type.TypeID typeID = field.type().typeId();
-    if (!DATA_EXPIRATION_FIELD_TYPES.contains(typeID)) {
-      LOG.warn(
-          String.format(
-              "Table(%s) field(%s) type(%s) is not supported for data expiration, please use the "
-                  + "following types: %s",
-              name,
-              expirationField,
-              typeID.name(),
-              StringUtils.join(DATA_EXPIRATION_FIELD_TYPES, ", ")));
-      return false;
-    }
-
-    return true;
   }
 
   /**

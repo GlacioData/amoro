@@ -56,7 +56,6 @@ import org.apache.amoro.shade.guava32.com.google.common.collect.Sets;
 import org.apache.amoro.shade.guava32.com.google.common.util.concurrent.ThreadFactoryBuilder;
 import org.apache.amoro.table.TableRuntimeFactory;
 import org.apache.amoro.table.TableSummary;
-import org.apache.amoro.utils.TablePropertyUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -1049,12 +1048,6 @@ public class DefaultTableService extends PersistentBase implements TableService 
     AmoroTable<?> table =
         catalog.loadTable(
             serverTableIdentifier.getDatabase(), serverTableIdentifier.getTableName());
-    if (TableFormat.ICEBERG.equals(table.format())) {
-      if (TablePropertyUtil.isMixedTableStore(table.properties())) {
-        return false;
-      }
-    }
-
     Map<String, String> properties = table.properties();
     if (!tableRuntimeFactory.accept(serverTableIdentifier, properties).isPresent()) {
       LOG.debug(

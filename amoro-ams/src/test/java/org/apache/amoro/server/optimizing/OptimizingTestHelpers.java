@@ -19,7 +19,7 @@
 package org.apache.amoro.server.optimizing;
 
 import org.apache.amoro.TableTestHelper;
-import org.apache.amoro.server.utils.IcebergTableUtil;
+import org.apache.amoro.formats.iceberg.utils.IcebergTableUtil;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Lists;
 import org.apache.amoro.table.BasicTableSnapshot;
 import org.apache.amoro.table.KeyedTable;

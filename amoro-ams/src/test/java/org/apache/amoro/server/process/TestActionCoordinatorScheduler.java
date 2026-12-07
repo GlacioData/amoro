@@ -32,8 +32,8 @@ public class TestActionCoordinatorScheduler {
 
   @Test
   public void testMetadataSyncInitialDelayDoesNotChangePeriodicInterval() {
-    org.apache.amoro.server.process.paimon.PaimonMaintainProcessFactory factory =
-        new org.apache.amoro.server.process.paimon.PaimonMaintainProcessFactory();
+    org.apache.amoro.formats.paimon.process.PaimonMaintainProcessFactory factory =
+        new org.apache.amoro.formats.paimon.process.PaimonMaintainProcessFactory();
     factory.open(java.util.Collections.singletonMap("sync-table-meta.interval", "48h"));
     ActionCoordinator coordinator =
         new org.apache.amoro.server.table.DefaultActionCoordinator(

@@ -119,6 +119,7 @@ public class DefaultTableRuntimeFactory implements TableRuntimeFactory {
       ServerTableIdentifier tableIdentifier, Map<String, String> tableProperties) {
     return formatSupports
         .runtimeSupport(tableIdentifier.getFormat())
+        .filter(support -> support.acceptsRuntime(tableProperties))
         .map(support -> new TableRuntimeCreatorImpl(tableIdentifier.getFormat(), support));
   }
 

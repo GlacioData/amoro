@@ -19,7 +19,6 @@
 package org.apache.amoro.server.dashboard;
 
 import org.apache.amoro.ServerTableIdentifier;
-import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.server.AmoroManagementConf;
@@ -36,6 +35,7 @@ import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
 import org.apache.amoro.server.resource.OptimizerInstance;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.server.table.RuntimeHealthSnapshot;
+import org.apache.amoro.server.table.TableFormatSupports;
 import org.apache.amoro.server.table.TableService;
 import org.apache.amoro.shade.guava32.com.google.common.annotations.VisibleForTesting;
 import org.apache.amoro.shade.guava32.com.google.common.collect.ImmutableList;
@@ -218,7 +218,9 @@ public class OverviewManager extends PersistentBase {
                 tableItem.getTableName(),
                 new CachedTopTableItem(
                     tableItem,
-                    identifier.getFormat() == TableFormat.PAIMON ? identifier.getId() : null));
+                    TableFormatSupports.instance().healthSupport(identifier.getFormat()).enabled()
+                        ? identifier.getId()
+                        : null));
             totalDataSize.addAndGet(tableItem.getTableSize());
             totalFileCounts.addAndGet(tableItem.getFileCount());
           });
@@ -252,7 +254,7 @@ public class OverviewManager extends PersistentBase {
       tableItem.setFileCount(tableSummary.getTotalFileCount());
       tableItem.setHealthScore(tableSummary.getHealthScore());
     }
-    if (identifier.getFormat() == TableFormat.PAIMON) {
+    if (TableFormatSupports.instance().healthSupport(identifier.getFormat()).enabled()) {
       tableItem.setHealthScore(runtimeHealthScore(identifier.getId()).orElse(-1));
     }
     tableItem.setAverageFileSize(

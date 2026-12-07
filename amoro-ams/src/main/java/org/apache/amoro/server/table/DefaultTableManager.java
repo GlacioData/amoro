@@ -22,7 +22,6 @@ import com.github.pagehelper.Page;
 import com.github.pagehelper.PageHelper;
 import com.github.pagehelper.PageInfo;
 import org.apache.amoro.ServerTableIdentifier;
-import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
 import org.apache.amoro.api.BlockableOperation;
 import org.apache.amoro.api.Blocker;
@@ -478,7 +477,7 @@ public class DefaultTableManager extends PersistentBase implements TableManager 
       @Nullable TableService tableService,
       ServerTableIdentifier identifier,
       TableRuntimeMeta runtimeMeta) {
-    if (identifier.getFormat() != TableFormat.PAIMON) {
+    if (!TableFormatSupports.instance().healthSupport(identifier.getFormat()).enabled()) {
       return runtimeMeta.getTableSummary().getHealthScore();
     }
     TableRuntime runtime = TableService.getRuntimeIfReady(tableService, identifier.getId());

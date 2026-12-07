@@ -182,6 +182,7 @@ class TestTableRuntimeSupports {
             .jsonType(GenericPending.class)
             .defaultValue(new GenericPending());
     doReturn(pending).when(support).pendingInputKey();
+    when(support.acceptsRuntime(any())).thenReturn(true);
     when(support.requiredStates()).thenReturn(Collections.singletonList(pending));
     FormatCatalogFactory provider = provider(format, support);
     assertThrows(

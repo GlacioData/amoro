@@ -292,6 +292,7 @@ public class TestTableSummaryMetrics extends AMSTableTestBase {
     Mockito.when(icebergSummary.getEqualityDeleteFileRecords()).thenReturn(10L);
     Mockito.when(icebergSummary.getDanglingDeleteFileCount()).thenReturn(1);
     Mockito.when(icebergSummary.getTotalFileRecords()).thenReturn(90L);
+    Mockito.when(icebergSummary.hasDetailedBreakdown()).thenReturn(true);
     summaryMetrics.refresh(icebergSummary);
 
     FormatPendingInput genericSummary = Mockito.mock(FormatPendingInput.class);

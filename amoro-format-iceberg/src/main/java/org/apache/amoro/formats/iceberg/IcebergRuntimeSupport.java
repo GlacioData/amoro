@@ -18,9 +18,15 @@
 
 package org.apache.amoro.formats.iceberg;
 
+import org.apache.amoro.TableFormat;
 import org.apache.amoro.optimizing.plan.AbstractOptimizingEvaluator;
 import org.apache.amoro.table.StateKey;
 import org.apache.amoro.table.TableRuntimeSupport;
+import org.apache.amoro.utils.TablePropertyUtil;
+
+import javax.annotation.Nullable;
+
+import java.util.Map;
 
 /** Runtime codec shared by Iceberg and the Iceberg-backed Mixed formats. */
 public class IcebergRuntimeSupport implements TableRuntimeSupport {
@@ -29,8 +35,27 @@ public class IcebergRuntimeSupport implements TableRuntimeSupport {
           .jsonType(AbstractOptimizingEvaluator.PendingInput.class)
           .defaultValue(new AbstractOptimizingEvaluator.PendingInput());
 
+  @Nullable private final TableFormat format;
+
+  public IcebergRuntimeSupport() {
+    this(null);
+  }
+
+  public IcebergRuntimeSupport(@Nullable TableFormat format) {
+    this.format = format;
+  }
+
   @Override
   public StateKey<AbstractOptimizingEvaluator.PendingInput> pendingInputKey() {
     return pendingInputKey;
+  }
+
+  @Override
+  public boolean acceptsRuntime(Map<String, String> properties) {
+    // Raw Iceberg catalogs must skip the backing base/change sub-tables of Mixed-Iceberg tables.
+    if (format == TableFormat.ICEBERG && properties != null) {
+      return !TablePropertyUtil.isMixedTableStore(properties);
+    }
+    return true;
   }
 }

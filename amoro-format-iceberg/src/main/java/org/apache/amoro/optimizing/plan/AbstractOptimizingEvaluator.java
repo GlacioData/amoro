@@ -342,6 +342,11 @@ public abstract class AbstractOptimizingEvaluator {
       return totalFileRecords;
     }
 
+    @Override
+    public boolean hasDetailedBreakdown() {
+      return true;
+    }
+
     public int getDanglingDeleteFileCount() {
       return danglingDeleteFileCount;
     }

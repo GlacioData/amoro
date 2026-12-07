@@ -22,11 +22,28 @@ import org.apache.amoro.optimizing.BaseOptimizingInput;
 import org.apache.amoro.optimizing.TaskMetricsSummary;
 import org.apache.amoro.process.StagedTaskDescriptor;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.LinkedList;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.AbstractOwnableSynchronizer;
+import java.util.concurrent.locks.AbstractQueuedSynchronizer;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Immutable recovery codec describing the runtime descriptor, payload, and summary types for a
@@ -36,6 +53,84 @@ import java.util.Set;
 public final class TaskRecoveryCodec {
 
   private static final int MAX_JVM_ARRAY_DIMENSIONS = 255;
+
+  private static final Set<Class<?>> STANDARD_JDK_VALUE_CLASSES = buildStandardJdkValueClasses();
+
+  private static Set<Class<?>> buildStandardJdkValueClasses() {
+    Set<Class<?>> classes = new LinkedHashSet<>();
+    Collections.addAll(
+        classes,
+        boolean.class,
+        byte.class,
+        char.class,
+        short.class,
+        int.class,
+        long.class,
+        float.class,
+        double.class,
+        Object.class,
+        String.class,
+        Number.class,
+        Boolean.class,
+        Byte.class,
+        Character.class,
+        Short.class,
+        Integer.class,
+        Long.class,
+        Float.class,
+        Double.class,
+        Enum.class,
+        UUID.class,
+        URI.class,
+        BigDecimal.class,
+        BigInteger.class,
+        AtomicBoolean.class,
+        AtomicInteger.class,
+        AtomicLong.class,
+        ArrayList.class,
+        LinkedList.class,
+        HashMap.class,
+        LinkedHashMap.class,
+        HashSet.class,
+        LinkedHashSet.class,
+        ConcurrentHashMap.class,
+        ReentrantLock.class,
+        AbstractQueuedSynchronizer.class,
+        AbstractOwnableSynchronizer.class,
+        Collections.emptyList().getClass(),
+        Collections.emptyMap().getClass(),
+        Collections.emptySet().getClass(),
+        Collections.singletonList("").getClass(),
+        Collections.singletonMap("", "").getClass(),
+        Collections.singleton("").getClass(),
+        Collections.unmodifiableList(new ArrayList<>()).getClass(),
+        Collections.unmodifiableList(new LinkedList<>()).getClass(),
+        Collections.unmodifiableMap(new HashMap<>()).getClass(),
+        Collections.unmodifiableSet(new HashSet<>()).getClass(),
+        Collections.unmodifiableCollection(new ArrayList<>()).getClass(),
+        Arrays.asList("").getClass());
+    addOptionalJdkClass(classes, "java.util.concurrent.ConcurrentHashMap$Segment");
+    addOptionalJdkClass(classes, "java.util.concurrent.locks.ReentrantLock$Sync");
+    addOptionalJdkClass(classes, "java.util.concurrent.locks.ReentrantLock$NonfairSync");
+    return Collections.unmodifiableSet(classes);
+  }
+
+  private static void addOptionalJdkClass(Set<Class<?>> target, String className) {
+    try {
+      target.add(Class.forName(className));
+    } catch (ClassNotFoundException ignored) {
+      // Optional internal JDK class absent on this runtime.
+    }
+  }
+
+  /**
+   * Returns an unmodifiable set of safe, inert JDK primitive, scalar value, and container classes
+   * commonly carried inside serialized optimizing task payloads (deliberately excluding dangerous
+   * gadget types).
+   */
+  public static Set<Class<?>> standardJdkValueClasses() {
+    return STANDARD_JDK_VALUE_CLASSES;
+  }
 
   private final Class<? extends StagedTaskDescriptor<?, ?, ?>> descriptorClass;
   private final Class<? extends BaseOptimizingInput> inputClass;

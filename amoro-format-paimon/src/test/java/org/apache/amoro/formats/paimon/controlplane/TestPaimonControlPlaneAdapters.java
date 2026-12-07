@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -47,16 +48,23 @@ import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.TableActionEvaluation;
 import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
+import org.apache.amoro.controlplane.spi.TaskRecoveryCodec;
+import org.apache.amoro.controlplane.spi.TaskRecoveryCodecProvider;
 import org.apache.amoro.controlplane.spi.VersionPin;
 import org.apache.amoro.formats.paimon.PaimonCatalogFactory;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.controlplane.PaimonCommitPublicationProbe.PaimonCommitIdentity;
 import org.apache.amoro.formats.paimon.controlplane.PaimonVersionPinGuard.RetentionFloor;
+import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutorFactory;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionInput;
+import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionOutput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonOptimizingEligibility;
 import org.apache.amoro.formats.paimon.optimizing.plan.PaimonOptimizingPlanner;
+import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionExecutorFactory;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionInput;
+import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionOutput;
 import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
+import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.process.RecoverProcessFailedException;
@@ -67,11 +75,16 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.fs.ResolvingFileIO;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.ExpireConfig;
+import org.apache.paimon.options.Options;
+import org.apache.paimon.rest.RESTToken;
+import org.apache.paimon.rest.RESTTokenFileIO;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.ExpireSnapshots;
 import org.apache.paimon.table.FileStoreTable;
@@ -88,18 +101,29 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.io.InvalidClassException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.io.ObjectStreamClass;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.PriorityQueue;
 import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.UUID;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 
 /** Unit and integration tests for thin Paimon control-plane SPI adapters ({@code PR-06}). */
 @DisplayName("Paimon Control-Plane Adapters")
@@ -414,6 +438,32 @@ public class TestPaimonControlPlaneAdapters {
     assertTrue(plugin.publicationProbe(TableFormat.PAIMON) instanceof PaimonCommitPublicationProbe);
     assertSame(CommitPublicationProbe.UNSUPPORTED, plugin.publicationProbe(TableFormat.ICEBERG));
     assertSame(ActionConflictPolicy.defaultBaseline(), plugin.conflictPolicy(TableFormat.PAIMON));
+    assertTrue(plugin.supportsRecoveryCommitReplay());
+    assertTrue(plugin.supportsReplanOnRecovery(OptimizingType.FULL));
+    assertFalse(plugin.supportsReplanOnRecovery(OptimizingType.MINOR));
+    assertFalse(plugin.supportsReplanOnRecovery(OptimizingType.MAJOR));
+    assertTrue(plugin.supportsReadOnlyFullReconciliation());
+
+    PaimonTaskRecoveryCodecProvider codecProvider = null;
+    for (TaskRecoveryCodecProvider discovered :
+        ServiceLoader.load(TaskRecoveryCodecProvider.class)) {
+      if (discovered instanceof PaimonTaskRecoveryCodecProvider) {
+        codecProvider = (PaimonTaskRecoveryCodecProvider) discovered;
+      }
+    }
+    assertNotNull(codecProvider, "ServiceLoader must discover PaimonTaskRecoveryCodecProvider");
+    TaskRecoveryCodec appendCodec =
+        codecProvider
+            .codecsByExecutorFactory()
+            .get(PaimonCompactionExecutorFactory.class.getName());
+    TaskRecoveryCodec pkCodec =
+        codecProvider
+            .codecsByExecutorFactory()
+            .get(PaimonPrimaryKeyCompactionExecutorFactory.class.getName());
+    assertNotNull(appendCodec);
+    assertNotNull(pkCodec);
+    assertFalse(appendCodec.isTolerantReadOnlyOutput());
+    assertTrue(pkCodec.isTolerantReadOnlyOutput());
 
     // Kill-switch default off -> empty optimizing formats/actions
     plugin.open(Collections.emptyMap());
@@ -530,6 +580,65 @@ public class TestPaimonControlPlaneAdapters {
             pkInput.getCommitUser(), pkInput.getCommitIdentifier()),
         extractedPkToken.get());
 
+    assertAllSerializedClassesAllowed(appendCodec, input);
+    assertAllSerializedClassesAllowed(
+        appendCodec, new PaimonCompactionOutput(new byte[] {1, 2}, 1, 2L, 100L, 1L, 50L));
+    assertAllSerializedClassesAllowed(pkCodec, pkInput);
+    assertAllSerializedClassesAllowed(
+        pkCodec,
+        new PaimonPrimaryKeyCompactionOutput(
+            Collections.singletonList(new byte[] {3, 4}), 1, 2L, 100L, 10L, 1L, 50L));
+    @SuppressWarnings("unchecked")
+    Map<String, String> paimonShadedMultiToken =
+        (Map<String, String>)
+            Class.forName("org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableMap")
+                .getMethod("of", Object.class, Object.class, Object.class, Object.class)
+                .invoke(null, "fs.s3.access-key", "ak", "fs.s3.secret-key", "sk");
+    @SuppressWarnings("unchecked")
+    Map<String, String> paimonShadedSingleToken =
+        (Map<String, String>)
+            Class.forName("org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableMap")
+                .getMethod("of", Object.class, Object.class)
+                .invoke(null, "token", "single");
+    Object paimonShadedList =
+        Class.forName("org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableList")
+            .getMethod("of", Object.class, Object.class)
+            .invoke(null, "one", "two");
+    Object paimonShadedSet =
+        Class.forName("org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableSet")
+            .getMethod("of", Object.class, Object.class)
+            .invoke(null, "alpha", "beta");
+
+    assertAllSerializedClassesAllowed(appendCodec, new RESTToken(paimonShadedMultiToken, 123456L));
+    assertAllSerializedClassesAllowed(appendCodec, new RESTToken(paimonShadedSingleToken, 123456L));
+    assertAllSerializedClassesAllowed(appendCodec, paimonShadedList);
+    assertAllSerializedClassesAllowed(appendCodec, paimonShadedSet);
+
+    Options ioOptions = new Options();
+    ioOptions.set(CatalogOptions.WAREHOUSE, warehouse.toUri().toString());
+    ioOptions.set("s3.access-key", "test-ak");
+    ioOptions.set("s3.secret-key", "test-sk");
+    ioOptions.set("fs.oss.endpoint", "http://127.0.0.1:9000");
+    ioOptions.set("fs.oss.accessKeyId", "test-ak");
+    ioOptions.set("fs.oss.accessKeySecret", "test-sk");
+    CatalogContext ioContext = CatalogContext.create(ioOptions, new Configuration());
+    ResolvingFileIO visitedResolvingFileIO = new ResolvingFileIO();
+    visitedResolvingFileIO.configure(ioContext);
+    // Visit local, S3, and OSS paths to populate ResolvingFileIO$CacheKey and delegate FileIOs
+    assertTrue(visitedResolvingFileIO.exists(new org.apache.paimon.fs.Path(warehouse.toUri())));
+    visitedResolvingFileIO.fileIO(new org.apache.paimon.fs.Path("s3://test-bucket/paimon-s3"));
+    visitedResolvingFileIO.fileIO(new org.apache.paimon.fs.Path("oss://test-bucket/paimon-oss"));
+    assertAllSerializedClassesAllowed(appendCodec, visitedResolvingFileIO);
+
+    RESTTokenFileIO restTokenFileIO =
+        new RESTTokenFileIO(
+            ioContext,
+            null,
+            Identifier.create("db1", "append_plugin"),
+            new org.apache.paimon.fs.Path(warehouse.toUri()));
+    assertAllSerializedClassesAllowed(appendCodec, restTokenFileIO);
+    assertRejectsDisallowedPayload(appendCodec, new PriorityQueue<>(Arrays.asList("a", "b")));
+
     Optional<TableOptimizingCommitter> committer =
         plugin.createCommitter(
             ActionCommitContext.builder(appendTable, enabledEval.getDescriptor())
@@ -599,6 +708,77 @@ public class TestPaimonControlPlaneAdapters {
     assertEquals(ExecutionMode.EXTERNAL_ASYNC_ENGINE, maintPlan.getMode());
     assertTrue(maintainFactory.triggered);
     combined.close();
+  }
+
+  @FunctionalInterface
+  private interface ThrowingSupplier {
+    Object get() throws Exception;
+  }
+
+  private static void assertAllSerializedClassesAllowedIfPresent(
+      TaskRecoveryCodec codec, String className, ThrowingSupplier supplier) throws Exception {
+    try {
+      Class.forName(className);
+    } catch (ClassNotFoundException absent) {
+      return;
+    }
+    assertAllSerializedClassesAllowed(codec, supplier.get());
+  }
+
+  private static void assertAllSerializedClassesAllowed(TaskRecoveryCodec codec, Object payload)
+      throws Exception {
+    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+    try (GZIPOutputStream gzip = new GZIPOutputStream(bos);
+        ObjectOutputStream oos = new ObjectOutputStream(gzip)) {
+      oos.writeObject(payload);
+    }
+    List<String> disallowed = new ArrayList<>();
+    try (GZIPInputStream gunzip = new GZIPInputStream(new ByteArrayInputStream(bos.toByteArray()));
+        ObjectInputStream ois =
+            new ObjectInputStream(gunzip) {
+              @Override
+              protected Class<?> resolveClass(ObjectStreamClass desc)
+                  throws IOException, ClassNotFoundException {
+                String className = desc.getName();
+                if (!codec.isClassAllowed(className)) {
+                  disallowed.add(className);
+                }
+                return super.resolveClass(desc);
+              }
+            }) {
+      assertNotNull(ois.readObject());
+    }
+    assertTrue(
+        disallowed.isEmpty(),
+        "Missing serialized classes from TaskRecoveryCodec allowlist: " + disallowed);
+  }
+
+  private static void assertRejectsDisallowedPayload(TaskRecoveryCodec codec, Object payload)
+      throws Exception {
+    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+    try (GZIPOutputStream gzip = new GZIPOutputStream(bos);
+        ObjectOutputStream oos = new ObjectOutputStream(gzip)) {
+      oos.writeObject(payload);
+    }
+    assertThrows(
+        InvalidClassException.class,
+        () -> {
+          try (GZIPInputStream gunzip =
+                  new GZIPInputStream(new ByteArrayInputStream(bos.toByteArray()));
+              ObjectInputStream ois =
+                  new ObjectInputStream(gunzip) {
+                    @Override
+                    protected Class<?> resolveClass(ObjectStreamClass desc)
+                        throws IOException, ClassNotFoundException {
+                      if (!codec.isClassAllowed(desc.getName())) {
+                        throw new InvalidClassException(desc.getName(), "Denied");
+                      }
+                      return super.resolveClass(desc);
+                    }
+                  }) {
+            ois.readObject();
+          }
+        });
   }
 
   private static PaimonTable createAppendTable(Path warehouse, String tableName) throws Exception {

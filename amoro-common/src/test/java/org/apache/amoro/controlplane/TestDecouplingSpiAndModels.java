@@ -36,6 +36,7 @@ import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.TableActionEvaluation;
 import org.apache.amoro.controlplane.spi.TableActionPlan;
+import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.controlplane.spi.TaskRecoveryCodec;
 import org.apache.amoro.controlplane.spi.TaskRecoveryCodecProvider;
 import org.apache.amoro.maintainer.MaintainerMetrics;
@@ -56,11 +57,17 @@ import org.apache.amoro.table.blocker.RenewableBlocker;
 import org.apache.amoro.utils.CompatiblePropertyUtil;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
+import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** Unit tests for PR-08 common models, constants, and multi-format decoupling SPIs. */
 public class TestDecouplingSpiAndModels {
@@ -237,10 +244,31 @@ public class TestDecouplingSpiAndModels {
         };
     assertFalse(provider.legacyDefaultExecutorFactory(TableFormat.PAIMON).isPresent());
     assertFalse(provider.allowsLegacyMissingFactory(TableFormat.PAIMON));
+
+    Set<Class<?>> jdkValues = TaskRecoveryCodec.standardJdkValueClasses();
+    assertTrue(jdkValues.contains(String.class));
+    assertTrue(jdkValues.contains(int.class));
+    assertTrue(jdkValues.contains(HashMap.class));
+    assertTrue(jdkValues.contains(ConcurrentHashMap.class));
+    assertTrue(jdkValues.contains(BigDecimal.class));
+    assertTrue(jdkValues.contains(UUID.class));
+    assertTrue(jdkValues.contains(AtomicLong.class));
+    assertFalse(jdkValues.contains(PriorityQueue.class));
+    assertFalse(jdkValues.contains(Runtime.class));
+    assertThrows(UnsupportedOperationException.class, () -> jdkValues.add(Object.class));
+
+    TaskRecoveryCodec jdkCodec =
+        TaskRecoveryCodec.builder(
+                DummyDescriptor.class, DummyInput.class, DummyOutput.class, DummySummary.class)
+            .allowDeserializationClasses(jdkValues)
+            .build();
+    assertTrue(jdkCodec.isClassAllowed(HashMap.class.getName()));
+    assertFalse(jdkCodec.isClassAllowed(PriorityQueue.class.getName()));
   }
 
   @Test
   public void testMaintainerContextAndFormatLifecyclePluginDefaults() {
+    Set<Long> customPins = Collections.singleton(42L);
     TableMaintainerContext ctx =
         new TableMaintainerContext() {
           @Override
@@ -264,6 +292,37 @@ public class TestDecouplingSpiAndModels {
           }
         };
     assertTrue(ctx.getPinnedVersionIds().isEmpty());
+    assertTrue(ctx.getPinnedVersionIds(TableVersionStamp.CHANGE_DOMAIN).isEmpty());
+
+    TableMaintainerContext delegatingCtx =
+        new TableMaintainerContext() {
+          @Override
+          public TableConfiguration getTableConfiguration() {
+            return null;
+          }
+
+          @Override
+          public MaintainerMetrics getMetrics() {
+            return null;
+          }
+
+          @Override
+          public OptimizingInfo getOptimizingInfo() {
+            return null;
+          }
+
+          @Override
+          public Set<String> getHiveLocationPaths() {
+            return Collections.emptySet();
+          }
+
+          @Override
+          public Set<Long> getPinnedVersionIds() {
+            return new HashSet<>(customPins);
+          }
+        };
+    assertEquals(customPins, delegatingCtx.getPinnedVersionIds(TableVersionStamp.BASE_DOMAIN));
+    assertEquals(customPins, delegatingCtx.getPinnedVersionIds(TableVersionStamp.CHANGE_DOMAIN));
 
     FormatLifecyclePlugin plugin =
         new FormatLifecyclePlugin() {

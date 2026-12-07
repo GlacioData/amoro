@@ -36,6 +36,7 @@ import org.apache.amoro.TableRuntime;
 import org.apache.amoro.formats.paimon.PaimonCatalogFactory;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.PaimonTableCreationTime;
+import org.apache.amoro.formats.paimon.process.PaimonTableMetaSyncProcess;
 import org.apache.amoro.server.persistence.SqlSessionFactoryProvider;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
 import org.apache.amoro.server.persistence.mapper.TableMetaMapper;

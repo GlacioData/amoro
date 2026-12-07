@@ -18,7 +18,7 @@
 
 package org.apache.amoro.server.optimizing;
 
-import org.apache.amoro.optimizing.MetricsSummary;
+import org.apache.amoro.optimizing.TaskMetricsSummary;
 
 import java.util.Map;
 
@@ -37,7 +37,7 @@ public class OptimizingTaskMeta {
   private String failReason;
   private String optimizerToken;
   private int threadId;
-  private MetricsSummary metricsSummary;
+  private TaskMetricsSummary metricsSummary;
   private Map<String, String> properties;
 
   public OptimizingTaskMeta() {}
@@ -146,11 +146,11 @@ public class OptimizingTaskMeta {
     this.threadId = threadId;
   }
 
-  public MetricsSummary getMetricsSummary() {
+  public TaskMetricsSummary getMetricsSummary() {
     return metricsSummary;
   }
 
-  public void setMetricsSummary(MetricsSummary metricsSummary) {
+  public void setMetricsSummary(TaskMetricsSummary metricsSummary) {
     this.metricsSummary = metricsSummary;
   }
 

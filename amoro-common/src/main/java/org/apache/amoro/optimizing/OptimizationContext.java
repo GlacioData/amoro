@@ -20,6 +20,7 @@ package org.apache.amoro.optimizing;
 
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.config.OptimizingConfig;
+import org.apache.amoro.table.FormatPendingInput;
 
 import java.util.Collections;
 import java.util.Map;
@@ -60,6 +61,21 @@ public interface OptimizationContext {
   /** Return the existing optimizing checkpoint used by scheduling. */
   default long getLastOptimizedSnapshotId() {
     return TableRuntimeOptimizingState.INVALID_SNAPSHOT_ID;
+  }
+
+  /** Return the current base/single snapshot ID tracked by this table runtime. */
+  default long getCurrentSnapshotId() {
+    return TableRuntimeOptimizingState.INVALID_SNAPSHOT_ID;
+  }
+
+  /** Return the current change snapshot ID tracked by this table runtime. */
+  default long getCurrentChangeSnapshotId() {
+    return TableRuntimeOptimizingState.INVALID_SNAPSHOT_ID;
+  }
+
+  /** Return the pending optimizing input cached on this table runtime, if any. */
+  default FormatPendingInput getPendingInput() {
+    return FormatPendingInput.EMPTY;
   }
 
   /**

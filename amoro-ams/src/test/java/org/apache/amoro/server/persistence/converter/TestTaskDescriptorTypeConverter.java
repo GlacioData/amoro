@@ -24,6 +24,7 @@ import static org.mockito.Mockito.when;
 
 import com.google.gson.Gson;
 import org.apache.amoro.TableFormat;
+import org.apache.amoro.controlplane.spi.TaskRecoveryCodec;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutorFactory;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionInput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionOutput;
@@ -43,7 +44,6 @@ import org.apache.amoro.optimizing.RewriteFilesOutput;
 import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.optimizing.TaskProperties;
 import org.apache.amoro.process.StagedTaskDescriptor;
-import org.apache.amoro.server.optimizing.LegacyExecutorFactoryDefaults;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -236,13 +236,19 @@ public class TestTaskDescriptorTypeConverter {
 
     Assertions.assertEquals(
         IcebergRewriteExecutorFactory.class.getName(),
-        LegacyExecutorFactoryDefaults.ICEBERG_FACTORY_IMPL);
+        TaskRecoveryRegistry.instance()
+            .legacyDefaultExecutorFactory(TableFormat.ICEBERG)
+            .orElse(null));
     Assertions.assertEquals(
         MixedIcebergRewriteExecutorFactory.class.getName(),
-        LegacyExecutorFactoryDefaults.MIXED_ICEBERG_FACTORY_IMPL);
+        TaskRecoveryRegistry.instance()
+            .legacyDefaultExecutorFactory(TableFormat.MIXED_ICEBERG)
+            .orElse(null));
     Assertions.assertEquals(
         MixedHiveRewriteExecutorFactory.class.getName(),
-        LegacyExecutorFactoryDefaults.MIXED_HIVE_FACTORY_IMPL);
+        TaskRecoveryRegistry.instance()
+            .legacyDefaultExecutorFactory(TableFormat.MIXED_HIVE)
+            .orElse(null));
   }
 
   @Test
@@ -282,7 +288,7 @@ public class TestTaskDescriptorTypeConverter {
 
     Assertions.assertThrows(
         IllegalArgumentException.class,
-        () -> TaskDescriptorRecoveryTypes.validateRecoveredTask(descriptor, input));
+        () -> TaskRecoveryRegistry.validateRecoveredTask(descriptor, input));
   }
 
   @Test
@@ -291,9 +297,7 @@ public class TestTaskDescriptorTypeConverter {
 
     Assertions.assertThrows(
         IllegalArgumentException.class,
-        () ->
-            TaskDescriptorRecoveryTypes.validateRecoveredTask(
-                descriptor, null, TableFormat.PAIMON));
+        () -> TaskRecoveryRegistry.validateRecoveredTask(descriptor, null, TableFormat.PAIMON));
   }
 
   @Test
@@ -303,9 +307,9 @@ public class TestTaskDescriptorTypeConverter {
     Assertions.assertThrows(
         IllegalArgumentException.class,
         () ->
-            TaskDescriptorRecoveryTypes.validateRecoveredTask(
+            TaskRecoveryRegistry.validateRecoveredTask(
                 iceberg, null, TableFormat.ICEBERG, TaskRuntime.Status.SUCCESS));
-    TaskDescriptorRecoveryTypes.validateRecoveredTask(
+    TaskRecoveryRegistry.validateRecoveredTask(
         iceberg, null, TableFormat.ICEBERG, TaskRuntime.Status.ACKED);
 
     PaimonCompactionTask appendTask = new PaimonCompactionTask();
@@ -315,7 +319,7 @@ public class TestTaskDescriptorTypeConverter {
     Assertions.assertThrows(
         IllegalArgumentException.class,
         () ->
-            TaskDescriptorRecoveryTypes.validateRecoveredTask(
+            TaskRecoveryRegistry.validateRecoveredTask(
                 appendTask, appendInput, TableFormat.PAIMON, TaskRuntime.Status.SUCCESS));
 
     PaimonPrimaryKeyCompactionTask pkTask = new PaimonPrimaryKeyCompactionTask();
@@ -326,10 +330,10 @@ public class TestTaskDescriptorTypeConverter {
     Assertions.assertThrows(
         IllegalArgumentException.class,
         () ->
-            TaskDescriptorRecoveryTypes.validateRecoveredTask(
+            TaskRecoveryRegistry.validateRecoveredTask(
                 pkTask, pkInput, TableFormat.PAIMON, TaskRuntime.Status.SUCCESS));
     pkTask.setOutput(new PaimonPrimaryKeyCompactionOutput());
-    TaskDescriptorRecoveryTypes.validateRecoveredTask(
+    TaskRecoveryRegistry.validateRecoveredTask(
         pkTask, pkInput, TableFormat.PAIMON, TaskRuntime.Status.SUCCESS);
   }
 
@@ -339,8 +343,7 @@ public class TestTaskDescriptorTypeConverter {
       Class<?> inputClass,
       Class<?> outputClass,
       Class<?> summaryClass) {
-    TaskDescriptorRecoveryTypes.RecoveryTypes types =
-        TaskDescriptorRecoveryTypes.resolve(factoryImpl);
+    TaskRecoveryCodec types = TaskRecoveryRegistry.instance().resolve(factoryImpl);
     Assertions.assertEquals(descriptorClass, types.descriptorClass());
     Assertions.assertEquals(inputClass, types.inputClass());
     Assertions.assertEquals(outputClass, types.outputClass());

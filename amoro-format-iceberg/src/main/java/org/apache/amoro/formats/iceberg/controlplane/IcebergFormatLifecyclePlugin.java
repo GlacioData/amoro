@@ -22,6 +22,9 @@ import org.apache.amoro.Action;
 import org.apache.amoro.AmoroTable;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
+import org.apache.amoro.config.ConfigOption;
+import org.apache.amoro.config.ConfigOptions;
+import org.apache.amoro.config.Configurations;
 import org.apache.amoro.config.OptimizingConfig;
 import org.apache.amoro.config.TableConfiguration;
 import org.apache.amoro.controlplane.spi.ActionCommitContext;
@@ -34,6 +37,7 @@ import org.apache.amoro.controlplane.spi.LegacyProcessFactoryBridge;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.TableActionEvaluation;
 import org.apache.amoro.controlplane.spi.TableActionPlan;
+import org.apache.amoro.formats.iceberg.process.IcebergProcessFactory;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.optimizing.TableOptimizingPlanner;
 import org.apache.amoro.process.ExecuteEngine;
@@ -43,6 +47,8 @@ import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.process.TableProcessStore;
 import org.apache.amoro.shade.guava32.com.google.common.collect.ImmutableSet;
+import org.apache.amoro.utils.IcebergThreadPools;
+import org.apache.iceberg.SystemProperties;
 
 import javax.annotation.Nullable;
 
@@ -56,18 +62,29 @@ import java.util.ServiceLoader;
 import java.util.Set;
 
 /**
- * Thin {@link FormatLifecyclePlugin} adapter for {@link TableFormat#ICEBERG}, {@link
+ * {@link FormatLifecyclePlugin} implementation for {@link TableFormat#ICEBERG}, {@link
  * TableFormat#MIXED_ICEBERG}, and {@link TableFormat#MIXED_HIVE}.
  *
- * <p>Delegates evaluation, planning, central committers, and external maintenance recovery cleanly
- * to the Iceberg {@link ProcessFactory} via {@link LegacyProcessFactoryBridge} without duplicating
- * compaction logic, while wiring read-only {@link IcebergCommitPublicationProbe} / {@link
- * MixedCommitPublicationProbe} and {@link ActionConflictPolicy#defaultBaseline()}.
+ * <p>Delegates evaluation, planning, token-stamping committers, and maintenance process recovery to
+ * {@link IcebergProcessFactory} (or an explicit custom {@link ProcessFactory} delegate), while
+ * wiring {@link IcebergCommitPublicationProbe}, {@link MixedCommitPublicationProbe}, {@link
+ * ActionConflictPolicy#defaultBaseline()}, and server-startup Iceberg thread-pool initialization.
  */
 public final class IcebergFormatLifecyclePlugin implements FormatLifecyclePlugin {
 
-  /** Plugin identifier matching {@code IcebergProcessFactory.PLUGIN_NAME}. */
-  public static final String PLUGIN_NAME = "iceberg";
+  /** Plugin identifier matching {@link IcebergProcessFactory#PLUGIN_NAME}. */
+  public static final String PLUGIN_NAME = IcebergProcessFactory.PLUGIN_NAME;
+
+  private static final ConfigOption<Integer> TABLE_MANIFEST_IO_THREAD_COUNT =
+      ConfigOptions.key("table-manifest-io.thread-count").intType().defaultValue(20);
+
+  private static final ConfigOption<Integer> TABLE_MANIFEST_IO_PLANNING_THREAD_COUNT =
+      ConfigOptions.key("self-optimizing.plan-manifest-io-thread-count").intType().defaultValue(10);
+
+  private static final ConfigOption<Integer> TABLE_MANIFEST_IO_COMMIT_THREAD_COUNT =
+      ConfigOptions.key("self-optimizing.commit-manifest-io-thread-count")
+          .intType()
+          .defaultValue(10);
 
   private static final Set<TableFormat> SUPPORTED_FORMATS =
       ImmutableSet.of(TableFormat.ICEBERG, TableFormat.MIXED_ICEBERG, TableFormat.MIXED_HIVE);
@@ -79,21 +96,25 @@ public final class IcebergFormatLifecyclePlugin implements FormatLifecyclePlugin
 
   /**
    * Default ServiceLoader constructor discovering the {@value #PLUGIN_NAME} {@link ProcessFactory}
-   * when available on the classpath, or falling back to a metadata-only read guard when AMS is not
-   * present. Managed commit recovery defaults to {@code false} until a commit-token-stamping
-   * committer is active.
+   * when available on the classpath (enabling managed commit recovery when backed by {@link
+   * IcebergProcessFactory}), or falling back to a metadata-only read guard when unbound.
    */
   public IcebergFormatLifecyclePlugin() {
-    this(discoverIcebergProcessFactory(), false);
+    this(discoverDefault());
+  }
+
+  private IcebergFormatLifecyclePlugin(DiscoveredDelegate discovered) {
+    this(discovered.delegate, discovered.managedCommitRecoveryEnabled);
   }
 
   /**
-   * Creates a lifecycle plugin delegating to a legacy {@link ProcessFactory}. Managed commit
-   * recovery defaults to {@code false} because legacy committers do not stamp {@code
-   * amoro.commit-token} summaries.
+   * Creates a lifecycle plugin delegating to a third-party {@link ProcessFactory}. Managed commit
+   * recovery defaults to {@code false} unless explicitly declared via {@link
+   * #IcebergFormatLifecyclePlugin(ProcessFactory, boolean)} or backed by {@link
+   * IcebergProcessFactory}.
    */
   public IcebergFormatLifecyclePlugin(ProcessFactory delegate) {
-    this(delegate, false);
+    this(delegate, delegate instanceof IcebergProcessFactory);
   }
 
   /**
@@ -109,13 +130,28 @@ public final class IcebergFormatLifecyclePlugin implements FormatLifecyclePlugin
     this.managedCommitRecoveryEnabled = managedCommitRecoveryEnabled;
   }
 
-  private static ProcessFactory discoverIcebergProcessFactory() {
+  private static DiscoveredDelegate discoverDefault() {
     for (ProcessFactory candidate : ServiceLoader.load(ProcessFactory.class)) {
       if (PLUGIN_NAME.equals(candidate.name())) {
-        return candidate;
+        return new DiscoveredDelegate(candidate, candidate instanceof IcebergProcessFactory);
       }
     }
-    return new UnboundIcebergProcessFactory();
+    return new DiscoveredDelegate(new IcebergProcessFactory(), true);
+  }
+
+  @Override
+  public void initializeServerRuntime(Configurations serverConfigs) {
+    Configurations configs = serverConfigs != null ? serverConfigs : new Configurations();
+    int halfCores = Runtime.getRuntime().availableProcessors() / 2;
+    int workerThreadPoolSize =
+        Math.max(halfCores, configs.getInteger(TABLE_MANIFEST_IO_THREAD_COUNT));
+    System.setProperty(
+        SystemProperties.WORKER_THREAD_POOL_SIZE_PROP, String.valueOf(workerThreadPoolSize));
+    int planningThreadPoolSize =
+        Math.max(halfCores, configs.getInteger(TABLE_MANIFEST_IO_PLANNING_THREAD_COUNT));
+    int commitThreadPoolSize =
+        Math.max(halfCores, configs.getInteger(TABLE_MANIFEST_IO_COMMIT_THREAD_COUNT));
+    IcebergThreadPools.init(planningThreadPoolSize, commitThreadPoolSize);
   }
 
   @Override
@@ -170,6 +206,26 @@ public final class IcebergFormatLifecyclePlugin implements FormatLifecyclePlugin
 
   @Override
   public Optional<TableOptimizingCommitter> createCommitter(ActionCommitContext context) {
+    Objects.requireNonNull(context, "ActionCommitContext must not be null");
+    ProcessFactory delegate = bridge.delegate();
+    if (delegate instanceof IcebergProcessFactory) {
+      TableFormat format = context.getTable().format();
+      if (!isIcebergOrMixed(format)
+          || context.getDescriptor().getActionClass() != TableActionClass.REWRITE_DATA) {
+        return Optional.empty();
+      }
+      return Optional.of(
+          ((IcebergProcessFactory) delegate)
+              .createCommitter(
+                  context.getTable(),
+                  context.getTargetVersionId(),
+                  context.getTargetChangeVersionId(),
+                  context.getSuccessTasks(),
+                  context.getFromSequence(),
+                  context.getToSequence(),
+                  context.getProcessId(),
+                  context.getCommitToken()));
+    }
     return bridge.createCommitter(context);
   }
 
@@ -209,6 +265,17 @@ public final class IcebergFormatLifecyclePlugin implements FormatLifecyclePlugin
     return format != null && SUPPORTED_FORMATS.contains(format);
   }
 
+  private static final class DiscoveredDelegate {
+    private final ProcessFactory delegate;
+    private final boolean managedCommitRecoveryEnabled;
+
+    private DiscoveredDelegate(ProcessFactory delegate, boolean managedCommitRecoveryEnabled) {
+      this.delegate = delegate;
+      this.managedCommitRecoveryEnabled = managedCommitRecoveryEnabled;
+    }
+  }
+
+  @SuppressWarnings("unused")
   private static final class UnboundIcebergProcessFactory implements ProcessFactory {
 
     @Override
@@ -233,6 +300,7 @@ public final class IcebergFormatLifecyclePlugin implements FormatLifecyclePlugin
     }
 
     @Override
+    @SuppressWarnings("deprecation")
     public boolean isOptimizingEligible(TableRuntime tableRuntime) {
       TableConfiguration configuration =
           tableRuntime == null ? null : tableRuntime.getTableConfiguration();

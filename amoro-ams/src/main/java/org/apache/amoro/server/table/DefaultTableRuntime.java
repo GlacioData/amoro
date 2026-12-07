@@ -28,7 +28,6 @@ import org.apache.amoro.optimizing.OptimizationContext;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.PendingInputResult;
 import org.apache.amoro.optimizing.TableRuntimeOptimizingState;
-import org.apache.amoro.optimizing.plan.AbstractOptimizingEvaluator;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.server.AmoroServiceConstants;
 import org.apache.amoro.server.optimizing.OptimizingProcess;
@@ -41,10 +40,10 @@ import org.apache.amoro.server.persistence.mapper.TableBlockerMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
 import org.apache.amoro.server.resource.OptimizerInstance;
 import org.apache.amoro.server.table.blocker.TableBlocker;
-import org.apache.amoro.server.table.cleanup.TableRuntimeCleanupState;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Lists;
 import org.apache.amoro.table.FormatPendingInput;
 import org.apache.amoro.table.StateKey;
+import org.apache.amoro.table.TableCleanupState;
 import org.apache.amoro.table.TableRuntimeStore;
 import org.apache.amoro.table.TableSummary;
 import org.apache.amoro.table.health.TableAnalysisKey;
@@ -75,19 +74,17 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
           .jsonType(TableRuntimeOptimizingState.class)
           .defaultValue(new TableRuntimeOptimizingState());
 
-  /** Default pending-input key for Iceberg-based formats. */
-  public static final StateKey<AbstractOptimizingEvaluator.PendingInput> DEFAULT_PENDING_INPUT_KEY =
-      StateKey.stateKey("pending_input")
-          .jsonType(AbstractOptimizingEvaluator.PendingInput.class)
-          .defaultValue(new AbstractOptimizingEvaluator.PendingInput());
+  /** Default format-neutral pending-input key. */
+  public static final StateKey<FormatPendingInput.EmptyFormatPendingInput>
+      DEFAULT_PENDING_INPUT_KEY =
+          StateKey.stateKey("pending_input")
+              .jsonType(FormatPendingInput.EmptyFormatPendingInput.class)
+              .defaultValue(new FormatPendingInput.EmptyFormatPendingInput());
 
   @SuppressWarnings("unchecked")
   private final StateKey<FormatPendingInput> pendingInputKey;
 
-  public static final StateKey<TableRuntimeCleanupState> CLEANUP_STATE_KEY =
-      StateKey.stateKey("cleanup_state")
-          .jsonType(TableRuntimeCleanupState.class)
-          .defaultValue(new TableRuntimeCleanupState());
+  public static final StateKey<TableCleanupState> CLEANUP_STATE_KEY = TableCleanupState.KEY;
 
   protected static final StateKey<Long> PROCESS_ID_KEY =
       StateKey.stateKey("process_id").longType().defaultValue(0L);
@@ -1366,12 +1363,10 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
     summary.setTotalFileCount(unknown ? -1 : tableSummary.getTotalFileCount());
     summary.setTotalFileSize(unknown ? -1 : tableSummary.getTotalFileSize());
     summary.setHealthDetails(healthDetails);
-    if (tableSummary instanceof AbstractOptimizingEvaluator.PendingInput) {
-      AbstractOptimizingEvaluator.PendingInput iceInput =
-          (AbstractOptimizingEvaluator.PendingInput) tableSummary;
-      summary.setSmallFileScore(iceInput.getSmallFileScore());
-      summary.setEqualityDeleteScore(iceInput.getEqualityDeleteScore());
-      summary.setPositionalDeleteScore(iceInput.getPositionalDeleteScore());
+    if (tableSummary.hasDetailedBreakdown()) {
+      summary.setSmallFileScore(tableSummary.getSmallFileScore());
+      summary.setEqualityDeleteScore(tableSummary.getEqualityDeleteScore());
+      summary.setPositionalDeleteScore(tableSummary.getPositionalDeleteScore());
     }
   }
 

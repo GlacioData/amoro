@@ -29,6 +29,7 @@ import static org.mockito.Mockito.when;
 
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutorFactory;
 import org.apache.amoro.formats.paimon.optimizing.PaimonMetricsSummary;
+import org.apache.amoro.optimizing.CommonTaskMetricsSummary;
 import org.apache.amoro.optimizing.IcebergRewriteExecutorFactory;
 import org.apache.amoro.optimizing.MetricsSummary;
 import org.apache.amoro.optimizing.TaskMetricsSummary;
@@ -71,8 +72,11 @@ class TestOptimizingTaskSummaryConverter {
   @Test
   void unknownFactoryKeepsHistoryReadableButRecoveryStrict() throws Exception {
     ResultSet row = row(ICEBERG, "custom.RewriteFactory");
-    assertEquals(30, history.getResult(row, "metrics_summary").getRewriteDataRecordCnt());
-    assertEquals(10, history.getResult(row, 1).getNewDataRecordCnt());
+    CommonTaskMetricsSummary first =
+        (CommonTaskMetricsSummary) history.getResult(row, "metrics_summary");
+    CommonTaskMetricsSummary byIndex = (CommonTaskMetricsSummary) history.getResult(row, 1);
+    assertEquals(30, first.getRewriteDataRecordCnt());
+    assertEquals(10, byIndex.getNewDataRecordCnt());
     assertThrows(
         IllegalArgumentException.class,
         () -> new TaskDescriptorSummaryConverter().getResult(row, "metrics_summary"));
@@ -88,7 +92,8 @@ class TestOptimizingTaskSummaryConverter {
           "org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutorFactory",
           "org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionExecutorFactory"
         }) {
-      MetricsSummary value = history.getResult(row(json, factory), "metrics_summary");
+      TaskMetricsSummary raw = history.getResult(row(json, factory), "metrics_summary");
+      CommonTaskMetricsSummary value = CommonTaskMetricsSummary.fromMap(raw.summaryAsMap(false));
       assertEquals(7, value.getRewriteDataFileCnt());
       assertEquals(700, value.getRewriteDataSize());
       assertEquals(70, value.getRewriteDataRecordCnt());
@@ -115,7 +120,10 @@ class TestOptimizingTaskSummaryConverter {
     for (String properties : new String[] {null, "", "{}", "{invalid"}) {
       ResultSet row = row(ICEBERG, null);
       when(row.getString("properties")).thenReturn(properties);
-      assertEquals(30, history.getResult(row, "metrics_summary").getRewriteDataRecordCnt());
+      CommonTaskMetricsSummary normalized =
+          CommonTaskMetricsSummary.fromMap(
+              history.getResult(row, "metrics_summary").summaryAsMap(false));
+      assertEquals(30, normalized.getRewriteDataRecordCnt());
     }
   }
 
@@ -156,9 +164,10 @@ class TestOptimizingTaskSummaryConverter {
         new JsonObjectConverter<>(PaimonMetricsSummary.class)
             .getNullableResult(row(json, null), "metrics_summary"));
 
-    MetricsSummary adapted =
+    TaskMetricsSummary raw =
         history.getResult(
             row(json, PaimonCompactionExecutorFactory.class.getName()), "metrics_summary");
+    CommonTaskMetricsSummary adapted = CommonTaskMetricsSummary.fromMap(raw.summaryAsMap(false));
     assertEquals(7, adapted.getRewriteDataFileCnt());
     assertEquals(700, adapted.getRewriteDataSize());
     assertEquals(70, adapted.getRewriteDataRecordCnt());
@@ -195,15 +204,16 @@ class TestOptimizingTaskSummaryConverter {
   }
 
   @Test
-  void unknownFactoryNamesReuseTheLegacySummaryConverter() throws Exception {
+  void unknownFactoryNamesReuseNormalizedSummaryConverter() throws Exception {
     Method summaryConverter =
         OptimizingTaskSummaryConverter.class.getDeclaredMethod("summaryConverter", ResultSet.class);
     summaryConverter.setAccessible(true);
-    Object legacyConverter = summaryConverter.invoke(history, row(ICEBERG, null));
+    Object normalizedConverter =
+        summaryConverter.invoke(history, row(ICEBERG, "custom.RewriteFactory0"));
 
-    for (int i = 0; i < 2_000; i++) {
+    for (int i = 1; i < 2_000; i++) {
       assertSame(
-          legacyConverter,
+          normalizedConverter,
           summaryConverter.invoke(history, row(ICEBERG, "custom.RewriteFactory" + i)));
     }
   }
@@ -244,10 +254,30 @@ class TestOptimizingTaskSummaryConverter {
           values.put(TaskMetricsSummary.AGG_OUTPUT_DATA_RECORDS, "10");
           return values;
         };
-    MetricsSummary adapted = OptimizingTaskSummaryConverter.adapt(custom);
+    CommonTaskMetricsSummary adapted = OptimizingTaskSummaryConverter.adapt(custom);
     assertEquals(3, adapted.getRewriteDataFileCnt());
     assertEquals(30, adapted.getRewriteDataRecordCnt());
     assertEquals(10, adapted.getNewDataRecordCnt());
+  }
+
+  @Test
+  void paimonTaskSummaryProjectsCanonicalHumanReadableDisplayMap() throws Exception {
+    String json =
+        "{\"compactedFileCount\":7,\"compactedFileSize\":700,\"compactedRecordCount\":70,"
+            + "\"producedFileCount\":2,\"producedFileSize\":2048,\"producedRecordCount\":20}";
+    TaskMetricsSummary result =
+        history.getResult(
+            row(json, PaimonCompactionExecutorFactory.class.getName()), "metrics_summary");
+    assertTrue(result instanceof CommonTaskMetricsSummary);
+    Map<String, String> display = result.summaryAsMap(true);
+    Map<String, String> expected = new LinkedHashMap<>();
+    expected.put(MetricsSummary.INPUT_DATA_FILES, "7");
+    expected.put(MetricsSummary.INPUT_DATA_SIZE, "700.00B");
+    expected.put(MetricsSummary.INPUT_DATA_RECORDS, "70");
+    expected.put(MetricsSummary.OUTPUT_DATA_FILES, "2");
+    expected.put(MetricsSummary.OUTPUT_DATA_SIZE, "2.00KB");
+    expected.put(MetricsSummary.OUTPUT_DATA_RECORDS, "20");
+    assertEquals(expected, display);
   }
 
   private static ResultSet row(String json, String factory) throws Exception {

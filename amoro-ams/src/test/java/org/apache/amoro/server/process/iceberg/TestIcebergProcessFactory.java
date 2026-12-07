@@ -29,17 +29,24 @@ import org.apache.amoro.TableRuntime;
 import org.apache.amoro.config.DataExpirationConfig;
 import org.apache.amoro.config.TableConfiguration;
 import org.apache.amoro.config.TagConfiguration;
+import org.apache.amoro.formats.iceberg.optimizing.KeyedTableCommit;
+import org.apache.amoro.formats.iceberg.optimizing.UnKeyedTableCommit;
+import org.apache.amoro.formats.iceberg.process.DanglingDeleteFilesCleaningProcess;
+import org.apache.amoro.formats.iceberg.process.DataExpiringProcess;
+import org.apache.amoro.formats.iceberg.process.IcebergProcessFactory;
+import org.apache.amoro.formats.iceberg.process.OrphanFilesCleaningProcess;
+import org.apache.amoro.formats.iceberg.process.SnapshotsExpiringProcess;
+import org.apache.amoro.formats.iceberg.process.TagsAutoCreatingProcess;
+import org.apache.amoro.hive.process.HiveCommitSyncProcess;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.process.LocalExecutionEngine;
 import org.apache.amoro.process.ProcessTriggerStrategy;
 import org.apache.amoro.process.RecoverProcessFailedException;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.process.TableProcessStore;
-import org.apache.amoro.server.optimizing.KeyedTableCommit;
-import org.apache.amoro.server.optimizing.UnKeyedTableCommit;
 import org.apache.amoro.server.table.DefaultTableRuntime;
-import org.apache.amoro.server.table.cleanup.TableRuntimeCleanupState;
 import org.apache.amoro.table.MixedTable;
+import org.apache.amoro.table.TableCleanupState;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -319,7 +326,7 @@ public class TestIcebergProcessFactory {
       tableConfiguration.setTagConfiguration(tagConfiguration);
     }
 
-    TableRuntimeCleanupState cleanupState = new TableRuntimeCleanupState();
+    TableCleanupState cleanupState = new TableCleanupState();
     if ("expire-snapshots".equals(configKey)) {
       cleanupState.setLastSnapshotsExpiringTime(lastTime);
     } else if ("clean-orphan-files".equals(configKey)) {

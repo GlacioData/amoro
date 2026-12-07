@@ -31,6 +31,7 @@ import org.apache.amoro.config.ConfigHelpers;
 import org.apache.amoro.config.ConfigurationException;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.config.shade.utils.ConfigShadeUtils;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
 import org.apache.amoro.exception.AmoroRuntimeException;
 import org.apache.amoro.process.ActionCoordinator;
 import org.apache.amoro.process.ExecuteEngine;
@@ -82,10 +83,8 @@ import org.apache.amoro.shade.thrift.org.apache.thrift.transport.TNonblockingSer
 import org.apache.amoro.shade.thrift.org.apache.thrift.transport.TTransportException;
 import org.apache.amoro.shade.thrift.org.apache.thrift.transport.TTransportFactory;
 import org.apache.amoro.shade.thrift.org.apache.thrift.transport.layered.TFramedTransport;
-import org.apache.amoro.utils.IcebergThreadPools;
 import org.apache.amoro.utils.JacksonUtil;
 import org.apache.commons.lang3.StringUtils;
-import org.apache.iceberg.SystemProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yaml.snakeyaml.Yaml;
@@ -101,6 +100,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.ServiceLoader;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
@@ -734,7 +734,7 @@ public class AmoroServiceContainer {
     public void init() throws Exception {
       Map<String, Object> envConfig = initEnvConfig();
       initServiceConfig(envConfig);
-      setIcebergSystemProperties();
+      initializeFormatRuntimes();
       initContainerConfig();
     }
 
@@ -771,24 +771,13 @@ public class AmoroServiceContainer {
       return ConfigHelpers.convertConfigurationKeys(prefix, System.getenv());
     }
 
-    /** Override the value of {@link SystemProperties}. */
-    private void setIcebergSystemProperties() {
-      int workerThreadPoolSize =
-          Math.max(
-              Runtime.getRuntime().availableProcessors() / 2,
-              serviceConfig.getInteger(AmoroManagementConf.TABLE_MANIFEST_IO_THREAD_COUNT));
-      System.setProperty(
-          SystemProperties.WORKER_THREAD_POOL_SIZE_PROP, String.valueOf(workerThreadPoolSize));
-      int planningThreadPoolSize =
-          Math.max(
-              Runtime.getRuntime().availableProcessors() / 2,
-              serviceConfig.getInteger(
-                  AmoroManagementConf.TABLE_MANIFEST_IO_PLANNING_THREAD_COUNT));
-      int commitThreadPoolSize =
-          Math.max(
-              Runtime.getRuntime().availableProcessors() / 2,
-              serviceConfig.getInteger(AmoroManagementConf.TABLE_MANIFEST_IO_COMMIT_THREAD_COUNT));
-      IcebergThreadPools.init(planningThreadPoolSize, commitThreadPoolSize);
+    /**
+     * Initializes format-specific server runtime settings through {@link FormatLifecyclePlugin}.
+     */
+    private void initializeFormatRuntimes() {
+      for (FormatLifecyclePlugin plugin : ServiceLoader.load(FormatLifecyclePlugin.class)) {
+        plugin.initializeServerRuntime(serviceConfig);
+      }
     }
 
     private void initContainerConfig() {

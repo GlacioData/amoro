@@ -32,6 +32,7 @@ import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.TableActionEvaluation;
 import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
+import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.process.ExecuteEngine;
 import org.apache.amoro.process.ProcessFactory;
@@ -236,6 +237,21 @@ public final class PaimonFormatLifecyclePlugin implements FormatLifecyclePlugin 
   @Override
   public boolean supportsManagedCommitRecovery(@Nullable TableFormat format) {
     return format == TableFormat.PAIMON;
+  }
+
+  @Override
+  public boolean supportsRecoveryCommitReplay() {
+    return true;
+  }
+
+  @Override
+  public boolean supportsReplanOnRecovery(OptimizingType type) {
+    return type == OptimizingType.FULL;
+  }
+
+  @Override
+  public boolean supportsReadOnlyFullReconciliation() {
+    return true;
   }
 
   @Override

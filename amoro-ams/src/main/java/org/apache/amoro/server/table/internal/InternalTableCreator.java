@@ -34,7 +34,7 @@ public interface InternalTableCreator extends Closeable {
   /** Rollback all resource created during {@link #create()} */
   void rollback();
 
-  /** Release resource like {@link org.apache.iceberg.io.FileIO} */
+  /** Release resources such as file I/O handles. */
   @Override
   default void close() {}
 }

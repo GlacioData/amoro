@@ -18,9 +18,9 @@
 
 package org.apache.amoro.server.optimizing.flow.checker;
 
+import org.apache.amoro.formats.iceberg.optimizing.UnKeyedTableCommit;
 import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.optimizing.plan.AbstractOptimizingPlanner;
-import org.apache.amoro.server.optimizing.UnKeyedTableCommit;
 import org.apache.amoro.server.optimizing.flow.CompleteOptimizingFlow;
 import org.apache.amoro.server.optimizing.flow.DataReader;
 import org.apache.amoro.server.optimizing.flow.view.MatchResult;

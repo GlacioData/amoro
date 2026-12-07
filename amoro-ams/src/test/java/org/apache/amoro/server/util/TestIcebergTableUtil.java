@@ -18,11 +18,11 @@
 
 package org.apache.amoro.server.util;
 
+import org.apache.amoro.formats.iceberg.utils.IcebergTableUtil;
 import org.apache.amoro.io.IcebergDataTestHelpers;
 import org.apache.amoro.io.MixedDataTestHelpers;
 import org.apache.amoro.mixed.MixedTables;
 import org.apache.amoro.properties.CatalogMetaProperties;
-import org.apache.amoro.server.utils.IcebergTableUtil;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Lists;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Maps;
 import org.apache.amoro.table.MixedTable;

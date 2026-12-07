@@ -35,14 +35,17 @@ import org.apache.amoro.IcebergActions;
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
+import org.apache.amoro.config.Configurations;
 import org.apache.amoro.config.DataExpirationConfig;
 import org.apache.amoro.config.OptimizingConfig;
 import org.apache.amoro.config.TableConfiguration;
 import org.apache.amoro.config.TagConfiguration;
 import org.apache.amoro.controlplane.spi.ActionCommitContext;
 import org.apache.amoro.controlplane.spi.ActionConflictPolicy;
+import org.apache.amoro.controlplane.spi.ActionDescriptor;
 import org.apache.amoro.controlplane.spi.ActionEvalContext;
 import org.apache.amoro.controlplane.spi.ActionPlanContext;
+import org.apache.amoro.controlplane.spi.ActionUrgency;
 import org.apache.amoro.controlplane.spi.CommitPublicationProbe;
 import org.apache.amoro.controlplane.spi.CommitPublicationProbe.ProbeOutcome;
 import org.apache.amoro.controlplane.spi.CommitReceipt;
@@ -53,19 +56,30 @@ import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.TableActionEvaluation;
 import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
+import org.apache.amoro.controlplane.spi.TaskRecoveryCodec;
 import org.apache.amoro.controlplane.spi.VersionPin;
+import org.apache.amoro.formats.iceberg.IcebergRuntimeSupport;
 import org.apache.amoro.formats.iceberg.IcebergTable;
 import org.apache.amoro.formats.iceberg.maintainer.IcebergTableMaintainer;
+import org.apache.amoro.formats.iceberg.maintainer.IcebergTableMaintainerProvider;
 import org.apache.amoro.formats.iceberg.maintainer.MixedTableMaintainer;
+import org.apache.amoro.formats.iceberg.process.IcebergProcessFactory;
 import org.apache.amoro.formats.mixed.MixedSnapshot;
 import org.apache.amoro.formats.mixed.MixedTable;
+import org.apache.amoro.io.AuthenticatedFileIOAdapter;
 import org.apache.amoro.maintainer.MaintainerMetrics;
 import org.apache.amoro.maintainer.OptimizingInfo;
 import org.apache.amoro.maintainer.TableMaintainerContext;
+import org.apache.amoro.maintainer.TableMaintainerProvider;
 import org.apache.amoro.mixed.CatalogLoader;
 import org.apache.amoro.mixed.MixedFormatCatalog;
+import org.apache.amoro.op.OverwriteBaseFiles;
+import org.apache.amoro.optimizing.IcebergRewriteExecutorFactory;
 import org.apache.amoro.optimizing.OptimizingPlanResult;
 import org.apache.amoro.optimizing.OptimizingType;
+import org.apache.amoro.optimizing.RewriteFilesInput;
+import org.apache.amoro.optimizing.RewriteFilesOutput;
+import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.optimizing.TableOptimizingPlanner;
 import org.apache.amoro.process.ExecuteEngine;
@@ -79,31 +93,53 @@ import org.apache.amoro.table.KeyedTable;
 import org.apache.amoro.table.PrimaryKeySpec;
 import org.apache.amoro.table.TableIdentifier;
 import org.apache.amoro.table.TableMetaStore;
+import org.apache.amoro.table.TableProperties;
+import org.apache.amoro.utils.SerializationUtil;
+import org.apache.amoro.utils.TablePropertyUtil;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.CatalogUtil;
+import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.Metrics;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SystemProperties;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.hadoop.HadoopTables;
+import org.apache.iceberg.io.ResolvingFileIO;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InvalidClassException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.io.ObjectStreamClass;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.PriorityQueue;
 import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 
 /**
  * Unit and integration tests for thin Iceberg and Mixed-Format control-plane SPI adapters ({@code
@@ -485,6 +521,121 @@ public class TestIcebergAndMixedControlPlaneAdapters {
     assertNullSafeSnapshotAbsence(keyedTable.changeTable(), chg1);
     assertNotNull(keyedTable.changeTable().snapshot(chg2Pinned));
     assertNotNull(keyedTable.changeTable().snapshot(chg3Latest));
+
+    // Context-driven CHANGE_DOMAIN and BASE_DOMAIN VersionPins (expired TTL, no explicit pin args)
+    AtomicReference<Set<Long>> contextBasePins = new AtomicReference<>(Collections.emptySet());
+    AtomicReference<Set<Long>> contextChangePins =
+        new AtomicReference<>(Collections.singleton(chg2Pinned));
+    TableMaintainerContext baseTemplate = testMaintainerContext(true, 1, 0L, 0L);
+    TableMaintainerContext domainPinContext =
+        new TableMaintainerContext() {
+          @Override
+          public TableConfiguration getTableConfiguration() {
+            return baseTemplate.getTableConfiguration();
+          }
+
+          @Override
+          public MaintainerMetrics getMetrics() {
+            return baseTemplate.getMetrics();
+          }
+
+          @Override
+          public OptimizingInfo getOptimizingInfo() {
+            return new OptimizingInfo() {
+              @Override
+              public boolean isProcessing() {
+                return !contextBasePins.get().isEmpty() || !contextChangePins.get().isEmpty();
+              }
+
+              @Override
+              public long getTargetSnapshotId() {
+                return contextBasePins.get().isEmpty()
+                    ? Long.MAX_VALUE
+                    : contextBasePins.get().iterator().next();
+              }
+            };
+          }
+
+          @Override
+          public Set<String> getHiveLocationPaths() {
+            return Collections.emptySet();
+          }
+
+          @Override
+          public Set<Long> getPinnedVersionIds() {
+            return contextBasePins.get();
+          }
+
+          @Override
+          public Set<Long> getPinnedVersionIds(String versionDomain) {
+            if (TableVersionStamp.CHANGE_DOMAIN.equals(versionDomain)) {
+              return contextChangePins.get();
+            }
+            if (TableVersionStamp.BASE_DOMAIN.equals(versionDomain)
+                || TableVersionStamp.DEFAULT_DOMAIN.equals(versionDomain)) {
+              return contextBasePins.get();
+            }
+            return Collections.emptySet();
+          }
+        };
+
+    // Write change files with transaction sequence <= optimizedSequence so change expireFiles() can
+    // consider them expired unless pinned.
+    DataFile oldPinnedChangeFile =
+        DataFiles.builder(keyedTable.spec())
+            .withPath(tempDir.resolve("1-I-0-00001-0-00-1.parquet").toString())
+            .withFileSizeInBytes(128L)
+            .withRecordCount(10L)
+            .build();
+    AppendFiles oldChangeAppend = keyedTable.changeTable().newAppend();
+    oldChangeAppend.appendFile(oldPinnedChangeFile);
+    oldChangeAppend.commit();
+    long pinnedChangeSnap = keyedTable.changeTable().currentSnapshot().snapshotId();
+    while (System.currentTimeMillis()
+        <= keyedTable.changeTable().snapshot(pinnedChangeSnap).timestampMillis()) {
+      Thread.sleep(2L);
+    }
+    DataFile newerChangeFile =
+        DataFiles.builder(keyedTable.spec())
+            .withPath(tempDir.resolve("1-I-0-00002-0-00-2.parquet").toString())
+            .withFileSizeInBytes(128L)
+            .withRecordCount(10L)
+            .build();
+    keyedTable.changeTable().newAppend().appendFile(newerChangeFile).commit();
+    OverwriteBaseFiles advanceSeq = new OverwriteBaseFiles(keyedTable);
+    advanceSeq.addFile(dummyDataFile(tempDir, "base_after_change.parquet"));
+    advanceSeq.updateOptimizedSequence(TablePropertyUtil.EMPTY_STRUCT, 999L);
+    advanceSeq.commit();
+    long afterAdvanceTs = System.currentTimeMillis() + 60_000L;
+
+    contextChangePins.set(Collections.singleton(pinnedChangeSnap));
+    MixedTableMaintainer domainMaintainer = new MixedTableMaintainer(keyedTable, domainPinContext);
+    domainMaintainer.expireSnapshots();
+    domainMaintainer.getChangeMaintainer().expireFiles(afterAdvanceTs);
+    keyedTable.refresh();
+    assertNotNull(
+        keyedTable.changeTable().snapshot(pinnedChangeSnap),
+        "CHANGE_DOMAIN context pin must protect change snapshot across expireSnapshots()");
+    Set<String> liveChangePaths = new HashSet<>();
+    keyedTable
+        .changeTable()
+        .newScan()
+        .planFiles()
+        .forEach(task -> liveChangePaths.add(task.file().path().toString()));
+    assertTrue(
+        liveChangePaths.contains(oldPinnedChangeFile.path().toString()),
+        "CHANGE_DOMAIN pin must keep change data files referenced by pinned snapshot");
+
+    // Missing CHANGE_DOMAIN snapshot ID must fail closed
+    contextChangePins.set(Collections.singleton(999_999_999L));
+    assertThrows(IllegalStateException.class, domainMaintainer::expireSnapshots);
+
+    // Releasing CHANGE_DOMAIN pin allows expireSnapshots() to expire the old change snapshot & file
+    contextChangePins.set(Collections.emptySet());
+    Thread.sleep(2L);
+    domainMaintainer.expireSnapshots();
+    keyedTable.refresh();
+    assertNullSafeSnapshotAbsence(keyedTable.changeTable(), pinnedChangeSnap);
   }
 
   @Test
@@ -621,12 +772,13 @@ public class TestIcebergAndMixedControlPlaneAdapters {
         new StubClosablePlanner(77L, snapId, Collections.singletonList(fakeTask));
     DelegatingIcebergFactory delegate = new DelegatingIcebergFactory(planner, fakeCommitter);
 
-    // Default / raw legacy ProcessFactory wrapper must report supportsManagedCommitRecovery=false
-    // because legacy Iceberg/Mixed committers do not stamp amoro.commit-token summaries yet.
+    // Default ServiceLoader discovers IcebergProcessFactory, whose committers stamp
+    // amoro.commit-token / amoro.process-id summaries and therefore support managed recovery.
     IcebergFormatLifecyclePlugin defaultPlugin = new IcebergFormatLifecyclePlugin();
-    assertFalse(defaultPlugin.isManagedCommitRecoveryEnabled());
-    assertFalse(defaultPlugin.supportsManagedCommitRecovery(TableFormat.ICEBERG));
-    assertFalse(defaultPlugin.supportsManagedCommitRecovery(TableFormat.MIXED_ICEBERG));
+    assertTrue(defaultPlugin.isManagedCommitRecoveryEnabled());
+    assertTrue(defaultPlugin.supportsManagedCommitRecovery(TableFormat.ICEBERG));
+    assertTrue(defaultPlugin.supportsManagedCommitRecovery(TableFormat.MIXED_ICEBERG));
+    assertTrue(defaultPlugin.supportsManagedCommitRecovery(TableFormat.MIXED_HIVE));
     defaultPlugin.close();
 
     IcebergFormatLifecyclePlugin legacyPlugin = new IcebergFormatLifecyclePlugin(delegate);
@@ -691,6 +843,231 @@ public class TestIcebergAndMixedControlPlaneAdapters {
 
     plugin.close();
     assertTrue(delegate.closed);
+  }
+
+  @Test
+  @DisplayName(
+      "SPI providers initialize runtime, accept/reject stores, stamp commit tokens, and allowlist serialized graphs")
+  void testIcebergDecouplingSpiAndCommitTokenStamping(@TempDir Path tempDir) throws Exception {
+    boolean foundFactory = false;
+    for (ProcessFactory pf : ServiceLoader.load(ProcessFactory.class)) {
+      if (pf instanceof IcebergProcessFactory) {
+        foundFactory = true;
+      }
+    }
+    assertTrue(foundFactory, "ServiceLoader must discover IcebergProcessFactory");
+
+    boolean foundMaintainer = false;
+    for (TableMaintainerProvider provider : ServiceLoader.load(TableMaintainerProvider.class)) {
+      if (provider instanceof IcebergTableMaintainerProvider) {
+        foundMaintainer = true;
+      }
+    }
+    assertTrue(foundMaintainer, "ServiceLoader must discover IcebergTableMaintainerProvider");
+
+    IcebergFormatLifecyclePlugin defaultPlugin = new IcebergFormatLifecyclePlugin();
+    defaultPlugin.initializeServerRuntime(new Configurations());
+    assertNotNull(System.getProperty(SystemProperties.WORKER_THREAD_POOL_SIZE_PROP));
+
+    // IcebergRuntimeSupport must reject raw Mixed sub-store tables when acting for
+    // TableFormat.ICEBERG.
+    IcebergRuntimeSupport icebergSupport = new IcebergRuntimeSupport(TableFormat.ICEBERG);
+    Map<String, String> mixedStoreProps = new HashMap<>();
+    mixedStoreProps.put(TableProperties.TABLE_FORMAT, TableFormat.MIXED_ICEBERG.name());
+    mixedStoreProps.put(
+        TableProperties.MIXED_FORMAT_TABLE_STORE, TableProperties.MIXED_FORMAT_TABLE_STORE_BASE);
+    assertFalse(icebergSupport.acceptsRuntime(mixedStoreProps));
+    assertTrue(
+        new IcebergRuntimeSupport(TableFormat.MIXED_ICEBERG).acceptsRuntime(mixedStoreProps));
+
+    // Real commit via createCommitter(ActionCommitContext) stamps amoro.process-id &
+    // amoro.commit-token so IcebergCommitPublicationProbe resolves PUBLISHED.
+    IcebergTable icebergTable = createHadoopIcebergTable(tempDir, "token_commit_iceberg");
+    DataFile oldFile = dummyDataFile(tempDir, "old.parquet");
+    icebergTable.originalTable().newAppend().appendFile(oldFile).commit();
+    long snapId = icebergTable.originalTable().currentSnapshot().snapshotId();
+
+    DataFile newFile = dummyDataFile(tempDir, "new.parquet");
+    RewriteFilesInput icebergInput =
+        new RewriteFilesInput(
+            new DataFile[] {oldFile},
+            new DataFile[0],
+            new ContentFile<?>[0],
+            new ContentFile<?>[0],
+            icebergTable.originalTable());
+    RewriteStageTask task = new RewriteStageTask(1L, "", icebergInput, Collections.emptyMap());
+    task.setOutputBytes(
+        SerializationUtil.simpleSerialize(
+                new RewriteFilesOutput(
+                    new DataFile[] {newFile}, new DeleteFile[0], Collections.emptyMap()))
+            .array());
+
+    ActionDescriptor descriptor =
+        ActionDescriptor.builder(
+                TableActionClass.REWRITE_DATA, "rewrite-data", ActionUrgency.REWRITE)
+            .createdAtMillis(1000L)
+            .build();
+    long processId = 5150L;
+    String commitToken = CommitReceipt.defaultCommitToken(processId);
+    TableOptimizingCommitter committer =
+        defaultPlugin
+            .createCommitter(
+                ActionCommitContext.builder(icebergTable, descriptor)
+                    .processId(processId)
+                    .commitToken(commitToken)
+                    .targetVersionId(snapId)
+                    .successTasks(Collections.singletonList(task))
+                    .build())
+            .orElseThrow(AssertionError::new);
+    committer.commit();
+
+    icebergTable.originalTable().refresh();
+    Snapshot committedSnap = icebergTable.originalTable().currentSnapshot();
+    assertEquals(
+        Long.toString(processId),
+        committedSnap.summary().get(IcebergCommitPublicationProbe.PROCESS_ID_SUMMARY_KEY));
+    assertEquals(
+        commitToken,
+        committedSnap.summary().get(IcebergCommitPublicationProbe.COMMIT_TOKEN_SUMMARY_KEY));
+
+    CommitReceipt receipt = CommitReceipt.empty(processId, 1L, commitToken, 10L);
+    assertEquals(
+        ProbeOutcome.PUBLISHED,
+        defaultPlugin.publicationProbe(TableFormat.ICEBERG).probe(icebergTable, receipt));
+
+    // Capture every deserialized non-JDK class in Iceberg and Mixed Keyed RewriteFilesInput graphs
+    // and verify IcebergTaskRecoveryCodecProvider permits 100% of them.
+    IcebergTaskRecoveryCodecProvider codecProvider = new IcebergTaskRecoveryCodecProvider();
+    TaskRecoveryCodec codec =
+        codecProvider.codecsByExecutorFactory().get(IcebergRewriteExecutorFactory.class.getName());
+    assertNotNull(codec);
+    assertAllSerializedClassesAllowed(codec, icebergInput);
+    assertAllSerializedClassesAllowed(codec, task.getOutput());
+
+    KeyedTable keyedTable = createHadoopMixedKeyedTable(tempDir, "codec_mixed");
+    RewriteFilesInput mixedInput =
+        new RewriteFilesInput(
+            new DataFile[] {oldFile},
+            new DataFile[0],
+            new ContentFile<?>[0],
+            new ContentFile<?>[0],
+            keyedTable);
+    assertAllSerializedClassesAllowed(codec, mixedInput);
+
+    // Verify visited Iceberg ResolvingFileIO (file://, plus s3:// when AWS SDK is on classpath),
+    // OSSFileIO, and Iceberg Metrics bounds resolve cleanly with zero java.* allowlist skipping.
+    ResolvingFileIO resolvingFileIO = new ResolvingFileIO();
+    Map<String, String> ioProps = new HashMap<>();
+    ioProps.put("warehouse", tempDir.toUri().toString());
+    ioProps.put("s3.endpoint", "http://127.0.0.1:9000");
+    ioProps.put("s3.access-key-id", "test-ak");
+    ioProps.put("s3.secret-access-key", "test-sk");
+    ioProps.put("client.region", "us-east-1");
+    resolvingFileIO.initialize(ioProps);
+    resolvingFileIO.setConf(new Configuration());
+    resolvingFileIO.newInputFile(tempDir.resolve("visited_local.parquet").toUri().toString());
+    if (isClassPresent("software.amazon.awssdk.services.s3.S3Client")) {
+      resolvingFileIO.newInputFile("s3://test-bucket/visited_s3.parquet");
+    }
+    assertAllSerializedClassesAllowed(codec, new AuthenticatedFileIOAdapter(resolvingFileIO));
+
+    org.apache.iceberg.aliyun.oss.OSSFileIO ossFileIO =
+        new org.apache.iceberg.aliyun.oss.OSSFileIO();
+    Map<String, String> ossProps = new HashMap<>();
+    ossProps.put("oss.endpoint", "http://127.0.0.1:9000");
+    ossProps.put("client.access-key-id", "test-ak");
+    ossProps.put("client.access-key-secret", "test-sk");
+    ossFileIO.initialize(ossProps);
+    assertAllSerializedClassesAllowed(codec, new AuthenticatedFileIOAdapter(ossFileIO));
+
+    Metrics boundsMetrics =
+        new Metrics(
+            10L,
+            Collections.singletonMap(1, 100L),
+            Collections.singletonMap(1, 10L),
+            Collections.singletonMap(1, 0L),
+            Collections.singletonMap(1, 0L),
+            Collections.singletonMap(1, ByteBuffer.wrap(new byte[] {1, 2})),
+            Collections.singletonMap(1, ByteBuffer.wrap(new byte[] {3, 4})));
+    DataFile metricsDataFile =
+        DataFiles.builder(PartitionSpec.unpartitioned())
+            .withPath(tempDir.resolve("with_bounds.parquet").toString())
+            .withFileSizeInBytes(256L)
+            .withMetrics(boundsMetrics)
+            .build();
+    assertAllSerializedClassesAllowed(
+        codec,
+        new RewriteFilesOutput(
+            new DataFile[] {metricsDataFile}, new DeleteFile[0], Collections.emptyMap()));
+    assertRejectsDisallowedPayload(codec, new PriorityQueue<>(Arrays.asList("a", "b")));
+
+    defaultPlugin.close();
+  }
+
+  private static boolean isClassPresent(String className) {
+    try {
+      Class.forName(
+          className, false, TestIcebergAndMixedControlPlaneAdapters.class.getClassLoader());
+      return true;
+    } catch (ClassNotFoundException | LinkageError ignored) {
+      return false;
+    }
+  }
+
+  private static void assertAllSerializedClassesAllowed(TaskRecoveryCodec codec, Object payload)
+      throws Exception {
+    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+    try (GZIPOutputStream gzip = new GZIPOutputStream(bos);
+        ObjectOutputStream oos = new ObjectOutputStream(gzip)) {
+      oos.writeObject(payload);
+    }
+    List<String> disallowed = new ArrayList<>();
+    try (GZIPInputStream gunzip = new GZIPInputStream(new ByteArrayInputStream(bos.toByteArray()));
+        ObjectInputStream ois =
+            new ObjectInputStream(gunzip) {
+              @Override
+              protected Class<?> resolveClass(ObjectStreamClass desc)
+                  throws IOException, ClassNotFoundException {
+                String className = desc.getName();
+                if (!codec.isClassAllowed(className)) {
+                  disallowed.add(className);
+                }
+                return super.resolveClass(desc);
+              }
+            }) {
+      assertNotNull(ois.readObject());
+    }
+    assertTrue(
+        disallowed.isEmpty(),
+        "Missing serialized classes from TaskRecoveryCodec allowlist: " + disallowed);
+  }
+
+  private static void assertRejectsDisallowedPayload(TaskRecoveryCodec codec, Object payload)
+      throws Exception {
+    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+    try (GZIPOutputStream gzip = new GZIPOutputStream(bos);
+        ObjectOutputStream oos = new ObjectOutputStream(gzip)) {
+      oos.writeObject(payload);
+    }
+    assertThrows(
+        InvalidClassException.class,
+        () -> {
+          try (GZIPInputStream gunzip =
+                  new GZIPInputStream(new ByteArrayInputStream(bos.toByteArray()));
+              ObjectInputStream ois =
+                  new ObjectInputStream(gunzip) {
+                    @Override
+                    protected Class<?> resolveClass(ObjectStreamClass desc)
+                        throws IOException, ClassNotFoundException {
+                      if (!codec.isClassAllowed(desc.getName())) {
+                        throw new InvalidClassException(desc.getName(), "Denied");
+                      }
+                      return super.resolveClass(desc);
+                    }
+                  }) {
+            ois.readObject();
+          }
+        });
   }
 
   private static IcebergTable createHadoopIcebergTable(Path tempDir, String name) {

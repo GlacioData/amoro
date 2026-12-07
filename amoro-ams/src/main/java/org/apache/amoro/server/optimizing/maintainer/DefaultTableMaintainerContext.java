@@ -18,7 +18,6 @@
 
 package org.apache.amoro.server.optimizing.maintainer;
 
-import org.apache.amoro.AmoroTable;
 import org.apache.amoro.config.TableConfiguration;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.controlplane.spi.VersionPin;
@@ -30,37 +29,35 @@ import org.apache.amoro.server.optimizing.OptimizingProcess;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.server.table.TableOrphanFilesCleaningMetrics;
-import org.apache.amoro.server.utils.HiveLocationUtil;
-import org.apache.amoro.table.MixedTable;
-import org.apache.iceberg.Snapshot;
-import org.apache.iceberg.Table;
+import org.apache.amoro.shade.guava32.com.google.common.annotations.VisibleForTesting;
 
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
- * Default implementation of TableMaintainerContext for AMS. Adapts DefaultTableRuntime to
- * TableMaintainerContext interface.
+ * Format-agnostic {@link TableMaintainerContext} implementation for AMS adapting {@link
+ * DefaultTableRuntime} and production {@link VersionPinStore} pins.
  */
 public class DefaultTableMaintainerContext implements TableMaintainerContext {
 
+  private static final String UNINITIALIZED_PERSISTENCE_MESSAGE =
+      "Persistent configuration is not initialized yet.";
+
   private final DefaultTableRuntime tableRuntime;
-  private final MixedTable mixedTable;
   private final VersionPinStore versionPins;
 
   public DefaultTableMaintainerContext(DefaultTableRuntime tableRuntime) {
-    this(tableRuntime, null, null);
+    this(tableRuntime, new VersionPinStore());
   }
 
-  public DefaultTableMaintainerContext(DefaultTableRuntime tableRuntime, MixedTable mixedTable) {
-    this(tableRuntime, mixedTable, null);
-  }
-
+  @VisibleForTesting
   public DefaultTableMaintainerContext(
-      DefaultTableRuntime tableRuntime, MixedTable mixedTable, VersionPinStore versionPins) {
+      DefaultTableRuntime tableRuntime, VersionPinStore versionPins) {
     this.tableRuntime = tableRuntime;
-    this.mixedTable = mixedTable;
     this.versionPins = versionPins;
   }
 
@@ -92,20 +89,88 @@ public class DefaultTableMaintainerContext implements TableMaintainerContext {
 
   @Override
   public Set<String> getHiveLocationPaths() {
-    // Use HiveLocationUtil to get Hive location paths
-    if (mixedTable == null) {
-      return Collections.emptySet();
-    }
-    return HiveLocationUtil.getHiveLocation(mixedTable);
+    return Collections.emptySet();
   }
 
-  /** OptimizingInfo implementation based on DefaultTableRuntime. */
+  @Override
+  public Set<Long> getPinnedVersionIds() {
+    return getPinnedVersionIds(TableVersionStamp.DEFAULT_DOMAIN);
+  }
+
+  @Override
+  public Set<Long> getPinnedVersionIds(String versionDomain) {
+    List<VersionPin> pins = loadAllActivePins();
+    if (pins.isEmpty()) {
+      return Collections.emptySet();
+    }
+    Set<Long> ordered = new LinkedHashSet<>();
+    for (VersionPin pin : pins) {
+      if (matchesDomain(pin, versionDomain)) {
+        ordered.add(pin.getPinnedVersionId());
+      }
+    }
+    return ordered.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(ordered);
+  }
+
+  private List<VersionPin> loadAllActivePins() {
+    if (versionPins == null
+        || tableRuntime == null
+        || tableRuntime.getTableIdentifier() == null
+        || tableRuntime.getTableIdentifier().getId() == null) {
+      return Collections.emptyList();
+    }
+    long tableId = tableRuntime.getTableIdentifier().getId();
+    List<VersionPin> pins;
+    try {
+      // Pins may have been written by another store instance or shard owner.
+      versionPins.evictCache(tableId);
+      pins = versionPins.loadOrGetActivePins(tableId);
+    } catch (IllegalStateException e) {
+      if (UNINITIALIZED_PERSISTENCE_MESSAGE.equals(e.getMessage())) {
+        return Collections.emptyList();
+      }
+      throw e;
+    }
+    if (pins == null || pins.isEmpty()) {
+      return Collections.emptyList();
+    }
+    return pins.stream().filter(pin -> pin != null).collect(Collectors.toList());
+  }
+
+  private List<VersionPin> loadDefaultOrBasePins() {
+    List<VersionPin> pins = loadAllActivePins();
+    if (pins.isEmpty()) {
+      return Collections.emptyList();
+    }
+    return pins.stream()
+        .filter(pin -> matchesDomain(pin, TableVersionStamp.DEFAULT_DOMAIN))
+        .collect(Collectors.toList());
+  }
+
+  private static boolean matchesDomain(VersionPin pin, String requestedDomain) {
+    if (pin == null) {
+      return false;
+    }
+    String pinDomain = pin.getVersionDomain();
+    if (requestedDomain == null
+        || requestedDomain.trim().isEmpty()
+        || TableVersionStamp.DEFAULT_DOMAIN.equals(requestedDomain)
+        || TableVersionStamp.BASE_DOMAIN.equals(requestedDomain)) {
+      return TableVersionStamp.DEFAULT_DOMAIN.equals(pinDomain)
+          || TableVersionStamp.BASE_DOMAIN.equals(pinDomain);
+    }
+    return requestedDomain.trim().equals(pinDomain);
+  }
+
+  /** OptimizingInfo implementation based on DefaultTableRuntime and active {@link VersionPin}s. */
   private class DefaultOptimizingInfo implements OptimizingInfo {
 
     @Override
     public boolean isProcessing() {
       OptimizingStatus status = tableRuntime.getOptimizingStatus();
-      return status.isProcessing() || status == OptimizingStatus.PLANNING || !pinnedIds().isEmpty();
+      return status.isProcessing()
+          || status == OptimizingStatus.PLANNING
+          || !loadAllActivePins().isEmpty();
     }
 
     @Override
@@ -121,53 +186,23 @@ public class DefaultTableMaintainerContext implements TableMaintainerContext {
           target = planningSnapshot;
         }
       }
-
-      Set<Long> pins = pinnedIds();
-      if (pins.isEmpty()) {
+      if (target != Long.MAX_VALUE) {
         return target;
       }
 
-      // Snapshot IDs are opaque. Use the oldest timestamp across the legacy target and exact pins.
-      Table table = snapshotTable();
-      Snapshot oldest = target == Long.MAX_VALUE ? null : table.snapshot(target);
-      for (long id : pins) {
-        Snapshot pinned = table.snapshot(id);
-        if (pinned == null) {
-          // Expiration must stop when the pinned floor cannot be resolved.
-          throw new IllegalStateException(
-              "Cannot resolve pinned snapshot " + id + " in " + table.name());
-        }
-        if (oldest == null || pinned.timestampMillis() < oldest.timestampMillis()) {
-          oldest = pinned;
-        }
+      List<VersionPin> pins = loadDefaultOrBasePins();
+      if (pins.isEmpty()) {
+        return Long.MAX_VALUE;
       }
-      return oldest.snapshotId();
-    }
-
-    private Set<Long> pinnedIds() {
-      if (versionPins == null) {
-        return Collections.emptySet();
-      }
-      long tableId = tableRuntime.getTableIdentifier().getId();
-      // Pins may have been written by another store instance or shard owner.
-      versionPins.evictCache(tableId);
-      return versionPins.loadOrGetActivePins(tableId).stream()
-          .filter(
-              pin ->
-                  TableVersionStamp.DEFAULT_DOMAIN.equals(pin.getVersionDomain())
-                      || TableVersionStamp.BASE_DOMAIN.equals(pin.getVersionDomain()))
+      return pins.stream()
+          .min(
+              Comparator.comparingLong(
+                  pin -> {
+                    long order = pin.getRetentionOrderMillis();
+                    return order == TableVersionStamp.UNKNOWN_ORDER ? Long.MAX_VALUE : order;
+                  }))
           .map(VersionPin::getPinnedVersionId)
-          .collect(Collectors.toSet());
-    }
-
-    private Table snapshotTable() {
-      if (mixedTable != null) {
-        return mixedTable.isKeyedTable()
-            ? mixedTable.asKeyedTable().baseTable()
-            : mixedTable.asUnkeyedTable();
-      }
-      AmoroTable<?> table = tableRuntime.loadTable();
-      return (Table) table.originalTable();
+          .orElse(Long.MAX_VALUE);
     }
   }
 }

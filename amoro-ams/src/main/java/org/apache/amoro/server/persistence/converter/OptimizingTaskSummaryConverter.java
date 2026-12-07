@@ -18,7 +18,7 @@
 
 package org.apache.amoro.server.persistence.converter;
 
-import org.apache.amoro.optimizing.MetricsSummary;
+import org.apache.amoro.optimizing.CommonTaskMetricsSummary;
 import org.apache.amoro.optimizing.TaskMetricsSummary;
 
 import java.sql.CallableStatement;
@@ -28,47 +28,52 @@ import java.util.Collections;
 import java.util.concurrent.ConcurrentHashMap;
 
 /** Reads format-specific history summaries without applying execution recovery admission rules. */
-public class OptimizingTaskSummaryConverter extends JsonObjectConverter<MetricsSummary> {
+public class OptimizingTaskSummaryConverter extends JsonObjectConverter<TaskMetricsSummary> {
 
   /**
-   * Converters keyed by resolved summary type so unknown historical factory names share the legacy
-   * converter instead of accumulating entries for arbitrary strings.
+   * Converters keyed by resolved summary type so unknown historical factory names share the
+   * normalized fallback converter instead of accumulating entries for arbitrary strings.
    */
   private static final ConcurrentHashMap<
           Class<? extends TaskMetricsSummary>, JsonObjectConverter<? extends TaskMetricsSummary>>
       SUMMARY_CONVERTERS = new ConcurrentHashMap<>();
 
   public OptimizingTaskSummaryConverter() {
-    super(MetricsSummary.class);
+    super(TaskMetricsSummary.class);
   }
 
   @Override
-  public MetricsSummary getNullableResult(ResultSet rs, String column) throws SQLException {
+  public TaskMetricsSummary getNullableResult(ResultSet rs, String column) throws SQLException {
     return adapt(summaryConverter(rs).getNullableResult(rs, column));
   }
 
   @Override
-  public MetricsSummary getNullableResult(ResultSet rs, int column) throws SQLException {
+  public TaskMetricsSummary getNullableResult(ResultSet rs, int column) throws SQLException {
     return adapt(summaryConverter(rs).getNullableResult(rs, column));
   }
 
   @Override
-  public MetricsSummary getNullableResult(CallableStatement cs, int column) {
+  public TaskMetricsSummary getNullableResult(CallableStatement cs, int column) {
     throw new UnsupportedOperationException("Task history requires ResultSet properties");
   }
 
   private JsonObjectConverter<? extends TaskMetricsSummary> summaryConverter(ResultSet rs)
       throws SQLException {
     Class<? extends TaskMetricsSummary> summaryClass =
-        TaskDescriptorRecoveryTypes.historySummaryClass(
-            TaskDescriptorRecoveryTypes.readFactoryImpl(rs));
+        TaskRecoveryRegistry.instance()
+            .historySummaryClass(TaskRecoveryRegistry.readFactoryImpl(rs));
     return SUMMARY_CONVERTERS.computeIfAbsent(summaryClass, JsonObjectConverter::new);
   }
 
-  static MetricsSummary adapt(TaskMetricsSummary summary) {
-    if (summary == null || summary instanceof MetricsSummary) {
-      return (MetricsSummary) summary;
+  /**
+   * Normalizes format-specific historical summaries (such as Paimon's {@code PaimonMetricsSummary})
+   * into {@link CommonTaskMetricsSummary} so dashboard projections render canonical {@code
+   * input-data-files(rewrite)} keys and human-readable byte sizes identically across formats.
+   */
+  static CommonTaskMetricsSummary adapt(TaskMetricsSummary summary) {
+    if (summary == null || summary instanceof CommonTaskMetricsSummary) {
+      return (CommonTaskMetricsSummary) summary;
     }
-    return MetricsSummary.aggregate(Collections.singletonList(summary));
+    return CommonTaskMetricsSummary.aggregate(Collections.singletonList(summary));
   }
 }

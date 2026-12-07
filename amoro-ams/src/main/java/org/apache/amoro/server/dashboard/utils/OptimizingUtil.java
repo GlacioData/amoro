@@ -21,7 +21,7 @@ package org.apache.amoro.server.dashboard.utils;
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.config.OptimizingConfig;
 import org.apache.amoro.config.TableConfiguration;
-import org.apache.amoro.optimizing.MetricsSummary;
+import org.apache.amoro.optimizing.TaskMetricsSummary;
 import org.apache.amoro.server.AmoroServiceConstants;
 import org.apache.amoro.server.dashboard.model.TableOptimizingInfo;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
@@ -76,15 +76,15 @@ public class OptimizingUtil {
 
     FilesStatistics optimizeFileInfo;
     if (optimizingStatus != null && optimizingStatus.isProcessing()) {
-      MetricsSummary summary = null;
       if (processTasks != null && !processTasks.isEmpty()) {
-        List<MetricsSummary> taskSummary =
+        List<TaskMetricsSummary> taskSummary =
             processTasks.stream()
                 .map(OptimizingTaskMeta::getMetricsSummary)
                 .collect(Collectors.toList());
-        summary = new MetricsSummary(taskSummary);
+        optimizeFileInfo = TaskMetricsSummary.aggregate(taskSummary).getOptimizingFilesStatistics();
+      } else {
+        optimizeFileInfo = null;
       }
-      optimizeFileInfo = collectOptimizingFileInfo(summary);
     } else if (optimizingStatus == OptimizingStatus.PENDING) {
       optimizeFileInfo = collectPendingFileInfo(tableRuntimeMeta.getTableSummary());
     } else {
@@ -134,17 +134,6 @@ public class OptimizingUtil {
     }
     return FilesStatistics.builder()
         .addFiles(tableSummary.getPendingFileSize(), tableSummary.getPendingFileCount())
-        .build();
-  }
-
-  private static FilesStatistics collectOptimizingFileInfo(MetricsSummary metricsSummary) {
-    if (metricsSummary == null) {
-      return null;
-    }
-    return FilesStatistics.builder()
-        .addFiles(metricsSummary.getEqualityDeleteSize(), metricsSummary.getEqDeleteFileCnt())
-        .addFiles(metricsSummary.getPositionDeleteSize(), metricsSummary.getPosDeleteFileCnt())
-        .addFiles(metricsSummary.getRewriteDataSize(), metricsSummary.getRewriteDataFileCnt())
         .build();
   }
 }

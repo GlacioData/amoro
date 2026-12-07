@@ -27,7 +27,9 @@ import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.formats.paimon.optimizing.PaimonMetricsSummary;
+import org.apache.amoro.optimizing.CommonTaskMetricsSummary;
 import org.apache.amoro.optimizing.MetricsSummary;
+import org.apache.amoro.optimizing.TaskMetricsSummary;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.server.catalog.CatalogManager;
 import org.apache.amoro.server.catalog.ServerCatalog;
@@ -53,7 +55,9 @@ import org.junit.Test;
 
 import java.sql.PreparedStatement;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 public class TestPaimonAmsOptimizingHistory {
   private static final long PROCESS_ID = 202L;
@@ -146,19 +150,44 @@ public class TestPaimonAmsOptimizingHistory {
           session
               .getMapper(OptimizingProcessMapper.class)
               .selectOptimizeTaskMeta(persistence.tableId, PROCESS_ID, 1);
-      Assert.assertEquals(7, task.getMetricsSummary().getRewriteDataFileCnt());
-      Assert.assertEquals(700, task.getMetricsSummary().getRewriteDataSize());
-      Assert.assertEquals(2, task.getMetricsSummary().getNewDataFileCnt());
-      Assert.assertEquals(200, task.getMetricsSummary().getNewDataSize());
-      Assert.assertEquals(70, task.getMetricsSummary().getRewriteDataRecordCnt());
-      Assert.assertEquals(20, task.getMetricsSummary().getNewDataRecordCnt());
-      MetricsSummary restored =
-          MetricsSummary.fromMap(
-              MetricsSummary.aggregate(Collections.singletonList(collected.toMetricsSummary()))
-                  .summaryAsMap(false));
-      Assert.assertEquals(70, restored.getRewriteDataRecordCnt());
-      Assert.assertEquals(20, restored.getNewDataRecordCnt());
-      Assert.assertEquals(6, restored.summaryAsMap(false).size());
+      Assert.assertTrue(task.getMetricsSummary() instanceof CommonTaskMetricsSummary);
+      CommonTaskMetricsSummary summary = (CommonTaskMetricsSummary) task.getMetricsSummary();
+      Assert.assertEquals(7, summary.getRewriteDataFileCnt());
+      Assert.assertEquals(700L, summary.getRewriteDataSize());
+      Assert.assertEquals(2, summary.getNewDataFileCnt());
+      Assert.assertEquals(200L, summary.getNewDataSize());
+      Assert.assertEquals(70L, summary.getRewriteDataRecordCnt());
+      Assert.assertEquals(20L, summary.getNewDataRecordCnt());
+      Assert.assertEquals(7, summary.getInputFilesStatistics().getFileCnt());
+      Assert.assertEquals(700L, summary.getInputFilesStatistics().getTotalSize());
+      Assert.assertEquals(2, summary.getOutputFilesStatistics().getFileCnt());
+      Assert.assertEquals(200L, summary.getOutputFilesStatistics().getTotalSize());
+      TaskMetricsSummary expectedAgg =
+          MetricsSummary.aggregate(Collections.singletonList(collected.toMetricsSummary()));
+      Assert.assertEquals(expectedAgg.summaryAsMap(false), summary.summaryAsMap(false));
+      Assert.assertEquals(expectedAgg.summaryAsMap(true), summary.summaryAsMap(true));
+
+      AmoroTable<?> table = mock(AmoroTable.class);
+      when(table.id()).thenReturn(TABLE_IDENTIFIER);
+      when(table.format()).thenReturn(TableFormat.PAIMON);
+      ServerCatalog catalog = mock(ServerCatalog.class);
+      doReturn(table).when(catalog).loadTable("database", "table");
+      CatalogManager catalogManager = mock(CatalogManager.class);
+      when(catalogManager.getServerCatalog("catalog")).thenReturn(catalog);
+      ServerTableDescriptor descriptor =
+          new ServerTableDescriptor(
+              catalogManager, mock(TableManager.class), mock(Configurations.class));
+      Pair<List<OptimizingTaskInfo>, Integer> infos =
+          descriptor.getOptimizingProcessTaskInfos(
+              TABLE_IDENTIFIER.buildTableIdentifier(), Long.toString(PROCESS_ID), 10, 0, true);
+      Assert.assertEquals(3, infos.getLeft().size());
+      Map<String, String> expectedTaskSummary = new LinkedHashMap<>(expectedAgg.summaryAsMap(true));
+      expectedTaskSummary.put(OptimizingTaskInfo.RETRY_COUNT_PROP, "1");
+      Assert.assertEquals(expectedTaskSummary, infos.getLeft().get(0).getSummary());
+      Assert.assertEquals(
+          "700.00B", infos.getLeft().get(0).getSummary().get(MetricsSummary.INPUT_DATA_SIZE));
+      Assert.assertEquals(
+          "200.00B", infos.getLeft().get(0).getSummary().get(MetricsSummary.OUTPUT_DATA_SIZE));
     }
   }
 

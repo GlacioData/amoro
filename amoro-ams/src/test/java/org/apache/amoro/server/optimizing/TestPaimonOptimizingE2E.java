@@ -51,8 +51,8 @@ import org.apache.amoro.optimizing.TableOptimizingCommitter.CommitMode;
 import org.apache.amoro.optimizing.TaskMetricsSummary;
 import org.apache.amoro.optimizing.TaskProperties;
 import org.apache.amoro.process.StagedTaskDescriptor;
-import org.apache.amoro.server.persistence.converter.TaskDescriptorRecoveryTypes;
 import org.apache.amoro.server.persistence.converter.TaskDescriptorTypeConverter;
+import org.apache.amoro.server.persistence.converter.TaskRecoveryRegistry;
 import org.apache.amoro.table.TableIdentifier;
 import org.apache.amoro.utils.SerializationUtil;
 import org.apache.hadoop.conf.Configuration;
@@ -533,7 +533,7 @@ public class TestPaimonOptimizingE2E {
     PaimonCompactionInput input =
         new PaimonCompactionInput(null, new byte[] {2}, 2, "u", "p", 10L, 11L);
 
-    TaskDescriptorRecoveryTypes.validateRecoveredTask(task, input);
+    TaskRecoveryRegistry.validateRecoveredTask(task, input);
   }
 
   @Test
@@ -549,8 +549,7 @@ public class TestPaimonOptimizingE2E {
         new PaimonPrimaryKeyCompactionInput(
             null, Collections.emptyList(), OptimizingType.MINOR, false, 10L, "u", 11L);
 
-    TaskDescriptorRecoveryTypes.validateRecoveredTask(
-        task, input, org.apache.amoro.TableFormat.PAIMON);
+    TaskRecoveryRegistry.validateRecoveredTask(task, input, org.apache.amoro.TableFormat.PAIMON);
   }
 
   @Test
@@ -562,7 +561,7 @@ public class TestPaimonOptimizingE2E {
 
     assertThrows(
         IllegalArgumentException.class,
-        () -> TaskDescriptorRecoveryTypes.validateRecoveredTask(descriptor, input));
+        () -> TaskRecoveryRegistry.validateRecoveredTask(descriptor, input));
   }
 
   // ---------------------------------------------------------------------------------------------

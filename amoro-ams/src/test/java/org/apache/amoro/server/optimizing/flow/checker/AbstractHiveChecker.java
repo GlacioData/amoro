@@ -18,11 +18,11 @@
 
 package org.apache.amoro.server.optimizing.flow.checker;
 
+import org.apache.amoro.formats.iceberg.optimizing.UnKeyedTableCommit;
 import org.apache.amoro.hive.HMSClientPool;
 import org.apache.amoro.hive.table.SupportHive;
 import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.optimizing.plan.AbstractOptimizingPlanner;
-import org.apache.amoro.server.optimizing.UnKeyedTableCommit;
 import org.apache.amoro.server.optimizing.flow.view.MatchResult;
 import org.apache.amoro.server.optimizing.flow.view.TableDataView;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Iterables;

@@ -36,7 +36,7 @@ public class IcebergCatalogFactory implements FormatCatalogFactory {
 
   @Override
   public Optional<TableRuntimeSupport> runtimeSupport() {
-    return Optional.of(new IcebergRuntimeSupport());
+    return Optional.of(new IcebergRuntimeSupport(format()));
   }
 
   @Override

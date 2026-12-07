@@ -24,6 +24,7 @@ import org.apache.amoro.api.CommitMetaProducer;
 import org.apache.amoro.config.DataExpirationConfig;
 import org.apache.amoro.config.TableConfiguration;
 import org.apache.amoro.config.TagConfiguration;
+import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.controlplane.spi.VersionPin;
 import org.apache.amoro.formats.iceberg.controlplane.VersionPinRetentionGuard;
@@ -204,12 +205,13 @@ public class IcebergTableMaintainer implements TableMaintainer {
     if (!expireSnapshotEnabled()) {
       return Maps.newHashMap();
     }
+    Collection<VersionPin> effectivePins = resolveActivePins(activePins);
     int cleaned =
         expireSnapshots(
-            mustOlderThan(System.currentTimeMillis(), activePins),
+            mustOlderThan(System.currentTimeMillis(), effectivePins),
             context.getTableConfiguration().getSnapshotMinCount(),
             expireSnapshotNeedToExcludeFiles(),
-            activePins);
+            effectivePins);
 
     return ImmutableMap.of("snapshot-files-cleaned", String.valueOf(cleaned));
   }
@@ -221,6 +223,11 @@ public class IcebergTableMaintainer implements TableMaintainer {
 
   @VisibleForTesting
   public void expireSnapshots(long mustOlderThan, int minCount) {
+    Collection<VersionPin> effectivePins = resolveActivePins(null);
+    if (!effectivePins.isEmpty()) {
+      expireSnapshots(mustOlderThan, minCount, expireSnapshotNeedToExcludeFiles(), effectivePins);
+      return;
+    }
     expireSnapshots(mustOlderThan, minCount, expireSnapshotNeedToExcludeFiles());
   }
 
@@ -622,25 +629,102 @@ public class IcebergTableMaintainer implements TableMaintainer {
   }
 
   /**
-   * When the current optimizing process not committed, get the time of snapshot for optimizing
-   * process planned based. This snapshot will be used when optimizing process committing.
+   * When the current optimizing process not committed or active {@link VersionPin}s protect planned
+   * snapshots, return the earliest snapshot timestamp that must be retained for committing.
    *
    * @param table table
-   * @return time of snapshot for optimizing process planned based, return Long.MAX_VALUE if no
-   *     optimizing process exists
+   * @return timestamp of earliest protected snapshot, or {@link Long#MAX_VALUE} if none exist
    */
   public long fetchOptimizingPlanSnapshotTime(Table table) {
+    long earliest = Long.MAX_VALUE;
     OptimizingInfo optimizingInfo = context.getOptimizingInfo();
     if (optimizingInfo.isProcessing()) {
       long fromSnapshotId = optimizingInfo.getTargetSnapshotId();
-
-      for (Snapshot snapshot : table.snapshots()) {
-        if (snapshot.snapshotId() == fromSnapshotId) {
-          return snapshot.timestampMillis();
+      if (fromSnapshotId != Long.MAX_VALUE && fromSnapshotId >= 0L) {
+        Snapshot target = findSnapshot(table, fromSnapshotId);
+        if (target != null) {
+          earliest = Math.min(earliest, target.timestampMillis());
         }
       }
     }
-    return Long.MAX_VALUE;
+    for (String domain : protectedVersionDomains()) {
+      Set<Long> pinnedIds = context.getPinnedVersionIds(domain);
+      if (pinnedIds == null || pinnedIds.isEmpty()) {
+        continue;
+      }
+      for (Long pinnedId : pinnedIds) {
+        if (pinnedId == null || pinnedId < 0L) {
+          continue;
+        }
+        Snapshot pinned = findSnapshot(table, pinnedId);
+        if (pinned == null) {
+          throw new IllegalStateException(
+              "Cannot resolve pinned snapshot "
+                  + pinnedId
+                  + " in domain "
+                  + domain
+                  + " for "
+                  + table.name());
+        }
+        earliest = Math.min(earliest, pinned.timestampMillis());
+      }
+    }
+    return earliest;
+  }
+
+  @Nullable
+  protected static Snapshot findSnapshot(Table table, long snapshotId) {
+    Snapshot direct = table.snapshot(snapshotId);
+    if (direct != null) {
+      return direct;
+    }
+    for (Snapshot snapshot : table.snapshots()) {
+      if (snapshot.snapshotId() == snapshotId) {
+        return snapshot;
+      }
+    }
+    return null;
+  }
+
+  protected final Collection<VersionPin> resolveActivePins(
+      @Nullable Collection<VersionPin> explicitPins) {
+    List<VersionPin> resolved = new ArrayList<>();
+    if (explicitPins != null && !explicitPins.isEmpty()) {
+      resolved.addAll(explicitPins);
+    }
+    for (String domain : protectedVersionDomains()) {
+      Set<Long> pinnedIds = context.getPinnedVersionIds(domain);
+      if (pinnedIds == null || pinnedIds.isEmpty()) {
+        continue;
+      }
+      for (Long id : pinnedIds) {
+        if (id == null || id < 0L) {
+          continue;
+        }
+        if (VersionPinRetentionGuard.isSnapshotPinned(id, resolved, domain)) {
+          continue;
+        }
+        Snapshot pinned = findSnapshot(table, id);
+        if (pinned == null) {
+          throw new IllegalStateException(
+              "Cannot resolve pinned snapshot "
+                  + id
+                  + " in domain "
+                  + domain
+                  + " for "
+                  + table.name());
+        }
+        resolved.add(
+            VersionPin.of(
+                1L,
+                TableActionClass.REWRITE_DATA,
+                domain,
+                id,
+                Math.max(0L, pinned.timestampMillis()),
+                0L));
+      }
+    }
+    return resolved;
   }
 
   public static Snapshot findLatestSnapshotContainsKey(Table table, String summaryKey) {
@@ -931,7 +1015,7 @@ public class IcebergTableMaintainer implements TableMaintainer {
    * @param name table name
    * @return true if field is valid
    */
-  protected boolean isValidDataExpirationField(
+  public static boolean isValidDataExpirationField(
       DataExpirationConfig config, Types.NestedField field, String name) {
     return config.isEnabled()
         && config.getRetentionTime() > 0

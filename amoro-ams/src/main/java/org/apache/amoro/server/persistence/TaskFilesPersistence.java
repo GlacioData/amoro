@@ -19,7 +19,6 @@
 package org.apache.amoro.server.persistence;
 
 import org.apache.amoro.optimizing.BaseOptimizingInput;
-import org.apache.amoro.optimizing.RewriteFilesOutput;
 import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
@@ -101,7 +100,7 @@ public class TaskFilesPersistence {
     }
   }
 
-  public static RewriteFilesOutput loadTaskOutput(byte[] content) {
+  public static Object loadTaskOutput(byte[] content) {
     return SerializationUtil.simpleDeserialize(content);
   }
 

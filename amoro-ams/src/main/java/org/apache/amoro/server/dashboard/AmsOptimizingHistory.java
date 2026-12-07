@@ -23,9 +23,8 @@ import com.github.pagehelper.PageHelper;
 import com.github.pagehelper.PageInfo;
 import org.apache.amoro.AmoroTable;
 import org.apache.amoro.ServerTableIdentifier;
-import org.apache.amoro.TableFormat;
-import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionTask;
-import org.apache.amoro.optimizing.MetricsSummary;
+import org.apache.amoro.optimizing.TaskMetricsSummary;
+import org.apache.amoro.optimizing.TaskProperties;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.ProcessTaskStatus;
 import org.apache.amoro.server.optimizing.OptimizingTaskMeta;
@@ -133,7 +132,7 @@ class AmsOptimizingHistory extends PersistentBase {
     long tableId = serverTableId(amoroTable);
     return taskMetas.stream()
         .filter(task -> task.getTableId() == tableId)
-        .map(task -> buildOptimizingTaskInfo(task, amoroTable.format() == TableFormat.PAIMON))
+        .map(AmsOptimizingHistory::buildOptimizingTaskInfo)
         .collect(Collectors.toList());
   }
 
@@ -162,7 +161,7 @@ class AmsOptimizingHistory extends PersistentBase {
 
     return Pair.of(
         taskMetas.stream()
-            .map(task -> buildOptimizingTaskInfo(task, amoroTable.format() == TableFormat.PAIMON))
+            .map(AmsOptimizingHistory::buildOptimizingTaskInfo)
             .collect(Collectors.toList()),
         total);
   }
@@ -187,22 +186,22 @@ class AmsOptimizingHistory extends PersistentBase {
     return identifier == null ? Long.MIN_VALUE : identifier.getId();
   }
 
-  private static OptimizingTaskInfo buildOptimizingTaskInfo(
-      OptimizingTaskMeta taskMeta, boolean paimon) {
-    MetricsSummary metricsSummary = taskMeta.getMetricsSummary();
+  private static OptimizingTaskInfo buildOptimizingTaskInfo(OptimizingTaskMeta taskMeta) {
+    TaskMetricsSummary metricsSummary = taskMeta.getMetricsSummary();
     if (metricsSummary == null) {
-      metricsSummary = new MetricsSummary();
+      metricsSummary = TaskMetricsSummary.empty();
     }
+    String partitionData =
+        taskMeta.getProperties() != null
+            ? taskMeta
+                .getProperties()
+                .getOrDefault(TaskProperties.PARTITION_DISPLAY, taskMeta.getPartitionData())
+            : taskMeta.getPartitionData();
     return new OptimizingTaskInfo(
         taskMeta.getTableId(),
         String.valueOf(taskMeta.getProcessId()),
         taskMeta.getTaskId(),
-        paimon && taskMeta.getProperties() != null
-            ? taskMeta
-                .getProperties()
-                .getOrDefault(
-                    PaimonPrimaryKeyCompactionTask.PARTITION_DISPLAY, taskMeta.getPartitionData())
-            : taskMeta.getPartitionData(),
+        partitionData,
         ProcessTaskStatus.valueOf(taskMeta.getStatus().name()),
         taskMeta.getRetryNum(),
         taskMeta.getOptimizerToken(),
@@ -238,7 +237,7 @@ class AmsOptimizingHistory extends PersistentBase {
       result.setSuccessTasks(successTasks);
       result.setRunningTasks(runningTasks);
     }
-    MetricsSummary summary = MetricsSummary.fromMap(meta.getSummary());
+    TaskMetricsSummary summary = TaskMetricsSummary.fromMap(meta.getSummary());
     result.setInputFiles(summary.getInputFilesStatistics());
     result.setOutputFiles(summary.getOutputFilesStatistics());
     result.setTableId(meta.getTableId());

@@ -22,6 +22,7 @@ import org.apache.amoro.AmoroTable;
 import org.apache.amoro.controlplane.spi.CommitPublicationProbe;
 import org.apache.amoro.controlplane.spi.CommitReceipt;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
+import org.apache.amoro.formats.iceberg.spi.MixedHiveExtensionLoader;
 import org.apache.amoro.table.KeyedTable;
 import org.apache.amoro.table.MixedTable;
 import org.apache.iceberg.Snapshot;
@@ -32,10 +33,16 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 /**
- * Strictly read-only {@link CommitPublicationProbe} for Mixed-Iceberg and Mixed-Hive tables.
+ * {@link CommitPublicationProbe} for Mixed-Iceberg and Mixed-Hive tables.
  *
  * <p>Refreshes and inspects {@code baseTable()} (and {@code changeTable()} when keyed) snapshot
- * summaries for matching {@code amoro.process-id} or {@code amoro.commit-token} markers.
+ * summaries for matching {@code amoro.process-id} or {@code amoro.commit-token} markers. Because
+ * {@code UpdateHiveFiles.commitPartitionProperties()} persists Hive partition locations inside the
+ * same Iceberg transaction before {@code HiveOperationTransaction} commits HMS operations, if an
+ * Iceberg snapshot already reflects the committed token on a Mixed-Hive table, this probe
+ * idempotently converges Hive Metastore metadata via {@link
+ * MixedHiveExtensionLoader#syncHiveMetadataIdempotently(MixedTable)} before reporting {@link
+ * ProbeOutcome#PUBLISHED}, returning {@link ProbeOutcome#INDETERMINATE} on transient HMS failures.
  */
 public final class MixedCommitPublicationProbe implements CommitPublicationProbe {
 
@@ -112,7 +119,9 @@ public final class MixedCommitPublicationProbe implements CommitPublicationProbe
         TableVersionStamp matchedStamp =
             TableVersionStamp.dualDomain(
                 matchedBase.snapshotId(), -1L, Math.max(0L, matchedBase.timestampMillis()));
-        return IcebergProbeResult.published(
+        return convergeHiveAndPublish(
+            mixedTable,
+            receipt,
             matchedStamp,
             "Found matching commit in unkeyed Mixed base snapshot " + matchedBase.snapshotId());
       }
@@ -153,7 +162,9 @@ public final class MixedCommitPublicationProbe implements CommitPublicationProbe
               matchedBase != null ? matchedBase.timestampMillis() : 0L,
               matchedChange != null ? matchedChange.timestampMillis() : 0L);
       TableVersionStamp matchedStamp = TableVersionStamp.dualDomain(baseId, changeId, orderMillis);
-      return IcebergProbeResult.published(
+      return convergeHiveAndPublish(
+          keyedTable,
+          receipt,
           matchedStamp,
           "Found matching commit in keyed Mixed table (baseMatched="
               + (matchedBase != null)
@@ -162,5 +173,29 @@ public final class MixedCommitPublicationProbe implements CommitPublicationProbe
               + ")");
     }
     return IcebergSnapshotProbeSupport.concludeUnmatched(keyedTable.name());
+  }
+
+  private static IcebergProbeResult convergeHiveAndPublish(
+      MixedTable mixedTable,
+      CommitReceipt receipt,
+      TableVersionStamp matchedStamp,
+      String publishedDetail) {
+    if (MixedHiveExtensionLoader.isHiveTable(mixedTable)) {
+      try {
+        MixedHiveExtensionLoader.syncHiveMetadataIdempotently(mixedTable);
+      } catch (Exception e) {
+        LOG.warn(
+            "Mixed-Hive HMS metadata convergence failed transiently for table={} processId={}",
+            mixedTable.id(),
+            receipt.getProcessId(),
+            e);
+        return IcebergProbeResult.indeterminate(
+            "Iceberg snapshot published for Mixed-Hive table "
+                + mixedTable.name()
+                + " but HMS sync failed: "
+                + e.getMessage());
+      }
+    }
+    return IcebergProbeResult.published(matchedStamp, publishedDetail);
   }
 }

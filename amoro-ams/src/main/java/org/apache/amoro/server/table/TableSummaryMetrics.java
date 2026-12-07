@@ -24,7 +24,6 @@ import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.metrics.Gauge;
 import org.apache.amoro.metrics.MetricDefine;
 import org.apache.amoro.metrics.MetricRegistry;
-import org.apache.amoro.optimizing.plan.AbstractOptimizingEvaluator;
 import org.apache.amoro.table.FormatPendingInput;
 
 /** Table Summary metrics. */
@@ -125,11 +124,9 @@ public class TableSummaryMetrics extends AbstractTableMetrics {
           .withTags("catalog", "database", "table")
           .build();
 
-  private volatile FormatPendingInput commonSummary =
-      new AbstractOptimizingEvaluator.PendingInput();
+  private volatile FormatPendingInput commonSummary = FormatPendingInput.EMPTY;
 
-  private volatile AbstractOptimizingEvaluator.PendingInput icebergSummary =
-      new AbstractOptimizingEvaluator.PendingInput();
+  private volatile FormatPendingInput detailedSummary = FormatPendingInput.EMPTY;
 
   private long snapshots = 0L;
 
@@ -151,19 +148,19 @@ public class TableSummaryMetrics extends AbstractTableMetrics {
       registerMetric(
           registry,
           TABLE_SUMMARY_DATA_FILES,
-          (Gauge<Long>) () -> (long) icebergSummary.getDataFileCount());
+          (Gauge<Long>) () -> (long) detailedSummary.getDataFileCount());
       registerMetric(
           registry,
           TABLE_SUMMARY_POSITION_DELETE_FILES,
-          (Gauge<Long>) () -> (long) icebergSummary.getPositionalDeleteFileCount());
+          (Gauge<Long>) () -> (long) detailedSummary.getPositionalDeleteFileCount());
       registerMetric(
           registry,
           TABLE_SUMMARY_EQUALITY_DELETE_FILES,
-          (Gauge<Long>) () -> (long) icebergSummary.getEqualityDeleteFileCount());
+          (Gauge<Long>) () -> (long) detailedSummary.getEqualityDeleteFileCount());
       registerMetric(
           registry,
           TABLE_SUMMARY_DANGLING_DELETE_FILES,
-          (Gauge<Long>) () -> (long) icebergSummary.getDanglingDeleteFileCount());
+          (Gauge<Long>) () -> (long) detailedSummary.getDanglingDeleteFileCount());
 
       // register files size metrics
       registerMetric(
@@ -173,15 +170,15 @@ public class TableSummaryMetrics extends AbstractTableMetrics {
       registerMetric(
           registry,
           TABLE_SUMMARY_DATA_FILES_SIZE,
-          (Gauge<Long>) () -> icebergSummary.getDataFileSize());
+          (Gauge<Long>) () -> detailedSummary.getDataFileSize());
       registerMetric(
           registry,
           TABLE_SUMMARY_POSITION_DELETE_FILES_SIZE,
-          (Gauge<Long>) () -> icebergSummary.getPositionalDeleteBytes());
+          (Gauge<Long>) () -> detailedSummary.getPositionalDeleteBytes());
       registerMetric(
           registry,
           TABLE_SUMMARY_EQUALITY_DELETE_FILES_SIZE,
-          (Gauge<Long>) () -> icebergSummary.getEqualityDeleteBytes());
+          (Gauge<Long>) () -> detailedSummary.getEqualityDeleteBytes());
 
       // register files records metrics
       registerMetric(
@@ -191,15 +188,15 @@ public class TableSummaryMetrics extends AbstractTableMetrics {
       registerMetric(
           registry,
           TABLE_SUMMARY_DATA_FILES_RECORDS,
-          (Gauge<Long>) () -> icebergSummary.getDataFileRecords());
+          (Gauge<Long>) () -> detailedSummary.getDataFileRecords());
       registerMetric(
           registry,
           TABLE_SUMMARY_POSITION_DELETE_FILES_RECORDS,
-          (Gauge<Long>) () -> icebergSummary.getPositionalDeleteFileRecords());
+          (Gauge<Long>) () -> detailedSummary.getPositionalDeleteFileRecords());
       registerMetric(
           registry,
           TABLE_SUMMARY_EQUALITY_DELETE_FILES_RECORDS,
-          (Gauge<Long>) () -> icebergSummary.getEqualityDeleteFileRecords());
+          (Gauge<Long>) () -> detailedSummary.getEqualityDeleteFileRecords());
 
       // register health score metric
       registerMetric(
@@ -253,8 +250,8 @@ public class TableSummaryMetrics extends AbstractTableMetrics {
       return;
     }
     this.commonSummary = tableSummary;
-    if (tableSummary instanceof AbstractOptimizingEvaluator.PendingInput) {
-      this.icebergSummary = (AbstractOptimizingEvaluator.PendingInput) tableSummary;
+    if (tableSummary.hasDetailedBreakdown()) {
+      this.detailedSummary = tableSummary;
     }
   }
 

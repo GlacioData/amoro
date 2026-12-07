@@ -18,11 +18,11 @@
 
 package org.apache.amoro.server.optimizing.flow.checker;
 
+import org.apache.amoro.formats.iceberg.optimizing.UnKeyedTableCommit;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.optimizing.TaskProperties;
 import org.apache.amoro.optimizing.plan.AbstractOptimizingPlanner;
-import org.apache.amoro.server.optimizing.UnKeyedTableCommit;
 import org.apache.amoro.server.optimizing.flow.view.TableDataView;
 import org.apache.amoro.table.MixedTable;
 import org.apache.amoro.utils.PropertyUtil;

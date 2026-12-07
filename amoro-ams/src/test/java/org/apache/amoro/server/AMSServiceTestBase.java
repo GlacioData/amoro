@@ -19,12 +19,12 @@
 package org.apache.amoro.server;
 
 import org.apache.amoro.config.Configurations;
+import org.apache.amoro.formats.iceberg.process.IcebergProcessFactory;
 import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.server.manager.EventsManager;
 import org.apache.amoro.server.manager.MetricManager;
 import org.apache.amoro.server.process.ProcessService;
-import org.apache.amoro.server.process.iceberg.IcebergProcessFactory;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.server.table.DefaultTableRuntimeFactory;
 import org.apache.amoro.server.table.DefaultTableService;

@@ -18,7 +18,6 @@
 
 package org.apache.amoro.server.persistence.converter;
 
-import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.optimizing.TaskProperties;
 import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.ibatis.type.JdbcType;
@@ -34,26 +33,17 @@ import java.util.Map;
  * Routes {@code task_runtime} rows to the correct {@link StagedTaskDescriptor} subclass based on
  * the task's {@link TaskProperties#TASK_EXECUTOR_FACTORY_IMPL} property.
  *
- * <p>The routing table is explicit and fail-fast: an unknown factory class name raises {@link
- * IllegalArgumentException} rather than silently downgrading to {@link RewriteStageTask}. Rows
- * whose {@code properties} column is null or missing the key default to {@link RewriteStageTask}
- * for backwards compatibility with legacy Iceberg rows produced before the multi-format refactor.
- *
- * <p>New formats register themselves in {@link TaskDescriptorRecoveryTypes}. We deliberately avoid
- * {@code ServiceLoader}: the mapping is small, bounded, and benefits from compile-time class
- * references so that renames in downstream modules break this file's build rather than surface as
- * NullPointer at runtime.
+ * <p>The routing table is assembled from {@link
+ * org.apache.amoro.controlplane.spi.TaskRecoveryCodecProvider} SPI registrations in {@link
+ * TaskRecoveryRegistry}. Rows whose {@code properties} column is null or missing the key fall back
+ * to the registered legacy missing-factory descriptor for backwards compatibility with pre-refactor
+ * rows.
  */
 public class TaskDescriptorTypeConverter implements TypeHandler<StagedTaskDescriptor<?, ?, ?>> {
 
-  /**
-   * Factory-impl class name → descriptor class.
-   *
-   * <p>Mixed (Iceberg/Hive) tables share {@link RewriteStageTask} with pure Iceberg — only the
-   * executor differs, the descriptor/input/output types are identical.
-   */
+  /** Factory-impl class name -> descriptor class populated from registered SPI providers. */
   static final Map<String, Class<? extends StagedTaskDescriptor<?, ?, ?>>>
-      FACTORY_IMPL_TO_TASK_CLASS = TaskDescriptorRecoveryTypes.descriptorMappings();
+      FACTORY_IMPL_TO_TASK_CLASS = TaskRecoveryRegistry.instance().descriptorMappings();
 
   @Override
   public void setParameter(
@@ -63,13 +53,13 @@ public class TaskDescriptorTypeConverter implements TypeHandler<StagedTaskDescri
   @Override
   public StagedTaskDescriptor<?, ?, ?> getResult(ResultSet rs, String columnName)
       throws SQLException {
-    return instantiate(TaskDescriptorRecoveryTypes.readFactoryImpl(rs));
+    return instantiate(TaskRecoveryRegistry.readFactoryImpl(rs));
   }
 
   @Override
   public StagedTaskDescriptor<?, ?, ?> getResult(ResultSet rs, int columnIndex)
       throws SQLException {
-    return instantiate(TaskDescriptorRecoveryTypes.readFactoryImpl(rs));
+    return instantiate(TaskRecoveryRegistry.readFactoryImpl(rs));
   }
 
   @Override
@@ -81,19 +71,19 @@ public class TaskDescriptorTypeConverter implements TypeHandler<StagedTaskDescri
   }
 
   private static StagedTaskDescriptor<?, ?, ?> instantiate(String factoryImpl) {
+    Class<? extends StagedTaskDescriptor<?, ?, ?>> clazz;
     if (factoryImpl == null || factoryImpl.isEmpty()) {
-      // Backwards-compat with pre-refactor rows: default to Iceberg's RewriteStageTask.
-      return new RewriteStageTask();
-    }
-    Class<? extends StagedTaskDescriptor<?, ?, ?>> clazz =
-        FACTORY_IMPL_TO_TASK_CLASS.get(factoryImpl);
-    if (clazz == null) {
-      throw new IllegalArgumentException(
-          "Unknown "
-              + TaskProperties.TASK_EXECUTOR_FACTORY_IMPL
-              + " = "
-              + factoryImpl
-              + "; register it in TaskDescriptorRecoveryTypes");
+      clazz = TaskRecoveryRegistry.instance().resolve(null).descriptorClass();
+    } else {
+      clazz = FACTORY_IMPL_TO_TASK_CLASS.get(factoryImpl);
+      if (clazz == null) {
+        throw new IllegalArgumentException(
+            "Unknown "
+                + TaskProperties.TASK_EXECUTOR_FACTORY_IMPL
+                + " = "
+                + factoryImpl
+                + "; register it via a TaskRecoveryCodecProvider SPI implementation");
+      }
     }
     try {
       return clazz.getDeclaredConstructor().newInstance();

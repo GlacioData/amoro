@@ -18,8 +18,6 @@
 
 package org.apache.amoro.server.table;
 
-import static org.apache.amoro.table.PrimaryKeySpec.PRIMARY_KEY_COLUMN_JOIN_DELIMITER;
-
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.api.CatalogMeta;
@@ -30,7 +28,6 @@ import org.apache.amoro.server.dashboard.utils.PropertiesUtil;
 import org.apache.amoro.shade.guava32.com.google.common.annotations.VisibleForTesting;
 import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Maps;
-import org.apache.amoro.table.PrimaryKeySpec;
 import org.apache.amoro.table.TableMetaStore;
 import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.lang.StringUtils;
@@ -45,6 +42,8 @@ import java.util.Map;
 import java.util.stream.Collectors;
 
 public class TableMetadata implements Serializable {
+
+  private static final String PRIMARY_KEY_COLUMN_JOIN_DELIMITER = ",";
 
   private TableMetadata() {}
 
@@ -71,7 +70,7 @@ public class TableMetadata implements Serializable {
 
     if (tableMeta.getKeySpec() == null
         || CollectionUtils.isEmpty(tableMeta.getKeySpec().getFields())) {
-      this.primaryKey = PrimaryKeySpec.noPrimaryKey().description();
+      this.primaryKey = "";
     } else {
       this.primaryKey =
           String.join(PRIMARY_KEY_COLUMN_JOIN_DELIMITER, tableMeta.getKeySpec().getFields());
@@ -118,10 +117,7 @@ public class TableMetadata implements Serializable {
     metadata.tableLocation = tableLocation;
     metadata.baseLocation = baseLocation;
     metadata.changeLocation = changeLocation;
-    metadata.primaryKey =
-        StringUtils.isNotBlank(primaryKey)
-            ? primaryKey
-            : PrimaryKeySpec.noPrimaryKey().description();
+    metadata.primaryKey = StringUtils.isNotBlank(primaryKey) ? primaryKey : "";
     metadata.properties = Maps.newHashMap(properties);
     metadata.schema = schema;
     metadata.bucketMode = bucketMode;

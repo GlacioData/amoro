@@ -23,6 +23,7 @@ import org.apache.amoro.table.descriptor.ServerTableMeta;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Format-owned persisted runtime state and its read-only dashboard projection.
@@ -36,6 +37,16 @@ public interface TableRuntimeSupport {
    * The concrete pending-input codec owned by this format, never inferred by the common runtime.
    */
   StateKey<? extends FormatPendingInput> pendingInputKey();
+
+  /**
+   * Returns whether this runtime support manages a table with the given table properties.
+   *
+   * <p>Formats that reuse another format's underlying table representation (for example mixed-table
+   * Iceberg stores) can return {@code false} here so runtime initialization is skipped cleanly.
+   */
+  default boolean acceptsRuntime(Map<String, String> properties) {
+    return true;
+  }
 
   /**
    * Additional state required even when the format's optimizer/maintenance actions are disabled.

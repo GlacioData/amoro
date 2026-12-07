@@ -63,12 +63,24 @@ public interface TableMaintainerContext {
   Set<String> getHiveLocationPaths();
 
   /**
-   * Returns active pinned version IDs held by in-flight control-plane actions that maintenance
-   * expiration must retain.
+   * Returns active pinned version IDs held by in-flight control-plane actions in the default/base
+   * domain that maintenance expiration must retain.
    *
    * @return set of pinned version IDs, or an empty set if none are pinned
    */
   default Set<Long> getPinnedVersionIds() {
     return Collections.emptySet();
+  }
+
+  /**
+   * Returns active pinned version IDs in {@code versionDomain} held by in-flight control-plane
+   * actions that maintenance expiration must retain.
+   *
+   * @param versionDomain version domain identifier (for example {@code default}, {@code base}, or
+   *     {@code change})
+   * @return ordered set of pinned version IDs in {@code versionDomain}, or an empty set if none
+   */
+  default Set<Long> getPinnedVersionIds(String versionDomain) {
+    return getPinnedVersionIds();
   }
 }

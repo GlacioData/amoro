@@ -38,7 +38,7 @@ import java.util.Optional;
 public class MixedIcebergCatalogFactory implements FormatCatalogFactory {
   @Override
   public Optional<TableRuntimeSupport> runtimeSupport() {
-    return Optional.of(new IcebergRuntimeSupport());
+    return Optional.of(new IcebergRuntimeSupport(format()));
   }
 
   @Override
