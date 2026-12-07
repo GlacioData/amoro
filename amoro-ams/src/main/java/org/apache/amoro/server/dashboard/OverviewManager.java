@@ -47,11 +47,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.util.Collections;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -72,7 +73,8 @@ public class OverviewManager extends PersistentBase {
 
   private static final Logger LOG = LoggerFactory.getLogger(OverviewManager.class);
   private volatile List<CachedTopTableItem> allTopTableItem = ImmutableList.of();
-  private final Map<String, Long> optimizingStatusCountMap = new ConcurrentHashMap<>();
+  private volatile Map<String, Long> optimizingStatusCountMap =
+      Collections.unmodifiableMap(initialStatusMap());
   private final ConcurrentLinkedDeque<OverviewResourceUsageItem> resourceUsageHistory =
       new ConcurrentLinkedDeque<>();
   private final ConcurrentLinkedDeque<OverviewDataSizeItem> dataSizeHistory =
@@ -116,7 +118,6 @@ public class OverviewManager extends PersistentBase {
                 .setNameFormat("overview-refresh-scheduler-%d")
                 .setDaemon(true)
                 .build());
-    resetStatusMap();
 
     if (refreshInterval.toMillis() > 0) {
       overviewUpdaterScheduler.scheduleAtFixedRate(
@@ -205,7 +206,7 @@ public class OverviewManager extends PersistentBase {
     AtomicLong totalDataSize = new AtomicLong();
     AtomicInteger totalFileCounts = new AtomicInteger();
     Map<String, CachedTopTableItem> topTableItemMap = Maps.newHashMap();
-    Map<String, Long> optimizingStatusMap = Maps.newHashMap();
+    Map<String, Long> optimizingStatusMap = initialStatusMap();
     for (TableRuntimeMeta meta : metas) {
       ServerTableIdentifier identifier = tableIdentifierMap.get(meta.getTableId());
       if (identifier == null) {
@@ -227,8 +228,7 @@ public class OverviewManager extends PersistentBase {
       OptimizingStatus optimizingStatus = OptimizingStatus.ofCode(meta.getStatusCode());
       String status = statusToMetricString(optimizingStatus);
       if (StringUtils.isNotEmpty(status)) {
-        optimizingStatusMap.putIfAbsent(status, 0L);
-        optimizingStatusMap.computeIfPresent(status, (k, v) -> v + 1);
+        optimizingStatusMap.merge(status, 1L, Long::sum);
       }
     }
 
@@ -237,8 +237,7 @@ public class OverviewManager extends PersistentBase {
     this.totalDataSize.set(totalDataSize.get());
     this.allTopTableItem = ImmutableList.copyOf(topTableItemMap.values());
     addAndCheck(new OverviewDataSizeItem(ts, this.totalDataSize.get()));
-    resetStatusMap();
-    this.optimizingStatusCountMap.putAll(optimizingStatusMap);
+    this.optimizingStatusCountMap = Collections.unmodifiableMap(optimizingStatusMap);
   }
 
   @VisibleForTesting
@@ -304,13 +303,14 @@ public class OverviewManager extends PersistentBase {
     }
   }
 
-  private void resetStatusMap() {
-    optimizingStatusCountMap.clear();
-    optimizingStatusCountMap.put(STATUS_PENDING, 0L);
-    optimizingStatusCountMap.put(STATUS_PLANING, 0L);
-    optimizingStatusCountMap.put(STATUS_EXECUTING, 0L);
-    optimizingStatusCountMap.put(STATUS_IDLE, 0L);
-    optimizingStatusCountMap.put(STATUS_COMMITTING, 0L);
+  private static Map<String, Long> initialStatusMap() {
+    Map<String, Long> statusMap = new HashMap<>();
+    statusMap.put(STATUS_PENDING, 0L);
+    statusMap.put(STATUS_PLANING, 0L);
+    statusMap.put(STATUS_EXECUTING, 0L);
+    statusMap.put(STATUS_IDLE, 0L);
+    statusMap.put(STATUS_COMMITTING, 0L);
+    return statusMap;
   }
 
   private void refreshResourceUsage(long ts) {

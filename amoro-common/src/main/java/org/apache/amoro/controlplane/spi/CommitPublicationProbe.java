@@ -19,6 +19,7 @@
 package org.apache.amoro.controlplane.spi;
 
 import org.apache.amoro.AmoroTable;
+import org.apache.amoro.exception.OptimizingCommitException;
 
 /**
  * Read-only idempotent publication probe invoked during commit recovery to deterministically
@@ -56,6 +57,12 @@ public interface CommitPublicationProbe {
    * identifiers, or Lance manifest transaction UUIDs) without mutating table state.
    */
   ProbeOutcome probe(AmoroTable<?> table, CommitReceipt receipt);
+
+  /** Classifies an exception returned by the format's synchronous commit call. */
+  default boolean isDefinitelyNotPublished(Exception failure) {
+    return failure instanceof OptimizingCommitException
+        && ((OptimizingCommitException) failure).isDefinitelyNotPublished();
+  }
 
   /** Returns the default probe returning {@link ProbeOutcome#INDETERMINATE}. */
   static CommitPublicationProbe unsupported() {

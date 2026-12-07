@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.gson.Gson;
@@ -31,7 +32,11 @@ import org.apache.amoro.TableFormat;
 import org.apache.amoro.api.OptimizingTaskId;
 import org.apache.amoro.api.OptimizingTaskResult;
 import org.apache.amoro.config.Configurations;
+import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.controlplane.spi.LegacyProcessFactoryBridge;
 import org.apache.amoro.exception.PersistenceException;
+import org.apache.amoro.exception.RuntimeStateConflictException;
 import org.apache.amoro.formats.iceberg.process.IcebergProcessFactory;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutorFactory;
@@ -51,9 +56,23 @@ import org.apache.amoro.optimizing.TaskProperties;
 import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.StagedTaskDescriptor;
-import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.server.AmoroManagementConf;
-import org.apache.amoro.server.catalog.CatalogManager;
+import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator;
+import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
+import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
+import org.apache.amoro.server.controlplane.optimizing.ManagedProcessFinalizer;
+import org.apache.amoro.server.controlplane.optimizing.ManagedReadyProcessRing;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingControlPlaneRuntime;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingRecoveryCoordinator;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingRecoveryCoordinator.Route;
+import org.apache.amoro.server.controlplane.optimizing.PlanningMemoryBudget;
+import org.apache.amoro.server.controlplane.optimizing.QuotaLedger;
+import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
+import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
+import org.apache.amoro.server.controlplane.persistence.VersionPinStore;
+import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
+import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler;
 import org.apache.amoro.server.persistence.DataSourceFactory;
 import org.apache.amoro.server.persistence.OptimizingPayloadCodec;
 import org.apache.amoro.server.persistence.PersistentBase;
@@ -93,6 +112,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 import javax.sql.DataSource;
 
+import java.lang.reflect.Constructor;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -105,7 +125,12 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 @Testcontainers
 class TestOptimizingRecoveryWithMySQL {
@@ -252,28 +277,43 @@ class TestOptimizingRecoveryWithMySQL {
   void corruptPaimonInputAtomicallyClosesProcessAndNeverBuildsCommitter() throws Exception {
     long tableId = 201L;
     long processId = 2001L;
-    CatalogManager catalogManager = Mockito.mock(CatalogManager.class);
-    DefaultTableRuntime runtime = runtime(tableId, processId, TableFormat.PAIMON, false, 0L);
+    AtomicInteger tableLoads = new AtomicInteger();
+    DefaultTableRuntime runtime =
+        runtime(
+            tableId,
+            processId,
+            TableFormat.PAIMON,
+            () -> {
+              tableLoads.incrementAndGet();
+              return null;
+            });
     insertProcess(runtime, processId, new byte[] {0x1f, (byte) 0x8b, 0x00});
     insertTask(tableId, processId, 1, TaskRuntime.Status.ACKED, null, paimonTaskProperties());
     insertTask(tableId, processId, 2, TaskRuntime.Status.SUCCESS, null, paimonTaskProperties());
 
-    OptimizingQueue queue = queue(runtime, catalogManager, router(TableFormat.PAIMON), null);
+    OptimizingControlPlaneRuntime controlPlane = controlPlane(router(TableFormat.PAIMON));
     try {
+      OptimizingGroupCoordinator group = group(controlPlane, runtime.getGroupName());
+      controlPlane.attachAndRecover(runtime, group);
+      await(
+          () ->
+              runtime.getProcessId() == 0L
+                  && runtime.getOptimizingStatus() == OptimizingStatus.IDLE);
+
       TableProcessMeta process = PERSISTENCE.process(processId);
       List<OptimizingTaskMeta> tasks = PERSISTENCE.taskMetas(processId);
       assertEquals(ProcessStatus.CLOSED, process.getStatus());
       assertNotNull(process.getFailMessage());
-      assertTrue(process.getFailMessage().contains("CORRUPT_GZIP"));
+      assertTrue(process.getFailMessage().contains("Persisted task input is unreadable"));
       assertTrue(process.getFinishTime() > 0L);
       assertEquals(TaskRuntime.Status.CANCELED, tasks.get(0).getStatus());
       assertEquals(TaskRuntime.Status.SUCCESS, tasks.get(1).getStatus());
       assertEquals(0L, runtime.getProcessId());
       assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
       assertNull(runtime.getOptimizingProcess());
-      Mockito.verify(catalogManager, Mockito.never()).loadTable(Mockito.any());
+      assertEquals(0, tableLoads.get());
     } finally {
-      queue.dispose();
+      controlPlane.close();
     }
   }
 
@@ -281,7 +321,7 @@ class TestOptimizingRecoveryWithMySQL {
   void corruptOutputUsesPayloadFreeRowsToCloseProcess() throws Exception {
     long tableId = 301L;
     long processId = 3001L;
-    DefaultTableRuntime runtime = runtime(tableId, processId, TableFormat.ICEBERG, false, 0L);
+    DefaultTableRuntime runtime = runtime(tableId, processId, TableFormat.ICEBERG, () -> null);
     insertProcess(
         runtime,
         processId,
@@ -294,15 +334,20 @@ class TestOptimizingRecoveryWithMySQL {
         new byte[] {0x1f, (byte) 0x8b, 0x00},
         null);
 
-    OptimizingQueue queue =
-        queue(runtime, Mockito.mock(CatalogManager.class), router(TableFormat.ICEBERG), null);
+    OptimizingControlPlaneRuntime controlPlane = controlPlane(router(TableFormat.ICEBERG));
     try {
+      OptimizingGroupCoordinator group = group(controlPlane, runtime.getGroupName());
+      controlPlane.attachAndRecover(runtime, group);
+      await(
+          () ->
+              runtime.getProcessId() == 0L
+                  && runtime.getOptimizingStatus() == OptimizingStatus.IDLE);
       assertEquals(ProcessStatus.CLOSED, PERSISTENCE.process(processId).getStatus());
       assertEquals(TaskRuntime.Status.SUCCESS, PERSISTENCE.taskMetas(processId).get(0).getStatus());
       assertEquals(0L, runtime.getProcessId());
       assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
     } finally {
-      queue.dispose();
+      controlPlane.close();
     }
   }
 
@@ -311,64 +356,115 @@ class TestOptimizingRecoveryWithMySQL {
     long tableId = 401L;
     long processId = 4001L;
     long competingProcessId = 4999L;
-    DefaultTableRuntime runtime =
-        runtime(tableId, processId, TableFormat.ICEBERG, true, competingProcessId);
+    DefaultTableRuntime runtime = runtime(tableId, processId, TableFormat.ICEBERG, () -> null);
     insertProcess(runtime, processId, new byte[] {0x1f, (byte) 0x8b, 0x00});
     insertTask(tableId, processId, 1, TaskRuntime.Status.ACKED, null, null);
 
-    OptimizingQueue queue =
-        queue(runtime, Mockito.mock(CatalogManager.class), router(TableFormat.ICEBERG), null);
-    try {
-      assertEquals(ProcessStatus.RUNNING, PERSISTENCE.process(processId).getStatus());
-      assertEquals(TaskRuntime.Status.ACKED, PERSISTENCE.taskMetas(processId).get(0).getStatus());
-      assertEquals(competingProcessId, runtime.getProcessId());
-      assertEquals(OptimizingStatus.MAJOR_OPTIMIZING, runtime.getOptimizingStatus());
-      assertNull(runtime.getOptimizingProcess());
-      assertEquals(0, queue.pendingRecoveryCount());
-    } finally {
-      queue.dispose();
-    }
+    // Concurrent process takes over OwnerReconciler in MySQL before finalizer clears owner.
+    replaceOwner(tableId, competingProcessId);
+
+    CommitReceiptStore receipts = new CommitReceiptStore();
+    VersionPinStore pins = new VersionPinStore();
+    ActionLaneStore lanes = new ActionLaneStore();
+    ManagedProcessFinalizer finalizer =
+        new ManagedProcessFinalizer(
+            new FencedCommitCoordinator(receipts, pins, lanes), receipts, pins, lanes);
+    TableControlEnvelope envelope = new TableControlEnvelope(tableId, (byte) 0);
+    envelope.setShardEpoch(runtime.shardEpoch());
+    envelope.setGroupName(runtime.getGroupName());
+
+    assertThrows(
+        RuntimeStateConflictException.class,
+        () ->
+            finalizer.settle(
+                envelope,
+                processId,
+                runtime.shardEpoch(),
+                ProcessStatus.CLOSED,
+                "cas lost",
+                () -> {}));
+
+    assertEquals(ProcessStatus.RUNNING, PERSISTENCE.process(processId).getStatus());
+    assertEquals(TaskRuntime.Status.ACKED, PERSISTENCE.taskMetas(processId).get(0).getStatus());
+    assertEquals(Long.toString(competingProcessId), PERSISTENCE.stateValue(tableId, "process_id"));
+    assertEquals(OptimizingStatus.MAJOR_OPTIMIZING, runtime.getOptimizingStatus());
   }
 
   @Test
   void transientFailureLeavesProcessUntouchedAndPeriodicRetryRecoversIt() throws Exception {
     long tableId = 501L;
     long processId = 5001L;
-    DefaultTableRuntime runtime = runtime(tableId, processId, TableFormat.ICEBERG, false, 0L);
+    DefaultTableRuntime runtime = runtime(tableId, processId, TableFormat.ICEBERG, () -> null);
     insertProcess(
         runtime,
         processId,
         OptimizingPayloadCodec.encode(Collections.singletonMap(1, icebergInput())));
     insertTask(tableId, processId, 1, TaskRuntime.Status.PLANNED, null, null);
-    AtomicInteger ownershipChecks = new AtomicInteger();
 
-    OptimizingQueue queue =
-        queue(
-            runtime,
-            Mockito.mock(CatalogManager.class),
-            router(TableFormat.ICEBERG),
-            ignored -> {
-              if (ownershipChecks.getAndIncrement() == 0) {
+    CommitReceiptStore receipts = new CommitReceiptStore();
+    VersionPinStore pins = new VersionPinStore();
+    ActionLaneStore lanes = new ActionLaneStore();
+    ManagedProcessFinalizer finalizer =
+        new ManagedProcessFinalizer(
+            new FencedCommitCoordinator(receipts, pins, lanes), receipts, pins, lanes);
+    ManagedReadyProcessRing ring = new ManagedReadyProcessRing();
+    ring.configure(runtime.getGroupName(), 1, null);
+    AtomicLong clock = new AtomicLong(1000L);
+    AtomicInteger attempts = new AtomicInteger();
+    OptimizingRecoveryCoordinator recovery =
+        newRecoveryCoordinator(
+            ring,
+            new PlanningMemoryBudget(1024 * 1024),
+            receipts,
+            finalizer,
+            clock,
+            (tid, pid) -> {
+              if (attempts.getAndIncrement() == 0) {
                 throw new PersistenceException(
                     "temporary SQL failure", new SQLTransientException("lock wait timeout"));
               }
-              return OptimizingOwnership.OWNED;
+              return new ArrayList<>(PERSISTENCE.taskRuntimes(tid, pid));
             });
-    try {
-      assertEquals(1, queue.pendingRecoveryCount());
-      assertEquals(ProcessStatus.RUNNING, PERSISTENCE.process(processId).getStatus());
-      assertEquals(TaskRuntime.Status.PLANNED, PERSISTENCE.taskMetas(processId).get(0).getStatus());
-      assertNull(runtime.getOptimizingProcess());
 
-      queue.retryPendingRecoveries(Long.MAX_VALUE);
+    TableControlEnvelope envelope = new TableControlEnvelope(tableId, (byte) 0);
+    envelope.setShardEpoch(runtime.shardEpoch());
+    envelope.setGroupName(runtime.getGroupName());
+    SingleFlightMailBoxScheduler scheduler = Mockito.mock(SingleFlightMailBoxScheduler.class);
+    FormatLifecyclePlugin plugin = new LegacyProcessFactoryBridge(new IcebergProcessFactory());
 
-      assertEquals(0, queue.pendingRecoveryCount());
-      assertNotNull(runtime.getOptimizingProcess());
-      assertEquals(processId, runtime.getOptimizingProcess().getProcessId());
-      assertEquals(ProcessStatus.RUNNING, PERSISTENCE.process(processId).getStatus());
-    } finally {
-      queue.dispose();
-    }
+    OptimizingRecoveryCoordinator.Result first =
+        recovery.recover(
+            envelope,
+            plugin,
+            new QuotaLedger(),
+            false,
+            CapabilityTag.CPU_GENERAL,
+            runtime,
+            null,
+            task -> 0L,
+            scheduler);
+    assertEquals(Route.RETRY, first.route);
+    assertTrue(first.retryAfterMs > 0);
+    assertEquals(ProcessStatus.RUNNING, PERSISTENCE.process(processId).getStatus());
+    assertEquals(TaskRuntime.Status.PLANNED, PERSISTENCE.taskMetas(processId).get(0).getStatus());
+    assertNull(ring.get(processId));
+
+    clock.addAndGet(first.retryAfterMs + 1);
+    OptimizingRecoveryCoordinator.Result retried =
+        recovery.recover(
+            envelope,
+            plugin,
+            new QuotaLedger(),
+            false,
+            CapabilityTag.CPU_GENERAL,
+            runtime,
+            null,
+            task -> 0L,
+            scheduler);
+    assertEquals(Route.RUNNING, retried.route);
+    assertNotNull(ring.get(processId));
+    assertEquals(processId, ring.get(processId).getProcessId());
+    assertEquals(ProcessStatus.RUNNING, PERSISTENCE.process(processId).getStatus());
   }
 
   @Test
@@ -376,35 +472,74 @@ class TestOptimizingRecoveryWithMySQL {
     long tableId = 601L;
     long processId = 6001L;
     long newProcessId = 6002L;
-    DefaultTableRuntime runtime = runtime(tableId, processId, TableFormat.ICEBERG, false, 0L);
+    DefaultTableRuntime runtime = runtime(tableId, processId, TableFormat.ICEBERG, () -> null);
     insertProcess(
         runtime,
         processId,
         OptimizingPayloadCodec.encode(Collections.singletonMap(1, icebergInput())));
     insertTask(tableId, processId, 1, TaskRuntime.Status.PLANNED, null, null);
 
-    OptimizingQueue queue =
-        queue(
-            runtime,
-            Mockito.mock(CatalogManager.class),
-            router(TableFormat.ICEBERG),
-            ignored -> {
-              throw new PersistenceException(
-                  "temporary SQL failure", new SQLTransientException("connection reset"));
+    CommitReceiptStore receipts = new CommitReceiptStore();
+    VersionPinStore pins = new VersionPinStore();
+    ActionLaneStore lanes = new ActionLaneStore();
+    ManagedProcessFinalizer finalizer =
+        new ManagedProcessFinalizer(
+            new FencedCommitCoordinator(receipts, pins, lanes), receipts, pins, lanes);
+    ManagedReadyProcessRing ring = new ManagedReadyProcessRing();
+    ring.configure(runtime.getGroupName(), 1, null);
+    AtomicLong clock = new AtomicLong(1000L);
+    OptimizingRecoveryCoordinator recovery =
+        newRecoveryCoordinator(
+            ring,
+            new PlanningMemoryBudget(1024 * 1024),
+            receipts,
+            finalizer,
+            clock,
+            (tid, pid) -> {
+              if (pid == processId) {
+                throw new PersistenceException(
+                    "temporary SQL failure", new SQLTransientException("connection reset"));
+              }
+              return Collections.emptyList();
             });
-    try {
-      assertEquals(1, queue.pendingRecoveryCount());
-      replaceOwner(tableId, newProcessId);
 
-      queue.retryPendingRecoveries(Long.MAX_VALUE);
+    TableControlEnvelope envelope = new TableControlEnvelope(tableId, (byte) 0);
+    envelope.setShardEpoch(runtime.shardEpoch());
+    envelope.setGroupName(runtime.getGroupName());
+    SingleFlightMailBoxScheduler scheduler = Mockito.mock(SingleFlightMailBoxScheduler.class);
+    FormatLifecyclePlugin plugin = new LegacyProcessFactoryBridge(new IcebergProcessFactory());
 
-      assertEquals(0, queue.pendingRecoveryCount());
-      assertEquals(ProcessStatus.RUNNING, PERSISTENCE.process(processId).getStatus());
-      assertEquals(newProcessId, runtime.getProcessId());
-      assertNull(runtime.getOptimizingProcess());
-    } finally {
-      queue.dispose();
-    }
+    OptimizingRecoveryCoordinator.Result first =
+        recovery.recover(
+            envelope,
+            plugin,
+            new QuotaLedger(),
+            false,
+            CapabilityTag.CPU_GENERAL,
+            runtime,
+            null,
+            task -> 0L,
+            scheduler);
+    assertEquals(Route.RETRY, first.route);
+
+    replaceOwner(tableId, newProcessId);
+    clock.addAndGet(first.retryAfterMs + 1);
+    OptimizingRecoveryCoordinator.Result next =
+        recovery.recover(
+            envelope,
+            plugin,
+            new QuotaLedger(),
+            false,
+            CapabilityTag.CPU_GENERAL,
+            runtime,
+            null,
+            task -> 0L,
+            scheduler);
+    // Owner changed to newProcessId without tasks -> settles missing newProcessId cleanly, leaves
+    // old processId untouched.
+    assertEquals(Route.CLOSED, next.route);
+    assertEquals(ProcessStatus.RUNNING, PERSISTENCE.process(processId).getStatus());
+    assertNull(ring.get(processId));
   }
 
   @Test
@@ -412,7 +547,11 @@ class TestOptimizingRecoveryWithMySQL {
     long tableId = 701L;
     long processId = 7001L;
     String commitUser = "persisted-recovery-user";
-    DefaultTableRuntime runtime = runtime(tableId, processId, TableFormat.PAIMON, false, 0L);
+    AmoroTable<?> mockTable = Mockito.mock(AmoroTable.class);
+    Mockito.when(mockTable.id()).thenReturn(TableIdentifier.of("mysql", "db", "table_701"));
+    Mockito.when(mockTable.format()).thenReturn(TableFormat.PAIMON);
+
+    DefaultTableRuntime runtime = runtime(tableId, processId, TableFormat.PAIMON, () -> mockTable);
     runtime
         .store()
         .begin()
@@ -434,7 +573,9 @@ class TestOptimizingRecoveryWithMySQL {
 
     RecordingCommitter committer = new RecordingCommitter();
     ProcessFactory factory = Mockito.mock(ProcessFactory.class);
+    Mockito.when(factory.name()).thenReturn(PaimonProcessFactory.PLUGIN_NAME);
     Mockito.when(factory.supportedFormats()).thenReturn(Collections.singleton(TableFormat.PAIMON));
+    Mockito.when(factory.isOptimizingEligible(Mockito.any())).thenReturn(true);
     Mockito.when(
             factory.createCommitter(
                 Mockito.any(),
@@ -451,21 +592,17 @@ class TestOptimizingRecoveryWithMySQL {
               committer.commitIdentifier = task.getInput().getCommitIdentifier();
               return committer;
             });
-    CatalogManager catalogManager = Mockito.mock(CatalogManager.class);
-    Mockito.when(catalogManager.loadTable(Mockito.any()))
-        .thenReturn(Mockito.mock(AmoroTable.class));
 
-    OptimizingQueue queue =
-        queue(
-            runtime,
-            catalogManager,
-            new ProcessFactoryRouter(Collections.singletonList(factory)),
-            null);
+    OptimizingControlPlaneRuntime controlPlane =
+        controlPlane(new ProcessFactoryRouter(Collections.singletonList(factory)));
     try {
-      OptimizingProcess recovered = runtime.getOptimizingProcess();
-      assertNotNull(recovered);
-
-      recovered.commit();
+      OptimizingGroupCoordinator group = group(controlPlane, runtime.getGroupName());
+      controlPlane.attachAndRecover(runtime, group);
+      await(
+          () ->
+              committer.commitCount == 1
+                  && runtime.getProcessId() == 0L
+                  && runtime.getOptimizingStatus() == OptimizingStatus.IDLE);
 
       assertEquals(CommitMode.RECOVERY_REPLAY, committer.commitMode);
       assertEquals(0, committer.normalCommitCount);
@@ -475,7 +612,7 @@ class TestOptimizingRecoveryWithMySQL {
       assertEquals(0L, runtime.getProcessId());
       assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
     } finally {
-      queue.dispose();
+      controlPlane.close();
     }
   }
 
@@ -491,8 +628,11 @@ class TestOptimizingRecoveryWithMySQL {
       fixture.writeGeneration(1);
       List<String> expected = PaimonPrimaryKeyCommitTestSupport.rows(fixture.table());
       List<PaimonPrimaryKeyCompactionTask> tasks = fixture.prepareTasks(tableId, processId);
+      PaimonTable table =
+          new PaimonTable(TableIdentifier.of("mysql", "db", "table_801"), fixture.table());
+
       DefaultTableRuntime runtime =
-          Mockito.spy(runtime(tableId, processId, TableFormat.PAIMON, false, 0L));
+          Mockito.spy(runtime(tableId, processId, TableFormat.PAIMON, () -> table));
       ((DefaultTableRuntimeStore) runtime.store()).setTableRuntime(runtime);
       Map<String, String> options = fixture.table().options();
       runtime
@@ -516,7 +656,7 @@ class TestOptimizingRecoveryWithMySQL {
             OptimizingPayloadCodec.encode(task.getOutput()),
             GSON.toJson(task.getProperties()));
       }
-      // The SQL process update occurs first; failing completion must roll the transaction back.
+
       AtomicInteger completions = new AtomicInteger();
       Mockito.doAnswer(
               call -> {
@@ -526,19 +666,23 @@ class TestOptimizingRecoveryWithMySQL {
                 return call.callRealMethod();
               })
           .when(runtime)
-          .completeProcess(Mockito.any(), Mockito.anyBoolean());
-      CatalogManager manager = Mockito.mock(CatalogManager.class);
-      PaimonTable table =
-          new PaimonTable(TableIdentifier.of("mysql", "db", "table_801"), fixture.table());
-      Mockito.doReturn(table).when(manager).loadTable(Mockito.any());
+          .persistManagedCompletion(
+              Mockito.any(),
+              Mockito.anyLong(),
+              Mockito.any(),
+              Mockito.anyLong(),
+              Mockito.anyLong(),
+              Mockito.anyLong(),
+              Mockito.anyBoolean(),
+              Mockito.anyLong());
+
       PaimonProcessFactory factory = new PaimonProcessFactory();
       factory.open(Collections.singletonMap(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true"));
       ProcessFactoryRouter router = new ProcessFactoryRouter(Collections.singletonList(factory));
-      OptimizingQueue first = queue(runtime, manager, router, null);
-      OptimizingQueue second = null;
-      Logger backend = (Logger) LogManager.getLogger(OptimizingQueue.class);
+
+      Logger backend = (Logger) LogManager.getLogger(TableTransitions.class);
       Level previousLevel = backend.getLevel();
-      List<String> events = new java.util.concurrent.CopyOnWriteArrayList<>();
+      List<String> events = new CopyOnWriteArrayList<>();
       AbstractAppender capture =
           new AbstractAppender("commit-timing-capture", null, null, false, Property.EMPTY_ARRAY) {
             @Override
@@ -549,30 +693,33 @@ class TestOptimizingRecoveryWithMySQL {
       capture.start();
       backend.addAppender(capture);
       backend.setLevel(Level.INFO);
+
+      OptimizingControlPlaneRuntime first = controlPlane(router);
+      OptimizingControlPlaneRuntime second = null;
       try {
-        OptimizingProcess process = runtime.getOptimizingProcess();
-        assertNotNull(process);
-        process.commit();
+        OptimizingGroupCoordinator group1 = group(first, runtime.getGroupName());
+        first.attachAndRecover(runtime, group1);
+
+        await(
+            () ->
+                events.stream()
+                    .anyMatch(
+                        event ->
+                            event.contains("stage=persist_completion outcome=persistence_failed")
+                                && event.contains("committing_end_to_end_ms=unavailable")));
         long published = fixture.table().snapshotManager().latestSnapshotId();
         assertEquals(
             processId, fixture.table().snapshotManager().latestSnapshot().commitIdentifier());
         assertEquals(
             tasks.get(0).getInput().getCommitUser(),
             fixture.table().snapshotManager().latestSnapshot().commitUser());
-        assertEquals(ProcessStatus.RUNNING, PERSISTENCE.process(processId).getStatus());
         assertEquals(OptimizingStatus.COMMITTING, runtime.getOptimizingStatus());
         assertTrue(
             events.stream()
-                .anyMatch(
-                    event ->
-                        event.contains("stage=persist_completion outcome=persistence_failed")
-                            && event.contains("committing_end_to_end_ms=unavailable")));
-        assertTrue(
-            events.stream()
                 .noneMatch(event -> event.contains("stage=persist_completion outcome=SUCCESS")));
+
         if (restart) {
-          // Discard the old process and reconstruct both runtime and task descriptors from MySQL.
-          first.dispose();
+          first.close();
           List<StateKey<?>> keys = new ArrayList<>(DefaultTableRuntime.REQUIRED_STATES);
           keys.add(DefaultTableRuntime.DEFAULT_PENDING_INPUT_KEY);
           DefaultTableRuntimeStore restored =
@@ -581,17 +728,25 @@ class TestOptimizingRecoveryWithMySQL {
                   PERSISTENCE.runtimeMeta(tableId),
                   keys,
                   PERSISTENCE.runtimeStates());
-          DefaultTableRuntime fresh = new DefaultTableRuntime(restored, () -> null);
+          DefaultTableRuntime fresh = new DefaultTableRuntime(restored, () -> table);
           restored.setTableRuntime(fresh);
-          second = queue(fresh, manager, router, null);
-          assertNotNull(fresh.getOptimizingProcess());
-          fresh.getOptimizingProcess().commit();
+          second = controlPlane(router);
+          OptimizingGroupCoordinator group2 = group(second, fresh.getGroupName());
+          second.attachAndRecover(fresh, group2);
+          await(
+              () ->
+                  fresh.getProcessId() == 0L
+                      && fresh.getOptimizingStatus() == OptimizingStatus.IDLE);
           assertEquals(0L, fresh.getProcessId());
         } else {
-          org.junit.jupiter.api.Assertions.assertThrows(
-              IllegalStateException.class, process::commit);
+          first.refresh(runtime);
+          await(
+              () ->
+                  runtime.getProcessId() == 0L
+                      && runtime.getOptimizingStatus() == OptimizingStatus.IDLE);
           assertEquals(0L, runtime.getProcessId());
         }
+
         assertEquals(ProcessStatus.SUCCESS, PERSISTENCE.process(processId).getStatus());
         assertEquals(published, fixture.table().snapshotManager().latestSnapshotId());
         assertEquals(expected, PaimonPrimaryKeyCommitTestSupport.rows(fixture.table()));
@@ -614,41 +769,23 @@ class TestOptimizingRecoveryWithMySQL {
         backend.removeAppender(capture);
         backend.setLevel(previousLevel);
         capture.stop();
-        first.dispose();
+        first.close();
         if (second != null) {
-          second.dispose();
+          second.close();
         }
       }
     }
   }
 
-  private static OptimizingQueue queue(
-      DefaultTableRuntime runtime,
-      CatalogManager catalogManager,
-      ProcessFactoryRouter router,
-      java.util.function.Function<DefaultTableRuntime, OptimizingOwnership> ownershipGuard) {
-    ResourceGroup group =
-        new ResourceGroup.Builder("mysql-recovery-" + runtime.getTableIdentifier().getId(), "local")
-            .build();
-    if (ownershipGuard == null) {
-      return new OptimizingQueue(
-          catalogManager,
-          group,
-          ignored -> 1,
-          Runnable::run,
-          Collections.singletonList(runtime),
-          1,
-          router);
-    }
-    return new OptimizingQueue(
-        catalogManager,
-        group,
-        ignored -> 1,
-        Runnable::run,
-        Collections.singletonList(runtime),
-        1,
-        router,
-        ownershipGuard);
+  private static OptimizingControlPlaneRuntime controlPlane(ProcessFactoryRouter router) {
+    return new OptimizingControlPlaneRuntime(
+        new Configurations(), router, ignored -> true, new TaskTimeoutReaper(60_000L, 60_000L));
+  }
+
+  private static OptimizingGroupCoordinator group(
+      OptimizingControlPlaneRuntime controlPlane, String groupName) {
+    return controlPlane.createGroup(
+        groupName, new OptimizingGroupCoordinator.Config(1, 1, 1, 1, false, null));
   }
 
   private static ProcessFactoryRouter router(TableFormat format) {
@@ -656,16 +793,14 @@ class TestOptimizingRecoveryWithMySQL {
       return new ProcessFactoryRouter(Collections.singletonList(new IcebergProcessFactory()));
     }
     ProcessFactory factory = Mockito.mock(ProcessFactory.class);
+    Mockito.when(factory.name()).thenReturn(PaimonProcessFactory.PLUGIN_NAME);
     Mockito.when(factory.supportedFormats()).thenReturn(Collections.singleton(format));
+    Mockito.when(factory.isOptimizingEligible(Mockito.any())).thenReturn(true);
     return new ProcessFactoryRouter(Collections.singletonList(factory));
   }
 
   private static DefaultTableRuntime runtime(
-      long tableId,
-      long processId,
-      TableFormat format,
-      boolean loseOwnerOnStrictCompletion,
-      long competingProcessId) {
+      long tableId, long processId, TableFormat format, Supplier<AmoroTable<?>> tableLoader) {
     ServerTableIdentifier identifier =
         ServerTableIdentifier.of("mysql", "db", "table_" + tableId, format);
     identifier.setId(tableId);
@@ -679,10 +814,7 @@ class TestOptimizingRecoveryWithMySQL {
     requiredStates.add(DefaultTableRuntime.DEFAULT_PENDING_INPUT_KEY);
     DefaultTableRuntimeStore store =
         new DefaultTableRuntimeStore(identifier, meta, requiredStates, Collections.emptyList());
-    DefaultTableRuntime runtime =
-        loseOwnerOnStrictCompletion
-            ? new CasLosingTableRuntime(store, tableId, competingProcessId)
-            : new DefaultTableRuntime(store, () -> null);
+    DefaultTableRuntime runtime = new DefaultTableRuntime(store, tableLoader);
     store.setTableRuntime(runtime);
     assertTrue(runtime.tryAcquireProcessOwner(processId));
     return runtime;
@@ -785,37 +917,57 @@ class TestOptimizingRecoveryWithMySQL {
     }
   }
 
-  private static final class CasLosingTableRuntime extends DefaultTableRuntime {
-    private final long tableId;
-    private final long competingProcessId;
-    private boolean ownerReplaced;
-
-    private CasLosingTableRuntime(
-        DefaultTableRuntimeStore store, long tableId, long competingProcessId) {
-      super(store, () -> null);
-      this.tableId = tableId;
-      this.competingProcessId = competingProcessId;
-    }
-
-    @Override
-    public void completeProcessStrict(OptimizingProcess process, boolean success) {
-      if (!ownerReplaced) {
-        ownerReplaced = true;
-        try {
-          replaceOwner(tableId, competingProcessId);
-        } catch (Exception e) {
-          throw new RuntimeException(e);
-        }
+  private static void await(BooleanSupplier condition) throws InterruptedException {
+    long deadline = System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(30);
+    while (System.currentTimeMillis() < deadline) {
+      if (condition.getAsBoolean()) {
+        return;
       }
-      super.completeProcessStrict(process, success);
+      Thread.sleep(20);
     }
+    assertTrue(condition.getAsBoolean(), "Condition did not converge within 30s");
+  }
+
+  private static OptimizingRecoveryCoordinator newRecoveryCoordinator(
+      ManagedReadyProcessRing ring,
+      PlanningMemoryBudget budget,
+      CommitReceiptStore receipts,
+      ManagedProcessFinalizer finalizer,
+      AtomicLong clock,
+      RecoveryTaskLoader loader)
+      throws Exception {
+    Class<?> loaderClass =
+        Class.forName(
+            "org.apache.amoro.server.controlplane.optimizing.OptimizingRecoveryCoordinator$TaskLoader");
+    Object proxy =
+        java.lang.reflect.Proxy.newProxyInstance(
+            OptimizingRecoveryCoordinator.class.getClassLoader(),
+            new Class<?>[] {loaderClass},
+            (ignored, method, args) -> loader.load((Long) args[0], (Long) args[1]));
+    Constructor<OptimizingRecoveryCoordinator> ctor =
+        OptimizingRecoveryCoordinator.class.getDeclaredConstructor(
+            ManagedReadyProcessRing.class,
+            PlanningMemoryBudget.class,
+            CommitReceiptStore.class,
+            ManagedProcessFinalizer.class,
+            java.util.function.LongSupplier.class,
+            loaderClass);
+    ctor.setAccessible(true);
+    return ctor.newInstance(
+        ring, budget, receipts, finalizer, (java.util.function.LongSupplier) clock::get, proxy);
+  }
+
+  @FunctionalInterface
+  private interface RecoveryTaskLoader {
+    List<TaskRuntime<?>> load(long tableId, long pid);
   }
 
   private static final class RecordingCommitter implements TableOptimizingCommitter {
-    private CommitMode commitMode;
-    private int normalCommitCount;
-    private String commitUser;
-    private long commitIdentifier;
+    private volatile CommitMode commitMode;
+    private volatile int normalCommitCount;
+    private volatile int commitCount;
+    private volatile String commitUser;
+    private volatile long commitIdentifier;
 
     @Override
     public void commit() {
@@ -825,6 +977,7 @@ class TestOptimizingRecoveryWithMySQL {
     @Override
     public void commit(CommitMode mode) {
       commitMode = mode;
+      commitCount++;
     }
   }
 
@@ -835,6 +988,11 @@ class TestOptimizingRecoveryWithMySQL {
 
     private List<org.apache.amoro.server.persistence.TableRuntimeState> runtimeStates() {
       return getAs(TableRuntimeMapper.class, TableRuntimeMapper::selectAllStates);
+    }
+
+    private String stateValue(long tableId, String stateKey) {
+      return getAs(TableRuntimeMapper.class, mapper -> mapper.getCurrentState(tableId, stateKey))
+          .getStateValue();
     }
 
     private void insertRuntime(TableRuntimeMeta meta) {

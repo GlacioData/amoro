@@ -30,6 +30,11 @@ import org.apache.amoro.table.health.TableHealthDetails;
  */
 public interface FormatTableAnalysis {
 
+  /** Estimated bytes of the retained analysis and any reusable planner facts. */
+  default long estimatedRetainedBytes() {
+    return 512;
+  }
+
   TableAnalysisKey key();
 
   FormatPendingInput pendingInput();

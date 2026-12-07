@@ -18,6 +18,11 @@
 
 package org.apache.amoro.server;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -29,9 +34,12 @@ import org.apache.amoro.TableFormat;
 import org.apache.amoro.client.AmsServerInfo;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.exception.BucketAssignStoreException;
+import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.server.catalog.CatalogManager;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingControlPlaneRuntime;
+import org.apache.amoro.server.controlplane.sharding.TableRemovalCause;
 import org.apache.amoro.server.ha.HighAvailabilityContainer;
-import org.apache.amoro.server.optimizing.OptimizingQueue;
+import org.apache.amoro.server.optimizing.OptimizingOwnership;
 import org.apache.amoro.server.resource.OptimizerManager;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.server.table.RuntimeHandlerChain;
@@ -42,7 +50,6 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
 import java.util.Collections;
-import java.util.Map;
 import java.util.Optional;
 
 public class TestOptimizingOwnershipHandoff {
@@ -55,7 +62,7 @@ public class TestOptimizingOwnershipHandoff {
   private final HighAvailabilityContainer haContainer = mock(HighAvailabilityContainer.class);
   private final CatalogManager catalogManager = mock(CatalogManager.class);
   private final OptimizerManager optimizerManager = mock(OptimizerManager.class);
-  private final OptimizingQueue queue = mock(OptimizingQueue.class);
+  private final OptimizingControlPlaneRuntime plane = mock(OptimizingControlPlaneRuntime.class);
   private final DefaultTableRuntime runtime = mock(DefaultTableRuntime.class);
   private final AmoroTable<?> table = mock(AmoroTable.class);
   private final AmsServerInfo currentNode = new AmsServerInfo();
@@ -78,7 +85,11 @@ public class TestOptimizingOwnershipHandoff {
             Collections.emptyList());
     handler = service.getTableRuntimeHandler();
     markInitialized(handler);
-    queues(service).put(GROUP_NAME, queue);
+    service.createResourceGroup(new ResourceGroup.Builder(GROUP_NAME, "local").build());
+    service.controlPlane().close();
+    Field controlPlane = DefaultOptimizingService.class.getDeclaredField("controlPlane");
+    controlPlane.setAccessible(true);
+    controlPlane.set(service, plane);
 
     ServerTableIdentifier identifier = mock(ServerTableIdentifier.class);
     when(identifier.getId()).thenReturn(1L);
@@ -99,20 +110,18 @@ public class TestOptimizingOwnershipHandoff {
   void ownershipLostDetachesWithoutReleasingProcess() throws Exception {
     when(assignStore.getAssignments(currentNode)).thenReturn(Collections.emptyList());
 
-    handler.fireTableRemoved(runtime);
+    handler.fireTableRemoved(runtime, TableRemovalCause.SHARD_MIGRATED);
 
-    verify(queue).detachTable(runtime);
-    verify(queue, never()).releaseTable(runtime);
+    verify(plane).detach(runtime);
   }
 
   @Test
   void unknownOwnershipDetachesWithoutReleasingProcess() {
     when(tableService.getCurrentRuntimeBucketId(runtime)).thenReturn(Optional.empty());
 
-    handler.fireTableRemoved(runtime);
+    handler.fireTableRemoved(runtime, TableRemovalCause.SHARD_MIGRATED);
 
-    verify(queue).detachTable(runtime);
-    verify(queue, never()).releaseTable(runtime);
+    verify(plane).detach(runtime);
   }
 
   @Test
@@ -120,20 +129,24 @@ public class TestOptimizingOwnershipHandoff {
     when(assignStore.getAssignments(currentNode))
         .thenThrow(new BucketAssignStoreException("assignment unavailable"));
 
-    handler.fireTableRemoved(runtime);
+    handler.fireTableRemoved(runtime, TableRemovalCause.SHARD_MIGRATED);
 
-    verify(queue).detachTable(runtime);
-    verify(queue, never()).releaseTable(runtime);
+    verify(plane).detach(runtime);
   }
 
   @Test
-  void ownedRemovalPreservesExistingReleaseSemantics() throws Exception {
+  void ownedDropRevokesTheMailboxRegistration() throws Exception {
     when(assignStore.getAssignments(currentNode)).thenReturn(Collections.singletonList(BUCKET_ID));
 
-    handler.fireTableRemoved(runtime);
+    assertEquals(OptimizingOwnership.OWNED, service.currentOwnership(runtime));
+    handler.fireTableRemoved(runtime, TableRemovalCause.TABLE_DROPPED);
 
-    verify(queue).releaseTable(runtime);
-    verify(queue, never()).detachTable(runtime);
+    org.mockito.ArgumentCaptor<Runnable> afterDrop =
+        org.mockito.ArgumentCaptor.forClass(Runnable.class);
+    verify(runtime).bindManagedDrop(afterDrop.capture());
+    verify(plane, never()).detach(runtime);
+    afterDrop.getValue().run();
+    verify(plane).detach(runtime);
   }
 
   @Test
@@ -142,8 +155,8 @@ public class TestOptimizingOwnershipHandoff {
 
     handler.fireTableAdded(table, runtime);
 
-    verify(queue).recoverOwnedTable(runtime);
-    verify(queue, never()).refreshTable(runtime);
+    verify(plane).attach(eq(runtime), any());
+    verify(plane, never()).refresh(runtime);
   }
 
   @Test
@@ -154,16 +167,53 @@ public class TestOptimizingOwnershipHandoff {
     when(tableService.getCurrentRuntimeBucketId(runtime)).thenReturn(Optional.empty());
     handler.fireTableAdded(table, runtime);
 
-    verify(queue, never()).recoverOwnedTable(runtime);
-    verify(queue, never()).refreshTable(runtime);
+    verify(plane, never()).attach(eq(runtime), any());
+    verify(plane, never()).refresh(runtime);
   }
 
-  @SuppressWarnings("unchecked")
-  private static Map<String, OptimizingQueue> queues(DefaultOptimizingService service)
-      throws Exception {
-    Field field = DefaultOptimizingService.class.getDeclaredField("optimizingQueueByGroup");
+  @Test
+  void shutdownWaitsForInFlightGroupSyncAndBarsRegistration() throws Exception {
+    Field field = DefaultOptimizingService.class.getDeclaredField("optimizingConfigWatcher");
     field.setAccessible(true);
-    return (Map<String, OptimizingQueue>) field.get(service);
+    Runnable watcher = (Runnable) field.get(service);
+    Field schedulerField = watcher.getClass().getDeclaredField("scheduler");
+    schedulerField.setAccessible(true);
+    java.util.concurrent.ScheduledExecutorService scheduler =
+        (java.util.concurrent.ScheduledExecutorService) schedulerField.get(watcher);
+    java.util.concurrent.CountDownLatch listing = new java.util.concurrent.CountDownLatch(1);
+    java.util.concurrent.CountDownLatch interrupted = new java.util.concurrent.CountDownLatch(1);
+    java.util.concurrent.CountDownLatch resume = new java.util.concurrent.CountDownLatch(1);
+    ResourceGroup late = new ResourceGroup.Builder("after-shutdown", "local").build();
+    when(optimizerManager.listResourceGroups())
+        .thenAnswer(
+            invocation -> {
+              listing.countDown();
+              try {
+                resume.await();
+              } catch (InterruptedException expected) {
+                interrupted.countDown();
+                resume.await();
+                Thread.currentThread().interrupt();
+              }
+              return Collections.singletonList(late);
+            });
+
+    java.util.concurrent.ExecutorService caller =
+        java.util.concurrent.Executors.newSingleThreadExecutor();
+    try {
+      scheduler.execute(watcher);
+      assertTrue(listing.await(5, java.util.concurrent.TimeUnit.SECONDS));
+      java.util.concurrent.Future<?> shutdown = caller.submit(service::dispose);
+      assertTrue(interrupted.await(5, java.util.concurrent.TimeUnit.SECONDS));
+      assertFalse(shutdown.isDone());
+      resume.countDown();
+      shutdown.get(5, java.util.concurrent.TimeUnit.SECONDS);
+      assertTrue(scheduler.isTerminated());
+      verify(plane, never()).createGroup(eq(late.getName()), any());
+    } finally {
+      resume.countDown();
+      caller.shutdownNow();
+    }
   }
 
   private static void markInitialized(RuntimeHandlerChain handler) throws Exception {

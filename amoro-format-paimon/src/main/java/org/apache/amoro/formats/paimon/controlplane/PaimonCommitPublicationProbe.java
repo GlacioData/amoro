@@ -23,10 +23,12 @@ import org.apache.amoro.controlplane.spi.CommitPublicationProbe;
 import org.apache.amoro.controlplane.spi.CommitReceipt;
 import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
+import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionInput;
 import org.apache.amoro.formats.paimon.optimizing.plan.PaimonOptimizingPlanner;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionInput;
+import org.apache.amoro.optimizing.TableOptimizingCommitter.CommitMode;
 import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
 import org.apache.paimon.Snapshot;
@@ -38,9 +40,16 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.ArrayDeque;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -116,9 +125,13 @@ public final class PaimonCommitPublicationProbe implements CommitPublicationProb
     if (plan == null || !plan.isReady() || plan.getTasks().isEmpty()) {
       return Optional.empty();
     }
+    return extractTaskCommitToken(plan.getTasks());
+  }
+
+  static Optional<String> extractTaskCommitToken(List<StagedTaskDescriptor<?, ?, ?>> tasks) {
     String resolvedUser = null;
     long resolvedId = -1L;
-    for (StagedTaskDescriptor<?, ?, ?> task : plan.getTasks()) {
+    for (StagedTaskDescriptor<?, ?, ?> task : tasks) {
       if (task == null || task.getInput() == null) {
         return Optional.empty();
       }
@@ -149,6 +162,38 @@ public final class PaimonCommitPublicationProbe implements CommitPublicationProb
     return resolvedUser == null
         ? Optional.empty()
         : Optional.of(encodeCommitToken(resolvedUser, resolvedId));
+  }
+
+  /** Tags a local preflight rejection while preserving uncertain failures and legacy replay. */
+  public static OptimizingCommitException rejectBeforeCommit(CommitMode mode, Exception failure) {
+    if (mode == CommitMode.NORMAL && !hasAmbiguousCause(failure)) {
+      return OptimizingCommitException.beforePublication(failure.getMessage(), failure);
+    }
+    return failure instanceof OptimizingCommitException
+        ? (OptimizingCommitException) failure
+        : new OptimizingCommitException(failure.getMessage(), failure);
+  }
+
+  private static boolean hasAmbiguousCause(Throwable failure) {
+    Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    ArrayDeque<Throwable> remaining = new ArrayDeque<>();
+    remaining.add(failure);
+    while (!remaining.isEmpty()) {
+      Throwable cause = remaining.removeFirst();
+      if (!visited.add(cause)) {
+        continue;
+      }
+      if (cause instanceof IOException
+          || cause instanceof UncheckedIOException
+          || "CommitStateUnknownException".equals(cause.getClass().getSimpleName())) {
+        return true;
+      }
+      if (cause.getCause() != null) {
+        remaining.add(cause.getCause());
+      }
+      Collections.addAll(remaining, cause.getSuppressed());
+    }
+    return false;
   }
 
   /** Resolved Paimon snapshot commit identity pair derived from a fenced {@link CommitReceipt}. */
@@ -466,8 +511,9 @@ public final class PaimonCommitPublicationProbe implements CommitPublicationProb
                   invoked.set(true);
                   return action.call();
                 });
-    // Support unstubbed Mockito PaimonTable mocks where doAs returns null without running callable.
-    if (!invoked.get() && table.getClass() != PaimonTable.class) {
+    // Support unstubbed Mockito PaimonTable mocks (subclass or inline) where doAs returns null
+    // without running the callable.
+    if (!invoked.get() && result == null) {
       return action.call();
     }
     return result;

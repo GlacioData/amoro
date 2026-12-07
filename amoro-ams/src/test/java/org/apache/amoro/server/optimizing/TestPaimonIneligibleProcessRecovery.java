@@ -18,10 +18,14 @@
 
 package org.apache.amoro.server.optimizing;
 
+import org.apache.amoro.AmoroTable;
 import org.apache.amoro.BasicTableTestHelper;
 import org.apache.amoro.TableFormat;
+import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.api.OptimizingTaskResult;
 import org.apache.amoro.catalog.BasicCatalogTestHelper;
+import org.apache.amoro.config.Configurations;
+import org.apache.amoro.controlplane.spi.CapabilityTag;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutorFactory;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionInput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionOutput;
@@ -32,23 +36,31 @@ import org.apache.amoro.metrics.MetricKey;
 import org.apache.amoro.metrics.MetricRegistry;
 import org.apache.amoro.optimizing.OptimizingPlanResult;
 import org.apache.amoro.optimizing.OptimizingType;
+import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.optimizing.TableOptimizingPlanner;
 import org.apache.amoro.optimizing.TaskProperties;
 import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.process.ProcessStatus;
+import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.resource.ResourceGroup;
+import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingControlPlaneRuntime;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
+import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
 import org.apache.amoro.server.manager.MetricManager;
 import org.apache.amoro.server.persistence.PersistentBase;
+import org.apache.amoro.server.persistence.TableRuntimeState;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
+import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
 import org.apache.amoro.server.process.ProcessFactoryRouter;
 import org.apache.amoro.server.process.TableProcessMeta;
 import org.apache.amoro.server.resource.OptimizerThread;
 import org.apache.amoro.server.table.AMSTableTestBase;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.server.table.DefaultTableRuntimeStore;
-import org.apache.amoro.utils.IdGenerator;
 import org.apache.amoro.utils.SerializationUtil;
+import org.apache.amoro.utils.SnowflakeIdGenerator;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -56,21 +68,27 @@ import org.junit.Test;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
 
   private static final String GROUP_NAME = "paimon-ineligible-recovery";
   private static final long MAX_POLLING_TIME = 5000L;
+  private static final long TIMEOUT_SECONDS = 5L;
+  private static final Set<CapabilityTag> CAPABILITIES =
+      Collections.singleton(CapabilityTag.CPU_GENERAL);
 
-  private final ExecutorService planExecutor = Executors.newSingleThreadExecutor();
   private final Persistency persistency = new Persistency();
   private final OptimizerThread optimizerThread =
       new OptimizerThread(19, null) {
@@ -100,8 +118,8 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
   }
 
   @After
-  public void shutdownExecutor() {
-    planExecutor.shutdownNow();
+  public void releaseGates() {
+    GatedPaimonProcessFactory.releaseAll();
   }
 
   @Test
@@ -109,47 +127,69 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
     Incident incident = createIncidentWithSuccessAndPlannedTasks();
     makePaimonIneligible(incident.runtime);
 
-    OptimizingQueue recoveryQueue = recoveryQueue(incident.runtime, paimonFactoryRouter());
+    try (OptimizingControlPlaneRuntime controlPlane = controlPlane(paimonFactoryRouter())) {
+      OptimizingGroupCoordinator group = group(controlPlane);
+      controlPlane.attachAndRecover(incident.runtime, group);
 
-    TableProcessMeta process = persistency.process(incident.processId);
-    List<OptimizingTaskMeta> tasks = persistency.tasks(incident.processId);
-    Assert.assertEquals(ProcessStatus.CLOSED, process.getStatus());
-    Assert.assertEquals(1, countTasks(tasks, TaskRuntime.Status.SUCCESS));
-    Assert.assertTrue(countTasks(tasks, TaskRuntime.Status.CANCELED) >= 1);
-    OptimizingTaskMeta successful =
-        tasks.stream()
-            .filter(task -> task.getStatus() == TaskRuntime.Status.SUCCESS)
-            .findFirst()
-            .orElseThrow(AssertionError::new);
-    Assert.assertEquals("orphan-token", successful.getOptimizerToken());
-    Assert.assertEquals(19, successful.getThreadId());
-    Assert.assertEquals(0L, incident.runtime.getProcessId());
-    Assert.assertEquals(OptimizingStatus.IDLE, incident.runtime.getOptimizingStatus());
-    Assert.assertNull(incident.runtime.getOptimizingProcess());
-    Assert.assertTrue(recoveryQueue.collectTasks().isEmpty());
+      TableProcessMeta process = persistency.process(incident.processId);
+      List<OptimizingTaskMeta> tasks = persistency.tasks(incident.processId);
+      Assert.assertEquals(ProcessStatus.CLOSED, process.getStatus());
+      Assert.assertEquals(1, countTasks(tasks, TaskRuntime.Status.SUCCESS));
+      Assert.assertTrue(countTasks(tasks, TaskRuntime.Status.CANCELED) >= 1);
+      OptimizingTaskMeta successful =
+          tasks.stream()
+              .filter(task -> task.getStatus() == TaskRuntime.Status.SUCCESS)
+              .findFirst()
+              .orElseThrow(AssertionError::new);
+      Assert.assertNull(successful.getOptimizerToken());
+      Assert.assertEquals(-1, successful.getThreadId());
+      Assert.assertEquals(0L, incident.runtime.getProcessId());
+      Assert.assertEquals(OptimizingStatus.IDLE, incident.runtime.getOptimizingStatus());
+      Assert.assertNull(incident.runtime.getOptimizingProcess());
+      Assert.assertTrue(group.tasks().isEmpty());
+    }
 
-    recoveryQueue.dispose();
-    OptimizingQueue repeatedRecovery = recoveryQueue(incident.runtime, paimonFactoryRouter());
-    Assert.assertEquals(ProcessStatus.CLOSED, persistency.process(incident.processId).getStatus());
-    Assert.assertEquals(0L, incident.runtime.getProcessId());
-    Assert.assertTrue(repeatedRecovery.collectTasks().isEmpty());
-    repeatedRecovery.dispose();
+    try (OptimizingControlPlaneRuntime repeated = controlPlane(paimonFactoryRouter())) {
+      OptimizingGroupCoordinator group = group(repeated);
+      repeated.attachAndRecover(incident.runtime, group);
+      Assert.assertEquals(
+          ProcessStatus.CLOSED, persistency.process(incident.processId).getStatus());
+      Assert.assertEquals(0L, incident.runtime.getProcessId());
+      Assert.assertTrue(group.tasks().isEmpty());
+    }
   }
 
   @Test
-  public void startupKeepsIneligiblePaimonProcessAlreadyCommitting() {
+  public void startupKeepsIneligiblePaimonProcessAlreadyCommitting() throws Exception {
     DefaultTableRuntime runtime = createCommittingProcess();
-    long processId = runtime.getProcessId();
+    long processId = persistency.lifecycleProcessId(runtime.getTableIdentifier().getId());
+    Assert.assertTrue(processId > 0L);
     makePaimonIneligible(runtime);
 
-    OptimizingQueue recoveryQueue = recoveryQueue(runtime, paimonFactoryRouter());
+    CountDownLatch commitBlocked = new CountDownLatch(1);
+    CountDownLatch releaseCommit = new CountDownLatch(1);
+    AtomicReference<OptimizingOwnership> ownership =
+        new AtomicReference<>(OptimizingOwnership.OWNED);
+    GatedPaimonProcessFactory factory = new GatedPaimonProcessFactory(commitBlocked, releaseCommit);
+    try (OptimizingControlPlaneRuntime controlPlane =
+        controlPlane(
+            new ProcessFactoryRouter(Collections.singletonList(factory)),
+            ignored -> ownership.get())) {
+      try {
+        OptimizingGroupCoordinator group = group(controlPlane);
+        controlPlane.attachAndRecover(runtime, group);
+        Assert.assertTrue(commitBlocked.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
 
-    Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(processId).getStatus());
-    Assert.assertEquals(OptimizingStatus.COMMITTING, runtime.getOptimizingStatus());
-    Assert.assertEquals(processId, runtime.getProcessId());
-    Assert.assertNotNull(runtime.getOptimizingProcess());
-    Assert.assertEquals(ProcessStatus.RUNNING, runtime.getOptimizingProcess().getStatus());
-    recoveryQueue.dispose();
+        Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(processId).getStatus());
+        Assert.assertEquals(OptimizingStatus.COMMITTING, runtime.getOptimizingStatus());
+        Assert.assertEquals(processId, runtime.getProcessId());
+        Assert.assertNotNull(runtime.getOptimizingProcess());
+        Assert.assertEquals(ProcessStatus.RUNNING, runtime.getOptimizingProcess().getStatus());
+        ownership.set(OptimizingOwnership.NOT_OWNED);
+      } finally {
+        releaseCommit.countDown();
+      }
+    }
   }
 
   @Test
@@ -157,16 +197,20 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
     Incident incident = createIncidentWithSuccessAndPlannedTasks();
     makePaimonIneligible(incident.runtime);
 
-    OptimizingQueue recoveryQueue =
-        recoveryQueue(
-            incident.runtime, paimonFactoryRouter(), ignored -> OptimizingOwnership.UNKNOWN);
+    try (OptimizingControlPlaneRuntime controlPlane =
+        controlPlane(paimonFactoryRouter(), ignored -> OptimizingOwnership.UNKNOWN)) {
+      OptimizingGroupCoordinator group = group(controlPlane);
+      controlPlane.attachAndRecover(incident.runtime, group);
 
-    Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(incident.processId).getStatus());
-    Assert.assertEquals(incident.processId, incident.runtime.getProcessId());
-    Assert.assertFalse(
-        persistency.tasks(incident.processId).stream()
-            .anyMatch(task -> task.getStatus() == TaskRuntime.Status.CANCELED));
-    recoveryQueue.dispose();
+      Assert.assertEquals(
+          ProcessStatus.RUNNING, persistency.process(incident.processId).getStatus());
+      Assert.assertEquals(
+          incident.processId,
+          persistency.lifecycleProcessId(incident.runtime.getTableIdentifier().getId()));
+      Assert.assertFalse(
+          persistency.tasks(incident.processId).stream()
+              .anyMatch(task -> task.getStatus() == TaskRuntime.Status.CANCELED));
+    }
   }
 
   @Test
@@ -178,29 +222,35 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
     Mockito.when(failingFactory.isOptimizingEligible(incident.runtime))
         .thenThrow(new IllegalStateException("eligibility unavailable"));
 
-    OptimizingQueue recoveryQueue =
-        recoveryQueue(
-            incident.runtime,
+    try (OptimizingControlPlaneRuntime controlPlane =
+        controlPlane(
             new ProcessFactoryRouter(Collections.singletonList(failingFactory)),
-            ignored -> OptimizingOwnership.OWNED);
+            ignored -> OptimizingOwnership.OWNED)) {
+      OptimizingGroupCoordinator group = group(controlPlane);
+      controlPlane.attachAndRecover(incident.runtime, group);
 
-    Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(incident.processId).getStatus());
-    Assert.assertEquals(incident.processId, incident.runtime.getProcessId());
-    Assert.assertFalse(
-        persistency.tasks(incident.processId).stream()
-            .anyMatch(task -> task.getStatus() == TaskRuntime.Status.CANCELED));
-    recoveryQueue.dispose();
+      Assert.assertEquals(
+          ProcessStatus.RUNNING, persistency.process(incident.processId).getStatus());
+      Assert.assertEquals(incident.processId, incident.runtime.getProcessId());
+      Assert.assertFalse(
+          persistency.tasks(incident.processId).stream()
+              .anyMatch(task -> task.getStatus() == TaskRuntime.Status.CANCELED));
+    }
   }
 
   @Test
   public void startupNormalizesIneligiblePlanningTableWithoutProcess() {
-    DefaultTableRuntime runtime =
-        Mockito.spy(getDefaultTableRuntime(serverTableIdentifier().getId()));
+    DefaultTableRuntime managedRuntime = getDefaultTableRuntime(serverTableIdentifier().getId());
+    optimizingService().controlPlane().detach(managedRuntime);
+    managedRuntime.publishManagedProcess(null);
+    ((DefaultTableRuntimeStore) managedRuntime.store()).setRuntimeHandler(null);
+    DefaultTableRuntime runtime = Mockito.spy(managedRuntime);
     Mockito.doReturn(TableFormat.PAIMON).when(runtime).getFormat();
     runtime
         .store()
         .begin()
         .updateStatusCode(ignored -> OptimizingStatus.PLANNING.getCode())
+        .updateGroup(ignored -> GROUP_NAME)
         .updateTableConfig(
             config -> {
               config.put("write-only", "true");
@@ -209,15 +259,17 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
         .commit();
     Assert.assertEquals(0L, runtime.getProcessId());
 
-    OptimizingQueue recoveryQueue = recoveryQueue(runtime, paimonFactoryRouter());
+    try (OptimizingControlPlaneRuntime controlPlane = controlPlane(paimonFactoryRouter())) {
+      OptimizingGroupCoordinator group = group(controlPlane);
+      controlPlane.attachAndRecover(runtime, group);
 
-    Assert.assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
-    Assert.assertEquals(0L, runtime.getProcessId());
-    recoveryQueue.dispose();
+      Assert.assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
+      Assert.assertEquals(0L, runtime.getProcessId());
+    }
   }
 
   @Test
-  public void liveConfigReconciliationClosesForEveryPaimonEligibilityRevocation() {
+  public void liveConfigReconciliationClosesForEveryPaimonEligibilityRevocation() throws Exception {
     assertLiveConfigRevocationCloses(
         config -> config.remove(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED));
     assertLiveConfigRevocationCloses(config -> config.remove("write-only"));
@@ -227,67 +279,103 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
   }
 
   @Test
-  public void liveConfigReconciliationKeepsProcessAlreadyCommitting() {
-    LiveIncident incident = createLiveCommittingProcess();
-    updateConfig(
-        incident.runtime,
-        config -> config.remove(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED));
+  public void liveConfigReconciliationKeepsProcessAlreadyCommitting() throws Exception {
+    CountDownLatch commitBlocked = new CountDownLatch(1);
+    CountDownLatch releaseCommit = new CountDownLatch(1);
+    AtomicReference<OptimizingOwnership> ownership =
+        new AtomicReference<>(OptimizingOwnership.OWNED);
+    LiveIncident incident =
+        createLiveCommittingProcess(commitBlocked, releaseCommit, ignored -> ownership.get());
+    try {
+      Assert.assertTrue(commitBlocked.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+      updateConfig(
+          incident.runtime,
+          config -> config.remove(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED));
 
-    incident.queue.reconcileTableConfig(incident.runtime);
+      incident.controlPlane.refreshConfiguration(incident.runtime);
+      incident.controlPlane.settlePreviousConfiguration(incident.runtime, incident.group);
 
-    Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(incident.processId).getStatus());
-    Assert.assertEquals(OptimizingStatus.COMMITTING, incident.runtime.getOptimizingStatus());
-    Assert.assertEquals(incident.processId, incident.runtime.getProcessId());
-    incident.queue.dispose();
+      Assert.assertEquals(
+          ProcessStatus.RUNNING, persistency.process(incident.processId).getStatus());
+      Assert.assertEquals(OptimizingStatus.COMMITTING, incident.runtime.getOptimizingStatus());
+      Assert.assertEquals(incident.processId, incident.runtime.getProcessId());
+    } finally {
+      ownership.set(OptimizingOwnership.NOT_OWNED);
+      releaseCommit.countDown();
+      incident.close();
+    }
   }
 
   @Test
-  public void liveConfigReconciliationDoesNotCloseWhenOwnershipIsUnknown() {
+  public void liveConfigReconciliationDoesNotCloseWhenOwnershipIsUnknown() throws Exception {
     AtomicReference<OptimizingOwnership> ownership =
         new AtomicReference<>(OptimizingOwnership.OWNED);
     LiveIncident incident = createLiveIncident(ignored -> ownership.get());
-    updateConfig(
-        incident.runtime,
-        config -> config.remove(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED));
-    ownership.set(OptimizingOwnership.UNKNOWN);
+    try {
+      updateConfig(
+          incident.runtime,
+          config -> config.remove(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED));
+      ownership.set(OptimizingOwnership.UNKNOWN);
 
-    incident.queue.reconcileTableConfig(incident.runtime);
+      incident.controlPlane.refreshConfiguration(incident.runtime);
+      incident.controlPlane.settlePreviousConfiguration(incident.runtime, incident.group);
 
-    Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(incident.processId).getStatus());
-    Assert.assertEquals(incident.processId, incident.runtime.getProcessId());
-    incident.queue.dispose();
+      Assert.assertEquals(
+          ProcessStatus.RUNNING, persistency.process(incident.processId).getStatus());
+      Assert.assertEquals(
+          incident.processId,
+          persistency.lifecycleProcessId(incident.runtime.getTableIdentifier().getId()));
+    } finally {
+      incident.close();
+    }
   }
 
   @Test
-  public void liveConfigReconciliationDoesNotCloseWhenEligibilityIsUnknown() {
+  public void liveConfigReconciliationDoesNotCloseWhenEligibilityIsUnknown() throws Exception {
     PlannedPaimonProcess planned = plannedPaimonProcess();
     ProcessFactory factory = sourceFactory(planned);
-    OptimizingQueue queue = sourceQueue(planned, factory, ignored -> OptimizingOwnership.OWNED);
-    TaskRuntime<?> task = queue.pollTask(optimizerThread, MAX_POLLING_TIME);
-    Assert.assertNotNull(task);
-    long processId = planned.runtime.getProcessId();
-    Mockito.when(factory.isOptimizingEligible(planned.runtime))
-        .thenThrow(new IllegalStateException("eligibility unavailable"));
+    try (OptimizingControlPlaneRuntime controlPlane =
+        controlPlane(
+            new ProcessFactoryRouter(Collections.singletonList(factory)),
+            ignored -> OptimizingOwnership.OWNED)) {
+      OptimizingGroupCoordinator group = group(controlPlane);
+      controlPlane.attachAndRecover(planned.runtime, group);
+      planned.runtime.requestManagedEvaluation();
+      OptimizingTask task = poll(group, MAX_POLLING_TIME);
+      Assert.assertNotNull(task);
+      long processId = planned.runtime.getProcessId();
+      Mockito.when(factory.isOptimizingEligible(planned.runtime))
+          .thenThrow(new IllegalStateException("eligibility unavailable"));
 
-    queue.reconcileTableConfig(planned.runtime);
+      controlPlane.refreshConfiguration(planned.runtime);
+      controlPlane.settlePreviousConfiguration(planned.runtime, group);
 
-    Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(processId).getStatus());
-    Assert.assertEquals(processId, planned.runtime.getProcessId());
-    queue.dispose();
+      Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(processId).getStatus());
+      Assert.assertEquals(processId, planned.runtime.getProcessId());
+    }
   }
 
   @Test
-  public void repeatedRecoveryReconcilesAlreadyAttachedProcess() {
+  public void repeatedRecoveryReconcilesAlreadyAttachedProcess() throws Exception {
     LiveIncident incident = createLiveIncident(ignored -> OptimizingOwnership.OWNED);
-    makePaimonIneligible(incident.runtime);
+    try {
+      makePaimonIneligible(incident.runtime);
 
-    incident.queue.recoverOwnedTable(incident.runtime);
+      incident.controlPlane.attachAndRecover(incident.runtime, incident.group);
+      await(
+          () ->
+              incident.runtime.getProcessId() == 0L
+                  && incident.runtime.getOptimizingStatus() == OptimizingStatus.IDLE
+                  && persistency.process(incident.processId).getStatus() == ProcessStatus.CLOSED);
 
-    Assert.assertEquals(ProcessStatus.CLOSED, persistency.process(incident.processId).getStatus());
-    Assert.assertEquals(0L, incident.runtime.getProcessId());
-    Assert.assertEquals(OptimizingStatus.IDLE, incident.runtime.getOptimizingStatus());
-    Assert.assertNull(incident.runtime.getOptimizingProcess());
-    incident.queue.dispose();
+      Assert.assertEquals(
+          ProcessStatus.CLOSED, persistency.process(incident.processId).getStatus());
+      Assert.assertEquals(0L, incident.runtime.getProcessId());
+      Assert.assertEquals(OptimizingStatus.IDLE, incident.runtime.getOptimizingStatus());
+      Assert.assertNull(incident.runtime.getOptimizingProcess());
+    } finally {
+      incident.close();
+    }
   }
 
   @Test
@@ -295,64 +383,103 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
     AtomicReference<OptimizingOwnership> ownership =
         new AtomicReference<>(OptimizingOwnership.OWNED);
     LiveIncident incident = createLiveIncident(ignored -> ownership.get());
-    makePaimonIneligible(incident.runtime);
+    try {
+      makePaimonIneligible(incident.runtime);
 
-    ownership.set(OptimizingOwnership.NOT_OWNED);
-    incident.queue.detachTable(incident.runtime);
+      ownership.set(OptimizingOwnership.NOT_OWNED);
+      incident.controlPlane.detach(incident.runtime);
 
-    Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(incident.processId).getStatus());
-    Assert.assertEquals(incident.processId, incident.runtime.getProcessId());
-    Assert.assertNull(incident.runtime.getOptimizingProcess());
-    Assert.assertTrue(incident.queue.collectTasks().isEmpty());
-    incident.queue.dispose();
+      Assert.assertEquals(
+          ProcessStatus.RUNNING, persistency.process(incident.processId).getStatus());
+      Assert.assertEquals(
+          incident.processId,
+          persistency.lifecycleProcessId(incident.runtime.getTableIdentifier().getId()));
+      Assert.assertNull(incident.runtime.getOptimizingProcess());
+      Assert.assertTrue(incident.group.tasks().isEmpty());
+    } finally {
+      incident.close();
+    }
 
-    OptimizingQueue newOwner = recoveryQueue(incident.runtime, paimonFactoryRouter());
+    ownership.set(OptimizingOwnership.OWNED);
+    try (OptimizingControlPlaneRuntime newOwner = controlPlane(paimonFactoryRouter())) {
+      OptimizingGroupCoordinator newGroup = group(newOwner);
+      newOwner.attachAndRecover(incident.runtime, newGroup);
 
-    Assert.assertEquals(ProcessStatus.CLOSED, persistency.process(incident.processId).getStatus());
-    Assert.assertEquals(0L, incident.runtime.getProcessId());
-    Assert.assertEquals(OptimizingStatus.IDLE, incident.runtime.getOptimizingStatus());
-    Assert.assertNull(incident.runtime.getOptimizingProcess());
-    newOwner.dispose();
+      Assert.assertEquals(
+          ProcessStatus.CLOSED, persistency.process(incident.processId).getStatus());
+      Assert.assertEquals(0L, incident.runtime.getProcessId());
+      Assert.assertEquals(OptimizingStatus.IDLE, incident.runtime.getOptimizingStatus());
+      Assert.assertNull(incident.runtime.getOptimizingProcess());
+    }
   }
 
-  private void assertLiveConfigRevocationCloses(Consumer<Map<String, String>> revocation) {
+  private void assertLiveConfigRevocationCloses(Consumer<Map<String, String>> revocation)
+      throws Exception {
     LiveIncident incident = createLiveIncident(ignored -> OptimizingOwnership.OWNED);
-    updateConfig(incident.runtime, revocation);
+    try {
+      updateConfig(incident.runtime, revocation);
 
-    incident.queue.reconcileTableConfig(incident.runtime);
+      incident.controlPlane.refreshConfiguration(incident.runtime);
+      incident.controlPlane.settlePreviousConfiguration(incident.runtime, incident.group);
+      await(
+          () ->
+              incident.runtime.getProcessId() == 0L
+                  && incident.runtime.getOptimizingStatus() == OptimizingStatus.IDLE
+                  && persistency.process(incident.processId).getStatus() == ProcessStatus.CLOSED);
 
-    Assert.assertEquals(ProcessStatus.CLOSED, persistency.process(incident.processId).getStatus());
-    Assert.assertTrue(
-        persistency.tasks(incident.processId).stream()
-            .allMatch(task -> task.getStatus() == TaskRuntime.Status.CANCELED));
-    Assert.assertEquals(OptimizingStatus.IDLE, incident.runtime.getOptimizingStatus());
-    Assert.assertEquals(0L, incident.runtime.getProcessId());
-    Assert.assertTrue(incident.queue.collectTasks().isEmpty());
-    incident.queue.dispose();
+      Assert.assertEquals(
+          ProcessStatus.CLOSED, persistency.process(incident.processId).getStatus());
+      Assert.assertTrue(
+          persistency.tasks(incident.processId).stream()
+              .allMatch(task -> task.getStatus() == TaskRuntime.Status.CANCELED));
+      Assert.assertEquals(OptimizingStatus.IDLE, incident.runtime.getOptimizingStatus());
+      Assert.assertEquals(0L, incident.runtime.getProcessId());
+      Assert.assertTrue(incident.group.tasks().isEmpty());
+    } finally {
+      incident.close();
+    }
   }
 
   private LiveIncident createLiveIncident(
-      java.util.function.Function<DefaultTableRuntime, OptimizingOwnership> ownershipGuard) {
+      Function<DefaultTableRuntime, OptimizingOwnership> ownershipGuard) {
     PlannedPaimonProcess planned = plannedPaimonProcess();
-    OptimizingQueue queue = sourceQueue(planned, sourceFactory(planned), ownershipGuard);
-    TaskRuntime<?> task = queue.pollTask(optimizerThread, MAX_POLLING_TIME);
+    OptimizingControlPlaneRuntime controlPlane =
+        controlPlane(
+            new ProcessFactoryRouter(Collections.singletonList(sourceFactory(planned))),
+            ownershipGuard);
+    OptimizingGroupCoordinator group = group(controlPlane);
+    controlPlane.attachAndRecover(planned.runtime, group);
+    planned.runtime.requestManagedEvaluation();
+    OptimizingTask task = poll(group, MAX_POLLING_TIME);
     Assert.assertNotNull(task);
     long processId = planned.runtime.getProcessId();
     Assert.assertTrue(processId > 0L);
-    return new LiveIncident(planned.runtime, queue, processId);
+    return new LiveIncident(planned.runtime, controlPlane, group, processId);
   }
 
-  private LiveIncident createLiveCommittingProcess() {
+  private LiveIncident createLiveCommittingProcess(
+      CountDownLatch commitBlocked,
+      CountDownLatch releaseCommit,
+      Function<DefaultTableRuntime, OptimizingOwnership> ownershipGuard)
+      throws Exception {
     PlannedPaimonProcess planned = plannedPaimonProcess();
-    OptimizingQueue queue = sourceQueue(planned);
+    ProcessFactory factory = sourceFactory(planned, commitBlocked, releaseCommit);
+    OptimizingControlPlaneRuntime controlPlane =
+        controlPlane(new ProcessFactoryRouter(Collections.singletonList(factory)), ownershipGuard);
+    OptimizingGroupCoordinator group = group(controlPlane);
+    controlPlane.attachAndRecover(planned.runtime, group);
+    planned.runtime.requestManagedEvaluation();
     for (int i = 0; i < planned.tasks.size(); i++) {
-      TaskRuntime<?> task = queue.pollTask(optimizerThread, MAX_POLLING_TIME);
+      OptimizingTask task = poll(group, MAX_POLLING_TIME);
       Assert.assertNotNull(task);
-      queue.ackTask(task.getTaskId(), optimizerThread);
-      queue.completeTask(optimizerThread, successfulResult(task));
+      Assert.assertTrue(
+          group.ackTask(
+              optimizerThread.getToken(), optimizerThread.getThreadId(), task.getTaskId()));
+      Assert.assertTrue(group.completeTask(optimizerThread.getToken(), successfulResult(task)));
     }
+    await(() -> planned.runtime.getOptimizingStatus() == OptimizingStatus.COMMITTING);
     Assert.assertEquals(OptimizingStatus.COMMITTING, planned.runtime.getOptimizingStatus());
-    return new LiveIncident(planned.runtime, queue, planned.runtime.getProcessId());
+    return new LiveIncident(planned.runtime, controlPlane, group, planned.runtime.getProcessId());
   }
 
   private void updateConfig(
@@ -363,48 +490,76 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
   private Incident createIncidentWithSuccessAndPlannedTasks() {
     PlannedPaimonProcess planned = plannedPaimonProcess();
     DefaultTableRuntime runtime = planned.runtime;
-    OptimizingQueue queue = sourceQueue(planned);
-    TaskRuntime<?> successfulTask = queue.pollTask(optimizerThread, MAX_POLLING_TIME);
-    Assert.assertNotNull(successfulTask);
-    queue.ackTask(successfulTask.getTaskId(), optimizerThread);
-    queue.completeTask(optimizerThread, successfulResult(successfulTask));
-    Assert.assertEquals(TaskRuntime.Status.SUCCESS, successfulTask.getStatus());
-    Assert.assertTrue(
-        "Fixture must retain at least one PLANNED task",
-        queue.collectTasks(task -> task.getStatus() == TaskRuntime.Status.PLANNED).size() >= 1);
-    long processId = runtime.getProcessId();
-    Assert.assertTrue(processId > 0L);
-    Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(processId).getStatus());
-    queue.dispose();
-    runtime.detachOptimizingProcess(runtime.getOptimizingProcess());
-    return new Incident(runtime, processId);
+    try (OptimizingControlPlaneRuntime controlPlane =
+        controlPlane(
+            new ProcessFactoryRouter(Collections.singletonList(sourceFactory(planned))),
+            ignored -> OptimizingOwnership.OWNED)) {
+      OptimizingGroupCoordinator group = group(controlPlane);
+      controlPlane.attachAndRecover(runtime, group);
+      runtime.requestManagedEvaluation();
+      OptimizingTask successfulTask = poll(group, MAX_POLLING_TIME);
+      Assert.assertNotNull(successfulTask);
+      Assert.assertTrue(
+          group.ackTask(
+              optimizerThread.getToken(),
+              optimizerThread.getThreadId(),
+              successfulTask.getTaskId()));
+      Assert.assertTrue(
+          group.completeTask(optimizerThread.getToken(), successfulResult(successfulTask)));
+      long processId = runtime.getProcessId();
+      Assert.assertTrue(processId > 0L);
+      List<OptimizingTaskMeta> tasks = persistency.tasks(processId);
+      Assert.assertEquals(1, countTasks(tasks, TaskRuntime.Status.SUCCESS));
+      Assert.assertTrue(
+          "Fixture must retain at least one PLANNED task",
+          countTasks(tasks, TaskRuntime.Status.PLANNED) >= 1);
+      Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(processId).getStatus());
+      return new Incident(runtime, processId);
+    }
   }
 
-  private DefaultTableRuntime createCommittingProcess() {
-    PlannedPaimonProcess planned = plannedPaimonProcess();
-    DefaultTableRuntime runtime = planned.runtime;
-    OptimizingQueue queue = sourceQueue(planned);
-    for (int i = 0; i < planned.tasks.size(); i++) {
-      TaskRuntime<?> task = queue.pollTask(optimizerThread, MAX_POLLING_TIME);
-      Assert.assertNotNull(task);
-      queue.ackTask(task.getTaskId(), optimizerThread);
-      queue.completeTask(optimizerThread, successfulResult(task));
+  private DefaultTableRuntime createCommittingProcess() throws Exception {
+    CountDownLatch commitBlocked = new CountDownLatch(1);
+    CountDownLatch releaseCommit = new CountDownLatch(1);
+    AtomicReference<OptimizingOwnership> ownership =
+        new AtomicReference<>(OptimizingOwnership.OWNED);
+    LiveIncident live =
+        createLiveCommittingProcess(commitBlocked, releaseCommit, ignored -> ownership.get());
+    try {
+      Assert.assertTrue(commitBlocked.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+      DefaultTableRuntime runtime = live.runtime;
+      long processId = runtime.getProcessId();
+      // Lose ownership before releasing pre-commit creation so COMMITTING + RUNNING stay persisted.
+      ownership.set(OptimizingOwnership.NOT_OWNED);
+      releaseCommit.countDown();
+      live.controlPlane.close();
+      live.group.close();
+      Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(processId).getStatus());
+      return runtime;
+    } finally {
+      releaseCommit.countDown();
     }
-    Assert.assertEquals(OptimizingStatus.COMMITTING, runtime.getOptimizingStatus());
-    queue.dispose();
-    runtime.detachOptimizingProcess(runtime.getOptimizingProcess());
-    return runtime;
   }
 
   private PlannedPaimonProcess plannedPaimonProcess() {
-    long processId = IdGenerator.randomId();
+    long processId = SnowflakeIdGenerator.INSTANCE.generateId();
     DefaultTableRuntime managedRuntime = getDefaultTableRuntime(serverTableIdentifier().getId());
-    // These independent queues reconcile explicitly. A spy shares its store with the managed
-    // runtime, so default-service callbacks must not attach a second process to that runtime.
+    optimizingService().controlPlane().detach(managedRuntime);
+    managedRuntime.publishManagedProcess(null);
     ((DefaultTableRuntimeStore) managedRuntime.store()).setRuntimeHandler(null);
     Assert.assertNull(managedRuntime.getOptimizingProcess());
+    AmoroTable<?> realTable = managedRuntime.loadTable();
+    AmoroTable<?> paimonTable = Mockito.spy(realTable);
+    Mockito.doReturn(TableFormat.PAIMON).when(paimonTable).format();
+    if (realTable.currentSnapshot() == null) {
+      org.apache.amoro.TableSnapshot snapshot = Mockito.mock(org.apache.amoro.TableSnapshot.class);
+      Mockito.when(snapshot.id()).thenReturn("1");
+      Mockito.when(snapshot.commitTime()).thenReturn(1L);
+      Mockito.doReturn(snapshot).when(paimonTable).currentSnapshot();
+    }
     DefaultTableRuntime runtime = Mockito.spy(managedRuntime);
     Mockito.doReturn(TableFormat.PAIMON).when(runtime).getFormat();
+    Mockito.doReturn(paimonTable).when(runtime).loadTable();
     Mockito.doReturn(runtime).when(runtime).refresh(Mockito.any());
     Mockito.doReturn(1L).when(runtime).getCurrentSnapshotId();
     Mockito.doReturn(0L).when(runtime).getLastOptimizedSnapshotId();
@@ -412,10 +567,13 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
         .store()
         .begin()
         .updateStatusCode(ignored -> OptimizingStatus.PENDING.getCode())
+        .updateGroup(ignored -> GROUP_NAME)
         .updateTableConfig(
             config -> {
               config.put("write-only", "true");
               config.put(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "true");
+              config.put("self-optimizing.group", GROUP_NAME);
+              config.put("self-optimizing.min-plan-interval", "0");
             })
         .commit();
     Map<String, String> properties = new HashMap<>();
@@ -447,15 +605,17 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
         runtime.getTableIdentifier().getId(), partition, input, new HashMap<>(properties));
   }
 
-  private OptimizingTaskResult successfulResult(TaskRuntime<?> task) {
+  private OptimizingTaskResult successfulResult(OptimizingTask task) {
     PaimonCompactionOutput output =
         new PaimonCompactionOutput(new byte[] {1}, 2, 2L, 200L, 1L, 100L);
     return new OptimizingTaskResult(task.getTaskId(), optimizerThread.getThreadId())
+        .setSummary(task.getProperties())
         .setTaskOutput(SerializationUtil.simpleSerialize(output));
   }
 
   private void makePaimonIneligible(DefaultTableRuntime runtime) {
-    long processId = runtime.getProcessId();
+    long tableId = runtime.getTableIdentifier().getId();
+    long processId = persistency.lifecycleProcessId(tableId);
     ProcessStatus processStatus = persistency.process(processId).getStatus();
     OptimizingStatus optimizingStatus = runtime.getOptimizingStatus();
     runtime
@@ -471,76 +631,169 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
     Assert.assertFalse(
         runtime.getTableConfig().containsKey(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED));
     Assert.assertTrue(runtime.getOptimizingConfig().isEnabled());
-    Assert.assertEquals(processId, runtime.getProcessId());
     Assert.assertEquals(processStatus, persistency.process(processId).getStatus());
     Assert.assertEquals(optimizingStatus, runtime.getOptimizingStatus());
   }
 
-  private OptimizingQueue sourceQueue(PlannedPaimonProcess planned) {
-    return sourceQueue(planned, sourceFactory(planned), ignored -> OptimizingOwnership.OWNED);
+  private ProcessFactory sourceFactory(PlannedPaimonProcess planned) {
+    return sourceFactory(planned, null, null);
   }
 
-  private ProcessFactory sourceFactory(PlannedPaimonProcess planned) {
+  private ProcessFactory sourceFactory(
+      PlannedPaimonProcess planned, CountDownLatch commitBlocked, CountDownLatch releaseCommit) {
     TableOptimizingPlanner planner = Mockito.mock(TableOptimizingPlanner.class);
     Mockito.when(planner.isNecessary()).thenReturn(true);
     Mockito.doReturn(planned.planResult).when(planner).plan();
     ProcessFactory factory = Mockito.mock(ProcessFactory.class);
+    Mockito.when(factory.name()).thenReturn(PaimonProcessFactory.PLUGIN_NAME);
     Mockito.when(factory.supportedFormats()).thenReturn(Collections.singleton(TableFormat.PAIMON));
     Mockito.when(factory.isOptimizingEligible(planned.runtime))
         .thenAnswer(
             ignored -> PaimonOptimizingEligibility.isEligible(planned.runtime.getTableConfig()));
     Mockito.when(
             factory.createPlanner(
+                Mockito.eq(planned.runtime),
+                Mockito.any(),
+                Mockito.anyDouble(),
+                Mockito.anyLong(),
+                Mockito.any()))
+        .thenReturn(planner);
+    Mockito.when(
+            factory.createPlanner(
                 Mockito.eq(planned.runtime), Mockito.any(), Mockito.anyDouble(), Mockito.anyLong()))
         .thenReturn(planner);
+    Mockito.when(
+            factory.createCommitter(
+                Mockito.any(),
+                Mockito.anyLong(),
+                Mockito.anyLong(),
+                Mockito.anyCollection(),
+                Mockito.anyMap(),
+                Mockito.anyMap()))
+        .thenAnswer(
+            ignored -> {
+              if (commitBlocked != null) {
+                commitBlocked.countDown();
+                await(releaseCommit);
+              }
+              return new TableOptimizingCommitter() {
+                @Override
+                public void commit() {
+                  commit(CommitMode.NORMAL);
+                }
+
+                @Override
+                public void commit(CommitMode mode) {
+                  throw new IllegalStateException("Test commit without PaimonFileStore");
+                }
+              };
+            });
     return factory;
   }
 
-  private OptimizingQueue sourceQueue(
-      PlannedPaimonProcess planned,
-      ProcessFactory factory,
-      java.util.function.Function<DefaultTableRuntime, OptimizingOwnership> ownershipGuard) {
-    return new OptimizingQueue(
-        catalogManager(),
-        resourceGroup(),
-        ignored -> 1,
-        planExecutor,
-        Collections.singletonList(planned.runtime),
-        1,
-        new ProcessFactoryRouter(Collections.singletonList(factory)),
-        ownershipGuard);
-  }
-
-  private OptimizingQueue recoveryQueue(
-      DefaultTableRuntime runtime, ProcessFactoryRouter factoryRouter) {
-    return recoveryQueue(runtime, factoryRouter, ignored -> OptimizingOwnership.OWNED);
-  }
-
-  private OptimizingQueue recoveryQueue(
-      DefaultTableRuntime runtime,
-      ProcessFactoryRouter factoryRouter,
-      java.util.function.Function<DefaultTableRuntime, OptimizingOwnership> ownershipGuard) {
-    return new OptimizingQueue(
-        catalogManager(),
-        resourceGroup(),
-        ignored -> 1,
-        planExecutor,
-        Collections.singletonList(runtime),
-        1,
-        factoryRouter,
-        ownershipGuard);
-  }
-
   private ProcessFactoryRouter paimonFactoryRouter() {
-    return new ProcessFactoryRouter(Collections.singletonList(new PaimonProcessFactory()));
+    PaimonProcessFactory factory = new PaimonProcessFactory();
+    factory.open(Collections.singletonMap(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true"));
+    return new ProcessFactoryRouter(Collections.singletonList(factory));
   }
 
-  private ResourceGroup resourceGroup() {
-    return new ResourceGroup.Builder(GROUP_NAME, "local").build();
+  private OptimizingControlPlaneRuntime controlPlane(ProcessFactoryRouter router) {
+    return controlPlane(router, ignored -> OptimizingOwnership.OWNED);
+  }
+
+  private OptimizingControlPlaneRuntime controlPlane(
+      ProcessFactoryRouter router,
+      Function<DefaultTableRuntime, OptimizingOwnership> ownershipGuard) {
+    return new OptimizingControlPlaneRuntime(
+        new Configurations(),
+        router,
+        r -> ownershipGuard.apply(r) == OptimizingOwnership.OWNED,
+        new TaskTimeoutReaper(60_000L, 60_000L));
+  }
+
+  private OptimizingGroupCoordinator group(OptimizingControlPlaneRuntime controlPlane) {
+    ResourceGroup resourceGroup = new ResourceGroup.Builder(GROUP_NAME, "local").build();
+    return controlPlane.createGroup(
+        GROUP_NAME,
+        new OptimizingGroupCoordinator.Config(
+            1, 1, 3, 0, true, SchedulingPolicy.sorterFor(resourceGroup), () -> 1));
+  }
+
+  private OptimizingTask poll(OptimizingGroupCoordinator group, long waitMillis) {
+    try {
+      return group.pollTask(
+          CAPABILITIES,
+          optimizerThread.getToken(),
+          optimizerThread.getThreadId(),
+          TimeUnit.MILLISECONDS.toNanos(waitMillis));
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError(e);
+    }
   }
 
   private static long countTasks(List<OptimizingTaskMeta> tasks, TaskRuntime.Status status) {
     return tasks.stream().filter(task -> task.getStatus() == status).count();
+  }
+
+  private static void await(CountDownLatch latch) {
+    try {
+      if (!latch.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+        throw new IllegalStateException("Timed out waiting for test latch");
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("Interrupted while waiting for test latch", e);
+    }
+  }
+
+  private static void await(BooleanSupplier condition) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS);
+    while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+      Thread.sleep(10L);
+    }
+    Assert.assertTrue("Timed out waiting for control-plane condition", condition.getAsBoolean());
+  }
+
+  private static class GatedPaimonProcessFactory extends PaimonProcessFactory {
+    private static final List<CountDownLatch> ACTIVE_RELEASES = new ArrayList<>();
+    private final CountDownLatch commitBlocked;
+    private final CountDownLatch releaseCommit;
+
+    private GatedPaimonProcessFactory(CountDownLatch commitBlocked, CountDownLatch releaseCommit) {
+      this.commitBlocked = commitBlocked;
+      this.releaseCommit = releaseCommit;
+      ACTIVE_RELEASES.add(releaseCommit);
+      open(Collections.singletonMap(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true"));
+    }
+
+    private static void releaseAll() {
+      ACTIVE_RELEASES.forEach(CountDownLatch::countDown);
+      ACTIVE_RELEASES.clear();
+    }
+
+    @Override
+    public TableOptimizingCommitter createCommitter(
+        AmoroTable<?> table,
+        long targetSnapshotId,
+        long targetChangeSnapshotId,
+        Collection<? extends StagedTaskDescriptor<?, ?, ?>> tasks,
+        Map<String, Long> fromSequence,
+        Map<String, Long> toSequence) {
+      commitBlocked.countDown();
+      await(releaseCommit);
+      return new TableOptimizingCommitter() {
+        @Override
+        public void commit() {
+          commit(CommitMode.NORMAL);
+        }
+
+        @Override
+        public void commit(CommitMode mode) {
+          throw new IllegalStateException("Test commit gated without PaimonFileStore");
+        }
+      };
+    }
   }
 
   private static class PlannedPaimonProcess {
@@ -568,15 +821,27 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
     }
   }
 
-  private static class LiveIncident {
+  private static class LiveIncident implements AutoCloseable {
     private final DefaultTableRuntime runtime;
-    private final OptimizingQueue queue;
+    private final OptimizingControlPlaneRuntime controlPlane;
+    private final OptimizingGroupCoordinator group;
     private final long processId;
 
-    private LiveIncident(DefaultTableRuntime runtime, OptimizingQueue queue, long processId) {
+    private LiveIncident(
+        DefaultTableRuntime runtime,
+        OptimizingControlPlaneRuntime controlPlane,
+        OptimizingGroupCoordinator group,
+        long processId) {
       this.runtime = runtime;
-      this.queue = queue;
+      this.controlPlane = controlPlane;
+      this.group = group;
       this.processId = processId;
+    }
+
+    @Override
+    public void close() {
+      controlPlane.close();
+      group.close();
     }
   }
 
@@ -589,6 +854,14 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
       return getAs(
           OptimizingProcessMapper.class,
           mapper -> mapper.selectOptimizeTaskMetas(Collections.singletonList(processId)));
+    }
+
+    private long lifecycleProcessId(long tableId) {
+      TableRuntimeState state =
+          getAs(
+              TableRuntimeMapper.class,
+              mapper -> mapper.getState(tableId, TableTransitions.STATE_KEY));
+      return state == null ? 0L : TableTransitions.persistedProcessId(state);
     }
   }
 }

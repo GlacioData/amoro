@@ -19,6 +19,7 @@
 package org.apache.amoro.server.controlplane.optimizing;
 
 import org.apache.amoro.controlplane.spi.CommitReceipt;
+import org.apache.amoro.exception.RuntimeStateConflictException;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
 import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
@@ -99,14 +100,14 @@ public final class OwnerReconciler extends PersistentBase {
         : Long.parseLong(owner.getStateValue());
   }
 
-  static void clearOwner(NestedSqlSession session, long tableId, long pid) {
+  public static void clearOwner(NestedSqlSession session, long tableId, long pid) {
     TableRuntimeMapper mapper = getMapper(session, TableRuntimeMapper.class);
     TableRuntimeState owner = mapper.getCurrentState(tableId, OWNER_KEY);
     if (ownerId(owner) != 0
         && (ownerId(owner) != pid
             || mapper.setStateValueIfVersion(tableId, OWNER_KEY, owner.getStateVersion(), "0")
                 != 1)) {
-      throw new OwnerChanged();
+      throw new OwnerChanged(tableId, OWNER_KEY);
     }
   }
 
@@ -130,7 +131,7 @@ public final class OwnerReconciler extends PersistentBase {
                 process.getSummary(),
                 process.getStateVersion())
         != 1) {
-      throw new OwnerChanged();
+      throw new OwnerChanged(process.getTableId(), "table_process");
     }
   }
 
@@ -141,5 +142,9 @@ public final class OwnerReconciler extends PersistentBase {
         || state == ProcessStatus.CANCELING;
   }
 
-  private static final class OwnerChanged extends RuntimeException {}
+  private static final class OwnerChanged extends RuntimeStateConflictException {
+    private OwnerChanged(long tableId, String stateKey) {
+      super(tableId, stateKey);
+    }
+  }
 }

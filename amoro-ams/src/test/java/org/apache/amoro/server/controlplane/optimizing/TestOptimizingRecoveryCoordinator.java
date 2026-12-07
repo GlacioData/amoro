@@ -24,6 +24,7 @@ import static org.apache.amoro.server.controlplane.optimizing.OptimizingDerbyFix
 import static org.apache.amoro.server.controlplane.optimizing.OptimizingDerbyFixture.TOKEN;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -35,6 +36,8 @@ import org.apache.amoro.controlplane.spi.CapabilityTag;
 import org.apache.amoro.controlplane.spi.CommitPublicationProbe;
 import org.apache.amoro.controlplane.spi.CommitReceipt;
 import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.controlplane.spi.TableActionClass;
+import org.apache.amoro.exception.PersistenceException;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.process.ProcessStatus;
@@ -58,11 +61,18 @@ import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.sql.SQLTransientException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -129,6 +139,49 @@ class TestOptimizingRecoveryCoordinator {
             1));
     assertEquals(Collections.singletonList(Status.SUCCESS), fixture.statuses());
     assertEquals(0, adopted.inFlightCount());
+  }
+
+  @Test
+  void takesOverUnstartedReceiptWithOriginalToken() {
+    OptimizingDerbyFixture fixture = new OptimizingDerbyFixture(1);
+    seedLegacyOwner(fixture, OptimizingStatus.COMMITTING);
+    persistStatus(fixture, 0, Status.SUCCESS);
+    String token = "native-commit-identity";
+    receipts.bindEmpty(
+        fixture.id.getId(), CommitReceipt.empty(fixture.pid, EPOCH - 1, token, NOW), EPOCH);
+    assertEquals(Route.COMMIT, recover(fixture, (id, pid) -> new ArrayList<>(fixture.tasks)).route);
+    CommitReceipt adopted = receipts.loadOrGetReceipt(fixture.id.getId());
+    assertEquals(EPOCH, adopted.getShardEpoch());
+    assertEquals(token, adopted.getCommitToken());
+    assertEquals(CommitReceipt.State.EMPTY, adopted.getState());
+  }
+
+  @Test
+  void crossShardEmptyDefaultTokenTakeoverAdoptsWhileSameEpochIcebergReloadDrains() {
+    OptimizingDerbyFixture takeover = new OptimizingDerbyFixture(1);
+    seedLegacyOwner(takeover, OptimizingStatus.COMMITTING);
+    persistStatus(takeover, 0, Status.SUCCESS);
+    String defaultToken = CommitReceipt.defaultCommitToken(takeover.pid);
+    receipts.bindEmpty(
+        takeover.id.getId(),
+        CommitReceipt.empty(takeover.pid, EPOCH - 1, defaultToken, NOW),
+        EPOCH);
+    assertEquals(Route.COMMIT, recover(takeover, loaderFor(takeover)).route);
+    CommitReceipt adopted = receipts.loadOrGetReceipt(takeover.id.getId());
+    assertEquals(EPOCH, adopted.getShardEpoch());
+    assertEquals(defaultToken, adopted.getCommitToken());
+    assertEquals(CommitReceipt.State.EMPTY, adopted.getState());
+
+    OptimizingDerbyFixture sameEpoch = new OptimizingDerbyFixture(1);
+    seedLegacyOwner(sameEpoch, OptimizingStatus.COMMITTING);
+    persistStatus(sameEpoch, 0, Status.SUCCESS);
+    receipts.bindEmpty(
+        sameEpoch.id.getId(),
+        CommitReceipt.empty(
+            sameEpoch.pid, EPOCH, CommitReceipt.defaultCommitToken(sameEpoch.pid), NOW),
+        EPOCH);
+    assertEquals(Route.CLOSED, recover(sameEpoch, loaderFor(sameEpoch)).route);
+    assertFalse(receipts.loadOrGetReceipt(sameEpoch.id.getId()).isBound());
   }
 
   @Test
@@ -424,8 +477,9 @@ class TestOptimizingRecoveryCoordinator {
     assertEquals(ControlPhase.IDLE, fixture.envelope.getPhase());
   }
 
-  @Test
-  void corruptedPayloadClosesWithNoFurtherPayloadReads() {
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void corruptedPayloadClosesWithNoFurtherPayloadReads(boolean badDescriptor) {
     OptimizingDerbyFixture fixture = new OptimizingDerbyFixture(2);
     seedLegacyOwner(fixture, OptimizingStatus.MAJOR_OPTIMIZING);
     AtomicInteger reads = new AtomicInteger();
@@ -435,8 +489,13 @@ class TestOptimizingRecoveryCoordinator {
                 fixture,
                 (id, pid) -> {
                   reads.incrementAndGet();
-                  throw new OptimizingPayloadException(
-                      OptimizingPayloadException.FailureReason.CORRUPT_GZIP, "broken payload");
+                  RuntimeException cause =
+                      badDescriptor
+                          ? new ClassCastException("descriptor type mismatch")
+                          : new OptimizingPayloadException(
+                              OptimizingPayloadException.FailureReason.CORRUPT_GZIP,
+                              "broken payload");
+                  throw new PersistenceException("load failed", cause);
                 })
             .route);
     assertEquals(1, reads.get());
@@ -469,8 +528,9 @@ class TestOptimizingRecoveryCoordinator {
     assertEquals(busy.pid, owner(busy));
   }
 
-  @Test
-  void transientFailureBackoffDoublesAndCapsWithoutRepeatedReads() {
+  @ParameterizedTest
+  @ValueSource(strings = {"jdbc", "state", "unclassified"})
+  void transientFailureBackoffDoublesAndCapsWithoutRepeatedReads(String reason) {
     OptimizingDerbyFixture fixture = new OptimizingDerbyFixture(1);
     seedLegacyOwner(fixture, OptimizingStatus.MAJOR_OPTIMIZING);
     AtomicInteger attempts = new AtomicInteger();
@@ -483,7 +543,14 @@ class TestOptimizingRecoveryCoordinator {
             clock::get,
             (tid, pid) -> {
               attempts.incrementAndGet();
-              throw new IllegalStateException("transient failure");
+              if ("jdbc".equals(reason)) {
+                throw new PersistenceException(
+                    "temporary", new SQLTransientException("lock timeout"));
+              }
+              if ("state".equals(reason)) {
+                throw new IllegalStateException("transient failure");
+              }
+              throw new IllegalArgumentException("unknown");
             });
     long[] delaySeconds = {30, 60, 120, 240, 300, 300};
     for (int index = 0; index < delaySeconds.length; index++) {
@@ -494,6 +561,101 @@ class TestOptimizingRecoveryCoordinator {
       assertEquals(index + 1, attempts.get());
       clock.addAndGet(retry.retryAfterMs);
     }
+  }
+
+  @Test
+  void duplicateRecoveryDoesNotReleaseTheRunningAttemptOrBlockAnotherTable() throws Exception {
+    OptimizingDerbyFixture blocked = new OptimizingDerbyFixture(1);
+    OptimizingDerbyFixture independent = new OptimizingDerbyFixture(1);
+    seedLegacyOwner(blocked, OptimizingStatus.MAJOR_OPTIMIZING);
+    seedLegacyOwner(independent, OptimizingStatus.MAJOR_OPTIMIZING);
+    CountDownLatch entered = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    AtomicInteger blockedReads = new AtomicInteger();
+    OptimizingRecoveryCoordinator recovery =
+        new OptimizingRecoveryCoordinator(
+            ring,
+            blocked.budget,
+            receipts,
+            finalizer,
+            clock::get,
+            (tid, pid) -> {
+              if (pid == blocked.pid) {
+                blockedReads.incrementAndGet();
+                entered.countDown();
+                try {
+                  assertTrue(release.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                  throw new AssertionError(e);
+                }
+                return new ArrayList<>(blocked.tasks);
+              }
+              return new ArrayList<>(independent.tasks);
+            });
+    ExecutorService worker = Executors.newSingleThreadExecutor();
+    try {
+      Future<OptimizingRecoveryCoordinator.Result> first =
+          worker.submit(() -> recover(blocked, recovery));
+      assertTrue(entered.await(5, TimeUnit.SECONDS));
+      assertEquals(Route.RETRY, recover(blocked, recovery).route);
+      assertEquals(Route.RETRY, recover(blocked, recovery).route);
+      assertEquals(Route.RUNNING, recover(independent, recovery).route);
+      assertEquals(1, blockedReads.get());
+      release.countDown();
+      assertEquals(Route.RUNNING, first.get(5, TimeUnit.SECONDS).route);
+      assertEquals(Route.RUNNING, recover(blocked, recovery).route);
+      assertEquals(1, blockedReads.get());
+    } finally {
+      release.countDown();
+      worker.shutdownNow();
+    }
+  }
+
+  @Test
+  void recoveredVectorTaskPreservesItsCapabilityRequirement() throws Exception {
+    OptimizingDerbyFixture fixture = new OptimizingDerbyFixture(1);
+    ManagedOptimizingProcess beforeRestart =
+        new ManagedOptimizingProcess(
+            fixture.envelope,
+            fixture.pid,
+            TableActionClass.BUILD_INDEX,
+            OptimizingType.MAJOR,
+            CapabilityTag.GPU_VECTOR,
+            false,
+            false,
+            fixture.quota,
+            fixture.budget,
+            Collections.singletonList(new ManagedTask(fixture.tasks.get(0), 0, 0, 0)),
+            null);
+    new FencedOptimizingTransaction()
+        .execute(
+            fixture.id.getId(),
+            EPOCH,
+            session -> {
+              TableTransitions.writeManagedPhase(
+                  session, beforeRestart, ControlPhase.EXECUTING, false, null);
+              return null;
+            });
+
+    assertEquals(Route.RUNNING, recover(fixture, loaderFor(fixture)).route);
+    assertEquals(TableActionClass.BUILD_INDEX, ring.get(fixture.pid).getActionClass());
+    assertNull(
+        ring.poll(
+            OptimizingDerbyFixture.GROUP,
+            Collections.singleton(CapabilityTag.CPU_GENERAL),
+            false,
+            "cpu",
+            0,
+            0));
+    assertNotNull(
+        ring.poll(
+            OptimizingDerbyFixture.GROUP,
+            Collections.singleton(CapabilityTag.GPU_VECTOR),
+            false,
+            "gpu",
+            0,
+            0));
   }
 
   private static ProcessStatus persistedOutcome(OptimizingDerbyFixture fixture) {

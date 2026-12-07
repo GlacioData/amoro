@@ -51,6 +51,16 @@ public final class TaskTimeoutReaper {
     }
   }
 
+  public void evict(
+      ManagedOptimizingProcess process, long now, int maxTimeoutRetryCount, String token) {
+    for (ManagedTask.Attempt attempt : process.inFlightTasks()) {
+      if (token.equals(attempt.token)) {
+        process.timeoutReset(
+            attempt.taskId, attempt.status, attempt.attemptId, now, maxTimeoutRetryCount);
+      }
+    }
+  }
+
   public void reap(
       Iterable<TaskRuntime<?>> tasks,
       long now,

@@ -25,6 +25,7 @@ import org.apache.amoro.optimizing.TaskProperties;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.optimizing.TaskRuntime.Status;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
+import org.apache.amoro.utils.SerializationUtil;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -35,6 +36,8 @@ public final class ManagedTask {
   static final long MISSING_ATTEMPT = Long.MIN_VALUE;
   final TaskRuntime<?> runtime;
   final long inputBytes;
+  private byte[] serializedInput;
+  long outputBytes;
   long attempt;
   int retry;
   int timeoutRetries;
@@ -44,7 +47,17 @@ public final class ManagedTask {
   long cost;
 
   public ManagedTask(TaskRuntime<?> runtime, long attempt, int timeoutRetries, long inputBytes) {
+    this(runtime, attempt, timeoutRetries, inputBytes, serializeInput(runtime));
+  }
+
+  ManagedTask(
+      TaskRuntime<?> runtime,
+      long attempt,
+      int timeoutRetries,
+      long inputBytes,
+      byte[] serializedInput) {
     this.runtime = Objects.requireNonNull(runtime, "runtime");
+    this.serializedInput = serializedInput;
     if (attempt < 0 || timeoutRetries < 0 || inputBytes < 0) {
       throw new IllegalArgumentException("Negative task counter");
     }
@@ -56,6 +69,31 @@ public final class ManagedTask {
     this.threadId = runtime.getThreadId();
     this.start = runtime.getStartTime();
     this.cost = runtime.getCostTime();
+  }
+
+  public static ManagedTask planned(TaskRuntime<?> runtime) {
+    byte[] input = serializeInput(runtime);
+    return new ManagedTask(runtime, 0, 0, input == null ? 0 : input.length, input);
+  }
+
+  static byte[] serializeInput(TaskRuntime<?> runtime) {
+    return runtime.finished() || runtime.getTaskDescriptor().getInput() == null
+        ? null
+        : SerializationUtil.simpleSerialize(runtime.getTaskDescriptor().getInput()).array();
+  }
+
+  public long inputBytes() {
+    return inputBytes;
+  }
+
+  void releaseInput() {
+    serializedInput = null;
+    runtime.getTaskDescriptor().releaseInput();
+  }
+
+  void releaseOutput() {
+    outputBytes = 0L;
+    runtime.getTaskDescriptor().reset();
   }
 
   static long attemptId(Map<String, String> properties) {
@@ -77,10 +115,11 @@ public final class ManagedTask {
       long now,
       CapabilityTag capability) {
     long nextAttempt = Math.addExact(attempt, 1);
-    OptimizingTask protocol = runtime.extractProtocolTask();
+    OptimizingTask protocol = new OptimizingTask(runtime.getTaskId());
+    protocol.setTaskInput(serializedInput);
     Map<String, String> properties = new HashMap<>();
-    if (protocol.getProperties() != null) {
-      properties.putAll(protocol.getProperties());
+    if (runtime.getProperties() != null) {
+      properties.putAll(runtime.getProperties());
     }
     properties.put(TaskProperties.TASK_ATTEMPT_ID, Long.toString(nextAttempt));
     properties.put(TaskProperties.CAPABILITY_TAG, capability.value());
@@ -95,6 +134,7 @@ public final class ManagedTask {
   boolean complete(
       OptimizingProcessMapper mapper,
       TaskCompletion completion,
+      byte[] persistedOutput,
       Status status,
       long now,
       long cost,
@@ -122,7 +162,7 @@ public final class ManagedTask {
                 now,
                 cost,
                 retries,
-                completion.output,
+                persistedOutput,
                 completion.summary,
                 completion.reason))
         == 1;

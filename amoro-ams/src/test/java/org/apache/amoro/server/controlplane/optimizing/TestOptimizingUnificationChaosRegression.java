@@ -339,7 +339,7 @@ class TestOptimizingUnificationChaosRegression {
   }
 
   @Test
-  void commitSqlRollbackPreservesManagedHandleAndUsesPublicationProbe() {
+  void commitSqlRollbackPreservesManagedHandleAndRestartUsesPublicationProbe() {
     OptimizingDerbyFixture fixture = new OptimizingDerbyFixture(1);
     ManagedOptimizingProcess process = fixture.activate(false, false);
     OptimizingTask task = process.poll(TOKEN, THREAD, NOW, 1);
@@ -378,9 +378,11 @@ class TestOptimizingUnificationChaosRegression {
     assertEquals(CommitReceipt.State.IN_FLIGHT, receipts.loadOrGetReceipt(tableId).getState());
     assertEquals(ControlPhase.COMMITTING, process.getPhase());
     assertEquals(0, process.inFlightCount());
+    FencedCommitCoordinator restarted =
+        new FencedCommitCoordinator(new CommitReceiptStore(), pins, new ActionLaneStore());
     assertEquals(
         CommitOutcome.RECONCILED_PUBLISHED,
-        commits.reconcileInFlightCommit(
+        restarted.reconcileInFlightCommit(
             tableId,
             fixture.pid,
             EPOCH,

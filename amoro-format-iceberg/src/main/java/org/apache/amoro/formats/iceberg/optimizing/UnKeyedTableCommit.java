@@ -27,6 +27,7 @@ import org.apache.amoro.op.SnapshotSummary;
 import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.optimizing.TaskProperties;
+import org.apache.amoro.shade.guava32.com.google.common.annotations.VisibleForTesting;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Sets;
 import org.apache.amoro.table.MixedTable;
 import org.apache.amoro.table.UnkeyedTable;
@@ -179,7 +180,7 @@ public class UnKeyedTableCommit implements TableOptimizingCommitter {
         correctHiveData(addedDataFiles, addedDeleteFiles);
       }
       LOG.warn("Failed to commit table {}.", table.id(), e);
-      throw new OptimizingCommitException("unexpected commit error ", e);
+      throw classifyCommitFailure(e);
     }
   }
 
@@ -253,6 +254,13 @@ public class UnKeyedTableCommit implements TableOptimizingCommitter {
             .getProperties(),
         TaskProperties.MOVE_FILE_TO_HIVE_LOCATION,
         false);
+  }
+
+  @VisibleForTesting
+  public static OptimizingCommitException classifyCommitFailure(Exception failure) {
+    return IcebergCommitPublicationProbe.definitelyNotPublished(failure)
+        ? OptimizingCommitException.beforePublication("Iceberg rejected the commit", failure)
+        : new OptimizingCommitException("Unexpected Iceberg commit failure", failure);
   }
 
   protected static boolean isCommitStateUnknown(Throwable throwable) {

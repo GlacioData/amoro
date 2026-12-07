@@ -20,6 +20,7 @@ package org.apache.amoro.server.controlplane.optimizing;
 
 import org.apache.amoro.exception.RuntimeStateConflictException;
 import org.apache.amoro.server.persistence.NestedSqlSession;
+import org.apache.amoro.server.persistence.PersistenceFailureReporter;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
 
@@ -38,6 +39,7 @@ final class FencedOptimizingTransaction extends PersistentBase {
         session.commit();
         return result;
       } catch (RuntimeException | Error failure) {
+        PersistenceFailureReporter.record(PersistenceFailureReporter.Phase.STATEMENT, failure);
         rollbackAfterFailure(session, failure);
         throw failure;
       }

@@ -21,6 +21,7 @@ package org.apache.amoro.formats.paimon.optimizing.primary;
 import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.exception.OptimizingCommitSkippedException;
 import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.controlplane.PaimonCommitPublicationProbe;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCommitOptions;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
@@ -325,6 +326,8 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
       messages = collectCommitMessages(observation);
       skippedBeforeExecute = hasSkippedOutput(identity);
       prepared = true;
+    } catch (OptimizingCommitException | IllegalArgumentException failure) {
+      throw PaimonCommitPublicationProbe.rejectBeforeCommit(mode, failure);
     } finally {
       observation.record(
           "prepare_messages", "prepare", prepareStart, prepared ? "returned" : "failed");
@@ -431,6 +434,7 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
             identity.commitIdentifier,
             identity.targetSnapshotId);
     this.lastGuard = guard;
+    boolean preCommitValidation = false;
     try {
       // FULL uses the same guarded Paimon COMPACT pipeline with or without deletion vectors.
       // Native retries reconstruct the candidate from the new parent before checking conflicts.
@@ -451,9 +455,11 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
         }
         throw failure;
       }
+      preCommitValidation = true;
       guard.prepare(messages);
       guard.preflight();
       FileStoreTable committingTable = guard.commitTable();
+      preCommitValidation = false;
       try {
         protectedAttempt(
             committingTable,
@@ -504,6 +510,14 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
       }
       throw skipped;
     } catch (Exception failure) {
+      if (preCommitValidation) {
+        if (guard.rejected() && identity.optimizingType == OptimizingType.FULL) {
+          OptimizingCommitSkippedException skipped = staleFull(identity, failure.getMessage());
+          skipped.initCause(failure);
+          throw skipped;
+        }
+        throw PaimonCommitPublicationProbe.rejectBeforeCommit(mode, failure);
+      }
       try {
         if (inspectProtected(guard, observation)) {
           return;

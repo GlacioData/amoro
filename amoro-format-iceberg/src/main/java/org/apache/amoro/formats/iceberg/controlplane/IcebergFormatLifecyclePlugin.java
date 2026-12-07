@@ -60,6 +60,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.ServiceLoader;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * {@link FormatLifecyclePlugin} implementation for {@link TableFormat#ICEBERG}, {@link
@@ -155,6 +156,11 @@ public final class IcebergFormatLifecyclePlugin implements FormatLifecyclePlugin
   }
 
   @Override
+  public FormatLifecyclePlugin bindProcessFactory(ProcessFactory factory) {
+    return new IcebergFormatLifecyclePlugin(factory);
+  }
+
+  @Override
   public String name() {
     return bridge.name();
   }
@@ -175,6 +181,11 @@ public final class IcebergFormatLifecyclePlugin implements FormatLifecyclePlugin
   }
 
   @Override
+  public boolean isOptimizingEligible(TableRuntime runtime) {
+    return bridge.isOptimizingEligible(runtime);
+  }
+
+  @Override
   public Set<TableActionClass> supportedActionClasses(TableFormat format) {
     return bridge.supportedActionClasses(format);
   }
@@ -191,12 +202,29 @@ public final class IcebergFormatLifecyclePlugin implements FormatLifecyclePlugin
 
   @Override
   public TableActionEvaluation evaluate(ActionEvalContext context) {
-    return bridge.evaluate(context);
+    return confirmDemand(context, bridge.evaluate(context));
   }
 
   @Override
   public List<TableActionEvaluation> evaluateAll(ActionEvalContext context) {
-    return bridge.evaluateAll(context);
+    return bridge.evaluateAll(context).stream()
+        .map(candidate -> confirmDemand(context, candidate))
+        .collect(Collectors.toList());
+  }
+
+  private static TableActionEvaluation confirmDemand(
+      ActionEvalContext context, TableActionEvaluation candidate) {
+    if (!candidate.isNecessary()
+        || !candidate.getDescriptor().getActionClass().isOptimizingLane()
+        || context.getTable() == null
+        || context.getOptimizationContext() == null) {
+      return candidate;
+    }
+    return context
+        .getTable()
+        .evaluatePendingInput(context.getOptimizationContext(), Integer.MAX_VALUE)
+        .map(result -> candidate.confirmDemand(result, context.getEvaluateTimeMillis()))
+        .orElseGet(() -> TableActionEvaluation.notNecessary(candidate.getObservedVersion()));
   }
 
   @Override

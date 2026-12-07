@@ -18,6 +18,7 @@
 
 package org.apache.amoro.server.controlplane.optimizing;
 
+import org.apache.amoro.TableFormat;
 import org.apache.amoro.exception.RuntimeStateConflictException;
 import org.apache.amoro.optimizing.BaseOptimizingInput;
 import org.apache.amoro.process.ProcessStatus;
@@ -27,9 +28,11 @@ import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.optimizing.TaskRuntime.Status;
 import org.apache.amoro.server.persistence.OptimizingPayloadException;
 import org.apache.amoro.server.persistence.TaskFilesPersistence;
+import org.apache.amoro.server.persistence.converter.TaskRecoveryRegistry;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.ToLongFunction;
@@ -38,6 +41,8 @@ import java.util.function.ToLongFunction;
 final class RecoveryTasks {
   private final List<TaskRuntime<?>> tasks;
   private final ToLongFunction<TaskRuntime<?>> retainedBytes;
+  private final Map<TaskRuntime<?>, byte[]> serializedInputs = new IdentityHashMap<>();
+  private final Map<TaskRuntime<?>, Long> inputSizes = new IdentityHashMap<>();
   private final int successes;
   private final int unfinished;
 
@@ -80,18 +85,35 @@ final class RecoveryTasks {
   }
 
   @SuppressWarnings("unchecked")
-  void restoreInputs(long pid) {
-    Map<Integer, BaseOptimizingInput> inputs = TaskFilesPersistence.loadTaskInputs(pid);
+  void restoreInputs(byte[] blob, long pid, TableFormat format) {
+    Map<Integer, BaseOptimizingInput> inputs = TaskFilesPersistence.decodeTaskInputs(blob, pid);
+    TaskRecoveryRegistry codecs = TaskRecoveryRegistry.instance();
+    String defaultFactory =
+        format == null ? null : codecs.legacyDefaultExecutorFactory(format).orElse(null);
     for (TaskRuntime<?> task : tasks) {
-      if (!task.finished()) {
-        BaseOptimizingInput input = inputs.get(task.getTaskId().getTaskId());
-        if (input == null) {
-          throw new OptimizingPayloadException(
-              OptimizingPayloadException.FailureReason.DESERIALIZATION_FAILED,
-              "Missing task input");
+      BaseOptimizingInput input = inputs.get(task.getTaskId().getTaskId());
+      if (input == null && !task.finished()) {
+        throw new OptimizingPayloadException(
+            OptimizingPayloadException.FailureReason.DESERIALIZATION_FAILED, "Missing task input");
+      }
+      StagedTaskDescriptor<?, ?, ?> descriptor = task.getTaskDescriptor();
+      try {
+        if (descriptor != null && defaultFactory != null) {
+          descriptor.ensureExecutorFactoryImpl(defaultFactory);
         }
-        ((StagedTaskDescriptor<BaseOptimizingInput, ?, ?>) task.getTaskDescriptor())
-            .setInput(input);
+        if (format != null) {
+          codecs.validateTask(descriptor, input, format, task.getStatus());
+        }
+        if (!task.finished()) {
+          ((StagedTaskDescriptor<BaseOptimizingInput, ?, ?>) descriptor).setInput(input);
+        }
+      } catch (IllegalArgumentException | ClassCastException invalid) {
+        String message =
+            invalid.getMessage() != null && invalid.getMessage().contains("output")
+                ? "Persisted optimizing payload is unreadable: " + task.getTaskId()
+                : "Invalid recovered task " + task.getTaskId();
+        throw new OptimizingPayloadException(
+            OptimizingPayloadException.FailureReason.DESERIALIZATION_FAILED, message, invalid);
       }
     }
   }
@@ -100,7 +122,14 @@ final class RecoveryTasks {
     long bytes = 0;
     for (TaskRuntime<?> task : tasks) {
       if (!task.finished()) {
-        bytes = Math.addExact(bytes, retainedBytes.applyAsLong(task));
+        byte[] serialized = ManagedTask.serializeInput(task);
+        serializedInputs.put(task, serialized);
+        long size =
+            retainedBytes == null
+                ? (serialized == null ? 0 : serialized.length)
+                : retainedBytes.applyAsLong(task);
+        inputSizes.put(task, size);
+        bytes = Math.addExact(bytes, size);
       }
     }
     return bytes;
@@ -133,7 +162,8 @@ final class RecoveryTasks {
               task,
               attempt,
               mapper.selectTaskTimeoutRetryCount(pid, tid),
-              task.finished() ? 0 : retainedBytes.applyAsLong(task)));
+              inputSizes.getOrDefault(task, 0L),
+              serializedInputs.get(task)));
     }
     return recovered;
   }

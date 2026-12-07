@@ -42,11 +42,10 @@ import java.util.stream.Collectors;
  * the Iceberg {@code RewriteFilesInput} and Paimon {@code PaimonCompactionInput} are covered.
  *
  * <p>The reason the load-side return type is {@link BaseOptimizingInput} (rather than a format
- * specific subclass) is recovery: {@code OptimizingQueue.TableOptimizingProcess#loadTaskRuntimes}
- * pushes each input into {@link StagedTaskDescriptor#setInput(Object)} whose signature is erased to
- * {@code I}. The caller and the descriptor instance (resolved by {@code
- * TaskDescriptorTypeConverter}) agree on the concrete subclass at runtime; this layer only
- * guarantees we do not downcast prematurely.
+ * specific subclass) is recovery: {@code optimizing process task recovery} pushes each input into
+ * {@link StagedTaskDescriptor#setInput(Object)} whose signature is erased to {@code I}. The caller
+ * and the descriptor instance (resolved by {@code TaskDescriptorTypeConverter}) agree on the
+ * concrete subclass at runtime; this layer only guarantees we do not downcast prematurely.
  */
 public class TaskFilesPersistence {
 
@@ -65,12 +64,7 @@ public class TaskFilesPersistence {
               ? extends
                   TaskRuntime<? extends StagedTaskDescriptor<? extends BaseOptimizingInput, ?, ?>>>
           tasks) {
-    persistence.persistTaskInputs(
-        processId,
-        tasks.stream()
-            .collect(
-                Collectors.toMap(
-                    e -> e.getTaskId().getTaskId(), task -> task.getTaskDescriptor().getInput())));
+    persistEncodedTaskInputs(processId, encodeTaskInputs(tasks));
   }
 
   /**
@@ -83,33 +77,55 @@ public class TaskFilesPersistence {
    * TaskDescriptorTypeConverter} and route through {@link StagedTaskDescriptor#setInput}.
    */
   public static Map<Integer, BaseOptimizingInput> loadTaskInputs(long processId) {
+    return decodeTaskInputs(readTaskInputs(processId), processId);
+  }
+
+  public static byte[] encodeTaskInputs(
+      Collection<
+              ? extends
+                  TaskRuntime<? extends StagedTaskDescriptor<? extends BaseOptimizingInput, ?, ?>>>
+          tasks) {
+    return OptimizingPayloadCodec.encode(
+        tasks.stream()
+            .collect(
+                Collectors.toMap(
+                    task -> task.getTaskId().getTaskId(),
+                    task -> task.getTaskDescriptor().getInput())));
+  }
+
+  public static void persistEncodedTaskInputs(long processId, byte[] encoded) {
+    persistence.persistTaskInputs(processId, encoded);
+  }
+
+  public static byte[] readTaskInputs(long processId) {
     List<byte[]> bytes =
         persistence.getAs(
             OptimizingProcessMapper.class, mapper -> mapper.selectProcessInputFiles(processId));
-    if (bytes == null || bytes.isEmpty()) {
+    return bytes == null || bytes.isEmpty() ? null : bytes.get(0);
+  }
+
+  public static Map<Integer, BaseOptimizingInput> decodeTaskInputs(byte[] blob, long processId) {
+    if (blob == null) {
       return Collections.emptyMap();
-    } else {
-      try {
-        return OptimizingPayloadCodec.decode(bytes.get(0));
-      } catch (OptimizingPayloadException e) {
-        throw new OptimizingPayloadException(
-            e.getReason(),
-            "field=rewrite_input, processId=" + processId + ", " + e.getMessage(),
-            e);
-      }
+    }
+    try {
+      return OptimizingPayloadCodec.decode(blob);
+    } catch (OptimizingPayloadException e) {
+      throw new OptimizingPayloadException(
+          e.getReason(), "field=rewrite_input, processId=" + processId + ", " + e.getMessage(), e);
     }
   }
 
   public static Object loadTaskOutput(byte[] content) {
-    return SerializationUtil.simpleDeserialize(content);
+    return OptimizingPayloadCodec.decode(content);
   }
 
   private static class DatabasePersistence extends PersistentBase {
 
-    public void persistTaskInputs(long processId, Map<Integer, BaseOptimizingInput> tasks) {
+    public void persistTaskInputs(long processId, byte[] encoded) {
       doAs(
           OptimizingProcessMapper.class,
-          mapper -> mapper.updateProcessInputFiles(processId, tasks));
+          mapper -> mapper.updateEncodedProcessInputFiles(processId, encoded));
     }
   }
 }

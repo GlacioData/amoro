@@ -63,10 +63,7 @@ public final class ActionPlanContext {
         builder.availableCores >= 0.0D,
         "availableCores must be >= 0, got %s",
         builder.availableCores);
-    Preconditions.checkArgument(
-        builder.maxInputSizePerThread >= 0L,
-        "maxInputSizePerThread must be >= 0, got %s",
-        builder.maxInputSizePerThread);
+
     Preconditions.checkArgument(
         builder.planTimeMillis >= 0L,
         "planTimeMillis must be >= 0, got %s",

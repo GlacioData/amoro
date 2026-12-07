@@ -62,6 +62,7 @@ import org.apache.amoro.server.table.RuntimeHealthSnapshot;
 import org.apache.amoro.server.table.TableFormatSupports;
 import org.apache.amoro.server.table.TableManager;
 import org.apache.amoro.server.table.TableService;
+import org.apache.amoro.shade.guava32.com.google.common.annotations.VisibleForTesting;
 import org.apache.amoro.shade.guava32.com.google.common.base.Function;
 import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
 import org.apache.amoro.shade.guava32.com.google.common.collect.ImmutableMap;
@@ -920,24 +921,49 @@ public class TableController {
     ServerTableIdentifier serverTableIdentifier =
         tableManager.getServerTableIdentifier(
             TableIdentifier.of(catalog, db, table).buildTableIdentifier());
+    Preconditions.checkState(
+        serverTableIdentifier != null, "table not found: %s.%s.%s", catalog, db, table);
     TableProcessMeta processMeta = tableManager.getTableProcessMeta(processId);
-    Preconditions.checkState(
-        processMeta != null, "table process meta not found, processId: %s", processId);
-    Preconditions.checkState(
-        processMeta.getTableId() == serverTableIdentifier.getId(),
-        "table process meta tableId not match, processId: %s, tableId: %s",
-        processId,
-        serverTableIdentifier.getId());
+    if (processMeta != null) {
+      Preconditions.checkState(
+          processMeta.getTableId() == serverTableIdentifier.getId(),
+          "table process meta tableId not match, processId: %s, tableId: %s",
+          processId,
+          serverTableIdentifier.getId());
+    } else {
+      Preconditions.checkState(
+          isMatchingActiveProcess(serverTableIdentifier.getId(), processId),
+          "table process meta not found, processId: %s",
+          processId);
+    }
 
-    OptimizingService.Iface client =
-        OptimizingClientPools.getClient(
-            AmsUtil.getAMSThriftAddress(serviceConfig, Constants.THRIFT_OPTIMIZING_SERVICE_NAME));
+    OptimizingService.Iface client = optimizingServiceClient();
     try {
-      client.cancelProcess(processId);
+      boolean canceled = client.cancelProcess(processId);
+      Preconditions.checkState(
+          canceled, "Failed to cancel optimizing process, processId: %s", processId);
     } catch (TException e) {
       throw new IllegalStateException("Failed to cancel optimizing process:" + e.getMessage());
     }
     ctx.json(OkResponse.ok());
+  }
+
+  private boolean isMatchingActiveProcess(long tableId, long processId) {
+    if (processId <= 0) {
+      return false;
+    }
+    TableRuntime runtime = TableService.getRuntimeIfReady(tableServiceSupplier.get(), tableId);
+    if (runtime instanceof DefaultTableRuntime
+        && ((DefaultTableRuntime) runtime).getProcessId() == processId) {
+      return true;
+    }
+    return tableManager.isActivePlanningProcess(tableId, processId);
+  }
+
+  @VisibleForTesting
+  OptimizingService.Iface optimizingServiceClient() {
+    return OptimizingClientPools.getClient(
+        AmsUtil.getAMSThriftAddress(serviceConfig, Constants.THRIFT_OPTIMIZING_SERVICE_NAME));
   }
 
   private void putMainBranchFirst(List<TagOrBranchInfo> branchInfos) {

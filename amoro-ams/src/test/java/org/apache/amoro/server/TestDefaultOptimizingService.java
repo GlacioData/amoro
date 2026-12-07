@@ -18,14 +18,9 @@
 
 package org.apache.amoro.server;
 
-import static org.mockito.Mockito.doReturn;
-import static org.mockito.Mockito.spy;
-import static org.mockito.Mockito.verify;
-
 import org.apache.amoro.BasicTableTestHelper;
 import org.apache.amoro.OptimizerProperties;
 import org.apache.amoro.TableFormat;
-import org.apache.amoro.TableRuntime;
 import org.apache.amoro.TableTestHelper;
 import org.apache.amoro.api.OptimizerRegisterInfo;
 import org.apache.amoro.api.OptimizingTask;
@@ -33,8 +28,7 @@ import org.apache.amoro.api.OptimizingTaskId;
 import org.apache.amoro.api.OptimizingTaskResult;
 import org.apache.amoro.catalog.BasicCatalogTestHelper;
 import org.apache.amoro.catalog.CatalogTestHelper;
-import org.apache.amoro.config.OptimizingConfig;
-import org.apache.amoro.config.TableConfiguration;
+import org.apache.amoro.exception.ObjectNotExistsException;
 import org.apache.amoro.exception.PluginRetryAuthException;
 import org.apache.amoro.exception.TaskRuntimeException;
 import org.apache.amoro.io.MixedDataTestHelpers;
@@ -42,9 +36,9 @@ import org.apache.amoro.optimizing.RewriteFilesOutput;
 import org.apache.amoro.optimizing.TableOptimizing;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.resource.ResourceGroup;
-import org.apache.amoro.server.optimizing.OptimizingQueue;
+import org.apache.amoro.server.controlplane.envelope.ControlPhase;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingStatusProjector;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
-import org.apache.amoro.server.optimizing.SchedulingPolicy;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.SqlSessionFactoryProvider;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
@@ -55,7 +49,6 @@ import org.apache.amoro.server.resource.OptimizerInstance;
 import org.apache.amoro.server.scheduler.inline.TableRuntimeRefreshExecutor;
 import org.apache.amoro.server.table.AMSTableTestBase;
 import org.apache.amoro.server.table.DefaultTableRuntime;
-import org.apache.amoro.server.table.RuntimeHandlerChain;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Lists;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Maps;
 import org.apache.amoro.table.MixedTable;
@@ -184,7 +177,7 @@ public class TestDefaultOptimizingService extends AMSTableTestBase {
   }
 
   @Test
-  public void testConfigHandlerReconcilesRunningProcessThroughOwningQueue() {
+  public void testDisablingOptimizingDrainsRunningProcess() throws InterruptedException {
     OptimizingTask task = optimizingService().pollTask(token, THREAD_ID);
     Assertions.assertNotNull(task);
     DefaultTableRuntime runtime = getDefaultTableRuntime(serverTableIdentifier().getId());
@@ -197,6 +190,7 @@ public class TestDefaultOptimizingService extends AMSTableTestBase {
         .updateTableConfig(config -> config.put(TableProperties.ENABLE_SELF_OPTIMIZING, "false"))
         .commit();
 
+    awaitIdle(runtime);
     Assertions.assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
     Assertions.assertEquals(0L, runtime.getProcessId());
     Assertions.assertNull(runtime.getOptimizingProcess());
@@ -691,128 +685,79 @@ public class TestDefaultOptimizingService extends AMSTableTestBase {
     assertTaskStatus(TaskRuntime.Status.PLANNED);
   }
 
-  /**
-   * Test handleConfigChanged when the optimizer group changes to a different existing group. The
-   * table should be released from the old group's queue and from the new group's queue.
-   */
   @Test
-  public void testHandleConfigChangedGroupChanged() {
-    // Create a new resource group
+  public void testGroupChangeRemovesFormerGroupTasks() throws Exception {
     ResourceGroup newGroup = new ResourceGroup.Builder("test-new-group", "local").build();
-    try {
-      optimizerManager().createResourceGroup(newGroup);
-    } catch (Throwable ignored) {
-    }
+    optimizerManager().createResourceGroup(newGroup);
     optimizingService().createResourceGroup(newGroup);
-
+    DefaultTableRuntime runtime = getDefaultTableRuntime(serverTableIdentifier().getId());
+    String originalGroup = runtime.getGroupName();
     try {
-      TableRuntime tableRuntime = tableService().getRuntime(serverTableIdentifier().getId());
-      String originalGroup = tableRuntime.getGroupName();
-
-      // Build original config with the old group name
-      OptimizingConfig originalOptConfig = new OptimizingConfig();
-      originalOptConfig.setOptimizerGroup(originalGroup);
-      TableConfiguration originalConfig = new TableConfiguration();
-      originalConfig.setOptimizingConfig(originalOptConfig);
-
-      // Simulate that the table now belongs to the new group
-      TableRuntime spyRuntime = spy(tableRuntime);
-      doReturn("test-new-group").when(spyRuntime).getGroupName();
-      doReturn(TableFormat.ICEBERG).when(spyRuntime).getFormat();
-
-      // Fire config changed (group changed from "default" to "test-new-group")
-      RuntimeHandlerChain handler = optimizingService().getTableRuntimeHandler();
-      handler.fireConfigChanged(spyRuntime, originalConfig);
-
-      // No exception should be thrown; table should be released from both old and new queue
-    } finally {
-      optimizingService().deleteResourceGroup("test-new-group");
-      try {
-        optimizerManager().deleteResourceGroup("test-new-group");
-      } catch (Throwable ignored) {
+      runtime
+          .store()
+          .begin()
+          .updateGroup(ignored -> newGroup.getName())
+          .updateTableConfig(
+              config -> config.put(TableProperties.SELF_OPTIMIZING_GROUP, newGroup.getName()))
+          .commit();
+      Assertions.assertEquals(newGroup.getName(), runtime.getGroupName());
+      long deadline = System.currentTimeMillis() + ASYNC_WAIT_TIMEOUT_MS;
+      while (!optimizingService().listTasks(originalGroup).isEmpty()
+          && System.currentTimeMillis() < deadline) {
+        Thread.sleep(25);
       }
+      Assertions.assertTrue(optimizingService().listTasks(originalGroup).isEmpty());
+    } finally {
+      runtime
+          .store()
+          .begin()
+          .updateGroup(ignored -> originalGroup)
+          .updateTableConfig(
+              config -> config.put(TableProperties.SELF_OPTIMIZING_GROUP, originalGroup))
+          .commit();
+      optimizingService().deleteResourceGroup(newGroup.getName());
+      optimizerManager().deleteResourceGroup(newGroup.getName());
     }
   }
 
-  /**
-   * Test handleConfigChanged when the new optimizer group does not exist. The table runtime's
-   * completeEmptyProcess() should be called.
-   */
   @Test
-  public void testHandleConfigChangedGroupNotExist() {
-    DefaultTableRuntime tableRuntime =
-        (DefaultTableRuntime) tableService().getRuntime(serverTableIdentifier().getId());
-    String originalGroup = tableRuntime.getGroupName();
-
-    // Build original config with the original group
-    OptimizingConfig originalOptConfig = new OptimizingConfig();
-    originalOptConfig.setOptimizerGroup(originalGroup);
-    TableConfiguration originalConfig = new TableConfiguration();
-    originalConfig.setOptimizingConfig(originalOptConfig);
-
-    // Simulate that the table now belongs to a non-existing group
-    DefaultTableRuntime spyRuntime = spy(tableRuntime);
-    doReturn("non-existing-group").when(spyRuntime).getGroupName();
-    doReturn(TableFormat.ICEBERG).when(spyRuntime).getFormat();
-    doReturn(serverTableIdentifier()).when(spyRuntime).getTableIdentifier();
-
-    // Fire config changed (group changed from "default" to "non-existing-group")
-    RuntimeHandlerChain handler = optimizingService().getTableRuntimeHandler();
-    handler.fireConfigChanged(spyRuntime, originalConfig);
-
-    // Verify that completeEmptyProcess was called on the spy
-    verify(spyRuntime).completeEmptyProcess();
-  }
-
-  @Test
-  public void testPlanningStatusChangedDoesNotRefreshSchedulingQueue() throws Exception {
+  public void testMissingGroupRetiresTheActiveProcess() throws Exception {
     DefaultTableRuntime runtime = getDefaultTableRuntime(serverTableIdentifier().getId());
-    SchedulingPolicy policy = getSchedulingPolicy(runtime.getGroupName());
-
-    policy.removeTable(runtime);
-    Assertions.assertFalse(
-        policy.tableIdentifiersSnapshot().contains(runtime.getTableIdentifier()));
-
-    runtime.beginPlanning();
-    Assertions.assertEquals(OptimizingStatus.PLANNING, runtime.getOptimizingStatus());
-
-    Assertions.assertFalse(
-        policy.tableIdentifiersSnapshot().contains(runtime.getTableIdentifier()));
+    String originalGroup = runtime.getGroupName();
+    String missing = "non-existing-group";
+    runtime
+        .store()
+        .begin()
+        .updateGroup(ignored -> missing)
+        .updateTableConfig(config -> config.put(TableProperties.SELF_OPTIMIZING_GROUP, missing))
+        .commit();
+    awaitIdle(runtime);
+    Assertions.assertTrue(optimizingService().listTasks(originalGroup).isEmpty());
+    Assertions.assertThrows(
+        ObjectNotExistsException.class, () -> optimizingService().listTasks(missing));
   }
 
   @Test
-  public void testPendingStatusChangedStillRefreshesSchedulingQueue() throws Exception {
-    DefaultTableRuntime runtime = getDefaultTableRuntime(serverTableIdentifier().getId());
-    SchedulingPolicy policy = getSchedulingPolicy(runtime.getGroupName());
-
-    // prepare() already leaves this runtime PENDING. Exercise a real status transition;
-    // persisting PENDING again correctly emits no status-changed notification.
-    Assertions.assertEquals(OptimizingStatus.PENDING, runtime.getOptimizingStatus());
-    runtime.beginPlanning();
-    Assertions.assertEquals(OptimizingStatus.PLANNING, runtime.getOptimizingStatus());
-    policy.removeTable(runtime);
-    Assertions.assertFalse(
-        policy.tableIdentifiersSnapshot().contains(runtime.getTableIdentifier()));
-
-    runtime.planFailed();
-    Assertions.assertEquals(OptimizingStatus.PENDING, runtime.getOptimizingStatus());
-
-    Assertions.assertTrue(policy.tableIdentifiersSnapshot().contains(runtime.getTableIdentifier()));
+  public void testProjectPlanningStatus() {
+    Assertions.assertEquals(
+        OptimizingStatus.PLANNING,
+        OptimizingStatusProjector.project(ControlPhase.PLANNING, null, 0));
   }
 
-  private SchedulingPolicy getSchedulingPolicy(String groupName) throws Exception {
-    java.lang.reflect.Field queuesField =
-        DefaultOptimizingService.class.getDeclaredField("optimizingQueueByGroup");
-    queuesField.setAccessible(true);
-    @SuppressWarnings("unchecked")
-    Map<String, OptimizingQueue> queues =
-        (Map<String, OptimizingQueue>) queuesField.get(optimizingService());
-    OptimizingQueue queue = queues.get(groupName);
+  @Test
+  public void testProjectPendingStatus() {
+    Assertions.assertEquals(
+        OptimizingStatus.PENDING, OptimizingStatusProjector.project(ControlPhase.IDLE, null, 1));
+  }
 
-    java.lang.reflect.Method schedulingPolicyMethod =
-        OptimizingQueue.class.getDeclaredMethod("getSchedulingPolicy");
-    schedulingPolicyMethod.setAccessible(true);
-    return (SchedulingPolicy) schedulingPolicyMethod.invoke(queue);
+  private void awaitIdle(DefaultTableRuntime runtime) throws InterruptedException {
+    long deadline = System.currentTimeMillis() + ASYNC_WAIT_TIMEOUT_MS;
+    while ((runtime.getProcessId() != 0 || runtime.getOptimizingStatus() != OptimizingStatus.IDLE)
+        && System.currentTimeMillis() < deadline) {
+      Thread.sleep(25);
+    }
+    Assertions.assertEquals(0L, runtime.getProcessId());
+    Assertions.assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
   }
 
   private OptimizerRegisterInfo buildRegisterInfo() {
@@ -967,9 +912,11 @@ public class TestDefaultOptimizingService extends AMSTableTestBase {
       thread.start();
     }
 
-    public synchronized void stop() throws InterruptedException {
-      stop = true;
-      thread.interrupt();
+    public void stop() throws InterruptedException {
+      synchronized (this) {
+        stop = true;
+        thread.interrupt();
+      }
       thread.join();
     }
 
@@ -989,7 +936,7 @@ public class TestDefaultOptimizingService extends AMSTableTestBase {
         try {
           Thread.sleep(OPTIMIZER_HEARTBEAT_INTERVAL_MS);
           synchronized (this) {
-            if (!suspend) {
+            if (!stop && !suspend) {
               optimizingService().touch(token);
             }
           }

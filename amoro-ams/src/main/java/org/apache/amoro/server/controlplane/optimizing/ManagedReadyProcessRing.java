@@ -36,8 +36,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongSupplier;
+import java.util.stream.Collectors;
 
 /** Capability-partitioned ready processes. A claim never holds a dispatch lock across SQL. */
 public final class ManagedReadyProcessRing {
@@ -45,6 +48,11 @@ public final class ManagedReadyProcessRing {
   private final ConcurrentHashMap<Long, Entry> processIndex = new ConcurrentHashMap<>();
 
   public void configure(String groupName, int quotaLimit, SorterFactory sorter) {
+    configure(groupName, quotaLimit, sorter, () -> 1L);
+  }
+
+  public void configure(
+      String groupName, int quotaLimit, SorterFactory sorter, LongSupplier availableCores) {
     if (quotaLimit <= 0) {
       throw new IllegalArgumentException("Task quota must be positive");
     }
@@ -60,11 +68,14 @@ public final class ManagedReadyProcessRing {
       }
       group.registrations.forEach(ManagedReadyProcessRing::dequeue);
       group.quotaLimit = quotaLimit;
+      group.availableCores = availableCores;
+      group.cores = Math.max(1, availableCores.getAsLong());
       group.sorter = sorter;
       group.order = Group.orderFor(sorter, false);
       group.orderVersion++;
       group.registrations.forEach(
           entry -> {
+            entry.eligibilityVersion++;
             if (entry.claimed) {
               entry.changedDuringClaim = true;
             } else {
@@ -75,6 +86,28 @@ public final class ManagedReadyProcessRing {
     } finally {
       group.waitLock.unlock();
     }
+  }
+
+  List<ManagedOptimizingProcess> processes(String group) {
+    return processIndex.values().stream()
+        .map(entry -> entry.process)
+        .filter(process -> group.equals(process.getEnvelope().getGroupName()))
+        .collect(Collectors.toList());
+  }
+
+  int pendingTasks(String groupName) {
+    Group group = currentGroup(groupName);
+    return group == null ? 0 : group.pendingTasks.intValue();
+  }
+
+  int ackedTasks(String groupName) {
+    Group group = currentGroup(groupName);
+    return group == null ? 0 : group.ackedTasks.intValue();
+  }
+
+  DefaultTableRuntime runtime(long processId) {
+    Entry entry = processIndex.get(processId);
+    return entry == null ? null : entry.legacySorterView;
   }
 
   public ManagedOptimizingProcess get(long processId) {
@@ -131,7 +164,8 @@ public final class ManagedReadyProcessRing {
                     () -> {
                       refresh(entry);
                       wakeup.run();
-                    });
+                    },
+                    group.assignments);
               } catch (IllegalStateException staleActivation) {
                 return null;
               }
@@ -139,6 +173,7 @@ public final class ManagedReadyProcessRing {
               try {
                 if (!group.closed && (!group.customSorter() || legacySorterView != null)) {
                   group.registrations.add(entry);
+                  entry.updateTaskCounts(process.pendingTasks(), process.ackedTasks());
                   enqueue(entry);
                   group.changed();
                   return entry;
@@ -211,6 +246,7 @@ public final class ManagedReadyProcessRing {
     group.waitLock.lock();
     try {
       entry.removed = true;
+      entry.updateTaskCounts(0, 0);
       dequeue(entry);
       group.registrations.remove(entry);
       group.changed();
@@ -232,6 +268,11 @@ public final class ManagedReadyProcessRing {
     Group group = entry.group;
     group.waitLock.lock();
     try {
+      if (entry.removed) {
+        return;
+      }
+      entry.eligibilityVersion++;
+      entry.updateTaskCounts(entry.process.pendingTasks(), entry.process.ackedTasks());
       if (entry.claimed) {
         entry.changedDuringClaim = true;
       } else if (enqueue(entry)) {
@@ -242,11 +283,12 @@ public final class ManagedReadyProcessRing {
     }
   }
 
-  private boolean enqueue(Entry entry) {
+  private static boolean enqueue(Entry entry) {
     dequeue(entry);
     if (entry.group.closed
         || entry.removed
         || entry.claimed
+        || entry.process.getEnvelope().isDispatchBlocked()
         || !entry.process.ownsEnvelope()
         || !entry.process.hasReadyTasks()) {
       return false;
@@ -257,9 +299,36 @@ public final class ManagedReadyProcessRing {
     int count = entry.process.inFlightCount();
     entry.lastOptimizingTimeMs = entry.process.getEnvelope().getLastOptimizingTimeMs();
     entry.quotaOccupancy = entry.process.getEnvelope().getQuotaOccupancy();
-    entry.tier = count < group.quotaLimit ? tiers.eligible : tiers.overflow;
+    entry.tier = count < tableQuotaLimit(entry, group) ? tiers.eligible : tiers.overflow;
     entry.tier.insert(entry);
     return true;
+  }
+
+  private static int tableQuotaLimit(Entry entry, Group group) {
+    double target = entry.process.getEnvelope().getTargetQuota();
+    if (Double.isNaN(target)) {
+      return group.quotaLimit;
+    }
+    return target > 1 ? (int) target : Math.max(1, (int) Math.ceil(target * group.cores));
+  }
+
+  void coresChanged(String groupName) {
+    Group group = currentGroup(groupName);
+    if (group != null) {
+      group.waitLock.lock();
+      try {
+        group.refreshCoreCount();
+      } finally {
+        group.waitLock.unlock();
+      }
+    }
+  }
+
+  void resetStaleTasks(String groupName, String token, int threadId) {
+    Group group = currentGroup(groupName);
+    if (group != null && token != null) {
+      group.assignments.resetStale(token, threadId);
+    }
   }
 
   private static void dequeue(Entry entry) {
@@ -315,34 +384,42 @@ public final class ManagedReadyProcessRing {
     }
     long deadlineNanos = waitNanos > 0 ? System.nanoTime() + waitNanos : 0L;
     long remaining = waitNanos;
-    Set<Entry> skipped = Collections.emptySet();
+    Map<Long, Long> skippedVersions = Collections.emptyMap();
     for (; ; ) {
       long seenGen = group.dispatchGen.get();
       Entry candidate;
+      long candidateEligibilityVersion = 0L;
       int quotaLimit;
       group.waitLock.lockInterruptibly();
       try {
         if (group.closed) {
           return null;
         }
-        candidate = group.best(supported, false, skipped);
-        quotaLimit = group.quotaLimit;
+        group.refreshCoreCount();
+        candidate = group.best(supported, false, skippedVersions);
+        quotaLimit = candidate == null ? group.quotaLimit : tableQuotaLimit(candidate, group);
         if (candidate == null && breakQuotaLimit && group.activePlans == 0) {
-          candidate = group.best(supported, true, skipped);
+          candidate = group.best(supported, true, skippedVersions);
           quotaLimit = Integer.MAX_VALUE;
         }
         if (candidate != null) {
+          candidateEligibilityVersion = candidate.eligibilityVersion;
           dequeue(candidate);
           candidate.claimed = true;
         } else {
           if (waitNanos > 0) {
             remaining = Math.min(remaining, deadlineNanos - System.nanoTime());
           }
-          if (remaining <= 0 || group.activePlans == 0) {
+          if (remaining <= 0) {
             return null;
           }
           if (group.dispatchGen.get() == seenGen) {
-            remaining = group.waitCond.awaitNanos(remaining);
+            group.waiters++;
+            try {
+              remaining = group.waitCond.awaitNanos(remaining);
+            } finally {
+              group.waiters--;
+            }
           }
         }
       } finally {
@@ -361,10 +438,10 @@ public final class ManagedReadyProcessRing {
         if (waitNanos > 0 && deadlineNanos - System.nanoTime() <= 0) {
           return null;
         }
-        if (skipped.isEmpty()) {
-          skipped = new HashSet<>();
+        if (skippedVersions.isEmpty()) {
+          skippedVersions = new HashMap<>();
         }
-        skipped.add(candidate);
+        skippedVersions.put(candidate.process.getProcessId(), candidateEligibilityVersion);
       }
     }
   }
@@ -374,7 +451,7 @@ public final class ManagedReadyProcessRing {
     group.waitLock.lock();
     try {
       candidate.claimed = false;
-      if (enqueue(candidate) && candidate.changedDuringClaim) {
+      if (enqueue(candidate) && (candidate.changedDuringClaim || group.waiters > 0)) {
         group.changed();
       }
       candidate.changedDuringClaim = false;
@@ -387,11 +464,34 @@ public final class ManagedReadyProcessRing {
     private final ReentrantLock waitLock = new ReentrantLock();
     private final Condition waitCond = waitLock.newCondition();
     private final AtomicLong dispatchGen = new AtomicLong();
+    private final LongAdder pendingTasks = new LongAdder();
+    private final LongAdder ackedTasks = new LongAdder();
     private final Map<CapabilityTag, Tiers> partitions = new HashMap<>();
     private int activePlans;
+    private int waiters;
     private final Set<Entry> registrations = new HashSet<>();
     private boolean closed;
     private int quotaLimit = Integer.MAX_VALUE;
+    private LongSupplier availableCores = () -> 1L;
+    private long cores = 1;
+    private final TaskAssignments assignments = new TaskAssignments();
+
+    private void refreshCoreCount() {
+      long available = Math.max(1, availableCores.getAsLong());
+      if (cores != available) {
+        cores = available;
+        for (Entry entry : registrations) {
+          entry.eligibilityVersion++;
+          if (entry.claimed) {
+            entry.changedDuringClaim = true;
+          } else {
+            enqueue(entry);
+          }
+        }
+        changed();
+      }
+    }
+
     private SorterFactory sorter;
     Comparator<Entry> order = Entry.BALANCED_ORDER;
     long orderVersion;
@@ -436,7 +536,7 @@ public final class ManagedReadyProcessRing {
       return isCustom(sorter);
     }
 
-    private Entry best(Set<CapabilityTag> caps, boolean overflow, Set<Entry> skipped) {
+    private Entry best(Set<CapabilityTag> caps, boolean overflow, Map<Long, Long> skippedVersions) {
       if (customSorter() && sortedVersion != orderVersion) {
         order = orderFor(sorter, true);
         sortedVersion = orderVersion;
@@ -445,7 +545,7 @@ public final class ManagedReadyProcessRing {
       for (CapabilityTag cap : caps) {
         Tiers tiers = partitions.get(cap);
         if (tiers != null) {
-          Entry candidate = (overflow ? tiers.overflow : tiers.eligible).head(skipped);
+          Entry candidate = (overflow ? tiers.overflow : tiers.eligible).head(skippedVersions);
           if (candidate != null && (best == null || order.compare(candidate, best) < 0)) {
             best = candidate;
           }
@@ -472,6 +572,24 @@ public final class ManagedReadyProcessRing {
     private boolean claimed;
     private boolean changedDuringClaim;
     private boolean removed;
+    private int pendingTasks;
+    private int ackedTasks;
+    private long eligibilityVersion;
+
+    boolean isSkipped(Map<Long, Long> skippedVersions) {
+      if (skippedVersions.isEmpty()) {
+        return false;
+      }
+      Long seen = skippedVersions.get(process.getProcessId());
+      return seen != null && seen.longValue() == eligibilityVersion;
+    }
+
+    private void updateTaskCounts(int pending, int acked) {
+      group.pendingTasks.add(pending - pendingTasks);
+      group.ackedTasks.add(acked - ackedTasks);
+      pendingTasks = pending;
+      ackedTasks = acked;
+    }
 
     private Entry(Group group, ManagedOptimizingProcess process, DefaultTableRuntime view) {
       this.group = group;

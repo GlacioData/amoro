@@ -19,7 +19,11 @@
 package org.apache.amoro.server.controlplane.optimizing;
 
 import org.apache.amoro.api.OptimizingTaskResult;
+import org.apache.amoro.process.StagedTaskDescriptor;
+import org.apache.amoro.server.persistence.OptimizingPayloadCodec;
+import org.apache.amoro.server.persistence.OptimizingPayloadException;
 
+import java.io.InvalidClassException;
 import java.util.Objects;
 import java.util.function.Function;
 
@@ -28,11 +32,13 @@ public final class TaskCompletion {
   final Object output;
   final Object summary;
   final String reason;
+  final long outputBytes;
 
-  private TaskCompletion(Object output, Object summary, String reason) {
+  private TaskCompletion(Object output, Object summary, String reason, long outputBytes) {
     this.output = output;
     this.summary = summary;
     this.reason = reason;
+    this.outputBytes = Math.max(0L, outputBytes);
   }
 
   static TaskCompletion decode(
@@ -51,11 +57,36 @@ public final class TaskCompletion {
     }
   }
 
+  static TaskCompletion decodeOutput(byte[] bytes, long maxBytes) {
+    try {
+      OptimizingPayloadCodec.DecodedValue<Object> decoded =
+          OptimizingPayloadCodec.decodeMeasured(bytes, maxBytes);
+      return success(decoded.getValue(), null, decoded.getUncompressedBytes());
+    } catch (InvalidClassException failure) {
+      throw new OptimizingPayloadException(
+          OptimizingPayloadException.FailureReason.DESERIALIZATION_FAILED,
+          failure.getMessage(),
+          failure);
+    }
+  }
+
+  TaskCompletion summarize(StagedTaskDescriptor<?, ?, ?> descriptor) {
+    if (reason != null || summary != null) {
+      return this;
+    }
+    StagedTaskDescriptor<?, ?, ?> completed = descriptor.withDecodedOutput(output);
+    return success(completed.getOutput(), completed.getSummary(), outputBytes);
+  }
+
   public static TaskCompletion success(Object output, Object summary) {
-    return new TaskCompletion(Objects.requireNonNull(output, "output"), summary, null);
+    return success(output, summary, 0L);
+  }
+
+  public static TaskCompletion success(Object output, Object summary, long outputBytes) {
+    return new TaskCompletion(Objects.requireNonNull(output, "output"), summary, null, outputBytes);
   }
 
   public static TaskCompletion failure(String reason) {
-    return new TaskCompletion(null, null, Objects.requireNonNull(reason, "reason"));
+    return new TaskCompletion(null, null, Objects.requireNonNull(reason, "reason"), 0L);
   }
 }

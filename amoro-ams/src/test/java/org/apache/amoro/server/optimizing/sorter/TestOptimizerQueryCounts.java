@@ -105,6 +105,7 @@ public class TestOptimizerQueryCounts extends PersistentBase {
   private final AtomicInteger succeeded = new AtomicInteger();
   private final AtomicInteger failed = new AtomicInteger();
   private final AtomicInteger filteredSelects = new AtomicInteger();
+  private final AtomicInteger effectiveResourceSelects = new AtomicInteger();
 
   @Test
   void queryBudgetsInIsolatedJvm() throws Exception {
@@ -349,7 +350,7 @@ public class TestOptimizerQueryCounts extends PersistentBase {
             Collections.emptyList());
     try {
       selects.set(0);
-      call(service, "loadOptimizingQueues", new Class<?>[] {List.class}, Collections.emptyList());
+      call(service, "loadGroups", new Class<?>[] {List.class}, Collections.emptyList());
       assertEquals(1, selects.get(), "U1 startup");
       Object keeper = field(service, "optimizerKeeper");
       Map<String, OptimizerInstance> registered =
@@ -379,7 +380,8 @@ public class TestOptimizerQueryCounts extends PersistentBase {
       Object task = constructor.newInstance(service, "g", 1);
       selects.set(0);
       call(task, "tryKeeping", new Class<?>[] {ResourceGroup.class}, group);
-      assertEquals(1, selects.get(), "U3 group keeper check");
+      assertEquals(0, selects.get(), "group keeper does not load all registrations");
+      assertEquals(1, effectiveResourceSelects.get(), "group keeper counts active resources");
     } finally {
       service.dispose();
     }
@@ -444,8 +446,8 @@ public class TestOptimizerQueryCounts extends PersistentBase {
       new OptimizerController(manager).releaseOptimizer(release);
       verify(container).releaseResource(org.mockito.ArgumentMatchers.any(Resource.class));
     }
-    assertEquals(1, selects.get(), "U10 release guard");
-    assertEquals(1, filteredSelects.get(), "release resource transaction");
+    assertEquals(0, selects.get(), "resource release does not load all registrations");
+    assertEquals(2, filteredSelects.get(), "resource release claims and evicts by resource ID");
     System.out.println("retained U1/U2/U3/U4/U6/U7/U8/U10 executed with expected JDBC budgets");
   }
 
@@ -506,9 +508,10 @@ public class TestOptimizerQueryCounts extends PersistentBase {
   }
 
   private PreparedStatement countingStatement(PreparedStatement delegate, String sql) {
-    boolean all = sql.startsWith("select ") && sql.endsWith(" from optimizer");
+    boolean all = sql.startsWith("select ") && sql.contains(" from optimizer o where not exists ");
     boolean filtered =
         sql.startsWith("select ") && sql.contains(" from optimizer where resource_id");
+    boolean effectiveResources = sql.endsWith(") active_resources");
     return (PreparedStatement)
         Proxy.newProxyInstance(
             PreparedStatement.class.getClassLoader(),
@@ -521,6 +524,9 @@ public class TestOptimizerQueryCounts extends PersistentBase {
               }
               if (execute && filtered) {
                 filteredSelects.incrementAndGet();
+              }
+              if (execute && effectiveResources) {
+                effectiveResourceSelects.incrementAndGet();
               }
               try {
                 if (execute && all && closeNextSelect.compareAndSet(true, false)) {

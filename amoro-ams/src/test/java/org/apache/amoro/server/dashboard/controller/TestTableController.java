@@ -22,11 +22,19 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import org.apache.amoro.ServerTableIdentifier;
+import org.apache.amoro.TableFormat;
+import org.apache.amoro.api.OptimizingService;
+import org.apache.amoro.config.Configurations;
 import org.apache.amoro.properties.HiveTableProperties;
+import org.apache.amoro.server.catalog.CatalogManager;
+import org.apache.amoro.server.dashboard.ServerTableDescriptor;
 import org.apache.amoro.server.dashboard.ServerTableProperties;
 import org.apache.amoro.server.dashboard.utils.AmsUtil;
+import org.apache.amoro.server.table.TableManager;
 import org.apache.amoro.table.TableProperties;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.lang.reflect.Method;
 import java.util.Map;
@@ -89,5 +97,46 @@ public class TestTableController {
     Method load = TableController.class.getDeclaredMethod("loadUpgradeHiveTableProperties");
     load.setAccessible(true);
     return (Map<String, String>) load.invoke(null);
+  }
+
+  @Test
+  void testCancelOptimizingProcessSupportsActivePlanningAndChecksCancelResult() throws Exception {
+    CatalogManager catalogManager = Mockito.mock(CatalogManager.class);
+    TableManager tableManager = Mockito.mock(TableManager.class);
+    ServerTableDescriptor descriptor = Mockito.mock(ServerTableDescriptor.class);
+    OptimizingService.Iface client = Mockito.mock(OptimizingService.Iface.class);
+    TableController controller =
+        new TableController(catalogManager, tableManager, descriptor, new Configurations()) {
+          @Override
+          OptimizingService.Iface optimizingServiceClient() {
+            return client;
+          }
+        };
+
+    long tableId = 10L;
+    long planningPid = 9001L;
+    Mockito.when(catalogManager.catalogExist("cat")).thenReturn(true);
+    Mockito.when(
+            tableManager.getServerTableIdentifier(
+                org.apache.amoro.table.TableIdentifier.of("cat", "db", "tbl")
+                    .buildTableIdentifier()))
+        .thenReturn(ServerTableIdentifier.of(tableId, "cat", "db", "tbl", TableFormat.ICEBERG));
+    Mockito.when(tableManager.getTableProcessMeta(planningPid)).thenReturn(null);
+    Mockito.when(tableManager.isActivePlanningProcess(tableId, planningPid)).thenReturn(true);
+
+    io.javalin.http.Context ctx = Mockito.mock(io.javalin.http.Context.class);
+    Mockito.when(ctx.pathParam("catalog")).thenReturn("cat");
+    Mockito.when(ctx.pathParam("db")).thenReturn("db");
+    Mockito.when(ctx.pathParam("table")).thenReturn("tbl");
+    Mockito.when(ctx.pathParam("processId")).thenReturn(Long.toString(planningPid));
+
+    Mockito.when(client.cancelProcess(planningPid)).thenReturn(true);
+    controller.cancelOptimizingProcess(ctx);
+    Mockito.verify(client).cancelProcess(planningPid);
+    Mockito.verify(ctx).json(Mockito.any());
+
+    Mockito.when(client.cancelProcess(planningPid)).thenReturn(false);
+    org.junit.jupiter.api.Assertions.assertThrows(
+        IllegalStateException.class, () -> controller.cancelOptimizingProcess(ctx));
   }
 }

@@ -32,6 +32,7 @@ import org.apache.amoro.process.ProcessStatusInfo;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.process.TableProcessStore;
 import org.apache.amoro.table.StateKey;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -41,10 +42,27 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 public class TestTableProcessExecutor {
+  private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+
+  @After
+  public void shutdownScheduler() {
+    scheduler.shutdownNow();
+  }
+
+  private void execute(TableProcessExecutor executor) throws InterruptedException {
+    CountDownLatch finished = new CountDownLatch(1);
+    executor.onProcessFinished(finished::countDown);
+    executor.start();
+    Assert.assertTrue(finished.await(5, TimeUnit.SECONDS));
+  }
 
   @Test
   public void testBuildFailureMessageContainsStackTrace() {
@@ -69,7 +87,7 @@ public class TestTableProcessExecutor {
   }
 
   @Test
-  public void testPersistRemoteFailureMessageWhenFirstPollFails() {
+  public void testPersistRemoteFailureMessageWhenFirstPollFails() throws InterruptedException {
     String remoteError = "org.apache.spark.sql.catalyst.parser.ParseException: CALL failed";
     InMemoryTableProcessStore store = new InMemoryTableProcessStore();
     SequencedExecuteEngine engine =
@@ -77,9 +95,9 @@ public class TestTableProcessExecutor {
             ProcessStatusInfo.of(ProcessStatus.FAILED, remoteError), Collections.emptyList());
 
     TableProcessExecutor executor =
-        new TableProcessExecutor(new TestingTableProcess(), store, engine);
+        new TableProcessExecutor(new TestingTableProcess(), store, engine, scheduler, 10L);
 
-    executor.run();
+    execute(executor);
 
     Assert.assertEquals(ProcessStatus.FAILED, store.getStatus());
     Assert.assertEquals(remoteError, store.getFailMessage());
@@ -91,15 +109,15 @@ public class TestTableProcessExecutor {
   }
 
   @Test
-  public void testPersistQidWhenFirstPollThrowsException() {
+  public void testPersistQidWhenFirstPollThrowsException() throws InterruptedException {
     InMemoryTableProcessStore store = new InMemoryTableProcessStore();
     ThrowingFirstPollExecuteEngine engine =
         new ThrowingFirstPollExecuteEngine(new RuntimeException("first poll failed"));
 
     TableProcessExecutor executor =
-        new TableProcessExecutor(new TestingTableProcess(), store, engine);
+        new TableProcessExecutor(new TestingTableProcess(), store, engine, scheduler, 10L);
 
-    executor.run();
+    execute(executor);
 
     Assert.assertEquals(ProcessStatus.FAILED, store.getStatus());
     Assert.assertTrue(store.getFailMessage().contains("first poll failed"));
@@ -110,7 +128,7 @@ public class TestTableProcessExecutor {
   }
 
   @Test
-  public void testPersistQidBeforeFirstStatusPoll() {
+  public void testPersistQidBeforeFirstStatusPoll() throws InterruptedException {
     AtomicInteger sequence = new AtomicInteger(0);
     OrderedInMemoryTableProcessStore store = new OrderedInMemoryTableProcessStore(sequence);
     SequencedExecuteEngine engine =
@@ -120,9 +138,9 @@ public class TestTableProcessExecutor {
             sequence);
 
     TableProcessExecutor executor =
-        new TableProcessExecutor(new TestingTableProcess(), store, engine);
+        new TableProcessExecutor(new TestingTableProcess(), store, engine, scheduler, 10L);
 
-    executor.run();
+    execute(executor);
 
     Assert.assertTrue(store.getSubmitEventOrder() > 0);
     Assert.assertTrue(engine.getFirstPollOrder() > 0);
@@ -130,16 +148,16 @@ public class TestTableProcessExecutor {
   }
 
   @Test
-  public void testPersistQidWhenFirstPollReturnsCanceled() {
+  public void testPersistQidWhenFirstPollReturnsCanceled() throws InterruptedException {
     InMemoryTableProcessStore store = new InMemoryTableProcessStore();
     SequencedExecuteEngine engine =
         new SequencedExecuteEngine(
             ProcessStatusInfo.of(ProcessStatus.CANCELED, ""), Collections.emptyList());
 
     TableProcessExecutor executor =
-        new TableProcessExecutor(new TestingTableProcess(), store, engine);
+        new TableProcessExecutor(new TestingTableProcess(), store, engine, scheduler, 10L);
 
-    executor.run();
+    execute(executor);
 
     Assert.assertEquals(ProcessStatus.CANCELED, store.getStatus());
     Assert.assertEquals("qid-1", store.getExternalProcessIdentifier());
@@ -149,7 +167,7 @@ public class TestTableProcessExecutor {
   }
 
   @Test
-  public void testPendingStatusContinuesPollingUntilSuccess() {
+  public void testPendingStatusContinuesPollingUntilSuccess() throws InterruptedException {
     InMemoryTableProcessStore store = new InMemoryTableProcessStore();
     SequencedExecuteEngine engine =
         new SequencedExecuteEngine(
@@ -159,9 +177,9 @@ public class TestTableProcessExecutor {
                 ProcessStatusInfo.of(ProcessStatus.SUCCESS, "")));
 
     TableProcessExecutor executor =
-        new TableProcessExecutor(new TestingTableProcess(), store, engine);
+        new TableProcessExecutor(new TestingTableProcess(), store, engine, scheduler, 10L);
 
-    executor.run();
+    execute(executor);
 
     Assert.assertEquals(ProcessStatus.SUCCESS, store.getStatus());
     Assert.assertEquals("", store.getFailMessage());
@@ -177,7 +195,7 @@ public class TestTableProcessExecutor {
   }
 
   @Test
-  public void testPersistRunningStatusAfterSubmittedPoll() {
+  public void testPersistRunningStatusAfterSubmittedPoll() throws InterruptedException {
     InMemoryTableProcessStore store = new InMemoryTableProcessStore();
     SequencedExecuteEngine engine =
         new SequencedExecuteEngine(
@@ -187,9 +205,9 @@ public class TestTableProcessExecutor {
                 ProcessStatusInfo.of(ProcessStatus.SUCCESS, "")));
 
     TableProcessExecutor executor =
-        new TableProcessExecutor(new TestingTableProcess(), store, engine, 10L);
+        new TableProcessExecutor(new TestingTableProcess(), store, engine, scheduler, 10L);
 
-    executor.run();
+    execute(executor);
 
     Assert.assertEquals(ProcessStatus.SUCCESS, store.getStatus());
     Assert.assertEquals("qid-1", store.getExternalProcessIdentifier());
@@ -203,7 +221,8 @@ public class TestTableProcessExecutor {
   }
 
   @Test
-  public void testRecoveredSubmittedProcessPersistsRunningWithoutResubmit() {
+  public void testRecoveredSubmittedProcessPersistsRunningWithoutResubmit()
+      throws InterruptedException {
     InMemoryTableProcessStore store =
         new InMemoryTableProcessStore(ProcessStatus.SUBMITTED, "qid-1");
     SequencedExecuteEngine engine =
@@ -214,9 +233,9 @@ public class TestTableProcessExecutor {
                 ProcessStatusInfo.of(ProcessStatus.SUCCESS, "")));
 
     TableProcessExecutor executor =
-        new TableProcessExecutor(new TestingTableProcess(), store, engine, 10L);
+        new TableProcessExecutor(new TestingTableProcess(), store, engine, scheduler, 10L);
 
-    executor.run();
+    execute(executor);
 
     Assert.assertEquals(ProcessStatus.SUCCESS, store.getStatus());
     Assert.assertEquals("qid-1", store.getExternalProcessIdentifier());
@@ -229,7 +248,7 @@ public class TestTableProcessExecutor {
   }
 
   @Test
-  public void testPersistRunningStatusOnlyOnce() {
+  public void testPersistRunningStatusOnlyOnce() throws InterruptedException {
     InMemoryTableProcessStore store = new InMemoryTableProcessStore();
     SequencedExecuteEngine engine =
         new SequencedExecuteEngine(
@@ -240,9 +259,9 @@ public class TestTableProcessExecutor {
                 ProcessStatusInfo.of(ProcessStatus.SUCCESS, "")));
 
     TableProcessExecutor executor =
-        new TableProcessExecutor(new TestingTableProcess(), store, engine, 10L);
+        new TableProcessExecutor(new TestingTableProcess(), store, engine, scheduler, 10L);
 
-    executor.run();
+    execute(executor);
 
     Assert.assertEquals(ProcessStatus.SUCCESS, store.getStatus());
     Assert.assertEquals(
@@ -254,21 +273,21 @@ public class TestTableProcessExecutor {
   }
 
   @Test
-  public void testSuccessPersistsTrackUriInSummary() {
+  public void testSuccessPersistsTrackUriInSummary() throws InterruptedException {
     String trackUri = "http://spark.example.com/proxy/application_success/";
     InMemoryTableProcessStore store = new InMemoryTableProcessStore();
     SequencedExecuteEngine engine =
         new SequencedExecuteEngine(
             ProcessStatusInfo.of(ProcessStatus.SUCCESS, "", trackUri), Collections.emptyList());
 
-    new TableProcessExecutor(new TestingTableProcess(), store, engine).run();
+    execute(new TableProcessExecutor(new TestingTableProcess(), store, engine, scheduler, 10L));
 
     Assert.assertEquals(ProcessStatus.SUCCESS, store.getStatus());
     Assert.assertEquals(trackUri, store.getSummary().get("trackUri"));
   }
 
   @Test
-  public void testFailurePersistsTrackUriInSummary() {
+  public void testFailurePersistsTrackUriInSummary() throws InterruptedException {
     String trackUri = "https://spark.example.com/proxy/application_failed/";
     InMemoryTableProcessStore store = new InMemoryTableProcessStore();
     SequencedExecuteEngine engine =
@@ -276,14 +295,15 @@ public class TestTableProcessExecutor {
             ProcessStatusInfo.of(ProcessStatus.FAILED, "remote failure", trackUri),
             Collections.emptyList());
 
-    new TableProcessExecutor(new TestingTableProcess(), store, engine).run();
+    execute(new TableProcessExecutor(new TestingTableProcess(), store, engine, scheduler, 10L));
 
     Assert.assertEquals(ProcessStatus.FAILED, store.getStatus());
     Assert.assertEquals(trackUri, store.getSummary().get("trackUri"));
   }
 
   @Test
-  public void testIntermediateTrackUriIsRetainedWhenTerminalResponseOmitsIt() {
+  public void testIntermediateTrackUriIsRetainedWhenTerminalResponseOmitsIt()
+      throws InterruptedException {
     String trackUri = "http://spark.example.com/proxy/application_running/";
     InMemoryTableProcessStore store = new InMemoryTableProcessStore();
     SequencedExecuteEngine engine =
@@ -291,14 +311,14 @@ public class TestTableProcessExecutor {
             ProcessStatusInfo.of(ProcessStatus.RUNNING, "", trackUri),
             Collections.singletonList(ProcessStatusInfo.of(ProcessStatus.SUCCESS, "")));
 
-    new TableProcessExecutor(new TestingTableProcess(), store, engine, 1L).run();
+    execute(new TableProcessExecutor(new TestingTableProcess(), store, engine, scheduler, 1L));
 
     Assert.assertEquals(ProcessStatus.SUCCESS, store.getStatus());
     Assert.assertEquals(trackUri, store.getSummary().get("trackUri"));
   }
 
   @Test
-  public void testCanceledProcessDoesNotPersistNewTrackUri() {
+  public void testCanceledProcessDoesNotPersistNewTrackUri() throws InterruptedException {
     InMemoryTableProcessStore store = new InMemoryTableProcessStore();
     SequencedExecuteEngine engine =
         new SequencedExecuteEngine(
@@ -306,14 +326,14 @@ public class TestTableProcessExecutor {
                 ProcessStatus.CANCELED, "", "http://spark.example.com/proxy/application_canceled/"),
             Collections.emptyList());
 
-    new TableProcessExecutor(new TestingTableProcess(), store, engine).run();
+    execute(new TableProcessExecutor(new TestingTableProcess(), store, engine, scheduler, 10L));
 
     Assert.assertEquals(ProcessStatus.CANCELED, store.getStatus());
     Assert.assertFalse(store.getSummary().containsKey("trackUri"));
   }
 
   @Test
-  public void testNewTrackUriOverridesPersistedTrackUriAfterRetry() {
+  public void testNewTrackUriOverridesPersistedTrackUriAfterRetry() throws InterruptedException {
     String oldTrackUri = "http://spark.example.com/proxy/application_old/";
     String newTrackUri = "http://spark.example.com/proxy/application_new/";
     InMemoryTableProcessStore store =
@@ -322,13 +342,14 @@ public class TestTableProcessExecutor {
         new SequencedExecuteEngine(
             ProcessStatusInfo.of(ProcessStatus.SUCCESS, "", newTrackUri), Collections.emptyList());
 
-    new TableProcessExecutor(new TestingTableProcess(), store, engine).run();
+    execute(new TableProcessExecutor(new TestingTableProcess(), store, engine, scheduler, 10L));
 
     Assert.assertEquals(newTrackUri, store.getSummary().get("trackUri"));
   }
 
   @Test
-  public void testPersistedTrackUriIsRetainedWhenRetryHasNoNewTrackUri() {
+  public void testPersistedTrackUriIsRetainedWhenRetryHasNoNewTrackUri()
+      throws InterruptedException {
     String oldTrackUri = "http://spark.example.com/proxy/application_old/";
     InMemoryTableProcessStore store =
         new InMemoryTableProcessStore(Collections.singletonMap("trackUri", oldTrackUri));
@@ -336,9 +357,33 @@ public class TestTableProcessExecutor {
         new SequencedExecuteEngine(
             ProcessStatusInfo.of(ProcessStatus.SUCCESS, ""), Collections.emptyList());
 
-    new TableProcessExecutor(new TestingTableProcess(), store, engine).run();
+    execute(new TableProcessExecutor(new TestingTableProcess(), store, engine, scheduler, 10L));
 
     Assert.assertEquals(oldTrackUri, store.getSummary().get("trackUri"));
+  }
+
+  @Test
+  public void testWaitingForNextPollReleasesTheExecutionThread() throws Exception {
+    CountDownLatch firstPoll = new CountDownLatch(1);
+    InMemoryTableProcessStore store = new InMemoryTableProcessStore();
+    SequencedExecuteEngine engine =
+        new SequencedExecuteEngine(
+            ProcessStatusInfo.of(ProcessStatus.RUNNING, ""), Collections.emptyList()) {
+          @Override
+          public ProcessStatusInfo getStatusInfo(String identifier) {
+            firstPoll.countDown();
+            return super.getStatusInfo(identifier);
+          }
+        };
+    TableProcessExecutor executor =
+        new TableProcessExecutor(new TestingTableProcess(), store, engine, scheduler, 30_000L);
+    executor.start();
+
+    Assert.assertTrue(firstPoll.await(5, TimeUnit.SECONDS));
+    scheduler.submit(() -> {}).get(5, TimeUnit.SECONDS);
+    Assert.assertEquals(1, engine.getPollCount());
+    Assert.assertEquals(ProcessStatus.SUBMITTED, store.getStatus());
+    executor.stop();
   }
 
   private static class SequencedExecuteEngine implements ExecuteEngine {

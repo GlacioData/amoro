@@ -69,6 +69,7 @@ import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.ProcessStatusInfo;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.resource.Resource;
+import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.resource.ResourceType;
 import org.apache.amoro.server.AmoroManagementConf;
 import org.apache.amoro.server.BucketAssignStore;
@@ -93,7 +94,6 @@ import org.apache.amoro.server.controlplane.sharding.EpochShardCoordinator;
 import org.apache.amoro.server.ha.DataBaseHighAvailabilityContainer;
 import org.apache.amoro.server.ha.HighAvailabilityContainer;
 import org.apache.amoro.server.optimizing.OptimizingProcess;
-import org.apache.amoro.server.optimizing.OptimizingQueue;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
 import org.apache.amoro.server.persistence.mapper.BucketAssignMapper;
@@ -673,10 +673,7 @@ class TestControlPlaneChaosTlaRegression {
             null,
             Collections.emptyList());
     try {
-      @SuppressWarnings("unchecked")
-      Map<String, OptimizingQueue> queues =
-          (Map<String, OptimizingQueue>) field(service, "optimizingQueueByGroup");
-      queues.put(GROUP, mock(OptimizingQueue.class));
+      service.createResourceGroup(new ResourceGroup.Builder(GROUP, "chaos-container").build());
       OptimizerRegisterInfo registration = new OptimizerRegisterInfo();
       registration.setGroupName(GROUP).setThreadCount(1).setStartTime(System.currentTimeMillis());
       registration.setProperties(Collections.emptyMap());

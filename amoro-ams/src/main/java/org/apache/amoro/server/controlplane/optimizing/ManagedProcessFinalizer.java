@@ -36,6 +36,9 @@ import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
 import org.apache.amoro.server.process.TableProcessMeta;
 
+import java.util.Collections;
+import java.util.function.Consumer;
+
 /** Settles the durable owner, tasks and publication fence in one transaction. */
 public final class ManagedProcessFinalizer extends PersistentBase {
   private final FencedOptimizingTransaction transaction = new FencedOptimizingTransaction();
@@ -53,6 +56,21 @@ public final class ManagedProcessFinalizer extends PersistentBase {
     this.receipts = receipts;
     this.pins = pins;
     this.lanes = lanes;
+  }
+
+  /** Called after locking the table identifier and runtime in the drop transaction. */
+  public static void closeDroppedTable(NestedSqlSession session, long tableId) {
+    TableProcessMapper processes = getMapper(session, TableProcessMapper.class);
+    OptimizingProcessMapper tasks = getMapper(session, OptimizingProcessMapper.class);
+    long now = System.currentTimeMillis();
+    String reason = "Table dropped";
+    for (TableProcessMeta process :
+        processes.selectActiveProcesses(Collections.singletonList(tableId))) {
+      if (process.resolveActionClass().isOptimizingLane()) {
+        tasks.cancelUnfinishedTasksFenced(tableId, process.getProcessId(), now, reason);
+        OwnerReconciler.updateProcess(session, process, ProcessStatus.CLOSED, now, reason);
+      }
+    }
   }
 
   CommitOutcome settleOutcome(
@@ -108,19 +126,89 @@ public final class ManagedProcessFinalizer extends PersistentBase {
       ProcessStatus drainStatus,
       String reason,
       Runnable afterCommit) {
+    return settleInternal(
+        envelope, pid, epoch, drainStatus, reason, false, null, null, afterCommit);
+  }
+
+  CommitOutcome settleWithOwnerGuard(
+      TableControlEnvelope envelope,
+      long pid,
+      long epoch,
+      ProcessStatus drainStatus,
+      String reason,
+      Consumer<NestedSqlSession> ownerGuard,
+      Runnable afterCommit) {
+    return settleInternal(
+        envelope, pid, epoch, drainStatus, reason, false, ownerGuard, null, afterCommit);
+  }
+
+  CommitOutcome settle(
+      TableControlEnvelope envelope,
+      long pid,
+      long epoch,
+      ProcessStatus drainStatus,
+      String reason,
+      Consumer<NestedSqlSession> beforeIdle,
+      Runnable afterCommit) {
+    return settleInternal(
+        envelope, pid, epoch, drainStatus, reason, false, null, beforeIdle, afterCommit);
+  }
+
+  CommitOutcome settleMissingProcess(
+      TableControlEnvelope envelope, long pid, long epoch, Runnable afterCommit) {
+    return settleInternal(
+        envelope,
+        pid,
+        epoch,
+        ProcessStatus.CLOSED,
+        "Missing optimizing process record",
+        true,
+        null,
+        null,
+        afterCommit);
+  }
+
+  void normalizePlanningWithoutProcess(TableControlEnvelope envelope, long epoch) {
+    long tableId = envelope.getTableId();
+    transaction.execute(
+        tableId,
+        epoch,
+        session -> {
+          TableTransitions.projectManagedIdle(session, tableId, 0L, epoch, 0, envelope);
+          return null;
+        });
+  }
+
+  private CommitOutcome settleInternal(
+      TableControlEnvelope envelope,
+      long pid,
+      long epoch,
+      ProcessStatus drainStatus,
+      String reason,
+      boolean allowMissingProcess,
+      Consumer<NestedSqlSession> ownerGuard,
+      Consumer<NestedSqlSession> beforeIdle,
+      Runnable afterCommit) {
     long tableId = envelope.getTableId();
     return transaction.execute(
         tableId,
         epoch,
         session -> {
+          if (ownerGuard != null) {
+            ownerGuard.accept(session);
+          }
           TableProcessMeta process =
               getMapper(session, TableProcessMapper.class).getProcessMeta(pid);
-          if (process == null || process.getTableId() != tableId) {
+          if (process == null) {
+            if (!allowMissingProcess) {
+              throw new RuntimeStateConflictException(tableId, "table_process");
+            }
+          } else if (process.getTableId() != tableId) {
             throw new RuntimeStateConflictException(tableId, "table_process");
           }
           receipts.evictCache(tableId);
           CommitReceipt receipt = receipts.loadOrGetReceipt(tableId);
-          boolean active = OwnerReconciler.isActive(process.getStatus());
+          boolean active = process != null && OwnerReconciler.isActive(process.getStatus());
           CommitOutcome outcome = CommitOutcome.SEALED_ABORTED;
           if (active || receipt.isBound()) {
             String token =
@@ -144,6 +232,9 @@ public final class ManagedProcessFinalizer extends PersistentBase {
                 TableTransitions.unpublishedStatus(session, tableId, pid, drainStatus),
                 now,
                 reason);
+          }
+          if (beforeIdle != null) {
+            beforeIdle.accept(session);
           }
           pins.removePin(tableId, pid, epoch);
           lanes.removeLane(tableId, pid, epoch);

@@ -25,12 +25,13 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -44,15 +45,15 @@ import org.apache.amoro.exception.ObjectNotExistsException;
 import org.apache.amoro.exception.PersistenceException;
 import org.apache.amoro.exception.PluginRetryAuthException;
 import org.apache.amoro.resource.Resource;
+import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.resource.ResourceType;
 import org.apache.amoro.server.AmoroManagementConf;
 import org.apache.amoro.server.DefaultOptimizingService;
 import org.apache.amoro.server.catalog.CatalogManager;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
 import org.apache.amoro.server.dashboard.controller.OptimizerController;
 import org.apache.amoro.server.manager.AbstractOptimizerContainer;
 import org.apache.amoro.server.manager.LocalOptimizerContainer;
-import org.apache.amoro.server.optimizing.OptimizingQueue;
-import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.SqlSessionFactoryProvider;
 import org.apache.amoro.server.persistence.mapper.OptimizerMapper;
@@ -76,7 +77,6 @@ import java.sql.PreparedStatement;
 import java.sql.Types;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -87,8 +87,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Predicate;
-import java.util.stream.Collectors;
 
 class TestTwoPhaseResourceAndOptimizerLifecycle extends PersistentBase {
   private static final Database DATABASE = new Database();
@@ -296,13 +294,10 @@ class TestTwoPhaseResourceAndOptimizerLifecycle extends PersistentBase {
             null,
             Collections.emptyList());
     try {
-      OptimizingQueue queue = mock(OptimizingQueue.class);
-      when(queue.getContainerName()).thenReturn(CONTAINER);
-      queues(service).put(GROUP, queue);
+      service.createResourceGroup(new ResourceGroup.Builder(GROUP, CONTAINER).build());
+      OptimizingGroupCoordinator coordinator = mockCoordinator(service);
       String token = service.authenticate(registration(resource.getResourceId()));
       assertEquals(ResourceStatus.AUTHENTICATED, status(resource.getResourceId()));
-      TaskRuntime<?> task = task(token, TaskRuntime.Status.ACKED);
-      when(queue.collectTasks(any())).thenReturn(Collections.singletonList(task));
       service.touch(token);
 
       Context context = mock(Context.class);
@@ -312,7 +307,7 @@ class TestTwoPhaseResourceAndOptimizerLifecycle extends PersistentBase {
       assertNull(status(resource.getResourceId()));
       assertTrue(optimizers(resource.getResourceId()).isEmpty());
       assertThrows(PluginRetryAuthException.class, () -> service.touch(token));
-      verify(queue).retryTask(task);
+      verify(coordinator).evict(anyLong(), eq(token));
       verify(container).releaseResource(any(Resource.class));
     } finally {
       service.dispose();
@@ -438,25 +433,13 @@ class TestTwoPhaseResourceAndOptimizerLifecycle extends PersistentBase {
   }
 
   @Test
-  void evictRevokesAuthAndRequeuesOnlyInFlightAttempts() throws Exception {
+  void evictRevokesAuthAndTargetsTheRevokedToken() throws Exception {
     DefaultOptimizingService service = service();
     try {
       OptimizerInstance registered = optimizer(null);
       insert(registered);
       invoke(field(service, "optimizerKeeper"), "loadOptimizersFromDatabase");
-      OptimizingQueue queue = queues(service).get(GROUP);
-      TaskRuntime<?> scheduled = task(registered.getToken(), TaskRuntime.Status.SCHEDULED);
-      TaskRuntime<?> acked = task(registered.getToken(), TaskRuntime.Status.ACKED);
-      TaskRuntime<?> completed = task(registered.getToken(), TaskRuntime.Status.SUCCESS);
-      TaskRuntime<?> other = task("other", TaskRuntime.Status.ACKED);
-      when(queue.collectTasks(any()))
-          .thenAnswer(
-              call -> {
-                Predicate<TaskRuntime<?>> filter = call.getArgument(0);
-                return Arrays.asList(scheduled, acked, completed, other).stream()
-                    .filter(filter)
-                    .collect(Collectors.toList());
-              });
+      OptimizingGroupCoordinator coordinator = mockCoordinator(service);
 
       service.touch(registered.getToken());
       service.evictOptimizerNow(registered.getToken());
@@ -464,10 +447,7 @@ class TestTwoPhaseResourceAndOptimizerLifecycle extends PersistentBase {
       WRITES.set(new ArrayList<>());
       service.flushPendingTouchesNow();
       assertTrue(WRITES.get().isEmpty());
-      verify(queue).retryTask(scheduled);
-      verify(queue).retryTask(acked);
-      verify(queue, never()).retryTask(completed);
-      verify(queue, never()).retryTask(other);
+      verify(coordinator).evict(anyLong(), eq(registered.getToken()));
     } finally {
       service.dispose();
     }
@@ -484,21 +464,21 @@ class TestTwoPhaseResourceAndOptimizerLifecycle extends PersistentBase {
       insert(registered);
       invoke(field(service, "optimizerKeeper"), "loadOptimizersFromDatabase");
       String token = registered.getToken();
-      OptimizingQueue queue = queues(service).get(GROUP);
-      TaskRuntime<?> scheduled = task(token, TaskRuntime.Status.SCHEDULED);
+      OptimizingGroupCoordinator coordinator = mockCoordinator(service);
       CountDownLatch evictionScanned = new CountDownLatch(1);
-      when(queue.collectTasks(any()))
-          .thenAnswer(
+      doAnswer(
               call -> {
                 evictionScanned.countDown();
-                return Collections.emptyList();
-              });
-      when(queue.pollTask(any(), anyLong(), anyBoolean()))
+                return null;
+              })
+          .when(coordinator)
+          .evict(anyLong(), eq(token));
+      when(coordinator.pollTask(any(), eq(token), eq(0), anyLong()))
           .thenAnswer(
               call -> {
                 pollEntered.countDown();
                 assertTrue(finishPoll.await(5, TimeUnit.SECONDS));
-                return scheduled;
+                return new OptimizingTask();
               });
 
       Future<OptimizingTask> poll = workers.submit(() -> service.pollTask(token, 0));
@@ -506,17 +486,40 @@ class TestTwoPhaseResourceAndOptimizerLifecycle extends PersistentBase {
       Future<?> eviction = workers.submit(() -> service.evictOptimizerNow(token));
       assertTrue(evictionScanned.await(5, TimeUnit.SECONDS));
       eviction.get(5, TimeUnit.SECONDS);
+      verify(coordinator).evict(anyLong(), eq(token));
       finishPoll.countDown();
 
       ExecutionException failure =
           assertThrows(ExecutionException.class, () -> poll.get(5, TimeUnit.SECONDS));
       assertTrue(failure.getCause() instanceof PluginRetryAuthException);
-      verify(queue).retryTask(scheduled);
-      verify(scheduled, never()).extractProtocolTask();
+      verify(coordinator, times(2)).evict(anyLong(), eq(token));
     } finally {
       finishPoll.countDown();
       workers.shutdownNow();
       workers.awaitTermination(5, TimeUnit.SECONDS);
+      service.dispose();
+    }
+  }
+
+  @Test
+  void deletingResourceGroupRevokesLocalTokensAndDisposesGroup() throws Exception {
+    DefaultOptimizingService service = service();
+    try {
+      OptimizerInstance registered = optimizer(null);
+      insert(registered);
+      invoke(field(service, "optimizerKeeper"), "loadOptimizersFromDatabase");
+      OptimizingGroupCoordinator coordinator = mockCoordinator(service);
+      String token = registered.getToken();
+      service.touch(token);
+
+      service.deleteResourceGroup(GROUP);
+      service.deleteResourceGroup(GROUP);
+
+      assertThrows(PluginRetryAuthException.class, () -> service.touch(token));
+      assertThrows(PluginRetryAuthException.class, () -> service.pollTask(token, 0));
+      assertThrows(ObjectNotExistsException.class, () -> service.listTasks(GROUP));
+      verify(coordinator).close();
+    } finally {
       service.dispose();
     }
   }
@@ -581,22 +584,18 @@ class TestTwoPhaseResourceAndOptimizerLifecycle extends PersistentBase {
             null,
             null,
             Collections.emptyList());
-    queues(service).put(GROUP, mock(OptimizingQueue.class));
+    service.createResourceGroup(new ResourceGroup.Builder(GROUP, CONTAINER).build());
     return service;
   }
 
-  private TaskRuntime<?> task(String token, TaskRuntime.Status status) {
-    TaskRuntime<?> task = mock(TaskRuntime.class);
-    when(task.getToken()).thenReturn(token);
-    when(task.getStatus()).thenReturn(status);
-    when(task.getTaskDescriptor())
-        .thenReturn(mock(org.apache.amoro.process.StagedTaskDescriptor.class));
-    return task;
-  }
-
-  @SuppressWarnings("unchecked")
-  private Map<String, OptimizingQueue> queues(DefaultOptimizingService service) throws Exception {
-    return (Map<String, OptimizingQueue>) field(service, "optimizingQueueByGroup");
+  private OptimizingGroupCoordinator mockCoordinator(DefaultOptimizingService service)
+      throws Exception {
+    OptimizingGroupCoordinator coordinator = mock(OptimizingGroupCoordinator.class);
+    Object group = ((Map<?, ?>) field(service, "groups")).get(GROUP);
+    Field slot = group.getClass().getDeclaredField("coordinator");
+    slot.setAccessible(true);
+    slot.set(group, coordinator);
+    return coordinator;
   }
 
   private OptimizerInstance cachedOptimizer(DefaultOptimizingService service, String token)

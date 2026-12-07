@@ -43,6 +43,7 @@ import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 public class TestNestedSqlSession {
@@ -68,6 +69,30 @@ public class TestNestedSqlSession {
       }
       assertEquals(Arrays.asList(expected, expected), counts);
     }
+  }
+
+  @Test
+  void projectionRunsOnlyAfterProcessUnlockAndRollbackDropsIt() {
+    java.util.concurrent.locks.ReentrantLock process =
+        new java.util.concurrent.locks.ReentrantLock();
+    AtomicInteger published = new AtomicInteger();
+    process.lock();
+    try (NestedSqlSession session = NestedSqlSession.openSession(() -> mock(SqlSession.class))) {
+      session.afterCommitProjection(
+          () -> {
+            assertFalse(process.isLocked());
+            published.incrementAndGet();
+          });
+      session.afterCommit(process::unlock);
+      session.commit();
+    }
+    assertEquals(1, published.get());
+
+    try (NestedSqlSession session = NestedSqlSession.openSession(() -> mock(SqlSession.class))) {
+      session.afterCommitProjection(published::incrementAndGet);
+      session.rollback();
+    }
+    assertEquals(1, published.get());
   }
 
   @Test

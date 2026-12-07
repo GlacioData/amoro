@@ -223,6 +223,8 @@ public interface TableProcessMapper {
         @Result(column = "retry_number", property = "retryNumber"),
         @Result(column = "state_version", property = "stateVersion"),
         @Result(column = "action_class", property = "actionClass"),
+        @Result(column = "target_snapshot_id", property = "recoveryTargetSnapshotId"),
+        @Result(column = "target_change_snapshot_id", property = "recoveryTargetChangeSnapshotId"),
         @Result(
             column = "create_time",
             property = "createTime",
@@ -239,6 +241,14 @@ public interface TableProcessMapper {
         @Result(column = "summary", property = "summary", typeHandler = Map2StringConverter.class)
       })
   TableProcessMeta getProcessMeta(@Param("processId") long processId);
+
+  @Select(
+      "SELECT p.*, o.target_snapshot_id, o.target_change_snapshot_id "
+          + "FROM table_process p LEFT JOIN optimizing_process_state o "
+          + "ON p.process_id = o.process_id AND p.table_id = o.table_id "
+          + "WHERE p.process_id = #{processId}")
+  @ResultMap("tableProcessMap")
+  TableProcessMeta getOptimizingRecoveryMeta(@Param("processId") long processId);
 
   @Select(
       "<script>"

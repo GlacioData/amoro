@@ -19,7 +19,9 @@
 package org.apache.amoro.controlplane.spi;
 
 import org.apache.amoro.optimizing.FormatTableAnalysis;
+import org.apache.amoro.optimizing.PendingInputResult;
 import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
+import org.apache.amoro.table.FormatPendingInput;
 
 import javax.annotation.Nullable;
 
@@ -44,6 +46,8 @@ public final class TableActionEvaluation {
   private final long nextCheckDelayMillis;
   private final boolean retryable;
   @Nullable private final FormatTableAnalysis reusableAnalysis;
+  private final int pendingFileCount;
+  private final long pendingFileSize;
 
   private TableActionEvaluation(
       boolean necessary,
@@ -53,6 +57,30 @@ public final class TableActionEvaluation {
       long nextCheckDelayMillis,
       boolean retryable,
       @Nullable FormatTableAnalysis reusableAnalysis) {
+    this(
+        necessary,
+        observedVersion,
+        pinVersion,
+        descriptor,
+        nextCheckDelayMillis,
+        retryable,
+        reusableAnalysis,
+        -1,
+        0);
+  }
+
+  private TableActionEvaluation(
+      boolean necessary,
+      TableVersionStamp observedVersion,
+      TableVersionStamp pinVersion,
+      @Nullable ActionDescriptor descriptor,
+      long nextCheckDelayMillis,
+      boolean retryable,
+      @Nullable FormatTableAnalysis reusableAnalysis,
+      int pendingFileCount,
+      long pendingFileSize) {
+    this.pendingFileCount = pendingFileCount;
+    this.pendingFileSize = pendingFileSize;
     this.observedVersion =
         Objects.requireNonNull(observedVersion, "observedVersion must not be null");
     this.pinVersion = Objects.requireNonNull(pinVersion, "pinVersion must not be null");
@@ -168,6 +196,44 @@ public final class TableActionEvaluation {
         reusableAnalysis);
   }
 
+  /** Resolves a version-triggered candidate using the format's actual optimizing input. */
+  public TableActionEvaluation confirmDemand(PendingInputResult result, long evaluateTimeMillis) {
+    FormatTableAnalysis analysis = result.tableAnalysis().orElse(null);
+    if (result.optimizingNecessary()) {
+      FormatPendingInput input = result.optimizingPendingInput();
+      if (input == null) {
+        return necessary(descriptor, observedVersion, pinVersion, analysis);
+      }
+      return new TableActionEvaluation(
+          true,
+          observedVersion,
+          pinVersion,
+          descriptor,
+          0,
+          false,
+          analysis,
+          input.getTotalFileCount(),
+          input.getTotalFileSize());
+    }
+    long next = result.nextEvaluationTime();
+    long delay = next > 0 ? Math.max(1, next - evaluateTimeMillis) : 0;
+    return result.planningRetry()
+        ? retryAfter(observedVersion, Math.max(1, delay), analysis)
+        : notNecessary(observedVersion, delay, analysis);
+  }
+
+  public int getPendingFileCount() {
+    return pendingFileCount < 0 && reusableAnalysis != null
+        ? reusableAnalysis.pendingInput().getTotalFileCount()
+        : pendingFileCount;
+  }
+
+  public long getPendingFileSize() {
+    return pendingFileCount < 0 && reusableAnalysis != null
+        ? reusableAnalysis.pendingInput().getTotalFileSize()
+        : pendingFileSize;
+  }
+
   public boolean isNecessary() {
     return necessary;
   }
@@ -217,6 +283,8 @@ public final class TableActionEvaluation {
         && observedVersion.equals(that.observedVersion)
         && pinVersion.equals(that.pinVersion)
         && Objects.equals(descriptor, that.descriptor)
+        && pendingFileCount == that.pendingFileCount
+        && pendingFileSize == that.pendingFileSize
         && Objects.equals(reusableAnalysis, that.reusableAnalysis);
   }
 
@@ -229,7 +297,9 @@ public final class TableActionEvaluation {
         descriptor,
         nextCheckDelayMillis,
         retryable,
-        reusableAnalysis);
+        reusableAnalysis,
+        pendingFileCount,
+        pendingFileSize);
   }
 
   @Override

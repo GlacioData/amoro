@@ -23,10 +23,10 @@ import org.slf4j.Logger;
 import java.util.concurrent.TimeUnit;
 
 /** Best-effort timings for existing process boundaries, independent of persistence decisions. */
-final class OptimizingCommitObservation {
+public final class OptimizingCommitObservation {
   private OptimizingCommitObservation() {}
 
-  static void record(
+  public static void record(
       Logger logger,
       Object table,
       long processId,

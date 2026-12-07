@@ -20,6 +20,7 @@ package org.apache.amoro.formats.paimon.optimizing.commit;
 
 import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.controlplane.PaimonCommitPublicationProbe;
 import org.apache.amoro.formats.paimon.optimizing.PaimonAppendCapabilities;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCommitOptions;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionOutput;
@@ -153,18 +154,18 @@ public class PaimonTableCommit implements TableOptimizingCommitter {
     for (PaimonCompactionTask task : successTasks) {
       PaimonCompactionOutput output = task.getOutput();
       if (output == null || output.getCommitMessageBytes() == null) {
-        throw new OptimizingCommitException(
+        throw OptimizingCommitException.beforePublication(
             "Paimon success task for partition "
                 + task.getPartition()
                 + " has no Paimon CommitMessage",
-            /* causedByVersionMismatch */ false);
+            null);
       }
       try {
         messages.add(
             serializer.deserialize(
                 output.getCommitMessageVersion(), output.getCommitMessageBytes()));
       } catch (Exception e) {
-        throw new OptimizingCommitException(
+        throw OptimizingCommitException.beforePublication(
             "Failed to deserialize Paimon CommitMessage for partition " + task.getPartition(), e);
       }
     }
@@ -175,21 +176,20 @@ public class PaimonTableCommit implements TableOptimizingCommitter {
     }
 
     if (commitUser == null || commitUser.isEmpty()) {
-      throw new OptimizingCommitException(
-          "Paimon commit user must not be empty for table=" + table.name(),
-          /* causedByVersionMismatch */ false);
+      throw OptimizingCommitException.beforePublication(
+          "Paimon commit user must not be empty for table=" + table.name(), null);
     }
     if (commitIdentifier <= 0L) {
-      throw new OptimizingCommitException(
+      throw OptimizingCommitException.beforePublication(
           "Paimon commit identifier must be > 0, got "
               + commitIdentifier
               + " for table="
               + table.name(),
-          /* causedByVersionMismatch */ false);
+          null);
     }
     if (mode == null) {
-      throw new OptimizingCommitException(
-          "Paimon commit mode must not be null for table=" + table.name(), false);
+      throw OptimizingCommitException.beforePublication(
+          "Paimon commit mode must not be null for table=" + table.name(), null);
     }
     try {
       if (paimonTable == null) {
@@ -212,17 +212,22 @@ public class PaimonTableCommit implements TableOptimizingCommitter {
 
   void commitMessages(List<CommitMessage> messages, CommitMode mode)
       throws OptimizingCommitException {
-    PaimonFixedBucketCommitGuard guard =
-        PaimonFixedBucketCommitGuard.validate(
-            table, successTasks, messages, commitUser, commitIdentifier);
-    if (guard == null && !isUnawareTable()) {
-      Optional<String> rejection =
-          PaimonAppendCapabilities.dataEvolutionRejection(table.coreOptions());
-      if (rejection.isPresent()) {
-        throw new OptimizingCommitException(rejection.get(), false);
+    PaimonFixedBucketCommitGuard guard;
+    try {
+      guard =
+          PaimonFixedBucketCommitGuard.validate(
+              table, successTasks, messages, commitUser, commitIdentifier);
+      if (guard == null && !isUnawareTable()) {
+        Optional<String> rejection =
+            PaimonAppendCapabilities.dataEvolutionRejection(table.coreOptions());
+        if (rejection.isPresent()) {
+          throw new OptimizingCommitException(rejection.get(), false);
+        }
       }
+      validateUnawareDisjointDeletedIndexes(messages);
+    } catch (OptimizingCommitException | IllegalArgumentException failure) {
+      throw PaimonCommitPublicationProbe.rejectBeforeCommit(mode, failure);
     }
-    validateUnawareDisjointDeletedIndexes(messages);
     if (mode == CommitMode.RECOVERY_REPLAY) {
       if (guard == null && isUnawareTable()) {
         Optional<String> unawareRejection = unawareCommitRejection(messages);
@@ -249,14 +254,19 @@ public class PaimonTableCommit implements TableOptimizingCommitter {
       return;
     }
 
-    if (guard == null && isUnawareTable()) {
-      Optional<String> unawareRejection = unawareCommitRejection(messages);
-      if (unawareRejection.isPresent()) {
-        throw new OptimizingCommitException(unawareRejection.get(), false);
+    try {
+      if (guard == null && isUnawareTable()) {
+        Optional<String> unawareRejection = unawareCommitRejection(messages);
+        if (unawareRejection.isPresent()) {
+          throw new OptimizingCommitException(unawareRejection.get(), false);
+        }
       }
-    }
-    if (guard != null) {
-      guard.validateUncommitted();
+      if (guard != null) {
+        guard.validateUncommitted();
+      }
+
+    } catch (OptimizingCommitException | IllegalArgumentException failure) {
+      throw PaimonCommitPublicationProbe.rejectBeforeCommit(mode, failure);
     }
 
     long directStartNanos = System.nanoTime();

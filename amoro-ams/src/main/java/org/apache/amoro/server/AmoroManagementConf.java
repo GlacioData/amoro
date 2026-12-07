@@ -464,6 +464,13 @@ public class AmoroManagementConf {
           .defaultValue(3)
           .withDescription("Maximum number of timeout retries before failing an optimizing task.");
 
+  public static final ConfigOption<Integer> OPTIMIZING_COLD_PATROL_SECONDS =
+      ConfigOptions.key("self-optimizing.cold-patrol-seconds")
+          .intType()
+          .defaultValue(60)
+          .withDescription(
+              "Patrol interval in seconds for idle tables in the optimizing control plane.");
+
   public static final ConfigOption<Long> SELF_OPTIMIZING_MAX_PAYLOAD_UNCOMPRESSED_BYTES =
       ConfigOptions.key("self-optimizing.max-payload-uncompressed-bytes")
           .longType()

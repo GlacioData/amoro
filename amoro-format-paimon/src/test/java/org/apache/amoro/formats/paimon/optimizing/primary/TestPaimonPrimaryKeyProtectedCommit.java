@@ -799,6 +799,41 @@ class TestPaimonPrimaryKeyProtectedCommit {
     }
   }
 
+  @Test
+  void prePublishDvDriftMarksCommitDefinitelyNotPublishedWhileInCommitIoRemainsUncertain(
+      @TempDir Path warehouse) throws Exception {
+    try (Catalog catalog = catalog(warehouse)) {
+      FileStoreTable t = fixture(catalog, "lookup");
+
+      // Drift happening before TableCommit.commit(...) (during guard.preflight()) is definitively
+      // unpublished in NORMAL mode.
+      PaimonPrimaryKeyCompactionTask prePublishTask = prepare(t, OptimizingType.MINOR);
+      append(t, GenericRow.of(1, 11, 11, 2L));
+      independentLookupCompact(t);
+      PaimonPrimaryKeyTableCommit prePublishCommit = committer(t, prePublishTask);
+      OptimizingCommitException prePublishFailure =
+          assertThrows(OptimizingCommitException.class, prePublishCommit::commit);
+      assertTrue(prePublishFailure.isDefinitelyNotPublished());
+      assertEquals(0, prePublishCommit.lastGuard().snapshotCommitAttempts());
+
+      // A failure thrown once TableCommit.commit(...) begins attempting publication stays
+      // uncertain.
+      PaimonPrimaryKeyCompactionTask inCommitTask = prepare(t, OptimizingType.MINOR);
+      FileStoreTable failingCommitTable =
+          intercept(
+              t,
+              (delegate, snapshot, branch, stats) -> {
+                throw new IOException("Uncertain catalog commit failure");
+              },
+              false);
+      PaimonPrimaryKeyTableCommit inCommit = committer(failingCommitTable, inCommitTask);
+      OptimizingCommitException inCommitFailure =
+          assertThrows(OptimizingCommitException.class, inCommit::commit);
+      assertFalse(inCommitFailure.isDefinitelyNotPublished());
+      assertTrue(inCommit.lastGuard().snapshotCommitAttempts() > 0);
+    }
+  }
+
   static PaimonPrimaryKeyCompactionTask prepare(FileStoreTable table, OptimizingType type)
       throws Exception {
     PaimonPrimaryKeyCompactionInput input = input(table, type, 9901L);

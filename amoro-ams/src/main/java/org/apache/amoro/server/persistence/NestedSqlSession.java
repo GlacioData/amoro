@@ -41,6 +41,7 @@ public final class NestedSqlSession implements Closeable {
   private boolean committed;
   private SqlSession sqlSession;
   private List<Runnable> commitHooks;
+  private List<Runnable> projectionHooks;
   private List<Runnable> rollbackHooks;
   private List<Runnable> closeHooks;
   private Map<TransactionLocal<?>, Object> transactionLocals;
@@ -81,6 +82,17 @@ public final class NestedSqlSession implements Closeable {
       commitHooks = new ArrayList<>();
     }
     commitHooks.add(callback);
+  }
+
+  /** Publish versioned external projections after the normal commit hooks release their locks. */
+  public void afterCommitProjection(Runnable callback) {
+    Objects.requireNonNull(callback, "callback");
+    checkState(true);
+    committed = false;
+    if (projectionHooks == null) {
+      projectionHooks = new ArrayList<>();
+    }
+    projectionHooks.add(callback);
   }
 
   public void afterRollback(Runnable callback) {
@@ -149,7 +161,10 @@ public final class NestedSqlSession implements Closeable {
     if (nestCount == 0) {
       sqlSession.commit(true);
       committed = true;
-      completeOnClose(commitHooks);
+      if (commitHooks != null && projectionHooks != null) {
+        commitHooks.addAll(projectionHooks);
+      }
+      completeOnClose(commitHooks == null ? projectionHooks : commitHooks);
     }
   }
 
@@ -176,6 +191,7 @@ public final class NestedSqlSession implements Closeable {
       }
     }
     commitHooks = null;
+    projectionHooks = null;
     rollbackHooks = null;
     transactionLocals = null;
   }

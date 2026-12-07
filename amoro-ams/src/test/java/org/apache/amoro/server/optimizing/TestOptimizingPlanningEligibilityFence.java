@@ -20,10 +20,12 @@ package org.apache.amoro.server.optimizing;
 
 import org.apache.amoro.AmoroTable;
 import org.apache.amoro.BasicTableTestHelper;
-import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
+import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.catalog.BasicCatalogTestHelper;
+import org.apache.amoro.config.Configurations;
+import org.apache.amoro.controlplane.spi.CapabilityTag;
 import org.apache.amoro.formats.iceberg.process.IcebergProcessFactory;
 import org.apache.amoro.io.MixedDataTestHelpers;
 import org.apache.amoro.metrics.MetricKey;
@@ -31,6 +33,10 @@ import org.apache.amoro.metrics.MetricRegistry;
 import org.apache.amoro.optimizing.TableOptimizingPlanner;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.resource.ResourceGroup;
+import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingControlPlaneRuntime;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
+import org.apache.amoro.server.controlplane.optimizing.PlanningMemoryBudget;
 import org.apache.amoro.server.manager.MetricManager;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
@@ -53,7 +59,7 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.Mockito;
 
-import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -62,10 +68,10 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
@@ -73,8 +79,9 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
   private static final String GROUP_NAME = "planning-eligibility-fence";
   private static final long TIMEOUT_SECONDS = 5L;
   private static final long POLL_WAIT_MILLIS = 500L;
+  private static final Set<CapabilityTag> CAPABILITIES =
+      Collections.singleton(CapabilityTag.CPU_GENERAL);
 
-  private final ExecutorService planExecutor = Executors.newSingleThreadExecutor();
   private final ExecutorService pollExecutor = Executors.newSingleThreadExecutor();
   private final Persistency persistency = new Persistency();
   private final OptimizerThread optimizerThread =
@@ -106,24 +113,26 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
 
   @After
   public void shutdownExecutors() {
-    planExecutor.shutdownNow();
     pollExecutor.shutdownNow();
   }
 
   @Test
   public void ineligibleCandidateNeverStartsPlanning() throws Exception {
     DefaultTableRuntime runtime = pendingRuntime();
-    GatedIcebergProcessFactory factory = new GatedIcebergProcessFactory();
-    OptimizingQueue queue = queue(runtime, factory, ignored -> OptimizingOwnership.OWNED);
     disableOptimizing(runtime);
+    GatedIcebergProcessFactory factory = new GatedIcebergProcessFactory();
+    try (OptimizingControlPlaneRuntime controlPlane =
+        controlPlane(factory, ignored -> OptimizingOwnership.OWNED)) {
+      OptimizingGroupCoordinator group = group(controlPlane);
+      controlPlane.attachAndRecover(runtime, group);
 
-    Assert.assertNull(queue.pollTask(optimizerThread, 200L));
-
-    Assert.assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
-    Assert.assertEquals(0L, runtime.getProcessId());
-    Assert.assertEquals(0, factory.getPlannerCreationCount());
-    assertPlanningResourcesReleased(queue);
-    queue.dispose();
+      Assert.assertNull(poll(group, 200L));
+      await(() -> runtime.getOptimizingStatus() == OptimizingStatus.IDLE);
+      Assert.assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
+      Assert.assertEquals(0L, runtime.getProcessId());
+      Assert.assertEquals(0, factory.getPlannerCreationCount());
+      assertPlanningResourcesReleased(controlPlane);
+    }
   }
 
   @Test
@@ -138,20 +147,27 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
               return result;
             })
         .when(runtime)
-        .refresh(Mockito.any());
+        .loadTable();
     GatedIcebergProcessFactory factory = new GatedIcebergProcessFactory();
-    OptimizingQueue queue = queue(runtime, factory, ignored -> OptimizingOwnership.OWNED);
+    try (OptimizingControlPlaneRuntime controlPlane =
+        controlPlane(factory, ignored -> OptimizingOwnership.OWNED)) {
+      OptimizingGroupCoordinator group = group(controlPlane);
+      controlPlane.attachAndRecover(runtime, group);
 
-    Future<TaskRuntime<?>> poll =
-        pollExecutor.submit(() -> queue.pollTask(optimizerThread, POLL_WAIT_MILLIS));
-    Assert.assertTrue(refreshGate.entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
-    disableOptimizing(runtime);
-    refreshGate.release.countDown();
+      Future<OptimizingTask> poll = pollExecutor.submit(() -> poll(group, POLL_WAIT_MILLIS));
+      Assert.assertTrue(refreshGate.entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+      disableOptimizing(runtime);
+      controlPlane.refreshConfiguration(runtime);
+      refreshGate.release.countDown();
 
-    Assert.assertNull(poll.get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
-    Assert.assertEquals(0, factory.getPlannerCreationCount());
-    assertClosedBeforePersistence(runtime, queue);
-    queue.dispose();
+      Assert.assertNull(poll.get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+      await(
+          () ->
+              runtime.getOptimizingStatus() == OptimizingStatus.IDLE
+                  && runtime.getProcessId() == 0L);
+      Assert.assertEquals(0, factory.getPlannerCreationCount());
+      assertClosedBeforePersistence(runtime, controlPlane, group);
+    }
   }
 
   @Test
@@ -160,46 +176,70 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
     Gate planGate = new Gate();
     GatedIcebergProcessFactory factory = new GatedIcebergProcessFactory();
     factory.blockNextPlan(planGate);
-    OptimizingQueue queue = queue(runtime, factory, ignored -> OptimizingOwnership.OWNED);
+    try (OptimizingControlPlaneRuntime controlPlane =
+        controlPlane(factory, ignored -> OptimizingOwnership.OWNED)) {
+      OptimizingGroupCoordinator group = group(controlPlane);
+      controlPlane.attachAndRecover(runtime, group);
 
-    Future<TaskRuntime<?>> poll =
-        pollExecutor.submit(() -> queue.pollTask(optimizerThread, POLL_WAIT_MILLIS));
-    Assert.assertTrue(planGate.entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
-    queue.reconcileTableConfig(runtime);
-    Assert.assertEquals(OptimizingStatus.PLANNING, runtime.getOptimizingStatus());
-    Assert.assertEquals(0L, runtime.getProcessId());
-    disableOptimizing(runtime);
-    planGate.release.countDown();
+      Future<OptimizingTask> poll = pollExecutor.submit(() -> poll(group, POLL_WAIT_MILLIS));
+      Assert.assertTrue(planGate.entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+      Assert.assertEquals(OptimizingStatus.PLANNING, runtime.getOptimizingStatus());
+      Assert.assertEquals(0L, runtime.getProcessId());
+      disableOptimizing(runtime);
+      controlPlane.refreshConfiguration(runtime);
+      planGate.release.countDown();
 
-    Assert.assertNull(poll.get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
-    assertClosedBeforePersistence(runtime, queue);
-    queue.dispose();
+      Assert.assertNull(poll.get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+      await(
+          () ->
+              runtime.getOptimizingStatus() == OptimizingStatus.IDLE
+                  && runtime.getProcessId() == 0L);
+      assertClosedBeforePersistence(runtime, controlPlane, group);
+    }
   }
 
   @Test
   public void revocationAfterPersistenceStrictlyClosesBeforeOffer() throws Exception {
     DefaultTableRuntime runtime = pendingRuntime();
     Gate preOfferGate = new Gate();
-    Function<DefaultTableRuntime, OptimizingOwnership> ownership =
-        blockingPreOfferOwnership(preOfferGate, new AtomicReference<>(OptimizingOwnership.OWNED));
-    OptimizingQueue queue = queue(runtime, new GatedIcebergProcessFactory(), ownership);
+    Mockito.doAnswer(
+            invocation -> {
+              Object view = invocation.getArgument(0);
+              Object result = invocation.callRealMethod();
+              if (view != null) {
+                preOfferGate.entered.countDown();
+                await(preOfferGate.release);
+              }
+              return result;
+            })
+        .when(runtime)
+        .publishManagedProcess(Mockito.any());
+    try (OptimizingControlPlaneRuntime controlPlane =
+        controlPlane(new GatedIcebergProcessFactory(), ignored -> OptimizingOwnership.OWNED)) {
+      OptimizingGroupCoordinator group = group(controlPlane);
+      controlPlane.attachAndRecover(runtime, group);
 
-    Future<TaskRuntime<?>> poll =
-        pollExecutor.submit(() -> queue.pollTask(optimizerThread, POLL_WAIT_MILLIS));
-    Assert.assertTrue(preOfferGate.entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
-    long processId = runtime.getProcessId();
-    Assert.assertTrue(processId > 0L);
-    disableOptimizing(runtime);
-    preOfferGate.release.countDown();
+      Future<OptimizingTask> poll = pollExecutor.submit(() -> poll(group, POLL_WAIT_MILLIS));
+      Assert.assertTrue(preOfferGate.entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+      long processId = runtime.getProcessId();
+      Assert.assertTrue(processId > 0L);
+      disableOptimizing(runtime);
+      controlPlane.refreshConfiguration(runtime);
+      preOfferGate.release.countDown();
 
-    Assert.assertNull(poll.get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
-    Assert.assertEquals(ProcessStatus.CLOSED, persistency.process(processId).getStatus());
-    Assert.assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
-    Assert.assertEquals(0L, runtime.getProcessId());
-    Assert.assertNull(runtime.getOptimizingProcess());
-    Assert.assertTrue(queue.collectTasks().isEmpty());
-    assertPlanningResourcesReleased(queue);
-    queue.dispose();
+      Assert.assertNull(poll.get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+      await(
+          () ->
+              runtime.getOptimizingStatus() == OptimizingStatus.IDLE
+                  && runtime.getProcessId() == 0L
+                  && persistency.process(processId).getStatus() == ProcessStatus.CLOSED);
+      Assert.assertEquals(ProcessStatus.CLOSED, persistency.process(processId).getStatus());
+      Assert.assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
+      Assert.assertEquals(0L, runtime.getProcessId());
+      Assert.assertNull(runtime.getOptimizingProcess());
+      Assert.assertTrue(group.tasks().isEmpty());
+      assertPlanningResourcesReleased(controlPlane);
+    }
   }
 
   @Test
@@ -213,31 +253,36 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
   }
 
   @Test
-  public void transientOwnershipUnknownAfterPersistenceRecoversWhenPlanningCompletes() {
+  public void transientOwnershipUnknownAfterPersistenceRecoversWhenPlanningCompletes()
+      throws Exception {
     DefaultTableRuntime runtime = pendingRuntime();
     AtomicInteger finalFenceAttempts = new AtomicInteger();
-    OptimizingQueue queue =
-        queue(
-            runtime,
+    try (OptimizingControlPlaneRuntime controlPlane =
+        controlPlane(
             new GatedIcebergProcessFactory(),
             ignored -> {
               if (runtime.getProcessId() != 0L && finalFenceAttempts.getAndIncrement() == 0) {
                 return OptimizingOwnership.UNKNOWN;
               }
               return OptimizingOwnership.OWNED;
-            });
+            })) {
+      OptimizingGroupCoordinator group = group(controlPlane);
+      controlPlane.attachAndRecover(runtime, group);
+      await(() -> finalFenceAttempts.get() >= 1 && runtime.getOptimizingProcess() == null);
 
-    // This case includes asynchronous planning and persisted-process recovery. Use the same
-    // bounded wait as the other asynchronous cases; 500 ms can expire during Derby recovery.
-    TaskRuntime<?> recoveredTask =
-        queue.pollTask(optimizerThread, TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
+      long persistedId = persistency.latestProcessId(runtime.getTableIdentifier().getId());
+      Assert.assertTrue(persistedId > 0L);
+      Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(persistedId).getStatus());
 
-    Assert.assertNotNull(recoveredTask);
-    Assert.assertTrue(finalFenceAttempts.get() >= 2);
-    Assert.assertEquals(runtime.getProcessId(), recoveredTask.getTaskId().getProcessId());
-    Assert.assertEquals(
-        ProcessStatus.RUNNING, persistency.process(runtime.getProcessId()).getStatus());
-    queue.dispose();
+      controlPlane.attachAndRecover(runtime, group);
+      OptimizingTask recoveredTask = poll(group, TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
+
+      Assert.assertNotNull(recoveredTask);
+      Assert.assertTrue(finalFenceAttempts.get() >= 2);
+      Assert.assertEquals(runtime.getProcessId(), recoveredTask.getTaskId().getProcessId());
+      Assert.assertEquals(
+          ProcessStatus.RUNNING, persistency.process(runtime.getProcessId()).getStatus());
+    }
   }
 
   @Test
@@ -246,75 +291,80 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
     Gate preOfferGate = new Gate();
     AtomicReference<OptimizingOwnership> ownership =
         new AtomicReference<>(OptimizingOwnership.OWNED);
-    OptimizingQueue queue =
-        queue(
-            runtime,
-            new GatedIcebergProcessFactory(),
-            blockingPreOfferOwnership(preOfferGate, ownership));
+    Mockito.doAnswer(
+            invocation -> {
+              Object view = invocation.getArgument(0);
+              Object result = invocation.callRealMethod();
+              if (view != null && preOfferGate.entered.getCount() > 0) {
+                preOfferGate.entered.countDown();
+                await(preOfferGate.release);
+              }
+              return result;
+            })
+        .when(runtime)
+        .publishManagedProcess(Mockito.any());
+    try (OptimizingControlPlaneRuntime controlPlane =
+        controlPlane(new GatedIcebergProcessFactory(), ignored -> ownership.get())) {
+      OptimizingGroupCoordinator group = group(controlPlane);
+      controlPlane.attachAndRecover(runtime, group);
 
-    Future<TaskRuntime<?>> firstPoll =
-        pollExecutor.submit(() -> queue.pollTask(optimizerThread, POLL_WAIT_MILLIS));
-    Assert.assertTrue(preOfferGate.entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
-    long processId = runtime.getProcessId();
-    Assert.assertTrue(processId > 0L);
-    ownership.set(OptimizingOwnership.UNKNOWN);
-    preOfferGate.release.countDown();
+      Future<OptimizingTask> firstPoll = pollExecutor.submit(() -> poll(group, POLL_WAIT_MILLIS));
+      Assert.assertTrue(preOfferGate.entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+      long processId = runtime.getProcessId();
+      Assert.assertTrue(processId > 0L);
+      ownership.set(OptimizingOwnership.UNKNOWN);
+      preOfferGate.release.countDown();
 
-    Assert.assertNull(firstPoll.get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
-    Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(processId).getStatus());
-    Assert.assertNull(runtime.getOptimizingProcess());
-    Assert.assertTrue(queue.collectTasks().isEmpty());
+      Assert.assertNull(firstPoll.get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+      await(() -> runtime.getOptimizingProcess() == null);
+      Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(processId).getStatus());
+      Assert.assertNull(runtime.getOptimizingProcess());
+      Assert.assertTrue(group.tasks().isEmpty());
 
-    ownership.set(OptimizingOwnership.OWNED);
-    queue.reconcileTableConfig(runtime);
-    queue.reconcileTableConfig(runtime);
+      ownership.set(OptimizingOwnership.OWNED);
+      controlPlane.attachAndRecover(runtime, group);
+      controlPlane.refreshConfiguration(runtime);
 
-    Assert.assertEquals(1, queue.collectTasks().size());
-    TaskRuntime<?> recoveredTask = queue.pollTask(optimizerThread, POLL_WAIT_MILLIS);
-    Assert.assertNotNull(recoveredTask);
-    Assert.assertEquals(processId, recoveredTask.getTaskId().getProcessId());
-    Assert.assertEquals(processId, runtime.getProcessId());
-    Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(processId).getStatus());
-    queue.dispose();
+      Assert.assertEquals(1, group.tasks().size());
+      OptimizingTask recoveredTask = poll(group, POLL_WAIT_MILLIS);
+      Assert.assertNotNull(recoveredTask);
+      Assert.assertEquals(processId, recoveredTask.getTaskId().getProcessId());
+      Assert.assertEquals(processId, runtime.getProcessId());
+      Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(processId).getStatus());
+    }
   }
 
   @Test
   public void ownershipRecoveryNormalizesPlanningWithoutProcessOnOwnershipReconciliation()
       throws Exception {
     DefaultTableRuntime runtime = pendingRuntime();
-    Gate refreshGate = new Gate();
+    Gate planGate = new Gate();
     AtomicReference<OptimizingOwnership> ownership =
         new AtomicReference<>(OptimizingOwnership.OWNED);
-    Mockito.doAnswer(
-            invocation -> {
-              Object result = invocation.callRealMethod();
-              refreshGate.entered.countDown();
-              await(refreshGate.release);
-              return result;
-            })
-        .when(runtime)
-        .refresh(Mockito.any());
-    OptimizingQueue queue =
-        queue(runtime, new GatedIcebergProcessFactory(), ignored -> ownership.get());
+    GatedIcebergProcessFactory factory = new GatedIcebergProcessFactory();
+    factory.blockNextPlan(planGate);
+    try (OptimizingControlPlaneRuntime controlPlane =
+        controlPlane(factory, ignored -> ownership.get())) {
+      OptimizingGroupCoordinator group = group(controlPlane);
+      controlPlane.attachAndRecover(runtime, group);
 
-    Future<TaskRuntime<?>> poll =
-        pollExecutor.submit(() -> queue.pollTask(optimizerThread, POLL_WAIT_MILLIS));
-    Assert.assertTrue(refreshGate.entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
-    ownership.set(OptimizingOwnership.UNKNOWN);
-    refreshGate.release.countDown();
+      Future<OptimizingTask> poll = pollExecutor.submit(() -> poll(group, POLL_WAIT_MILLIS));
+      Assert.assertTrue(planGate.entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+      Assert.assertEquals(OptimizingStatus.PLANNING, runtime.getOptimizingStatus());
+      ownership.set(OptimizingOwnership.UNKNOWN);
+      planGate.release.countDown();
 
-    Assert.assertNull(poll.get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
-    Assert.assertEquals(OptimizingStatus.PLANNING, runtime.getOptimizingStatus());
-    Assert.assertEquals(0L, runtime.getProcessId());
+      Assert.assertNull(poll.get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+      Assert.assertEquals(OptimizingStatus.PLANNING, runtime.getOptimizingStatus());
+      Assert.assertEquals(0L, runtime.getProcessId());
 
-    ownership.set(OptimizingOwnership.OWNED);
-    queue.recoverOwnedTable(runtime);
+      ownership.set(OptimizingOwnership.OWNED);
+      controlPlane.attachAndRecover(runtime, group);
 
-    Assert.assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
-    Assert.assertEquals(0L, runtime.getProcessId());
-    Assert.assertTrue(
-        queue.getSchedulingPolicy().getTableRuntimeMap().containsKey(runtime.getTableIdentifier()));
-    queue.dispose();
+      Assert.assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
+      Assert.assertEquals(0L, runtime.getProcessId());
+      Assert.assertEquals(1L, group.tableCount(OptimizingStatus.IDLE));
+    }
   }
 
   private void assertOwnershipChangeAfterPersistenceDoesNotClose(
@@ -323,27 +373,37 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
     Gate preOfferGate = new Gate();
     AtomicReference<OptimizingOwnership> ownership =
         new AtomicReference<>(OptimizingOwnership.OWNED);
-    OptimizingQueue queue =
-        queue(
-            runtime,
-            new GatedIcebergProcessFactory(),
-            blockingPreOfferOwnership(preOfferGate, ownership));
+    Mockito.doAnswer(
+            invocation -> {
+              Object view = invocation.getArgument(0);
+              Object result = invocation.callRealMethod();
+              if (view != null) {
+                preOfferGate.entered.countDown();
+                await(preOfferGate.release);
+              }
+              return result;
+            })
+        .when(runtime)
+        .publishManagedProcess(Mockito.any());
+    try (OptimizingControlPlaneRuntime controlPlane =
+        controlPlane(new GatedIcebergProcessFactory(), ignored -> ownership.get())) {
+      OptimizingGroupCoordinator group = group(controlPlane);
+      controlPlane.attachAndRecover(runtime, group);
 
-    Future<TaskRuntime<?>> poll =
-        pollExecutor.submit(() -> queue.pollTask(optimizerThread, POLL_WAIT_MILLIS));
-    Assert.assertTrue(preOfferGate.entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
-    long processId = runtime.getProcessId();
-    Assert.assertTrue(processId > 0L);
-    ownership.set(deniedOwnership);
-    preOfferGate.release.countDown();
+      Future<OptimizingTask> poll = pollExecutor.submit(() -> poll(group, POLL_WAIT_MILLIS));
+      Assert.assertTrue(preOfferGate.entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+      long processId = runtime.getProcessId();
+      Assert.assertTrue(processId > 0L);
+      ownership.set(deniedOwnership);
+      preOfferGate.release.countDown();
 
-    Assert.assertNull(poll.get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
-    Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(processId).getStatus());
-    Assert.assertEquals(processId, runtime.getProcessId());
-    Assert.assertNull(runtime.getOptimizingProcess());
-    Assert.assertTrue(queue.collectTasks().isEmpty());
-    assertPlanningResourcesReleased(queue);
-    queue.dispose();
+      Assert.assertNull(poll.get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+      await(() -> runtime.getOptimizingProcess() == null);
+      Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(processId).getStatus());
+      Assert.assertNull(runtime.getOptimizingProcess());
+      Assert.assertTrue(group.tasks().isEmpty());
+      assertPlanningResourcesReleased(controlPlane);
+    }
   }
 
   private DefaultTableRuntime pendingRuntime() {
@@ -351,6 +411,7 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
         (MixedTable) tableService().loadTable(serverTableIdentifier()).originalTable();
     mixedTable
         .updateProperties()
+        .set(TableProperties.SELF_OPTIMIZING_GROUP, GROUP_NAME)
         .set(TableProperties.SELF_OPTIMIZING_MIN_PLAN_INTERVAL, "10")
         .set(TableProperties.SELF_OPTIMIZING_MINOR_TRIGGER_INTERVAL, "10")
         .commit();
@@ -358,12 +419,15 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
     appendData(mixedTable.asUnkeyedTable(), 2);
     DefaultTableRuntime runtime =
         Mockito.spy(getDefaultTableRuntime(serverTableIdentifier().getId()));
-    runtime.refresh(tableService().loadTable(serverTableIdentifier()));
+    optimizingService().controlPlane().detach(runtime);
+    runtime.publishManagedProcess(null);
     ((DefaultTableRuntimeStore) runtime.store()).setRuntimeHandler(null);
+    runtime.refresh(tableService().loadTable(serverTableIdentifier()));
     runtime
         .store()
         .begin()
         .updateStatusCode(ignored -> OptimizingStatus.PENDING.getCode())
+        .updateGroup(ignored -> GROUP_NAME)
         .commit();
     return runtime;
   }
@@ -387,52 +451,53 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
         .commit();
   }
 
-  private OptimizingQueue queue(
-      DefaultTableRuntime runtime,
+  private OptimizingControlPlaneRuntime controlPlane(
       GatedIcebergProcessFactory factory,
       Function<DefaultTableRuntime, OptimizingOwnership> ownershipGuard) {
-    return new OptimizingQueue(
-        catalogManager(),
-        new ResourceGroup.Builder(GROUP_NAME, "local").build(),
-        ignored -> 1,
-        planExecutor,
-        Collections.singletonList(runtime),
-        1,
+    return new OptimizingControlPlaneRuntime(
+        new Configurations(),
         new ProcessFactoryRouter(Collections.singletonList(factory)),
-        ownershipGuard);
+        runtime -> ownershipGuard.apply(runtime) == OptimizingOwnership.OWNED,
+        new TaskTimeoutReaper(60_000L, 60_000L));
   }
 
-  private Function<DefaultTableRuntime, OptimizingOwnership> blockingPreOfferOwnership(
-      Gate gate, AtomicReference<OptimizingOwnership> ownership) {
-    return runtime -> {
-      if (runtime.getProcessId() != 0L) {
-        gate.entered.countDown();
-        await(gate.release);
-      }
-      return ownership.get();
-    };
+  private OptimizingGroupCoordinator group(OptimizingControlPlaneRuntime controlPlane) {
+    ResourceGroup resourceGroup = new ResourceGroup.Builder(GROUP_NAME, "local").build();
+    return controlPlane.createGroup(
+        GROUP_NAME,
+        new OptimizingGroupCoordinator.Config(
+            1, 1, 3, 0, true, SchedulingPolicy.sorterFor(resourceGroup), () -> 1));
   }
 
-  private void assertClosedBeforePersistence(DefaultTableRuntime runtime, OptimizingQueue queue)
+  private OptimizingTask poll(OptimizingGroupCoordinator group, long waitMillis)
+      throws InterruptedException {
+    return group.pollTask(
+        CAPABILITIES,
+        optimizerThread.getToken(),
+        optimizerThread.getThreadId(),
+        TimeUnit.MILLISECONDS.toNanos(waitMillis));
+  }
+
+  private void assertClosedBeforePersistence(
+      DefaultTableRuntime runtime,
+      OptimizingControlPlaneRuntime controlPlane,
+      OptimizingGroupCoordinator group)
       throws Exception {
     Assert.assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
     Assert.assertEquals(0L, runtime.getProcessId());
     Assert.assertNull(runtime.getOptimizingProcess());
-    Assert.assertTrue(queue.collectTasks().isEmpty());
-    assertPlanningResourcesReleased(queue);
+    Assert.assertTrue(group.tasks().isEmpty());
+    assertPlanningResourcesReleased(controlPlane);
   }
 
-  @SuppressWarnings("unchecked")
-  private void assertPlanningResourcesReleased(OptimizingQueue queue) throws Exception {
-    Field planningTablesField = OptimizingQueue.class.getDeclaredField("planningTables");
-    planningTablesField.setAccessible(true);
-    Set<ServerTableIdentifier> planningTables =
-        (Set<ServerTableIdentifier>) planningTablesField.get(queue);
-    Field planningSlotsField = OptimizingQueue.class.getDeclaredField("planningSlots");
-    planningSlotsField.setAccessible(true);
-    Semaphore planningSlots = (Semaphore) planningSlotsField.get(queue);
-    Assert.assertTrue(planningTables.isEmpty());
-    Assert.assertEquals(1, planningSlots.availablePermits());
+  private void assertPlanningResourcesReleased(OptimizingControlPlaneRuntime controlPlane)
+      throws Exception {
+    Assert.assertEquals(1, controlPlane.planning().availableSlots(GROUP_NAME));
+    Method budgetAccessor = controlPlane.planning().getClass().getDeclaredMethod("budget");
+    budgetAccessor.setAccessible(true);
+    PlanningMemoryBudget budget =
+        (PlanningMemoryBudget) budgetAccessor.invoke(controlPlane.planning());
+    Assert.assertEquals(0L, budget.getUsedBytes());
   }
 
   private static void await(CountDownLatch latch) {
@@ -446,14 +511,21 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
     }
   }
 
+  private static void await(BooleanSupplier condition) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS);
+    while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+      Thread.sleep(10L);
+    }
+    Assert.assertTrue("Timed out waiting for control-plane state", condition.getAsBoolean());
+  }
+
   private static class Gate {
     private final CountDownLatch entered = new CountDownLatch(1);
     private final CountDownLatch release = new CountDownLatch(1);
   }
 
   private static class GatedIcebergProcessFactory extends IcebergProcessFactory {
-    private final java.util.concurrent.atomic.AtomicInteger plannerCreationCount =
-        new java.util.concurrent.atomic.AtomicInteger();
+    private final AtomicInteger plannerCreationCount = new AtomicInteger();
     private volatile Gate nextPlanGate;
 
     private void blockNextPlan(Gate gate) {
@@ -493,6 +565,12 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
   private static class Persistency extends PersistentBase {
     private TableProcessMeta process(long processId) {
       return getAs(TableProcessMapper.class, mapper -> mapper.getProcessMeta(processId));
+    }
+
+    private long latestProcessId(long tableId) {
+      List<TableProcessMeta> processes =
+          getAs(TableProcessMapper.class, mapper -> mapper.listProcessMeta(tableId, null, null));
+      return processes.stream().mapToLong(TableProcessMeta::getProcessId).max().orElse(0L);
     }
   }
 }

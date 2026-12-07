@@ -246,6 +246,8 @@ public class AmoroServiceContainer {
         PersistenceFailureReporter.startupScope()) {
       try {
         initializeOptimizingService();
+        initThriftService();
+        startThriftService();
       } catch (Exception failure) {
         PersistenceFailureReporter.record(PersistenceFailureReporter.Phase.STATEMENT, failure);
         scope.check();
@@ -303,8 +305,18 @@ public class AmoroServiceContainer {
       InlineTableExecutors.getInstance().setup(candidateTableService, serviceConfig);
       addHandlerChain(candidateTableService, optimizingService.getTableRuntimeHandler());
       addHandlerChain(candidateTableService, processService.getTableHandlerChain());
-      addHandlerChain(
-          candidateTableService, InlineTableExecutors.getInstance().getOptimizingCommitExecutor());
+      optimizingService
+          .controlPlane()
+          .bindEngines(name -> processService.getExecuteEngines().get(name));
+      processService.bindExternalActionTracker(optimizingService.controlPlane().externalTracker());
+      if (tableManager instanceof DefaultTableManager) {
+        ((DefaultTableManager) tableManager)
+            .bindBlockerChanges(
+                identifier ->
+                    optimizingService
+                        .controlPlane()
+                        .blockerChanged(org.apache.amoro.table.TableIdentifier.of(identifier)));
+      }
       addHandlerChain(
           candidateTableService,
           InlineTableExecutors.getInstance().getProcessDataExpiringExecutor());
@@ -323,11 +335,23 @@ public class AmoroServiceContainer {
           }
         }
       }
+      disposeAfterFailedInitialization(failure);
       throw failure;
     }
+  }
 
-    initThriftService();
-    startThriftService();
+  private void disposeAfterFailedInitialization(Throwable failure) {
+    try {
+      if (tableService == null) {
+        disposeRuntimeServices();
+      } else {
+        disposeOptimizingService();
+      }
+    } catch (Throwable cleanupFailure) {
+      if (cleanupFailure != failure) {
+        failure.addSuppressed(cleanupFailure);
+      }
+    }
   }
 
   void initializeTableService(TableService candidateTableService) {
@@ -436,6 +460,10 @@ public class AmoroServiceContainer {
       this.tableService = null;
       currentTableService.dispose();
     }
+    disposeRuntimeServices();
+  }
+
+  private void disposeRuntimeServices() {
     if (optimizingService != null) {
       LOG.info("Stopping optimizing service...");
       optimizingService.dispose();
@@ -444,6 +472,7 @@ public class AmoroServiceContainer {
     if (processService != null) {
       LOG.info("Stopping process server...");
       processService.dispose();
+      processService = null;
     }
   }
 

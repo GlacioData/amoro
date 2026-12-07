@@ -206,6 +206,11 @@ public final class PaimonPrimaryKeySnapshotAnalysis implements FormatTableAnalys
   }
 
   @Override
+  public long estimatedRetainedBytes() {
+    return 512L + 1024L * Math.max(bucketFacts.size(), pendingInput.getTotalFileCount());
+  }
+
+  @Override
   public TableAnalysisKey key() {
     return key;
   }

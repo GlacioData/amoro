@@ -23,7 +23,7 @@ import org.apache.amoro.server.controlplane.optimizing.ManagedReadyProcessRing.G
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
 
 /** Indexed priority queue or cached custom ranking, maintained under the group lock. */
 final class ManagedReadyTier {
@@ -63,16 +63,16 @@ final class ManagedReadyTier {
     }
   }
 
-  Entry head(Set<Entry> skipped) {
+  Entry head(Map<Long, Long> skippedVersions) {
     if (entries.isEmpty()) {
       return null;
     }
     if (!group.customSorter()) {
       Entry first = entries.get(0);
-      return !skipped.contains(first)
+      return !first.isSkipped(skippedVersions)
           ? first
           : entries.stream()
-              .filter(entry -> !skipped.contains(entry))
+              .filter(entry -> !entry.isSkipped(skippedVersions))
               .min(group.order)
               .orElse(null);
     }
@@ -81,7 +81,10 @@ final class ManagedReadyTier {
       ordered.sort(group.order);
       orderVersion = group.orderVersion;
     }
-    return ordered.stream().filter(entry -> !skipped.contains(entry)).findFirst().orElse(null);
+    return ordered.stream()
+        .filter(entry -> !entry.isSkipped(skippedVersions))
+        .findFirst()
+        .orElse(null);
   }
 
   private void repair(int index) {

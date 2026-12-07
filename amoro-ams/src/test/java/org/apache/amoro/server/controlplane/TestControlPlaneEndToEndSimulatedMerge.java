@@ -50,6 +50,7 @@ import org.apache.amoro.controlplane.spi.TableActionEvaluation;
 import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.formats.paimon.controlplane.PaimonCommitPublicationProbe;
+import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.RewriteFilesInput;
 import org.apache.amoro.optimizing.RewriteFilesOutput;
 import org.apache.amoro.optimizing.RewriteStageTask;
@@ -73,6 +74,7 @@ import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker
 import org.apache.amoro.server.controlplane.scheduler.BoundedAsyncStagePools;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler;
 import org.apache.amoro.server.controlplane.sharding.EpochShardCoordinator;
+import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.NestedSqlSession;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
@@ -117,7 +119,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
-import java.util.function.LongFunction;
 import java.util.zip.CRC32;
 
 class TestControlPlaneEndToEndSimulatedMerge {
@@ -288,10 +289,18 @@ class TestControlPlaneEndToEndSimulatedMerge {
           .thenAnswer(
               call -> {
                 h.assertPinBeforePlan(1);
-                return optimizerPlan(call.getArgument(0), original);
+                ActionPlanContext context = call.getArgument(0);
+                return optimizerPlan(context, original, 9_403L);
               });
       String commitUser = " sim:paimon:bucket-0 ";
-      h.commitToken = pid -> PaimonCommitPublicationProbe.encodeCommitToken(commitUser, pid);
+      when(h.plugin.extractCommitToken(any()))
+          .thenAnswer(
+              call -> {
+                TableActionPlan plan = call.getArgument(0);
+                return Optional.of(
+                    PaimonCommitPublicationProbe.encodeCommitToken(
+                        commitUser, plan.getPlannedProcessId()));
+              });
       when(h.plugin.publicationProbe(TableFormat.PAIMON))
           .thenReturn(new PaimonCommitPublicationProbe());
       when(h.plugin.createCommitter(any()))
@@ -321,6 +330,15 @@ class TestControlPlaneEndToEndSimulatedMerge {
 
       h.start(table, 1);
       long process = h.awaitReady();
+      assertEquals(9_403L, process);
+      assertEquals(process, h.pins.loadOrGetActivePins(h.id.getId()).get(0).getProcessId());
+      assertEquals(OptimizingStatus.MAJOR_OPTIMIZING, h.envelope.getProjectedStatus());
+      assertEquals("MAJOR", h.derby.process(process).getProcessType());
+      assertEquals(
+          OptimizingStatus.MAJOR_OPTIMIZING.getCode(),
+          h.derby
+              .read(TableRuntimeMapper.class, mapper -> mapper.selectRuntime(h.id.getId()))
+              .getStatusCode());
       h.runOptimizer(
           CapabilityTag.CPU_GENERAL, TaskOperation.MERGE, directory.resolve("paimon-bucket0-P2"));
       h.await(() -> h.envelope.getPhase() == ControlPhase.RECONCILING_COMMIT);
@@ -456,6 +474,11 @@ class TestControlPlaneEndToEndSimulatedMerge {
 
   private static TableActionPlan optimizerPlan(ActionPlanContext context, List<Path> fragments)
       throws IOException {
+    return optimizerPlan(context, fragments, context.getProcessId());
+  }
+
+  private static TableActionPlan optimizerPlan(
+      ActionPlanContext context, List<Path> fragments, long processId) throws IOException {
     DataFile[] files = new DataFile[fragments.size()];
     for (int i = 0; i < files.length; i++) {
       Path file = fragments.get(i);
@@ -480,12 +503,13 @@ class TestControlPlaneEndToEndSimulatedMerge {
     return TableActionPlan.optimizerTasks(
         context.getDescriptor(),
         context.getExpectedPinnedVersion(),
-        context.getProcessId(),
+        processId,
         true,
         Collections.singletonList(task),
         null,
         null,
-        0);
+        0,
+        OptimizingType.MAJOR);
   }
 
   private static DataFile dataFile(Path path, int records) throws IOException {
@@ -538,7 +562,6 @@ class TestControlPlaneEndToEndSimulatedMerge {
     private final List<ControlPhase> visited = new CopyOnWriteArrayList<>();
     private final Set<Long> committedReceipts = ConcurrentHashMap.newKeySet();
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
-    private LongFunction<String> commitToken = CommitReceipt::defaultCommitToken;
     private CommitReceiptStore receipts;
     private VersionPinStore pins;
     private ActionLaneStore lanes;
@@ -570,21 +593,7 @@ class TestControlPlaneEndToEndSimulatedMerge {
     }
 
     private void start(AmoroTable<?> table, long epoch) {
-      receipts =
-          new CommitReceiptStore() {
-            @Override
-            public void bindEmpty(long tableId, CommitReceipt receipt, Long expectedShardEpoch) {
-              // Simulate format plan-time identity binding at the durable receipt boundary.
-              super.bindEmpty(
-                  tableId,
-                  CommitReceipt.empty(
-                      receipt.getProcessId(),
-                      receipt.getShardEpoch(),
-                      commitToken.apply(receipt.getProcessId()),
-                      receipt.getUpdatedAt()),
-                  expectedShardEpoch);
-            }
-          };
+      receipts = new CommitReceiptStore();
       pins =
           new VersionPinStore() {
             @Override

@@ -41,6 +41,27 @@ public class TableProcessMeta {
   private volatile long stateVersion;
   private volatile String actionClass;
   private volatile long createTime;
+  private transient Long recoveryTargetSnapshotId;
+  private transient Long recoveryTargetChangeSnapshotId;
+
+  @com.fasterxml.jackson.annotation.JsonIgnore
+  public Long getRecoveryTargetSnapshotId() {
+    return recoveryTargetSnapshotId;
+  }
+
+  public void setRecoveryTargetSnapshotId(Long snapshotId) {
+    recoveryTargetSnapshotId = snapshotId;
+  }
+
+  @com.fasterxml.jackson.annotation.JsonIgnore
+  public Long getRecoveryTargetChangeSnapshotId() {
+    return recoveryTargetChangeSnapshotId;
+  }
+
+  public void setRecoveryTargetChangeSnapshotId(Long snapshotId) {
+    recoveryTargetChangeSnapshotId = snapshotId;
+  }
+
   private volatile long finishTime;
   private volatile String failMessage;
   private volatile Map<String, String> processParameters;

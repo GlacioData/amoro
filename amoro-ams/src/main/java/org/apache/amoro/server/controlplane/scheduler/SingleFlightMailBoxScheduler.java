@@ -69,6 +69,7 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
   private final Condition headChanged = heapLock.newCondition();
   private final IndexedEnvelopeHeap heap = new IndexedEnvelopeHeap();
   private final Map<Long, TableControlEnvelope> registry = new HashMap<>();
+  private final Map<Long, TableControlEnvelope> replacements = new HashMap<>();
   private Thread timedWaiter;
   private boolean closed;
 
@@ -129,6 +130,24 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
     heapLock.lock();
     try {
       return registerUnderLock(envelope);
+    } finally {
+      heapLock.unlock();
+    }
+  }
+
+  /** Schedules a replacement after the detached invocation releases its table ID. */
+  public boolean registerAndWake(TableControlEnvelope envelope) {
+    heapLock.lock();
+    try {
+      if (registerUnderLock(envelope)) {
+        return enqueue(envelope, IDLE, clock.nanoTime());
+      }
+      TableControlEnvelope previous = registry.get(envelope.getTableId());
+      if (closed || previous == null || !previous.isDetached()) {
+        return false;
+      }
+      replacements.put(envelope.getTableId(), envelope);
+      return true;
     } finally {
       heapLock.unlock();
     }
@@ -212,6 +231,11 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
   public boolean detach(long tableId) {
     heapLock.lock();
     try {
+      TableControlEnvelope replacement = replacements.remove(tableId);
+      if (replacement != null) {
+        replacement.compareAndSetMailboxState(IDLE, DETACHED | IDLE);
+        return true;
+      }
       TableControlEnvelope envelope = registry.get(tableId);
       if (envelope == null || envelope.isDetached()) {
         return false;
@@ -352,6 +376,11 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
       } else {
         ControlFailure failure = outcome.getLeft();
         if (failure.isRecoverable()) {
+          LOG.debug(
+              "Retrying reconcile for table {}: {}",
+              envelope.getTableId(),
+              failure,
+              failure.getCause());
           delay = retryDelay(envelope);
         } else {
           LOG.warn(
@@ -363,7 +392,14 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
         }
       }
     } catch (TerminalState terminal) {
-      detach(envelope.getTableId());
+      heapLock.lock();
+      try {
+        if (!envelope.isDetached()) {
+          detachUnderLock(envelope);
+        }
+      } finally {
+        heapLock.unlock();
+      }
     } catch (RuntimeException failure) {
       LOG.debug("Transient reconcile failure for table {}", envelope.getTableId(), failure);
       delay = retryDelay(envelope);
@@ -388,6 +424,10 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
         if ((bits & DETACHED) != 0) {
           envelope.compareAndSetMailboxState(bits, DETACHED | IDLE);
           registry.remove(envelope.getTableId());
+          TableControlEnvelope replacement = replacements.remove(envelope.getTableId());
+          if (replacement != null && registerUnderLock(replacement)) {
+            enqueue(replacement, IDLE, clock.nanoTime());
+          }
           return;
         }
         long nextDelay = honorDirty && (bits & DIRTY_WAKEUP) != 0 ? 0 : delay;
@@ -402,6 +442,16 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
     } finally {
       heapLock.unlock();
     }
+  }
+
+  public boolean isCurrentWorkerThread() {
+    Thread current = Thread.currentThread();
+    for (Thread worker : workers) {
+      if (worker == current) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public int envelopeCount() {
@@ -441,6 +491,7 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
         } while (!envelope.compareAndSetMailboxState(bits, DETACHED | (bits & RUNNING)));
       }
       registry.clear();
+      replacements.clear();
       envelopeCount = 0;
       headChanged.signalAll();
     } finally {
@@ -533,6 +584,10 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
 
     public TransitionResult transition() {
       return transition;
+    }
+
+    public long nextDelayNanos() {
+      return nextDelayNanos;
     }
   }
 }

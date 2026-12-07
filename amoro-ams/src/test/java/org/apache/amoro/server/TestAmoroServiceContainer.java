@@ -43,6 +43,7 @@ import org.apache.amoro.server.persistence.PersistenceFailureReporter;
 import org.apache.amoro.server.persistence.PersistenceUnavailableDuringStartupException;
 import org.apache.amoro.server.process.ProcessService.ExecuteEngineManager;
 import org.apache.amoro.server.process.TableProcessFactoryManager;
+import org.apache.amoro.server.resource.OptimizerManager;
 import org.apache.amoro.server.scheduler.inline.InlineTableExecutors;
 import org.apache.amoro.server.table.DefaultTableService;
 import org.apache.amoro.server.table.TableManager;
@@ -276,6 +277,11 @@ public class TestAmoroServiceContainer {
         .build()
         .bind(container)
         .set(new Configurations());
+    DynFields.builder()
+        .hiddenImpl(AmoroServiceContainer.class, "optimizerManager")
+        .build()
+        .bind(container)
+        .set(mock(OptimizerManager.class));
     doCallRealMethod().when(container).getTableService();
     doCallRealMethod().when(container).initializeOptimizingService();
     doCallRealMethod().when(container).initializeTableService(org.mockito.ArgumentMatchers.any());

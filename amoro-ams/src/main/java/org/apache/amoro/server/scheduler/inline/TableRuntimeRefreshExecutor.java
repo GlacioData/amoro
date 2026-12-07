@@ -115,10 +115,18 @@ public class TableRuntimeRefreshExecutor extends PeriodicTableScheduler {
                   : snapshotChanged);
 
       boolean hasOptimizingDemand = false;
-      if (shouldEvaluate) {
+      if (shouldEvaluate && (!defaultTableRuntime.hasManagedLifecycle() || tableSummaryOnly)) {
         hasOptimizingDemand =
             defaultTableRuntime.evaluatePendingInputAndTransition(
                 table, maxPendingPartitions, healthNeedsEvaluation);
+      } else if (defaultTableRuntime.hasManagedLifecycle()
+          && optimizingConfig.isEnabled()
+          && (shouldEvaluate || defaultTableRuntime.isManagedEvaluationDeadlineDue())) {
+        if (shouldEvaluate) {
+          defaultTableRuntime.requestManagedEvaluationAndAwait(30_000L);
+        } else {
+          defaultTableRuntime.requestManagedEvaluation();
+        }
       } else {
         logger.debug(
             "{} has no new table analysis input", defaultTableRuntime.getTableIdentifier());
@@ -135,7 +143,7 @@ public class TableRuntimeRefreshExecutor extends PeriodicTableScheduler {
         // Preserve the previous result in that case so a pending table is not mistaken for
         // healthy. Legacy formats without an analysis key retain the original false-on-skip
         // behavior.
-        if (shouldEvaluate || !keyBasedEvaluation) {
+        if (!defaultTableRuntime.hasManagedLifecycle() && (shouldEvaluate || !keyBasedEvaluation)) {
           defaultTableRuntime.setLatestEvaluatedNeedOptimizing(hasOptimizingDemand);
         }
         long newInterval = getAdaptiveExecutingInterval(defaultTableRuntime);

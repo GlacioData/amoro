@@ -128,6 +128,12 @@ public class ActiveBlockerCache {
     state.updateAndGet(prev -> new CacheState(prev.generation + 1L, null));
   }
 
+  public void invalidate(TableIdentifier tableIdentifier) {
+    Objects.requireNonNull(tableIdentifier, "tableIdentifier");
+    // The snapshot is loaded as a unit, so invalidate all rows atomically.
+    invalidate();
+  }
+
   public long getTtlMillis() {
     return ttlMillis;
   }

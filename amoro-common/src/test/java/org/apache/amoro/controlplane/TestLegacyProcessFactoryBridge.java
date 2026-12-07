@@ -97,6 +97,26 @@ import java.util.function.Function;
 public class TestLegacyProcessFactoryBridge {
 
   @Test
+  void retainsUnlimitedInputSentinelsInPlanContext() {
+    StubTable table = new StubTable(TableFormat.PAIMON, "42", 1000L);
+    StubTableRuntime runtime =
+        new StubTableRuntime(
+            ServerTableIdentifier.of(22L, "cat", "db", "unlimited", TableFormat.PAIMON), table);
+    ActionDescriptor action =
+        ActionDescriptor.builder(
+                TableActionClass.REWRITE_DATA, "rewrite-data", ActionUrgency.REWRITE)
+            .build();
+    for (long unlimited : new long[] {-1, 0}) {
+      assertEquals(
+          unlimited,
+          ActionPlanContext.builder(runtime, action)
+              .maxInputSizePerThread(unlimited)
+              .build()
+              .getMaxInputSizePerThread());
+    }
+  }
+
+  @Test
   void planWithoutPinUsesUnknownRetentionOrder() {
     StubTable table = new StubTable(TableFormat.PAIMON, "42", 1000L);
     StubTableRuntime runtime =
@@ -290,6 +310,7 @@ public class TestLegacyProcessFactoryBridge {
     assertTrue(plan.isReady());
     assertEquals(ExecutionMode.OPTIMIZER_TASKS, plan.getMode());
     assertEquals(99L, plan.getPlannedProcessId());
+    assertEquals(planner.getOptimizingType(), plan.getOptimizingType());
     assertEquals(987L, plan.getPinnedVersion().getRetentionOrderMillis());
     assertTrue(plan.isRequiresCentralCommit());
     assertEquals(1, plan.getTasks().size());

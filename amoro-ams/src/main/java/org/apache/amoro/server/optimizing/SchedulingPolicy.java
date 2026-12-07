@@ -121,12 +121,23 @@ public class SchedulingPolicy {
   }
 
   private Comparator<DefaultTableRuntime> createSorterByPolicy() {
-    if (sorterFactoryCache.get(policyName) != null) {
-      SorterFactory sorterFactory = sorterFactoryCache.get(policyName);
-      return sorterFactory.createComparator();
-    } else {
-      throw new IllegalArgumentException("Unsupported scheduling policy: " + policyName);
+    return requireSorter(policyName).createComparator();
+  }
+
+  public static SorterFactory sorterFor(ResourceGroup group) {
+    String name =
+        Optional.ofNullable(group.getProperties())
+            .orElseGet(Collections::emptyMap)
+            .getOrDefault(SCHEDULING_POLICY_PROPERTY_NAME, QuotaOccupySorter.IDENTIFIER);
+    return requireSorter(name);
+  }
+
+  private static SorterFactory requireSorter(String name) {
+    SorterFactory sorter = sorterFactoryCache.get(name);
+    if (sorter == null) {
+      throw new IllegalArgumentException("Unsupported scheduling policy: " + name);
     }
+    return sorter;
   }
 
   private void fillSkipSet(

@@ -24,10 +24,22 @@ import org.apache.amoro.controlplane.spi.CommitReceipt;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.exceptions.AlreadyExistsException;
+import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
+import org.apache.iceberg.exceptions.NotFoundException;
+import org.apache.iceberg.exceptions.ValidationException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.ArrayDeque;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
 
 /**
  * Strictly read-only {@link CommitPublicationProbe} for Apache Iceberg tables.
@@ -47,6 +59,41 @@ public final class IcebergCommitPublicationProbe implements CommitPublicationPro
   /** Snapshot summary key recording the fenced deterministic {@link CommitReceipt} token. */
   public static final String COMMIT_TOKEN_SUMMARY_KEY =
       IcebergSnapshotProbeSupport.COMMIT_TOKEN_SUMMARY_KEY;
+
+  @Override
+  public boolean isDefinitelyNotPublished(Exception failure) {
+    return CommitPublicationProbe.super.isDefinitelyNotPublished(failure)
+        || definitelyNotPublished(failure);
+  }
+
+  public static boolean definitelyNotPublished(Throwable failure) {
+    boolean rejected = false;
+    Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+    ArrayDeque<Throwable> pending = new ArrayDeque<>();
+    pending.add(failure);
+    while (!pending.isEmpty()) {
+      Throwable cause = pending.removeFirst();
+      if (!seen.add(cause)) {
+        continue;
+      }
+      if (cause instanceof CommitStateUnknownException
+          || cause instanceof IOException
+          || cause instanceof UncheckedIOException) {
+        return false;
+      }
+      rejected |=
+          cause instanceof CommitFailedException
+              || cause instanceof ValidationException
+              || cause instanceof AlreadyExistsException
+              || cause instanceof NotFoundException
+              || cause instanceof IllegalArgumentException;
+      if (cause.getCause() != null) {
+        pending.add(cause.getCause());
+      }
+      Collections.addAll(pending, cause.getSuppressed());
+    }
+    return rejected;
+  }
 
   @Override
   public ProbeOutcome probe(AmoroTable<?> table, CommitReceipt receipt) {

@@ -18,11 +18,15 @@
 
 package org.apache.amoro.server.table;
 
+import org.apache.amoro.AmoroTable;
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
 import org.apache.amoro.config.TableConfiguration;
 import org.apache.amoro.exception.PersistenceException;
+import org.apache.amoro.metrics.MetricRegistry;
+import org.apache.amoro.optimizing.OptimizingType;
+import org.apache.amoro.server.optimizing.OptimizingProcess;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.persistence.NestedSqlSession;
 import org.apache.amoro.server.persistence.PersistentBase;
@@ -33,6 +37,7 @@ import org.apache.amoro.server.persistence.mapper.TableMetaMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Lists;
 import org.apache.amoro.table.StateKey;
+import org.apache.amoro.table.TableProperties;
 import org.apache.amoro.table.TableRuntimeStore;
 import org.junit.Assert;
 import org.junit.jupiter.api.AfterEach;
@@ -70,6 +75,139 @@ public class TestDefaultTableRuntimeStore {
   @BeforeAll
   static void initializeDerby() {
     new DerbyPersistence();
+  }
+
+  @Test
+  void ownerReadsUseOnlyCommittedMemoryAndCompletionDetachesAfterCommit() {
+    AtomicInteger databaseSessions = new AtomicInteger();
+    DefaultTableRuntimeStore store = newOptimizingStore();
+    DefaultTableRuntime runtime =
+        new DefaultTableRuntime(store, () -> null) {
+          @Override
+          protected NestedSqlSession beginSession() {
+            databaseSessions.incrementAndGet();
+            return super.beginSession();
+          }
+        };
+    OptimizingProcess process = Mockito.mock(OptimizingProcess.class);
+    Mockito.when(process.getProcessId()).thenReturn(41L);
+    Mockito.when(process.getOptimizingType()).thenReturn(OptimizingType.MINOR);
+    persistence.transaction(
+        () -> {
+          Assert.assertTrue(runtime.tryAcquireProcessOwner(41L));
+          Assert.assertEquals(0L, runtime.getProcessId());
+        });
+    Assert.assertEquals(41L, runtime.getProcessId());
+    runtime.attachRecoveredProcess(process);
+
+    int sessionsAfterLoad = databaseSessions.get();
+    for (int read = 0; read < 100; read++) {
+      Assert.assertEquals(41L, runtime.getProcessId());
+    }
+    Assert.assertEquals(sessionsAfterLoad, databaseSessions.get());
+    Assert.assertEquals(
+        41L, new DefaultTableRuntime(newOptimizingStore(), () -> null).getProcessId());
+
+    Assert.assertThrows(
+        PersistenceException.class,
+        () ->
+            persistence.transaction(
+                () -> {
+                  runtime.completeProcessStrict(process, true);
+                  Assert.assertSame(process, runtime.getOptimizingProcess());
+                  Assert.assertEquals(41L, runtime.getProcessId());
+                  throw new IllegalStateException("force rollback");
+                }));
+    Assert.assertSame(process, runtime.getOptimizingProcess());
+    Assert.assertEquals(41L, runtime.getProcessId());
+
+    persistence.transaction(
+        () -> {
+          runtime.completeProcessStrict(process, true);
+          Assert.assertSame(process, runtime.getOptimizingProcess());
+          Assert.assertEquals(41L, runtime.getProcessId());
+        });
+    Assert.assertNull(runtime.getOptimizingProcess());
+    Assert.assertEquals(0L, runtime.getProcessId());
+    Assert.assertThrows(
+        OptimizingOwnerConflictException.class, () -> runtime.completeProcessStrict(process, true));
+  }
+
+  @Test
+  void quotaReadToleratesConcurrentProcessDetachment() throws Exception {
+    DefaultTableRuntime runtime = new DefaultTableRuntime(newOptimizingStore(), () -> null);
+    OptimizingProcess process = Mockito.mock(OptimizingProcess.class);
+    java.util.concurrent.ExecutorService executor =
+        java.util.concurrent.Executors.newSingleThreadExecutor();
+    try {
+      java.util.concurrent.Future<?> changes =
+          executor.submit(
+              () -> {
+                for (int index = 0; index < 10000; index++) {
+                  runtime.publishManagedProcess(process);
+                  runtime.publishManagedProcess(null);
+                }
+              });
+      for (int index = 0; index < 10000; index++) {
+        Assert.assertEquals(0, runtime.calculateQuotaOccupy(() -> 1), 0);
+      }
+      changes.get(5, java.util.concurrent.TimeUnit.SECONDS);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  void groupMetricsFollowTheCommittedNewGroup() {
+    DefaultTableRuntime runtime = new DefaultTableRuntime(newOptimizingStore(), () -> null);
+    MetricRegistry registry = new MetricRegistry();
+    runtime.registerMetric(registry);
+    AmoroTable<?> table = Mockito.mock(AmoroTable.class);
+    Mockito.when(table.properties())
+        .thenReturn(Collections.singletonMap(TableProperties.SELF_OPTIMIZING_GROUP, "new"));
+    try {
+      assertOptimizingGroupMetric(registry, "default");
+      Assert.assertThrows(
+          PersistenceException.class,
+          () ->
+              persistence.transaction(
+                  () -> {
+                    runtime.refresh(table);
+                    assertOptimizingGroupMetric(registry, "default");
+                    throw new IllegalStateException("force rollback");
+                  }));
+      assertOptimizingGroupMetric(registry, "default");
+      persistence.transaction(
+          () -> {
+            runtime.refresh(table);
+            assertOptimizingGroupMetric(registry, "default");
+          });
+      assertOptimizingGroupMetric(registry, "new");
+
+      long committedVersion = persistence.runtime(tableIdentifier.getId()).getStateVersion();
+      runtime.refresh(table);
+      Assert.assertEquals(
+          committedVersion, persistence.runtime(tableIdentifier.getId()).getStateVersion());
+    } finally {
+      runtime.unregisterMetric();
+    }
+  }
+
+  private DefaultTableRuntimeStore newOptimizingStore() {
+    List<StateKey<?>> keys = new ArrayList<>(DefaultTableRuntime.REQUIRED_STATES);
+    keys.add(DefaultTableRuntime.DEFAULT_PENDING_INPUT_KEY);
+    return new DefaultTableRuntimeStore(
+        tableIdentifier, meta, keys, persistence.allState(tableIdentifier.getId()));
+  }
+
+  private static void assertOptimizingGroupMetric(MetricRegistry registry, String group) {
+    List<String> groups =
+        registry.getMetrics().keySet().stream()
+            .filter(
+                k -> k.getDefine().equals(TableOptimizingMetrics.TABLE_OPTIMIZING_STATUS_IN_IDLE))
+            .map(k -> k.valueOfTag("group"))
+            .collect(Collectors.toList());
+    Assert.assertEquals(Collections.singletonList(group), groups);
   }
 
   @Test

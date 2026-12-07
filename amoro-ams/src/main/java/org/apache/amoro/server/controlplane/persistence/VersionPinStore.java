@@ -76,6 +76,31 @@ public class VersionPinStore extends VersionedRuntimeStateStore<List<VersionPin>
         });
   }
 
+  /** Rebinds the planning pins to the process returned by the format without a retention gap. */
+  public void transferPins(long tableId, long planningId, long processId, long epoch) {
+    if (planningId == processId) {
+      return;
+    }
+    mutate(
+        tableId,
+        epoch,
+        pins ->
+            Collections.unmodifiableList(
+                pins.stream()
+                    .map(
+                        pin ->
+                            pin.getProcessId() == planningId
+                                ? VersionPin.of(
+                                    processId,
+                                    pin.getActionClass(),
+                                    pin.getVersionDomain(),
+                                    pin.getPinnedVersionId(),
+                                    pin.getRetentionOrderMillis(),
+                                    pin.getPinnedAt())
+                                : pin)
+                    .collect(Collectors.toList())));
+  }
+
   public OptionalLong minRetentionOrderMillis(long tableId, String domain) {
     return loadOrGetActivePins(tableId).stream()
         .filter(pin -> pin.getVersionDomain().equals(domain))

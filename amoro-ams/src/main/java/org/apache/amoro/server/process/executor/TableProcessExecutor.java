@@ -24,7 +24,6 @@ import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.ProcessStatusInfo;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.process.TableProcessStore;
-import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.shade.guava32.com.google.common.annotations.VisibleForTesting;
 import org.apache.amoro.shade.guava32.com.google.common.base.Strings;
 import org.slf4j.Logger;
@@ -34,31 +33,36 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
- * Runnable executor that submits and tracks a {@link TableProcess} on a given {@link
- * ExecuteEngine}. It polls status until terminal and triggers state transitions and callbacks.
+ * Submits and tracks a {@link TableProcess} on an {@link ExecuteEngine}. Each status probe runs in
+ * a scheduled step and releases its worker before the next poll.
  */
-public class TableProcessExecutor extends PersistentBase implements Runnable {
+public final class TableProcessExecutor {
   private static final Logger LOG = LoggerFactory.getLogger(TableProcessExecutor.class);
 
   private static final long DEFAULT_POLL_INTERVAL_MS = 5000L;
   private static final String TRACK_URI_SUMMARY_KEY = "trackUri";
-  public ExecuteEngine executeEngine;
-  protected TableProcess tableProcess;
+  private final ExecuteEngine executeEngine;
+  private final TableProcess tableProcess;
+  private final ScheduledExecutorService scheduler;
   private final TableProcessStore store;
   private final long pollIntervalMs;
   private Runnable finishedCallback;
+  private ScheduledFuture<?> scheduledStep;
+  private volatile boolean stopped;
+  private String externalProcessIdentifier;
+  private String latestTrackUri = "";
 
-  /**
-   * Construct an executor for a table process.
-   *
-   * @param tableProcess table process
-   * @param executeEngine execute engine
-   */
   public TableProcessExecutor(
-      TableProcess tableProcess, TableProcessStore store, ExecuteEngine executeEngine) {
-    this(tableProcess, store, executeEngine, DEFAULT_POLL_INTERVAL_MS);
+      TableProcess tableProcess,
+      TableProcessStore store,
+      ExecuteEngine executeEngine,
+      ScheduledExecutorService scheduler) {
+    this(tableProcess, store, executeEngine, scheduler, DEFAULT_POLL_INTERVAL_MS);
   }
 
   @VisibleForTesting
@@ -66,93 +70,103 @@ public class TableProcessExecutor extends PersistentBase implements Runnable {
       TableProcess tableProcess,
       TableProcessStore store,
       ExecuteEngine executeEngine,
+      ScheduledExecutorService scheduler,
       long pollIntervalMs) {
     this.tableProcess = tableProcess;
     this.executeEngine = executeEngine;
     this.store = store;
+    this.scheduler = scheduler;
     this.pollIntervalMs = pollIntervalMs;
   }
 
-  /** Submit or recover the process to engine, poll status and update store. */
-  @Override
-  public void run() {
-    String externalProcessIdentifier = null;
-    boolean submittedInCurrentRun = false;
-    ProcessStatus status;
-    String message = "";
-    String latestTrackUri = "";
-    ProcessStatusInfo statusInfo = ProcessStatusInfo.of(ProcessStatus.UNKNOWN);
+  public synchronized void start() {
+    if (scheduledStep == null && !stopped) {
+      scheduledStep = scheduler.schedule(() -> advance(true), 0, TimeUnit.MILLISECONDS);
+    }
+  }
 
-    if (isTableProcessCanceling(store.getStatus())) {
-      LOG.info(
-          "Table process {} with identifier {} may have been in canceling, exit submit process.",
-          store.getProcessId(),
-          externalProcessIdentifier);
+  public synchronized void stop() {
+    stopped = true;
+    if (scheduledStep != null) {
+      // A submission already in flight still needs to persist its external identifier.
+      scheduledStep.cancel(!Strings.isNullOrEmpty(store.getExternalProcessIdentifier()));
+    }
+  }
+
+  private synchronized void schedulePoll() {
+    if (!stopped) {
+      scheduledStep =
+          scheduler.schedule(() -> advance(false), pollIntervalMs, TimeUnit.MILLISECONDS);
+    }
+  }
+
+  private void advance(boolean firstPoll) {
+    if (stopped || isTableProcessCanceling(store.getStatus())) {
       return;
     }
 
+    ProcessStatus status;
+    String message;
     try {
-      if (store.getStatus() == ProcessStatus.UNKNOWN
-          || store.getStatus() == ProcessStatus.PENDING
-          || Strings.isNullOrEmpty(store.getExternalProcessIdentifier())) {
-        externalProcessIdentifier = executeEngine.submitTableProcess(tableProcess);
-        submittedInCurrentRun = true;
-        LOG.info(
-            "Submit table process {} to engine {} success, external process identifier is {}",
-            store.getProcessId(),
-            executeEngine.engineType(),
-            externalProcessIdentifier);
-      } else {
-        externalProcessIdentifier = store.getExternalProcessIdentifier();
-      }
-
-      validateIdentifier(externalProcessIdentifier);
-
-      if (submittedInCurrentRun && !persistSubmittedState(externalProcessIdentifier)) {
-        LOG.error(
-            "Failed to persist external process identifier {} for process {} after submit, stop polling.",
-            externalProcessIdentifier,
-            store.getProcessId());
-        runFinishedCallback();
+      if (firstPoll && !prepareProcess()) {
+        if (!stopped) {
+          runFinishedCallback();
+        }
         return;
       }
-
-      statusInfo = executeEngine.getStatusInfo(externalProcessIdentifier);
+      if (stopped || isTableProcessCanceling(store.getStatus())) {
+        return;
+      }
+      ProcessStatusInfo statusInfo = executeEngine.getStatusInfo(externalProcessIdentifier);
       status = statusInfo.getStatus();
       latestTrackUri = latestTrackUri(latestTrackUri, statusInfo);
-
-      while (isTableProcessExecuting(status)) {
-        if (isTableProcessCanceling(store.getStatus())) {
-          LOG.info(
-              "Table process {} with identifier {} may have been in canceling, exit submit process.",
-              store.getProcessId(),
-              externalProcessIdentifier);
-          return;
-        }
-        try {
-          Thread.sleep(pollIntervalMs);
-        } catch (InterruptedException e) {
-          throw e;
-        }
-        statusInfo = executeEngine.getStatusInfo(externalProcessIdentifier);
-        status = statusInfo.getStatus();
-        latestTrackUri = latestTrackUri(latestTrackUri, statusInfo);
+      if (!firstPoll) {
         persistRunningStatusIfNecessary(status, externalProcessIdentifier);
       }
-      message = statusInfo.getMessage();
-    } catch (Throwable t) {
-      if (t instanceof InterruptedException) {
-        LOG.info(
-            "Table process {} with identifier {} may have been interrupted by process service disposing, exit submit process.",
-            store.getProcessId(),
-            externalProcessIdentifier);
+      if (isTableProcessExecuting(status)) {
+        schedulePoll();
         return;
-      } else {
-        status = ProcessStatus.FAILED;
-        message = buildFailureMessage(t);
       }
+      message = statusInfo.getMessage();
+    } catch (Throwable failure) {
+      if (failure instanceof InterruptedException || stopped || scheduler.isShutdown()) {
+        return;
+      }
+      status = ProcessStatus.FAILED;
+      message = buildFailureMessage(failure);
+    }
+    if (!stopped && !isTableProcessCanceling(store.getStatus())) {
+      finish(status, message);
+    }
+  }
+
+  private boolean prepareProcess() {
+    externalProcessIdentifier = store.getExternalProcessIdentifier();
+    ProcessStatus status = store.getStatus();
+    if (status != ProcessStatus.UNKNOWN
+        && status != ProcessStatus.PENDING
+        && !Strings.isNullOrEmpty(externalProcessIdentifier)) {
+      return true;
     }
 
+    externalProcessIdentifier = executeEngine.submitTableProcess(tableProcess);
+    validateIdentifier(externalProcessIdentifier);
+    LOG.info(
+        "Submit table process {} to engine {} success, external process identifier is {}",
+        store.getProcessId(),
+        executeEngine.engineType(),
+        externalProcessIdentifier);
+    if (persistSubmittedState(externalProcessIdentifier)) {
+      return true;
+    }
+    LOG.error(
+        "Failed to persist external process identifier {} for process {} after submit, stop polling.",
+        externalProcessIdentifier,
+        store.getProcessId());
+    return false;
+  }
+
+  private void finish(ProcessStatus status, String message) {
     LOG.info("The process {} is finished with status {}", tableProcess, status);
     if (status == ProcessStatus.KILLED) {
       store.tryTransitState(

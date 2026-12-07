@@ -24,54 +24,37 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import org.apache.amoro.api.OptimizingTaskId;
+import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionInput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionOutput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionTask;
 import org.apache.amoro.optimizing.MetricsSummary;
+import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.RewriteFilesInput;
 import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.optimizing.TaskMetricsSummary;
-import org.apache.amoro.process.StagedTaskDescriptor;
+import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
+import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcess;
+import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcessView;
+import org.apache.amoro.server.controlplane.optimizing.ManagedTask;
+import org.apache.amoro.server.controlplane.optimizing.PlanningMemoryBudget;
+import org.apache.amoro.server.controlplane.optimizing.QuotaLedger;
 import org.apache.amoro.utils.SerializationUtil;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 
-/**
- * Multi-format regression guard around the C2 generalization of {@link OptimizingQueue}.
- *
- * <p>The production surface we are pinning down:
- *
- * <ul>
- *   <li>{@code StagedTaskDescriptor#toMetricsSummary()} works for both Iceberg ({@link
- *       RewriteStageTask}) and Paimon ({@link PaimonCompactionTask}) without the caller needing to
- *       know the concrete subclass.
- *   <li>{@link MetricsSummary#aggregate(List)} accepts a mixed list of {@link TaskMetricsSummary}
- *       instances (Iceberg {@code MetricsSummary} + Paimon adapter) without throwing {@link
- *       ClassCastException} and merges the numbers.
- *   <li>{@code OptimizingQueue.TableOptimizingProcess#taskMap} / {@code taskQueue} are now typed
- *       over {@code StagedTaskDescriptor<?,?,?>} — reflected on directly so a future regression
- *       that re-narrows the type back to {@code RewriteStageTask} fails fast here instead of at
- *       runtime on a Paimon plan.
- * </ul>
- *
- * <p>The test is intentionally light — no AMS bootstrap, no mappers, no persistence. Full
- * OptimizingQueue lifecycle coverage stays in {@code TestOptimizingQueue}; this class only guards
- * the multi-format contract.
- */
-@DisplayName("OptimizingQueue multi-format generics")
-class TestOptimizingQueueMultiFormat {
-
-  // ---------- Scenario 1: Iceberg regression guard -----------------------------------------------
+/** Verifies format-neutral task metrics and the process view consumed by the dashboard. */
+class TestManagedProcessMultiFormat {
 
   @Test
   @DisplayName("Iceberg RewriteStageTask.toMetricsSummary() returns the backing MetricsSummary")
@@ -153,11 +136,6 @@ class TestOptimizingQueueMultiFormat {
     RewriteStageTask iceberg = icebergTask();
     PaimonCompactionTask paimon = paimonTaskWithOutput(7, 2);
 
-    // Order intentionally mixes an Iceberg MetricsSummary (which also implements
-    // TaskMetricsSummary)
-    // with a Paimon adapter. Prior to C2, OptimizingQueue collapsed the stream through a
-    // RewriteStageTask-typed reference — the equivalent call now flows through
-    // StagedTaskDescriptor::toMetricsSummary and must accept both.
     MetricsSummary aggregated =
         MetricsSummary.aggregate(
             Arrays.asList(iceberg.toMetricsSummary(), paimon.toMetricsSummary()));
@@ -169,39 +147,34 @@ class TestOptimizingQueueMultiFormat {
     assertEquals(2, aggregated.getNewDataFileCnt());
   }
 
-  // ---------- Queue-level generic pinning --------------------------------------------------------
-
   @Test
-  @DisplayName(
-      "TableOptimizingProcess.taskMap + taskQueue are now widened to StagedTaskDescriptor<?,?,?>")
-  void queueInternalsAreGenericallyWidened() throws Exception {
-    Class<?> processClass =
-        Class.forName("org.apache.amoro.server.optimizing.OptimizingQueue$TableOptimizingProcess");
-
-    Field taskMap = processClass.getDeclaredField("taskMap");
-    Field taskQueue = processClass.getDeclaredField("taskQueue");
-
-    // The generic signature string should no longer mention RewriteStageTask — if it does, someone
-    // regressed the C2 widening. Checking the generic signature instead of the erased type avoids
-    // relying on reflection for parameterized types in a way that can silently pass with raw Map.
-    String taskMapSig = taskMap.getGenericType().getTypeName();
-    String taskQueueSig = taskQueue.getGenericType().getTypeName();
-
-    assertTrue(
-        taskMapSig.contains("StagedTaskDescriptor"),
-        "taskMap generic should reference StagedTaskDescriptor, got: " + taskMapSig);
-    assertTrue(
-        taskQueueSig.contains("StagedTaskDescriptor"),
-        "taskQueue generic should reference StagedTaskDescriptor, got: " + taskQueueSig);
-    assertTrue(
-        !taskMapSig.contains("RewriteStageTask"),
-        "taskMap must not be narrowed to RewriteStageTask, got: " + taskMapSig);
-    assertTrue(
-        !taskQueueSig.contains("RewriteStageTask"),
-        "taskQueue must not be narrowed to RewriteStageTask, got: " + taskQueueSig);
+  void managedProcessViewAggregatesBothDescriptorTypes() {
+    ManagedTask iceberg =
+        new ManagedTask(new TaskRuntime<>(new OptimizingTaskId(10L, 1), icebergTask()), 0, 0, 0);
+    ManagedTask paimon =
+        new ManagedTask(
+            new TaskRuntime<>(new OptimizingTaskId(10L, 2), paimonTaskWithOutput(7, 2)), 0, 0, 0);
+    TableControlEnvelope envelope = new TableControlEnvelope(1L, (byte) 0);
+    ManagedOptimizingProcess process =
+        new ManagedOptimizingProcess(
+            envelope,
+            10L,
+            TableActionClass.REWRITE_DATA,
+            OptimizingType.MINOR,
+            CapabilityTag.CPU_GENERAL,
+            false,
+            false,
+            new QuotaLedger(),
+            new PlanningMemoryBudget(1024),
+            Arrays.asList(iceberg, paimon),
+            null);
+    ManagedOptimizingProcessView view =
+        new ManagedOptimizingProcessView(process, 1L, -1L, 0L, () -> {});
+    Map<String, String> summary = view.getSummary().summaryAsMap(false);
+    assertEquals("7", summary.get(MetricsSummary.INPUT_DATA_FILES));
+    assertEquals("2", summary.get(MetricsSummary.OUTPUT_DATA_FILES));
+    assertEquals(2, process.taskRuntimes().size());
   }
-
-  // ---------- Fixtures ---------------------------------------------------------------------------
 
   private static RewriteStageTask icebergTask() {
     RewriteFilesInput emptyInput =
@@ -217,7 +190,7 @@ class TestOptimizingQueueMultiFormat {
   private static PaimonCompactionTask paimonTaskWithOutput(long compactedFiles, long produced) {
     PaimonCompactionInput input =
         new PaimonCompactionInput(null, new byte[] {1}, 2, "commit-user", "p=1", 0L);
-    PaimonCompactionTask task = new PaimonCompactionTask(2L, "p=1", input, new HashMap<>());
+    PaimonCompactionTask task = new PaimonCompactionTask(1L, "p=1", input, new HashMap<>());
 
     PaimonCompactionOutput output =
         new PaimonCompactionOutput(
@@ -232,11 +205,5 @@ class TestOptimizingQueueMultiFormat {
     buffer.get(outBytes);
     task.setOutputBytes(outBytes);
     return task;
-  }
-
-  // Reference preserved so the test symbol is not treated as unused when IDEs refactor imports.
-  @SuppressWarnings("unused")
-  private static StagedTaskDescriptor<?, ?, ?> widenForCompile(StagedTaskDescriptor<?, ?, ?> d) {
-    return Arrays.asList(d).get(0);
   }
 }

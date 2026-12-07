@@ -62,6 +62,8 @@ final class LifecycleCheckpoint {
   ProcessStatus commitStatus = ProcessStatus.SUCCESS;
   private final Set<String> resolvedActions;
   FormatTableAnalysis analysis;
+  boolean forceEvaluation;
+  long evaluationRequestVersion;
 
   private LifecycleCheckpoint(
       ControlPhase phase,
@@ -122,7 +124,7 @@ final class LifecycleCheckpoint {
         reconciledBase,
         reconciledChange,
         executionMode,
-        false,
+        executionMode == ExecutionMode.OPTIMIZER_TASKS,
         false,
         Collections.emptySet());
   }
@@ -146,6 +148,7 @@ final class LifecycleCheckpoint {
     nextCheckpoint.commitOnCancel = commitOnCancel;
     nextCheckpoint.recoveryReplay = recoveryReplay;
     nextCheckpoint.optimizingType = optimizingType;
+    nextCheckpoint.analysis = analysis;
     nextCheckpoint.commitStatus = commitStatus;
     return nextCheckpoint;
   }
@@ -186,20 +189,27 @@ final class LifecycleCheckpoint {
         resolvedActions);
   }
 
-  LifecycleCheckpoint executing(ExecutionMode executionMode, boolean centralCommit) {
-    return new LifecycleCheckpoint(
-        ControlPhase.EXECUTING,
-        processId,
-        action,
-        pin,
-        observedBase,
-        observedChange,
-        reconciledBase,
-        reconciledChange,
-        executionMode,
-        centralCommit,
-        pendingSiblings,
-        resolvedActions);
+  LifecycleCheckpoint executing(
+      long plannedProcessId,
+      ExecutionMode executionMode,
+      boolean centralCommit,
+      OptimizingType type) {
+    LifecycleCheckpoint executing =
+        new LifecycleCheckpoint(
+            ControlPhase.EXECUTING,
+            plannedProcessId,
+            action,
+            pin,
+            observedBase,
+            observedChange,
+            reconciledBase,
+            reconciledChange,
+            executionMode,
+            centralCommit,
+            pendingSiblings,
+            resolvedActions);
+    executing.optimizingType = type;
+    return executing;
   }
 
   LifecycleCheckpoint idle(boolean reconciled) {

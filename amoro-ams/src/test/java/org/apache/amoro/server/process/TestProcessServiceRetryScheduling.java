@@ -95,6 +95,188 @@ public class TestProcessServiceRetryScheduling extends AMSManagerTestBase {
   }
 
   @Test(timeout = 20_000)
+  public void testTimerRejectionRetriesTheSamePersistedProcess() throws Exception {
+    TableRuntime runtime = new TestingTableRuntime(10_101L);
+    RetryOnceExecuteEngine engine = new RetryOnceExecuteEngine();
+    AtomicReference<ProcessStatus> status = new AtomicReference<>(ProcessStatus.PENDING);
+    AtomicInteger retries = new AtomicInteger();
+    DefaultTableProcessStore store =
+        retryStore(
+            runtime,
+            engine,
+            status,
+            new AtomicReference<>(""),
+            retries,
+            new CopyOnWriteArrayList<>(),
+            new CopyOnWriteArrayList<>());
+    AtomicInteger persisted = new AtomicInteger();
+    ProcessService service =
+        new ProcessService(null) {
+          @Override
+          protected DefaultTableProcessStore persistTableProcess(TableProcess process) {
+            persisted.incrementAndGet();
+            return store;
+          }
+        };
+    org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker tracker =
+        Mockito.mock(
+            org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker.class);
+    AtomicInteger submissions = new AtomicInteger();
+    Mockito.when(
+            tracker.trackAndSubmit(
+                Mockito.anyLong(),
+                Mockito.anyLong(),
+                Mockito.any(),
+                Mockito.same(store),
+                Mockito.same(engine),
+                Mockito.any()))
+        .thenAnswer(
+            invocation -> {
+              if (submissions.incrementAndGet() == 1) {
+                throw new java.util.concurrent.RejectedExecutionException("timer slots exhausted");
+              }
+              return true;
+            });
+    ScheduledExecutorService scheduler = Mockito.mock(ScheduledExecutorService.class);
+    AtomicReference<Runnable> retry = new AtomicReference<>();
+    Mockito.when(
+            scheduler.schedule(
+                Mockito.any(Runnable.class), Mockito.anyLong(), Mockito.eq(TimeUnit.SECONDS)))
+        .thenAnswer(
+            invocation -> {
+              retry.set(invocation.getArgument(0));
+              return Mockito.mock(ScheduledFuture.class);
+            });
+    replaceRetryScheduler(service, scheduler);
+    service.installExecuteEngine(engine);
+    service.bindExternalActionTracker(tracker);
+    try {
+      service.register(
+          runtime, new TestingTableProcess(runtime, engine, PaimonActions.EXPIRE_SNAPSHOTS));
+      Assert.assertNotNull(retry.get());
+      Assert.assertEquals(ProcessStatus.PENDING, status.get());
+      retry.get().run();
+      Assert.assertEquals(2, submissions.get());
+      Assert.assertEquals(1, persisted.get());
+      Assert.assertEquals(0, retries.get());
+      Assert.assertEquals(ProcessStatus.PENDING, status.get());
+    } finally {
+      service.dispose();
+    }
+  }
+
+  @Test(timeout = 20_000)
+  public void
+      testSameNodeReattachWhenOldTrackerHandleFinishingSchedulesRetryAndRefreshesExternalId()
+          throws Exception {
+    ProcessService processService = new ProcessService(null);
+    AlwaysRunningExecuteEngine engine = new AlwaysRunningExecuteEngine();
+    processService.installExecuteEngine(engine);
+
+    TableRuntime runtime = new TestingTableRuntime(10_102L);
+    TestingTableProcess process =
+        new TestingTableProcess(runtime, engine, PaimonActions.EXPIRE_SNAPSHOTS);
+    processService.installActionCoordinator(
+        new RecoveringCoordinator(PaimonActions.EXPIRE_SNAPSHOTS, engine));
+
+    TableProcessMeta initial = TableProcessMeta.createProcessMeta(process);
+    initial.setStatus(ProcessStatus.SUBMITTED);
+    initial.setExternalProcessIdentifier("");
+    initial.setStateVersion(0L);
+    new PersistentBase() {
+      void insert() {
+        doAs(
+            TableProcessMapper.class,
+            mapper ->
+                mapper.insertProcess(
+                    initial.getTableId(),
+                    initial.getProcessId(),
+                    initial.getExternalProcessIdentifier(),
+                    initial.getStatus(),
+                    initial.getProcessType(),
+                    initial.getProcessStage(),
+                    initial.getExecutionEngine(),
+                    initial.getRetryNumber(),
+                    initial.getCreateTime(),
+                    initial.getProcessParameters(),
+                    initial.getSummary()));
+      }
+    }.insert();
+
+    org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker tracker =
+        Mockito.mock(
+            org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker.class);
+    AtomicInteger attempts = new AtomicInteger();
+    AtomicReference<String> observedExternalIdOnRetry = new AtomicReference<>();
+    Mockito.when(tracker.isClosed()).thenReturn(false);
+    Mockito.when(
+            tracker.trackAndSubmit(
+                Mockito.anyLong(),
+                Mockito.eq(initial.getProcessId()),
+                Mockito.any(),
+                Mockito.any(),
+                Mockito.same(engine),
+                Mockito.any()))
+        .thenAnswer(
+            invocation -> {
+              TableProcessStore invokedStore = invocation.getArgument(3);
+              if (attempts.incrementAndGet() == 1) {
+                return false;
+              }
+              observedExternalIdOnRetry.set(invokedStore.getExternalProcessIdentifier());
+              return true;
+            });
+
+    ScheduledExecutorService scheduler = Mockito.mock(ScheduledExecutorService.class);
+    AtomicReference<Runnable> retry = new AtomicReference<>();
+    Mockito.when(
+            scheduler.schedule(
+                Mockito.any(Runnable.class), Mockito.anyLong(), Mockito.eq(TimeUnit.SECONDS)))
+        .thenAnswer(
+            invocation -> {
+              retry.set(invocation.getArgument(0));
+              return Mockito.mock(ScheduledFuture.class);
+            });
+    replaceRetryScheduler(processService, scheduler);
+    processService.bindExternalActionTracker(tracker);
+
+    try {
+      processService.recoverProcesses(Collections.singletonList(runtime));
+      Assert.assertNotNull(retry.get());
+      Assert.assertEquals(1, attempts.get());
+
+      // Simulate the old detached handle persisting its external identifier before retiring.
+      new PersistentBase() {
+        void commitExternalId() {
+          doAs(
+              TableProcessMapper.class,
+              mapper ->
+                  mapper.updateProcessIfVersion(
+                      initial.getTableId(),
+                      initial.getProcessId(),
+                      "ext-reattached-99",
+                      ProcessStatus.RUNNING,
+                      initial.getProcessStage(),
+                      0,
+                      0L,
+                      null,
+                      initial.getProcessParameters(),
+                      initial.getSummary(),
+                      0L));
+        }
+      }.commitExternalId();
+
+      retry.get().run();
+      Assert.assertEquals(2, attempts.get());
+      Assert.assertEquals("ext-reattached-99", observedExternalIdOnRetry.get());
+    } finally {
+      shutdownExecutor(processService, "processExecutionPool");
+      shutdownExecutor(processService, "retrySchedulingPool");
+      processService.dispose();
+    }
+  }
+
+  @Test(timeout = 20_000)
   public void testIneligiblePaimonMaintenanceProcessRetriesThroughFinishedCallback()
       throws Exception {
     TableRuntime runtime = new TestingTableRuntime(10_100L);

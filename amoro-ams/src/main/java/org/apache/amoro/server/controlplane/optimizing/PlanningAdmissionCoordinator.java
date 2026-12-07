@@ -31,7 +31,8 @@ import java.util.function.Supplier;
 public final class PlanningAdmissionCoordinator {
   private final ConcurrentHashMap<Long, Long> planningTables = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, SlotLimit> planningSlots = new ConcurrentHashMap<>();
-  private final FencedOptimizingTransaction transaction = new FencedOptimizingTransaction();
+  private final org.apache.amoro.server.controlplane.commit.FencedTableTransaction transaction =
+      new org.apache.amoro.server.controlplane.commit.FencedTableTransaction();
   private final PlanningMemoryBudget budget;
   private final ManagedReadyProcessRing ring;
 
@@ -80,6 +81,8 @@ public final class PlanningAdmissionCoordinator {
     long tableId = envelope.getTableId();
     long generation = envelope.useManagedSpecGeneration();
     long epoch = envelope.getShardEpoch();
+    int profile = envelope.getConfigProfileId();
+    long configVersion = envelope.getConfigVersion();
     String group = envelope.getGroupName();
     SlotLimit slots = group == null ? null : planningSlots.get(group);
     if (slots == null || !current(envelope, generation, epoch, group, eligible, owned)) {
@@ -101,7 +104,9 @@ public final class PlanningAdmissionCoordinator {
       }
       BooleanSupplier fence =
           () ->
-              planningSlots.get(group) == slots
+              envelope.getConfigProfileId() == profile
+                  && envelope.getConfigVersion() == configVersion
+                  && planningSlots.get(group) == slots
                   && Objects.equals(planningTables.get(tableId), generation)
                   && current(envelope, generation, epoch, group, eligible, owned);
       PlannedWork planned = work.get();
@@ -114,6 +119,7 @@ public final class PlanningAdmissionCoordinator {
           transaction.execute(
               tableId,
               epoch,
+              planned.identifier,
               session -> {
                 if (!fence.getAsBoolean()) {
                   return false;
@@ -136,6 +142,10 @@ public final class PlanningAdmissionCoordinator {
       }
       finish.run();
     }
+  }
+
+  PlanningMemoryBudget budget() {
+    return budget;
   }
 
   public long detach(TableControlEnvelope envelope) {
@@ -211,8 +221,19 @@ public final class PlanningAdmissionCoordinator {
   public static final class PlannedWork {
     private final long payloadBytes;
     private final Publisher publish;
+    private final org.apache.amoro.table.TableIdentifier identifier;
+
+    public boolean publish(NestedSqlSession session, BooleanSupplier fence) {
+      return publish.commit(session, fence);
+    }
 
     public PlannedWork(long payloadBytes, Publisher publish) {
+      this(payloadBytes, null, publish);
+    }
+
+    public PlannedWork(
+        long payloadBytes, org.apache.amoro.table.TableIdentifier identifier, Publisher publish) {
+      this.identifier = identifier;
       if (payloadBytes < 0) {
         throw new IllegalArgumentException("Negative payload reservation");
       }

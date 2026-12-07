@@ -211,7 +211,11 @@ public class KeyedTableCommit extends UnKeyedTableCommit implements TableOptimiz
       if (needMoveFile2Hive() && !isCommitStateUnknown(e)) {
         correctHiveData(addedDataFiles, addedDeleteFiles);
       }
-      throw new OptimizingCommitException("unexpected commit error ", e);
+      if (e instanceof OptimizingCommitException) {
+        throw (OptimizingCommitException) e;
+      }
+      // The base rewrite may already have committed before delete-file cleanup failed.
+      throw new OptimizingCommitException("Unexpected keyed commit failure", e);
     }
   }
 
@@ -219,7 +223,8 @@ public class KeyedTableCommit extends UnKeyedTableCommit implements TableOptimiz
       Set<DataFile> addedDataFiles,
       Set<DataFile> removedDataFiles,
       Set<DeleteFile> addedDeleteFiles,
-      Set<DeleteFile> removedDeleteFiles) {
+      Set<DeleteFile> removedDeleteFiles)
+      throws OptimizingCommitException {
     // overwrite files
     OverwriteBaseFiles overwriteBaseFiles = new OverwriteBaseFiles(table.asKeyedTable());
     stampCommitMetadata(overwriteBaseFiles::set);
@@ -232,7 +237,11 @@ public class KeyedTableCommit extends UnKeyedTableCommit implements TableOptimiz
     if (!needMoveFile2Hive()) {
       MixedHiveExtensionLoader.configureHiveCommitProperties(table, false, overwriteBaseFiles::set);
     }
-    overwriteBaseFiles.skipEmptyCommit().commit();
+    try {
+      overwriteBaseFiles.skipEmptyCommit().commit();
+    } catch (RuntimeException failure) {
+      throw classifyCommitFailure(failure);
+    }
 
     // remove delete files
     if (CollectionUtils.isNotEmpty(removedDeleteFiles)) {

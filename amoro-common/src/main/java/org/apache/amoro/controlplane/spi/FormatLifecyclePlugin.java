@@ -19,13 +19,16 @@
 package org.apache.amoro.controlplane.spi;
 
 import org.apache.amoro.ActivePlugin;
+import org.apache.amoro.AmoroTable;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.process.ExecuteEngine;
+import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.process.RecoverProcessFailedException;
+import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.process.TableProcessStore;
 
@@ -36,6 +39,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Format-agnostic Service Provider Interface unifying data compaction, index building, version
@@ -52,6 +56,19 @@ public interface FormatLifecyclePlugin extends ActivePlugin {
 
   /** Declares the {@link TableFormat}s handled by this lifecycle plugin. */
   Set<TableFormat> supportedFormats();
+
+  /**
+   * Returns whether {@code runtime} is eligible for format-specific optimizing based on its
+   * persisted table configuration and runtime metadata.
+   */
+  default boolean isOptimizingEligible(TableRuntime runtime) {
+    return true;
+  }
+
+  /** Uses the configured process factory when the format supplies an adapter for it. */
+  default FormatLifecyclePlugin bindProcessFactory(ProcessFactory factory) {
+    return new LegacyProcessFactoryBridge(factory);
+  }
 
   /** Declares the lifecycle action classes supported for {@code format}. */
   Set<TableActionClass> supportedActionClasses(TableFormat format);
@@ -112,6 +129,15 @@ public interface FormatLifecyclePlugin extends ActivePlugin {
    */
   TableActionPlan plan(ActionPlanContext context);
 
+  /** Returns a plan-specific publication identity when the format requires one. */
+  default Optional<String> recoveryCommitToken(List<StagedTaskDescriptor<?, ?, ?>> tasks) {
+    return Optional.empty();
+  }
+
+  default Optional<String> extractCommitToken(TableActionPlan plan) {
+    return Optional.empty();
+  }
+
   /**
    * Creates a centralized committer for {@link ExecutionMode#OPTIMIZER_TASKS} actions requiring
    * central AMS commit, or returns empty for non-central-commit actions.
@@ -166,6 +192,10 @@ public interface FormatLifecyclePlugin extends ActivePlugin {
    * Whether in-flight processes of the given {@link OptimizingType} must be sealed and replanned
    * upon recovery rather than resuming partially completed tasks.
    */
+  default boolean supportsReplanOnRecovery(Supplier<AmoroTable<?>> table, OptimizingType type) {
+    return supportsReplanOnRecovery(type);
+  }
+
   default boolean supportsReplanOnRecovery(OptimizingType type) {
     return false;
   }

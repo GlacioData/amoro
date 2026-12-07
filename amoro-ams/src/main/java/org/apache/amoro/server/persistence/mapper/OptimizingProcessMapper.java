@@ -95,6 +95,12 @@ public interface OptimizingProcessMapper {
   void updateProcessInputFiles(
       @Param("processId") long processId, @Param("input") Map<Integer, BaseOptimizingInput> input);
 
+  @Update(
+      "UPDATE optimizing_process_state SET rewrite_input = #{input, jdbcType=BLOB}"
+          + " WHERE process_id = #{processId}")
+  void updateEncodedProcessInputFiles(
+      @Param("processId") long processId, @Param("input") byte[] input);
+
   @Select(
       "SELECT target_snapshot_id, target_change_snapshot_id, from_sequence, to_sequence "
           + "FROM optimizing_process_state WHERE process_id = #{processId}")
@@ -194,8 +200,7 @@ public interface OptimizingProcessMapper {
           + "end_time = #{endTime, typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter}, "
           + "cost_time = #{costTime}, retry_num = #{retryNum}, "
           + "rewrite_output = <choose><when test='rewriteOutput != null'>"
-          + "#{rewriteOutput, jdbcType=BLOB, "
-          + "typeHandler=org.apache.amoro.server.persistence.converter.Object2ByteArrayConvert}"
+          + "#{rewriteOutput, jdbcType=BLOB}"
           + "</when><otherwise>NULL</otherwise></choose>, "
           + "metrics_summary = <choose><when test='metricsSummary != null'>"
           + "#{metricsSummary, "
@@ -220,7 +225,7 @@ public interface OptimizingProcessMapper {
       @Param("endTime") long endTime,
       @Param("costTime") long costTime,
       @Param("retryNum") int retryNum,
-      @Param("rewriteOutput") Object rewriteOutput,
+      @Param("rewriteOutput") byte[] rewriteOutput,
       @Param("metricsSummary") Object metricsSummary,
       @Param("failReason") String failReason);
 

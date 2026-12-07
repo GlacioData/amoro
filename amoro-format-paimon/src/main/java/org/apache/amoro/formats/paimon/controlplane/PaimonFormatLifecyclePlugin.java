@@ -19,6 +19,7 @@
 package org.apache.amoro.formats.paimon.controlplane;
 
 import org.apache.amoro.Action;
+import org.apache.amoro.AmoroTable;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
 import org.apache.amoro.controlplane.spi.ActionCommitContext;
@@ -31,12 +32,15 @@ import org.apache.amoro.controlplane.spi.LegacyProcessFactoryBridge;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.TableActionEvaluation;
 import org.apache.amoro.controlplane.spi.TableActionPlan;
+import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
 import org.apache.amoro.optimizing.OptimizingType;
+import org.apache.amoro.optimizing.PendingInputResult;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.process.ExecuteEngine;
 import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.process.RecoverProcessFailedException;
+import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.process.TableProcessStore;
 
@@ -53,6 +57,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Thin {@link FormatLifecyclePlugin} adapter for {@link TableFormat#PAIMON}.
@@ -104,6 +109,11 @@ public final class PaimonFormatLifecyclePlugin implements FormatLifecyclePlugin 
                 optimizingFactory, "optimizing ProcessFactory must not be null"));
     this.maintenanceBridge =
         maintenanceFactory == null ? null : new LegacyProcessFactoryBridge(maintenanceFactory);
+  }
+
+  @Override
+  public FormatLifecyclePlugin bindProcessFactory(ProcessFactory factory) {
+    return new PaimonFormatLifecyclePlugin(factory);
   }
 
   @Override
@@ -164,6 +174,11 @@ public final class PaimonFormatLifecyclePlugin implements FormatLifecyclePlugin 
   }
 
   @Override
+  public boolean isOptimizingEligible(TableRuntime runtime) {
+    return optimizingBridge.isOptimizingEligible(runtime);
+  }
+
+  @Override
   public Set<TableActionClass> supportedActionClasses(@Nullable TableFormat format) {
     if (format != TableFormat.PAIMON) {
       return Collections.emptySet();
@@ -201,12 +216,27 @@ public final class PaimonFormatLifecyclePlugin implements FormatLifecyclePlugin 
   @Override
   public TableActionEvaluation evaluate(ActionEvalContext context) {
     Objects.requireNonNull(context, "ActionEvalContext must not be null");
-    return selectBridge(
+    LegacyProcessFactoryBridge bridge =
+        selectBridge(
             context.getTableRuntime().getFormat(),
             context.getActionClass(),
             context.getActionName(),
-            context.getLegacyAction())
-        .evaluate(context);
+            context.getLegacyAction());
+    TableActionEvaluation candidate = bridge.evaluate(context);
+    if (bridge != optimizingBridge
+        || !candidate.isNecessary()
+        || !(context.getTable() instanceof PaimonTable)
+        || context.getOptimizationContext() == null) {
+      return candidate;
+    }
+    Optional<PendingInputResult> scan =
+        context
+            .getTable()
+            .evaluatePendingInput(context.getOptimizationContext(), Integer.MAX_VALUE);
+    if (!scan.isPresent()) {
+      return TableActionEvaluation.notNecessary(candidate.getObservedVersion());
+    }
+    return candidate.confirmDemand(scan.get(), context.getEvaluateTimeMillis());
   }
 
   @Override
@@ -225,8 +255,20 @@ public final class PaimonFormatLifecyclePlugin implements FormatLifecyclePlugin 
    * commitIdentifier)} carried in planned tasks, so callers can persist it in {@code
    * CommitReceipt}.
    */
+  @Override
   public Optional<String> extractCommitToken(@Nullable TableActionPlan plan) {
     return PaimonCommitPublicationProbe.extractCommitToken(plan);
+  }
+
+  @Override
+  public Optional<String> recoveryCommitToken(List<StagedTaskDescriptor<?, ?, ?>> tasks) {
+    if (tasks.isEmpty()) {
+      return Optional.empty();
+    }
+    return Optional.of(
+        PaimonCommitPublicationProbe.extractTaskCommitToken(tasks)
+            .orElseThrow(
+                () -> new IllegalArgumentException("Missing Paimon recovery commit identity")));
   }
 
   @Override
@@ -242,6 +284,11 @@ public final class PaimonFormatLifecyclePlugin implements FormatLifecyclePlugin 
   @Override
   public boolean supportsRecoveryCommitReplay() {
     return true;
+  }
+
+  @Override
+  public boolean supportsReplanOnRecovery(Supplier<AmoroTable<?>> table, OptimizingType type) {
+    return optimizingBridge.delegate().replanOnRecovery(table, type);
   }
 
   @Override

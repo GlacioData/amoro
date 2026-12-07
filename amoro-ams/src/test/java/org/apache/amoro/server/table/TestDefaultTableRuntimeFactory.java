@@ -57,6 +57,7 @@ public class TestDefaultTableRuntimeFactory {
             .anyMatch(key -> key.getKey().equals("paimon_table_creation_time")));
     Assert.assertTrue(
         factory.accept(identifier, Collections.emptyMap()).get().requiredStateKeys().stream()
-            .anyMatch(key -> key.getKey().equals(OptimizingCommitGuard.STATE_KEY.getKey())));
+            .anyMatch(
+                key -> key.getKey().equals(DefaultTableRuntime.LEGACY_COMMIT_GUARD_KEY.getKey())));
   }
 }

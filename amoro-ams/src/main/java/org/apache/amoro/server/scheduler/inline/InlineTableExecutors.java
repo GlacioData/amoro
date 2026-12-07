@@ -29,7 +29,6 @@ public class InlineTableExecutors {
   private static final InlineTableExecutors instance = new InlineTableExecutors();
   private TableRuntimeRefreshExecutor tableRefreshingExecutor;
   private BlockerExpiringExecutor blockerExpiringExecutor;
-  private OptimizingCommitExecutor optimizingCommitExecutor;
   private ProcessDataExpiringExecutor processDataExpiringExecutor;
 
   public static InlineTableExecutors getInstance() {
@@ -37,9 +36,6 @@ public class InlineTableExecutors {
   }
 
   public void setup(TableService tableService, Configurations conf) {
-    this.optimizingCommitExecutor =
-        new OptimizingCommitExecutor(
-            tableService, conf.getInteger(AmoroManagementConf.OPTIMIZING_COMMIT_THREAD_COUNT));
     Duration optimizingKeepTime =
         conf.contains(AmoroManagementConf.OPTIMIZING_RUNTIME_DATA_KEEP_TIME)
             ? conf.get(AmoroManagementConf.OPTIMIZING_RUNTIME_DATA_KEEP_TIME)
@@ -72,10 +68,6 @@ public class InlineTableExecutors {
 
   public BlockerExpiringExecutor getBlockerExpiringExecutor() {
     return blockerExpiringExecutor;
-  }
-
-  public OptimizingCommitExecutor getOptimizingCommitExecutor() {
-    return optimizingCommitExecutor;
   }
 
   public ProcessDataExpiringExecutor getProcessDataExpiringExecutor() {

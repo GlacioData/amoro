@@ -36,6 +36,8 @@ import org.apache.amoro.server.AmoroManagementConf;
 import org.apache.amoro.server.AmoroServiceConstants;
 import org.apache.amoro.server.catalog.CatalogManager;
 import org.apache.amoro.server.catalog.InternalCatalog;
+import org.apache.amoro.server.controlplane.envelope.ControlPhase;
+import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
 import org.apache.amoro.server.dashboard.model.TableOptimizingInfo;
 import org.apache.amoro.server.dashboard.utils.OptimizingUtil;
 import org.apache.amoro.server.optimizing.OptimizingTaskMeta;
@@ -43,6 +45,7 @@ import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.NestedSqlSession;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
+import org.apache.amoro.server.persistence.TableRuntimeState;
 import org.apache.amoro.server.persistence.mapper.OptimizerMapper;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableBlockerMapper;
@@ -71,8 +74,10 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.locks.Lock;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -146,6 +151,20 @@ public class DefaultTableManager extends PersistentBase implements TableManager 
     return getAs(TableMetaMapper.class, TableMetaMapper::selectAllTableIdentifiers);
   }
 
+  private volatile Consumer<TableIdentifier> blockerChanged = table -> {};
+
+  public void bindBlockerChanges(Consumer<TableIdentifier> listener) {
+    blockerChanged = Objects.requireNonNull(listener, "listener");
+  }
+
+  private void notifyBlockerChanged(TableIdentifier table) {
+    NestedSqlSession.registerAfterCommit(() -> blockerChanged.accept(table));
+  }
+
+  private void notifyBlockerChanged(String catalog, String database, String table) {
+    notifyBlockerChanged(new TableIdentifier(catalog, database, table));
+  }
+
   @Override
   public Blocker block(
       TableIdentifier tableIdentifier,
@@ -163,6 +182,7 @@ public class DefaultTableManager extends PersistentBase implements TableManager 
           doAsTransaction(
               () -> lockBlockerTable(tableIdentifier),
               () -> inserted[0] = insertBlocker(tableIdentifier, operations, properties));
+          notifyBlockerChanged(tableIdentifier);
           return inserted[0].buildBlocker();
         } catch (PersistenceException failure) {
           if (!isBlockerChainRace(failure) || NestedSqlSession.hasActiveSession()) {
@@ -252,7 +272,12 @@ public class DefaultTableManager extends PersistentBase implements TableManager 
   public void releaseBlocker(TableIdentifier tableIdentifier, String blockerId) {
     long id = Long.parseLong(blockerId);
     if (tableIdentifier == null) {
+      TableBlocker blocker =
+          getAs(TableBlockerMapper.class, mapper -> mapper.selectBlocker(id, 0L));
       doAs(TableBlockerMapper.class, mapper -> mapper.deleteBlocker(id));
+      if (blocker != null) {
+        notifyBlockerChanged(blocker.getCatalog(), blocker.getDatabase(), blocker.getTableName());
+      }
       return;
     }
     Lock lock = blockerLock(tableIdentifier);
@@ -261,6 +286,7 @@ public class DefaultTableManager extends PersistentBase implements TableManager 
       doAsTransaction(
           () -> lockBlockerTable(tableIdentifier),
           () -> doAs(TableBlockerMapper.class, mapper -> mapper.deleteBlocker(id)));
+      notifyBlockerChanged(tableIdentifier);
     } finally {
       lock.unlock();
     }
@@ -283,6 +309,8 @@ public class DefaultTableManager extends PersistentBase implements TableManager 
           updateAs(
               TableBlockerMapper.class, mapper -> mapper.renewBlocker(id, current, expirationTime));
       if (effectRow > 0) {
+        notifyBlockerChanged(
+            tableBlocker.getCatalog(), tableBlocker.getDatabase(), tableBlocker.getTableName());
         return expirationTime;
       }
     }
@@ -315,6 +343,22 @@ public class DefaultTableManager extends PersistentBase implements TableManager 
   @Override
   public TableProcessMeta getTableProcessMeta(long processId) {
     return getAs(TableProcessMapper.class, mapper -> mapper.getProcessMeta(processId));
+  }
+
+  @Override
+  public boolean isActivePlanningProcess(long tableId, long processId) {
+    if (processId <= 0) {
+      return false;
+    }
+    TableRuntimeState state =
+        getAs(
+            TableRuntimeMapper.class,
+            mapper -> mapper.getState(tableId, TableTransitions.STATE_KEY));
+    if (state == null || TableTransitions.persistedProcessId(state) != processId) {
+      return false;
+    }
+    ControlPhase phase = TableTransitions.persistedPhase(state);
+    return phase == ControlPhase.PLANNING || phase == ControlPhase.IDLE;
   }
 
   @Override

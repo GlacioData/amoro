@@ -92,6 +92,7 @@ public class TestOverviewManager extends AMSTableTestBase {
     appendData(table, 1);
     appendData(table, 2);
     DefaultTableRuntime runtime = getDefaultTableRuntime(serverTableIdentifier().getId());
+    runtime.setLastPlanTime(System.currentTimeMillis());
     runtime.refresh(tableService().loadTable(serverTableIdentifier()));
   }
 
@@ -149,5 +150,14 @@ public class TestOverviewManager extends AMSTableTestBase {
     Assertions.assertEquals(2, overviewManager.getResourceUsageHistory(0).size());
     allTopTableItem = overviewManager.getAllTopTableItem();
     Assertions.assertEquals(100, allTopTableItem.get(0).getHealthScore());
+
+    java.util.Map<String, Long> snapshotBeforeRefresh = overviewManager.getOptimizingStatus();
+    Assertions.assertThrows(
+        UnsupportedOperationException.class, () -> snapshotBeforeRefresh.put("test", 1L));
+    overviewManager.refresh();
+    java.util.Map<String, Long> snapshotAfterRefresh = overviewManager.getOptimizingStatus();
+    Assertions.assertNotSame(snapshotBeforeRefresh, snapshotAfterRefresh);
+    Assertions.assertEquals(1L, snapshotBeforeRefresh.get(STATUS_PENDING));
+    Assertions.assertEquals(1L, snapshotAfterRefresh.get(STATUS_PENDING));
   }
 }

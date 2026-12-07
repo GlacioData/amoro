@@ -331,7 +331,7 @@ public class TaskRuntime<T extends StagedTaskDescriptor<?, ?, ?>> extends Stated
    * Detects a response from an optimizer round the task no longer belongs to: it was reset (token
    * cleared) or has since been rescheduled to a different owner. Reads token/threadId outside
    * {@link #invokeConsistency}, so callers must hold the owning TableOptimizingProcess lock, under
-   * which OptimizingQueue serializes ack/complete/reset/poll.
+   * which the optimizing scheduler serializes ack/complete/reset/poll.
    */
   private boolean isStaleResponse(OptimizerThread thread) {
     return token == null || !thread.getToken().equals(token) || thread.getThreadId() != threadId;
@@ -437,6 +437,26 @@ public class TaskRuntime<T extends StagedTaskDescriptor<?, ?, ?>> extends Stated
         });
   }
 
+  public void projectCompletedAttempt(
+      long finishedAt,
+      long cost,
+      int executionCount,
+      String reason,
+      Object output,
+      Object summary) {
+    endTime = finishedAt;
+    costTime = cost;
+    runTimes = executionCount;
+    failReason = reason;
+    token = null;
+    threadId = -1;
+    taskDescriptor.projectCompletedResult(output, summary);
+  }
+
+  public TaskQuota completedAttemptQuota(long finishedAt, int executionCount, String reason) {
+    return new TaskQuota(this, finishedAt, executionCount, reason);
+  }
+
   public TaskQuota getCurrentQuota() {
     if (startTime == AmoroServiceConstants.INVALID_TIME
         || endTime == AmoroServiceConstants.INVALID_TIME) {
@@ -493,13 +513,17 @@ public class TaskRuntime<T extends StagedTaskDescriptor<?, ?, ?>> extends Stated
     public TaskQuota() {}
 
     public TaskQuota(TaskRuntime<?> task) {
+      this(task, task.getEndTime(), task.getRetry(), task.getFailReason());
+    }
+
+    private TaskQuota(TaskRuntime<?> task, long finishedAt, int executionCount, String reason) {
       this.startTime = task.getStartTime();
-      this.endTime = task.getEndTime();
+      this.endTime = finishedAt;
       this.processId = task.getTaskId().getProcessId();
       this.taskId = task.getTaskId().getTaskId();
       this.tableId = task.getTableId();
-      this.retryNum = task.getRetry();
-      this.failReason = task.getFailReason();
+      this.retryNum = executionCount;
+      this.failReason = reason;
     }
 
     public long getStartTime() {

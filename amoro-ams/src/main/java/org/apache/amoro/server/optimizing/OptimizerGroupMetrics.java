@@ -32,6 +32,7 @@ import org.apache.amoro.metrics.Metric;
 import org.apache.amoro.metrics.MetricDefine;
 import org.apache.amoro.metrics.MetricKey;
 import org.apache.amoro.metrics.MetricRegistry;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
 import org.apache.amoro.server.resource.OptimizerInstance;
 import org.apache.amoro.shade.guava32.com.google.common.collect.ImmutableMap;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Lists;
@@ -39,6 +40,11 @@ import org.apache.amoro.shade.guava32.com.google.common.collect.Lists;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntSupplier;
+import java.util.function.Predicate;
+import java.util.function.ToIntFunction;
+import java.util.function.ToLongFunction;
 
 /** Metrics manager for an optimizer group. */
 public class OptimizerGroupMetrics {
@@ -106,15 +112,47 @@ public class OptimizerGroupMetrics {
 
   private final String groupName;
   private final MetricRegistry registry;
-  private final OptimizingQueue optimizingQueue;
+  private final ToLongFunction<OptimizingStatus> tableCount;
+  private final IntSupplier pendingTasks;
+  private final IntSupplier executingTasks;
   private final List<MetricKey> registeredMetricKeys = Lists.newArrayList();
+  private final AtomicInteger threads = new AtomicInteger();
   private final Map<String, OptimizerInstance> optimizerInstances = new ConcurrentHashMap<>();
 
   public OptimizerGroupMetrics(
-      String groupName, MetricRegistry registry, OptimizingQueue optimizingQueue) {
+      String groupName, MetricRegistry registry, OptimizingGroupCoordinator coordinator) {
+    this(
+        groupName,
+        registry,
+        coordinator::tableCount,
+        coordinator::pendingTaskCount,
+        coordinator::executingTaskCount);
+  }
+
+  public OptimizerGroupMetrics(
+      String groupName,
+      MetricRegistry registry,
+      ToLongFunction<OptimizingStatus> tableCount,
+      ToIntFunction<Predicate<TaskRuntime<?>>> taskCount) {
+    this(
+        groupName,
+        registry,
+        tableCount,
+        () -> taskCount.applyAsInt(t -> t.getStatus() == PLANNED || t.getStatus() == SCHEDULED),
+        () -> taskCount.applyAsInt(t -> t.getStatus() == ACKED));
+  }
+
+  private OptimizerGroupMetrics(
+      String groupName,
+      MetricRegistry registry,
+      ToLongFunction<OptimizingStatus> tableCount,
+      IntSupplier pendingTasks,
+      IntSupplier executingTasks) {
     this.groupName = groupName;
     this.registry = registry;
-    this.optimizingQueue = optimizingQueue;
+    this.tableCount = tableCount;
+    this.pendingTasks = pendingTasks;
+    this.executingTasks = executingTasks;
   }
 
   private void registerMetric(MetricRegistry registry, MetricDefine define, Metric metric) {
@@ -124,61 +162,32 @@ public class OptimizerGroupMetrics {
 
   public void register() {
     registerMetric(
-        registry,
-        OPTIMIZER_GROUP_PENDING_TASKS,
-        (Gauge<Integer>)
-            () ->
-                (int)
-                    optimizingQueue.countTasks(
-                        task ->
-                            task.getStatus().equals(PLANNED)
-                                || task.getStatus().equals(SCHEDULED)));
+        registry, OPTIMIZER_GROUP_PENDING_TASKS, (Gauge<Integer>) pendingTasks::getAsInt);
     registerMetric(
-        registry,
-        OPTIMIZER_GROUP_EXECUTING_TASKS,
-        (Gauge<Integer>)
-            () -> (int) optimizingQueue.countTasks(task -> task.getStatus().equals(ACKED)));
-
+        registry, OPTIMIZER_GROUP_EXECUTING_TASKS, (Gauge<Integer>) executingTasks::getAsInt);
     registerMetric(
         registry,
         OPTIMIZER_GROUP_PLANING_TABLES,
-        (Gauge<Long>)
-            () ->
-                optimizingQueue.getSchedulingPolicy().snapshotTableRuntimes().stream()
-                    .filter(t -> t.getOptimizingStatus().equals(PLANNING))
-                    .count());
+        (Gauge<Long>) () -> tableCount.applyAsLong(PLANNING));
     registerMetric(
         registry,
         OPTIMIZER_GROUP_PENDING_TABLES,
-        (Gauge<Long>)
-            () ->
-                optimizingQueue.getSchedulingPolicy().snapshotTableRuntimes().stream()
-                    .filter(t -> t.getOptimizingStatus().equals(PENDING))
-                    .count());
+        (Gauge<Long>) () -> tableCount.applyAsLong(PENDING));
     registerMetric(
         registry,
         OPTIMIZER_GROUP_EXECUTING_TABLES,
         (Gauge<Long>)
             () ->
-                optimizingQueue.getSchedulingPolicy().snapshotTableRuntimes().stream()
-                    .filter(t -> t.getOptimizingStatus().isProcessing())
-                    .count());
+                java.util.Arrays.stream(OptimizingStatus.values())
+                    .filter(OptimizingStatus::isProcessing)
+                    .mapToLong(tableCount)
+                    .sum());
     registerMetric(
-        registry,
-        OPTIMIZER_GROUP_IDLE_TABLES,
-        (Gauge<Long>)
-            () ->
-                optimizingQueue.getSchedulingPolicy().snapshotTableRuntimes().stream()
-                    .filter(t -> t.getOptimizingStatus().equals(IDLE))
-                    .count());
+        registry, OPTIMIZER_GROUP_IDLE_TABLES, (Gauge<Long>) () -> tableCount.applyAsLong(IDLE));
     registerMetric(
         registry,
         OPTIMIZER_GROUP_COMMITTING_TABLES,
-        (Gauge<Long>)
-            () ->
-                optimizingQueue.getSchedulingPolicy().snapshotTableRuntimes().stream()
-                    .filter(t -> t.getOptimizingStatus().equals(COMMITTING))
-                    .count());
+        (Gauge<Long>) () -> tableCount.applyAsLong(COMMITTING));
 
     registerMetric(
         registry, OPTIMIZER_GROUP_OPTIMIZER_INSTANCES, (Gauge<Integer>) optimizerInstances::size);
@@ -206,11 +215,27 @@ public class OptimizerGroupMetrics {
     registeredMetricKeys.clear();
   }
 
+  public int getThreadCount() {
+    return threads.get();
+  }
+
   public void addOptimizer(OptimizerInstance optimizerInstance) {
-    optimizerInstances.put(optimizerInstance.getToken(), optimizerInstance);
+    optimizerInstances.compute(
+        optimizerInstance.getToken(),
+        (token, previous) -> {
+          threads.addAndGet(
+              optimizerInstance.getThreadCount()
+                  - (previous == null ? 0 : previous.getThreadCount()));
+          return optimizerInstance;
+        });
   }
 
   public void removeOptimizer(OptimizerInstance optimizerInstance) {
-    optimizerInstances.remove(optimizerInstance.getToken());
+    optimizerInstances.computeIfPresent(
+        optimizerInstance.getToken(),
+        (token, previous) -> {
+          threads.addAndGet(-previous.getThreadCount());
+          return null;
+        });
   }
 }

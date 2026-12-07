@@ -378,6 +378,11 @@ public final class PaimonAppendSnapshotAnalysis implements FormatTableAnalysis {
   }
 
   @Override
+  public long estimatedRetainedBytes() {
+    return 512L + 1024L * plannerFiles.size();
+  }
+
+  @Override
   public TableAnalysisKey key() {
     return key;
   }

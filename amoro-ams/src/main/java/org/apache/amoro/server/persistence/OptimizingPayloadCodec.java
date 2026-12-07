@@ -54,7 +54,22 @@ public final class OptimizingPayloadCodec {
   private static final int JAVA_VERSION_FIRST = 0x00;
   private static final int JAVA_VERSION_SECOND = 0x05;
 
+  private static volatile long defaultMaxUncompressedBytes =
+      AmoroManagementConf.SELF_OPTIMIZING_MAX_PAYLOAD_UNCOMPRESSED_BYTES.defaultValue();
+
   private OptimizingPayloadCodec() {}
+
+  /** Configures the node-wide default uncompressed payload limit used by decoders and probes. */
+  public static void configureDefaultMaxUncompressedBytes(long maxUncompressedBytes) {
+    if (maxUncompressedBytes <= 0) {
+      throw new IllegalArgumentException("The uncompressed payload limit must be positive");
+    }
+    defaultMaxUncompressedBytes = maxUncompressedBytes;
+  }
+
+  public static long defaultMaxUncompressedBytes() {
+    return defaultMaxUncompressedBytes;
+  }
 
   /**
    * New writes retain the existing Java-serialization plus GZIP wire format. Serialization streams
@@ -82,9 +97,7 @@ public final class OptimizingPayloadCodec {
    */
   public static <T> T decode(byte[] content) {
     try {
-      return decode(
-          content,
-          AmoroManagementConf.SELF_OPTIMIZING_MAX_PAYLOAD_UNCOMPRESSED_BYTES.defaultValue());
+      return decode(content, defaultMaxUncompressedBytes);
     } catch (InvalidClassException e) {
       if (!DefaultAllowlist.HAS_PROVIDERS
           && e.classname != null
@@ -102,8 +115,20 @@ public final class OptimizingPayloadCodec {
     return decode(content, maxUncompressedBytes, DefaultAllowlist.NAMES::contains);
   }
 
-  @SuppressWarnings("unchecked")
   public static <T> T decode(
+      byte[] content, long maxUncompressedBytes, Predicate<String> classAllowlist)
+      throws InvalidClassException {
+    return OptimizingPayloadCodec.<T>decodeMeasured(content, maxUncompressedBytes, classAllowlist)
+        .getValue();
+  }
+
+  public static <T> DecodedValue<T> decodeMeasured(byte[] content, long maxUncompressedBytes)
+      throws InvalidClassException {
+    return decodeMeasured(content, maxUncompressedBytes, DefaultAllowlist.NAMES::contains);
+  }
+
+  @SuppressWarnings("unchecked")
+  public static <T> DecodedValue<T> decodeMeasured(
       byte[] content, long maxUncompressedBytes, Predicate<String> classAllowlist)
       throws InvalidClassException {
     if (maxUncompressedBytes <= 0) {
@@ -111,7 +136,7 @@ public final class OptimizingPayloadCodec {
     }
     Objects.requireNonNull(classAllowlist, "classAllowlist");
     if (content == null) {
-      return null;
+      return new DecodedValue<>(null, 0L);
     }
     boolean compressed = isGzip(content);
     if (!compressed && !isJavaSerialization(content)) {
@@ -134,13 +159,58 @@ public final class OptimizingPayloadCodec {
       while (bounded.read(scratch) != -1) {
         // No deserialization of trailing content.
       }
-      return (T) value;
+      return new DecodedValue<>((T) value, bounded.count);
     } catch (InvalidClassException e) {
       throw e;
     } catch (GzipReadException e) {
       throw new OptimizingPayloadException(CORRUPT_GZIP, describe(content), e.getCause());
     } catch (IOException | ClassNotFoundException e) {
       throw new OptimizingPayloadException(DESERIALIZATION_FAILED, describe(content), e);
+    }
+  }
+
+  public static final class DecodedValue<T> {
+    private final T value;
+    private final long uncompressedBytes;
+
+    private DecodedValue(T value, long uncompressedBytes) {
+      this.value = value;
+      this.uncompressedBytes = uncompressedBytes;
+    }
+
+    public T getValue() {
+      return value;
+    }
+
+    public long getUncompressedBytes() {
+      return uncompressedBytes;
+    }
+  }
+
+  /** Check the decoded byte budget before constructing the object graph. */
+  public static long uncompressedSize(byte[] content) {
+    if (content == null) {
+      return 0;
+    }
+    long limit = defaultMaxUncompressedBytes;
+    boolean compressed = isGzip(content);
+    if (!compressed && !isJavaSerialization(content)) {
+      throw new OptimizingPayloadException(UNKNOWN_FORMAT, describe(content));
+    }
+    try (InputStream bytes = new ByteArrayInputStream(content);
+        BoundedCountingInputStream stream =
+            new BoundedCountingInputStream(
+                compressed ? new GZIPInputStream(bytes) : bytes, limit, compressed)) {
+      long size = 0;
+      byte[] buffer = new byte[8192];
+      int count;
+      while ((count = stream.read(buffer)) != -1) {
+        size += count;
+      }
+      return size;
+    } catch (IOException failure) {
+      throw new OptimizingPayloadException(
+          compressed ? CORRUPT_GZIP : DESERIALIZATION_FAILED, describe(content), failure);
     }
   }
 

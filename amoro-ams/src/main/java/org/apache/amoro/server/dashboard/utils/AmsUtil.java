@@ -80,8 +80,9 @@ public class AmsUtil {
 
     List<Field> fields =
         Arrays.stream(clazz.getDeclaredFields())
-            // filter out the non-static fields
+            // filter out non-static, non-public, and deprecated fields
             .filter(f -> Modifier.isStatic(f.getModifiers()))
+            .filter(f -> Modifier.isPublic(f.getModifiers()))
             .filter(f -> f.getAnnotation(Deprecated.class) == null)
             // collect to list
             .collect(Collectors.toList());

@@ -237,6 +237,36 @@ class TestOptimizingPayloadCodec {
     }
   }
 
+  @Test
+  void configuredDefaultMaxUncompressedBytesAppliesAcrossCodecAndConverter() {
+    long previous = OptimizingPayloadCodec.defaultMaxUncompressedBytes();
+    try {
+      OptimizingPayloadCodec.configureDefaultMaxUncompressedBytes(64L);
+      assertEquals(64L, OptimizingPayloadCodec.defaultMaxUncompressedBytes());
+      PaimonCompactionInput small = paimonInput("u", new byte[128]);
+      byte[] encoded = OptimizingPayloadCodec.encode(small);
+      assertThrows(
+          OptimizingPayloadCodec.PayloadLimitException.class,
+          () -> OptimizingPayloadCodec.decode(encoded));
+      assertThrows(
+          OptimizingPayloadCodec.PayloadLimitException.class,
+          () -> OptimizingPayloadCodec.uncompressedSize(encoded));
+      org.apache.amoro.server.persistence.converter.Object2ByteArrayConvert<Object> converter =
+          new org.apache.amoro.server.persistence.converter.Object2ByteArrayConvert<>();
+      java.sql.ResultSet rs = org.mockito.Mockito.mock(java.sql.ResultSet.class);
+      try {
+        org.mockito.Mockito.when(rs.getBytes("rewrite_output")).thenReturn(encoded);
+      } catch (java.sql.SQLException ignored) {
+        // mock setup only
+      }
+      assertThrows(
+          OptimizingPayloadCodec.PayloadLimitException.class,
+          () -> converter.getResult(rs, "rewrite_output"));
+    } finally {
+      OptimizingPayloadCodec.configureDefaultMaxUncompressedBytes(previous);
+    }
+  }
+
   private static PaimonCompactionInput paimonInput() {
     return paimonInput("recovery-user", new byte[] {1, 2, 3, 4});
   }

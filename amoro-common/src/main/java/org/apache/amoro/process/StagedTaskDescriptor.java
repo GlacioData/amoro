@@ -22,6 +22,7 @@ import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.api.OptimizingTaskId;
 import org.apache.amoro.optimizing.TaskMetricsSummary;
 import org.apache.amoro.optimizing.TaskProperties;
+import org.apache.amoro.shade.guava32.com.google.common.reflect.TypeToken;
 import org.apache.amoro.utils.SerializationUtil;
 
 import java.util.HashMap;
@@ -36,7 +37,17 @@ import java.util.Map;
  * @param <O> output of the task
  * @param <S> summary of the task
  */
-public abstract class StagedTaskDescriptor<I, O, S> {
+public abstract class StagedTaskDescriptor<I, O, S> implements Cloneable {
+
+  private static final ClassValue<Class<?>> OUTPUT_TYPE =
+      new ClassValue<Class<?>>() {
+        @Override
+        protected Class<?> computeValue(Class<?> descriptor) {
+          return TypeToken.of(descriptor)
+              .resolveType(StagedTaskDescriptor.class.getTypeParameters()[1])
+              .getRawType();
+        }
+      };
 
   protected long tableId;
   protected I input;
@@ -80,6 +91,48 @@ public abstract class StagedTaskDescriptor<I, O, S> {
     return input;
   }
 
+  /** Decode and summarize a worker result without mutating the live descriptor before commit. */
+  public StagedTaskDescriptor<I, O, S> withOutputBytes(byte[] bytes) {
+    try {
+      @SuppressWarnings("unchecked")
+      StagedTaskDescriptor<I, O, S> copy = (StagedTaskDescriptor<I, O, S>) clone();
+      copy.setOutputBytes(bytes);
+      return copy;
+    } catch (CloneNotSupportedException failure) {
+      throw new IllegalStateException(failure);
+    }
+  }
+
+  /** Validate the decoded wire value before calculating the format-specific summary. */
+  @SuppressWarnings("unchecked")
+  public StagedTaskDescriptor<I, O, S> withDecodedOutput(Object decoded) {
+    Class<?> type = OUTPUT_TYPE.get(getClass());
+    if (type == Object.class || !type.isInstance(decoded)) {
+      throw new IllegalArgumentException("Unexpected task output type, expected " + type.getName());
+    }
+    try {
+      StagedTaskDescriptor<I, O, S> copy = (StagedTaskDescriptor<I, O, S>) clone();
+      copy.output = (O) decoded;
+      copy.calculateSummary();
+      return copy;
+    } catch (CloneNotSupportedException failure) {
+      throw new IllegalStateException(failure);
+    }
+  }
+
+  /** Publishes an already decoded worker result after its write has committed. */
+  @SuppressWarnings("unchecked")
+  public void projectCompletedResult(Object completedOutput, Object completedSummary) {
+    this.output = (O) completedOutput;
+    if (completedSummary != null) {
+      this.summary = (S) completedSummary;
+    }
+  }
+
+  public void releaseInput() {
+    this.input = null;
+  }
+
   public O getOutput() {
     return output;
   }
@@ -98,7 +151,8 @@ public abstract class StagedTaskDescriptor<I, O, S> {
    * with a fresh mutable {@link HashMap} before writing the entry.
    *
    * <p>Callers must pass a non-null factory class name — see {@code
-   * LegacyExecutorFactoryDefaults#resolveDefaultExecutorFactoryImpl} for the routing table.
+   * org.apache.amoro.controlplane.spi.TaskRecoveryCodecProvider#legacyDefaultExecutorFactory} for
+   * the routing policy.
    *
    * @return {@code true} iff this call wrote the key (i.e. it was missing), {@code false} if the
    *     key was already present.

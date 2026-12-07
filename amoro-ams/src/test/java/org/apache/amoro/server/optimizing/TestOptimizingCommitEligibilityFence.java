@@ -18,18 +18,28 @@
 
 package org.apache.amoro.server.optimizing;
 
+import org.apache.amoro.AmoroTable;
 import org.apache.amoro.BasicTableTestHelper;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
+import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.api.OptimizingTaskResult;
 import org.apache.amoro.catalog.BasicCatalogTestHelper;
+import org.apache.amoro.config.Configurations;
+import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.formats.iceberg.process.IcebergProcessFactory;
 import org.apache.amoro.io.MixedDataTestHelpers;
 import org.apache.amoro.metrics.MetricKey;
 import org.apache.amoro.metrics.MetricRegistry;
 import org.apache.amoro.optimizing.RewriteFilesOutput;
+import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.process.ProcessStatus;
+import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.resource.ResourceGroup;
+import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingControlPlaneRuntime;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
 import org.apache.amoro.server.manager.MetricManager;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
@@ -54,21 +64,24 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 
 public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
 
   private static final String GROUP_NAME = "commit-eligibility-fence";
   private static final long TIMEOUT_SECONDS = 5L;
 
-  private final ExecutorService planExecutor = Executors.newSingleThreadExecutor();
   private final ExecutorService raceExecutor = Executors.newFixedThreadPool(2);
   private final Persistency persistency = new Persistency();
   private final FencedIcebergProcessFactory processFactory = new FencedIcebergProcessFactory();
@@ -101,7 +114,7 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
 
   @After
   public void shutdownExecutors() {
-    planExecutor.shutdownNow();
+    processFactory.releaseCommitGate();
     raceExecutor.shutdownNow();
   }
 
@@ -110,177 +123,239 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
     Fixture fixture = runningFixture(false);
     CountDownLatch configAppliedUnderLock = new CountDownLatch(1);
     CountDownLatch releaseConfigCommit = new CountDownLatch(1);
+    try {
+      Future<?> configUpdate =
+          raceExecutor.submit(
+              () ->
+                  fixture
+                      .runtime
+                      .store()
+                      .begin()
+                      .updateTableConfig(
+                          config -> {
+                            config.put(TableProperties.ENABLE_SELF_OPTIMIZING, "false");
+                            configAppliedUnderLock.countDown();
+                            await(releaseConfigCommit);
+                          })
+                      .commit());
+      Assert.assertTrue(configAppliedUnderLock.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
 
-    Future<?> configUpdate =
-        raceExecutor.submit(
-            () ->
-                fixture
-                    .runtime
-                    .store()
-                    .begin()
-                    .updateTableConfig(
-                        config -> {
-                          config.put(TableProperties.ENABLE_SELF_OPTIMIZING, "false");
-                          configAppliedUnderLock.countDown();
-                          await(releaseConfigCommit);
-                        })
-                    .commit());
-    Assert.assertTrue(configAppliedUnderLock.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+      Future<?> completion =
+          raceExecutor.submit(
+              () -> {
+                Assert.assertTrue(
+                    fixture.group.ackTask(
+                        optimizerThread.getToken(),
+                        optimizerThread.getThreadId(),
+                        fixture.task.getTaskId()));
+                Assert.assertTrue(
+                    fixture.group.completeTask(
+                        optimizerThread.getToken(), successfulResult(fixture.task)));
+              });
+      releaseConfigCommit.countDown();
 
-    Future<?> completion =
-        raceExecutor.submit(
-            () -> {
-              fixture.queue.ackTask(fixture.task.getTaskId(), optimizerThread);
-              fixture.queue.completeTask(optimizerThread, successfulResult(fixture.task));
-            });
-    releaseConfigCommit.countDown();
+      configUpdate.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+      completion.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
 
-    configUpdate.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
-    completion.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
-
-    Assert.assertEquals(ProcessStatus.CLOSED, persistency.process(fixture.processId).getStatus());
-    Assert.assertEquals(
-        TaskRuntime.Status.SUCCESS, persistency.tasks(fixture.processId).get(0).getStatus());
-    Assert.assertEquals(OptimizingStatus.IDLE, fixture.runtime.getOptimizingStatus());
-    Assert.assertEquals(0L, fixture.runtime.getProcessId());
-    fixture.queue.dispose();
+      await(
+          () ->
+              fixture.runtime.getProcessId() == 0L
+                  && fixture.runtime.getOptimizingStatus() == OptimizingStatus.IDLE
+                  && persistency.process(fixture.processId).getStatus() == ProcessStatus.CLOSED);
+      Assert.assertEquals(ProcessStatus.CLOSED, persistency.process(fixture.processId).getStatus());
+      Assert.assertEquals(
+          TaskRuntime.Status.SUCCESS, persistency.tasks(fixture.processId).get(0).getStatus());
+      Assert.assertEquals(OptimizingStatus.IDLE, fixture.runtime.getOptimizingStatus());
+      Assert.assertEquals(0L, fixture.runtime.getProcessId());
+    } finally {
+      fixture.close();
+    }
   }
 
   @Test
   public void committingPersistedFirstWinsOverLaterConfigDisable() throws Exception {
     Fixture fixture = runningFixture(false);
     EligibilityGate gate = new EligibilityGate();
+    EligibilityGate commitGate = new EligibilityGate();
     processFactory.blockNextEligibility(gate);
+    processFactory.blockNextCommit(commitGate);
+    try {
+      Future<?> completion =
+          raceExecutor.submit(
+              () -> {
+                Assert.assertTrue(
+                    fixture.group.ackTask(
+                        optimizerThread.getToken(),
+                        optimizerThread.getThreadId(),
+                        fixture.task.getTaskId()));
+                Assert.assertTrue(
+                    fixture.group.completeTask(
+                        optimizerThread.getToken(), successfulResult(fixture.task)));
+              });
+      Assert.assertTrue(gate.entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
 
-    Future<?> completion =
-        raceExecutor.submit(
-            () -> {
-              fixture.queue.ackTask(fixture.task.getTaskId(), optimizerThread);
-              fixture.queue.completeTask(optimizerThread, successfulResult(fixture.task));
-            });
-    Assert.assertTrue(gate.entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+      CountDownLatch configApplied = new CountDownLatch(1);
+      Future<?> configUpdate =
+          raceExecutor.submit(
+              () ->
+                  fixture
+                      .runtime
+                      .store()
+                      .begin()
+                      .updateTableConfig(
+                          config -> {
+                            config.put(TableProperties.ENABLE_SELF_OPTIMIZING, "false");
+                            configApplied.countDown();
+                          })
+                      .commit());
+      Assert.assertFalse(configApplied.await(200L, TimeUnit.MILLISECONDS));
+      gate.release.countDown();
 
-    CountDownLatch configApplied = new CountDownLatch(1);
-    Future<?> configUpdate =
-        raceExecutor.submit(
-            () ->
-                fixture
-                    .runtime
-                    .store()
-                    .begin()
-                    .updateTableConfig(
-                        config -> {
-                          config.put(TableProperties.ENABLE_SELF_OPTIMIZING, "false");
-                          configApplied.countDown();
-                        })
-                    .commit());
-    Assert.assertFalse(configApplied.await(200L, TimeUnit.MILLISECONDS));
-    gate.release.countDown();
+      completion.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+      configUpdate.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
 
-    completion.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
-    configUpdate.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
-
-    Assert.assertEquals(OptimizingStatus.COMMITTING, fixture.runtime.getOptimizingStatus());
-    Assert.assertEquals(fixture.processId, fixture.runtime.getProcessId());
-    Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(fixture.processId).getStatus());
-    Assert.assertFalse(fixture.runtime.getOptimizingConfig().isEnabled());
-    fixture.queue.dispose();
+      Assert.assertEquals(OptimizingStatus.COMMITTING, fixture.runtime.getOptimizingStatus());
+      Assert.assertEquals(fixture.processId, fixture.runtime.getProcessId());
+      Assert.assertEquals(
+          ProcessStatus.RUNNING, persistency.process(fixture.processId).getStatus());
+      Assert.assertFalse(fixture.runtime.getOptimizingConfig().isEnabled());
+    } finally {
+      commitGate.release.countDown();
+      fixture.close();
+    }
   }
 
   @Test
-  public void partialCommitUsesTheSameEligibilityFence() {
+  public void partialCommitUsesTheSameEligibilityFence() throws Exception {
     Fixture fixture = runningFixture(true);
-    fixture
-        .runtime
-        .store()
-        .begin()
-        .updateTableConfig(config -> config.put(TableProperties.ENABLE_SELF_OPTIMIZING, "false"))
-        .commit();
+    try {
+      fixture
+          .runtime
+          .store()
+          .begin()
+          .updateTableConfig(config -> config.put(TableProperties.ENABLE_SELF_OPTIMIZING, "false"))
+          .commit();
 
-    fixture.runtime.getOptimizingProcess().close(true);
+      fixture.runtime.getOptimizingProcess().close(true);
+      await(
+          () ->
+              fixture.runtime.getProcessId() == 0L
+                  && fixture.runtime.getOptimizingStatus() == OptimizingStatus.IDLE
+                  && persistency.process(fixture.processId).getStatus() == ProcessStatus.CLOSED);
 
-    Assert.assertEquals(ProcessStatus.CLOSED, persistency.process(fixture.processId).getStatus());
-    Assert.assertEquals(
-        TaskRuntime.Status.CANCELED, persistency.tasks(fixture.processId).get(0).getStatus());
-    Assert.assertEquals(OptimizingStatus.IDLE, fixture.runtime.getOptimizingStatus());
-    Assert.assertEquals(0L, fixture.runtime.getProcessId());
-    fixture.queue.dispose();
+      Assert.assertEquals(ProcessStatus.CLOSED, persistency.process(fixture.processId).getStatus());
+      Assert.assertEquals(
+          TaskRuntime.Status.CANCELED, persistency.tasks(fixture.processId).get(0).getStatus());
+      Assert.assertEquals(OptimizingStatus.IDLE, fixture.runtime.getOptimizingStatus());
+      Assert.assertEquals(0L, fixture.runtime.getProcessId());
+    } finally {
+      fixture.close();
+    }
   }
 
   @Test
-  public void ownershipLostCannotEnterCommitting() {
+  public void ownershipLostCannotEnterCommitting() throws Exception {
     assertOwnershipCannotEnterCommitting(OptimizingOwnership.NOT_OWNED);
   }
 
   @Test
-  public void ownershipUnknownCannotEnterCommitting() {
+  public void ownershipUnknownCannotEnterCommitting() throws Exception {
     assertOwnershipCannotEnterCommitting(OptimizingOwnership.UNKNOWN);
   }
 
   @Test
-  public void ownershipRecoveryRetriesEnteringCommittingOnConfigReconciliation() {
+  public void ownershipRecoveryRetriesEnteringCommittingOnConfigReconciliation() throws Exception {
     AtomicReference<OptimizingOwnership> ownership =
         new AtomicReference<>(OptimizingOwnership.OWNED);
     Fixture fixture = runningFixture(false, ignored -> ownership.get());
-    ownership.set(OptimizingOwnership.UNKNOWN);
+    EligibilityGate commitGate = new EligibilityGate();
+    processFactory.blockNextCommit(commitGate);
+    try {
+      ownership.set(OptimizingOwnership.UNKNOWN);
 
-    fixture.queue.ackTask(fixture.task.getTaskId(), optimizerThread);
-    fixture.queue.completeTask(optimizerThread, successfulResult(fixture.task));
+      Assert.assertTrue(
+          fixture.group.ackTask(
+              optimizerThread.getToken(), optimizerThread.getThreadId(), fixture.task.getTaskId()));
+      Assert.assertTrue(
+          fixture.group.completeTask(optimizerThread.getToken(), successfulResult(fixture.task)));
 
-    Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(fixture.processId).getStatus());
-    Assert.assertEquals(
-        TaskRuntime.Status.SUCCESS, persistency.tasks(fixture.processId).get(0).getStatus());
-    Assert.assertNotEquals(OptimizingStatus.COMMITTING, fixture.runtime.getOptimizingStatus());
+      Assert.assertEquals(
+          ProcessStatus.RUNNING, persistency.process(fixture.processId).getStatus());
+      Assert.assertEquals(
+          TaskRuntime.Status.SUCCESS, persistency.tasks(fixture.processId).get(0).getStatus());
+      Assert.assertNotEquals(OptimizingStatus.COMMITTING, fixture.runtime.getOptimizingStatus());
 
-    ownership.set(OptimizingOwnership.OWNED);
-    fixture.queue.reconcileTableConfig(fixture.runtime);
+      ownership.set(OptimizingOwnership.OWNED);
+      fixture.controlPlane.attachAndRecover(fixture.runtime, fixture.group);
+      fixture.controlPlane.refreshConfiguration(fixture.runtime);
+      await(() -> fixture.runtime.getOptimizingStatus() == OptimizingStatus.COMMITTING);
 
-    Assert.assertEquals(OptimizingStatus.COMMITTING, fixture.runtime.getOptimizingStatus());
-    Assert.assertEquals(fixture.processId, fixture.runtime.getProcessId());
-    Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(fixture.processId).getStatus());
-    fixture.queue.dispose();
+      Assert.assertEquals(OptimizingStatus.COMMITTING, fixture.runtime.getOptimizingStatus());
+      Assert.assertEquals(fixture.processId, fixture.runtime.getProcessId());
+      Assert.assertEquals(
+          ProcessStatus.RUNNING, persistency.process(fixture.processId).getStatus());
+    } finally {
+      commitGate.release.countDown();
+      fixture.close();
+    }
   }
 
-  private void assertOwnershipCannotEnterCommitting(OptimizingOwnership deniedOwnership) {
+  private void assertOwnershipCannotEnterCommitting(OptimizingOwnership deniedOwnership)
+      throws Exception {
     AtomicReference<OptimizingOwnership> ownership =
         new AtomicReference<>(OptimizingOwnership.OWNED);
     Fixture fixture = runningFixture(false, ignored -> ownership.get());
-    ownership.set(deniedOwnership);
+    try {
+      ownership.set(deniedOwnership);
 
-    fixture.queue.ackTask(fixture.task.getTaskId(), optimizerThread);
-    fixture.queue.completeTask(optimizerThread, successfulResult(fixture.task));
+      Assert.assertTrue(
+          fixture.group.ackTask(
+              optimizerThread.getToken(), optimizerThread.getThreadId(), fixture.task.getTaskId()));
+      Assert.assertTrue(
+          fixture.group.completeTask(optimizerThread.getToken(), successfulResult(fixture.task)));
 
-    Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(fixture.processId).getStatus());
-    Assert.assertEquals(
-        TaskRuntime.Status.SUCCESS, persistency.tasks(fixture.processId).get(0).getStatus());
-    Assert.assertNotEquals(OptimizingStatus.COMMITTING, fixture.runtime.getOptimizingStatus());
-    Assert.assertEquals(fixture.processId, fixture.runtime.getProcessId());
-    fixture.queue.dispose();
+      Assert.assertEquals(
+          ProcessStatus.RUNNING, persistency.process(fixture.processId).getStatus());
+      Assert.assertEquals(
+          TaskRuntime.Status.SUCCESS, persistency.tasks(fixture.processId).get(0).getStatus());
+      Assert.assertNotEquals(OptimizingStatus.COMMITTING, fixture.runtime.getOptimizingStatus());
+      Assert.assertEquals(fixture.processId, fixture.runtime.getProcessId());
+    } finally {
+      fixture.close();
+    }
   }
 
-  private Fixture runningFixture(boolean allowPartialCommit) {
+  private Fixture runningFixture(boolean allowPartialCommit) throws Exception {
     return runningFixture(allowPartialCommit, ignored -> OptimizingOwnership.OWNED);
   }
 
   private Fixture runningFixture(
-      boolean allowPartialCommit,
-      java.util.function.Function<DefaultTableRuntime, OptimizingOwnership> ownershipGuard) {
+      boolean allowPartialCommit, Function<DefaultTableRuntime, OptimizingOwnership> ownershipGuard)
+      throws Exception {
     DefaultTableRuntime runtime = runtimeWithProcessInput(allowPartialCommit);
-    OptimizingQueue queue =
-        new OptimizingQueue(
-            catalogManager(),
-            new ResourceGroup.Builder(GROUP_NAME, "local").build(),
-            ignored -> 1,
-            planExecutor,
-            Collections.singletonList(runtime),
-            1,
+    OptimizingControlPlaneRuntime controlPlane =
+        new OptimizingControlPlaneRuntime(
+            new Configurations(),
             new ProcessFactoryRouter(Collections.singletonList(processFactory)),
-            ownershipGuard);
-    TaskRuntime<?> task = queue.pollTask(optimizerThread, TimeUnit.SECONDS.toMillis(5));
+            r -> ownershipGuard.apply(r) == OptimizingOwnership.OWNED,
+            new TaskTimeoutReaper(60_000L, 60_000L));
+    ResourceGroup resourceGroup = new ResourceGroup.Builder(GROUP_NAME, "local").build();
+    OptimizingGroupCoordinator group =
+        controlPlane.createGroup(
+            GROUP_NAME,
+            new OptimizingGroupCoordinator.Config(
+                1, 1, 3, 0, true, SchedulingPolicy.sorterFor(resourceGroup), () -> 1));
+    controlPlane.attachAndRecover(runtime, group);
+    OptimizingTask task =
+        group.pollTask(
+            Collections.singleton(CapabilityTag.CPU_GENERAL),
+            optimizerThread.getToken(),
+            optimizerThread.getThreadId(),
+            TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS));
     Assert.assertNotNull(task);
     long processId = runtime.getProcessId();
     Assert.assertTrue(processId > 0L);
-    return new Fixture(runtime, queue, task, processId);
+    return new Fixture(runtime, controlPlane, group, task, processId);
   }
 
   private DefaultTableRuntime runtimeWithProcessInput(boolean allowPartialCommit) {
@@ -288,6 +363,7 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
         (MixedTable) tableService().loadTable(serverTableIdentifier()).originalTable();
     mixedTable
         .updateProperties()
+        .set(TableProperties.SELF_OPTIMIZING_GROUP, GROUP_NAME)
         .set(TableProperties.SELF_OPTIMIZING_MIN_PLAN_INTERVAL, "10")
         .set(TableProperties.SELF_OPTIMIZING_MINOR_TRIGGER_INTERVAL, "10")
         .set(
@@ -297,13 +373,16 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
     appendData(mixedTable.asUnkeyedTable(), 1);
     appendData(mixedTable.asUnkeyedTable(), 2);
     DefaultTableRuntime runtime = getDefaultTableRuntime(serverTableIdentifier().getId());
+    optimizingService().controlPlane().detach(runtime);
+    runtime.publishManagedProcess(null);
+    ((DefaultTableRuntimeStore) runtime.store()).setRuntimeHandler(null);
+    runtime.refresh(tableService().loadTable(serverTableIdentifier()));
     runtime
         .store()
         .begin()
         .updateStatusCode(ignored -> OptimizingStatus.PENDING.getCode())
+        .updateGroup(ignored -> GROUP_NAME)
         .commit();
-    runtime.refresh(tableService().loadTable(serverTableIdentifier()));
-    ((DefaultTableRuntimeStore) runtime.store()).setRuntimeHandler(null);
     return runtime;
   }
 
@@ -318,8 +397,9 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
     appendFiles.commit();
   }
 
-  private OptimizingTaskResult successfulResult(TaskRuntime<?> task) {
+  private OptimizingTaskResult successfulResult(OptimizingTask task) {
     return new OptimizingTaskResult(task.getTaskId(), optimizerThread.getThreadId())
+        .setSummary(task.getProperties())
         .setTaskOutput(SerializationUtil.simpleSerialize(new RewriteFilesOutput(null, null, null)));
   }
 
@@ -334,6 +414,14 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
     }
   }
 
+  private static void await(BooleanSupplier condition) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS);
+    while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+      Thread.sleep(10L);
+    }
+    Assert.assertTrue("Timed out waiting for control-plane condition", condition.getAsBoolean());
+  }
+
   private static class EligibilityGate {
     private final CountDownLatch entered = new CountDownLatch(1);
     private final CountDownLatch release = new CountDownLatch(1);
@@ -341,9 +429,22 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
 
   private static class FencedIcebergProcessFactory extends IcebergProcessFactory {
     private volatile EligibilityGate nextGate;
+    private volatile EligibilityGate nextCommitGate;
 
     private void blockNextEligibility(EligibilityGate gate) {
       this.nextGate = gate;
+    }
+
+    private void blockNextCommit(EligibilityGate gate) {
+      this.nextCommitGate = gate;
+    }
+
+    private void releaseCommitGate() {
+      EligibilityGate gate = nextCommitGate;
+      nextCommitGate = null;
+      if (gate != null) {
+        gate.release.countDown();
+      }
     }
 
     @Override
@@ -356,20 +457,91 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
       }
       return true;
     }
+
+    @Override
+    public TableOptimizingCommitter createCommitter(
+        AmoroTable<?> table,
+        long targetSnapshotId,
+        long targetChangeSnapshotId,
+        Collection<? extends StagedTaskDescriptor<?, ?, ?>> tasks,
+        Map<String, Long> fromSequence,
+        Map<String, Long> toSequence) {
+      return createCommitter(
+          table,
+          targetSnapshotId,
+          targetChangeSnapshotId,
+          tasks,
+          fromSequence,
+          toSequence,
+          0L,
+          null);
+    }
+
+    @Override
+    public TableOptimizingCommitter createCommitter(
+        AmoroTable<?> table,
+        long targetSnapshotId,
+        long targetChangeSnapshotId,
+        Collection<? extends StagedTaskDescriptor<?, ?, ?>> tasks,
+        Map<String, Long> fromSequence,
+        Map<String, Long> toSequence,
+        long processId,
+        String commitToken) {
+      TableOptimizingCommitter delegate =
+          super.createCommitter(
+              table,
+              targetSnapshotId,
+              targetChangeSnapshotId,
+              tasks,
+              fromSequence,
+              toSequence,
+              processId,
+              commitToken);
+      EligibilityGate gate = nextCommitGate;
+      if (gate == null) {
+        return delegate;
+      }
+      nextCommitGate = null;
+      return new TableOptimizingCommitter() {
+        @Override
+        public void commit() throws OptimizingCommitException {
+          commit(CommitMode.NORMAL);
+        }
+
+        @Override
+        public void commit(CommitMode mode) throws OptimizingCommitException {
+          gate.entered.countDown();
+          await(gate.release);
+          delegate.commit(mode);
+        }
+      };
+    }
   }
 
-  private static class Fixture {
+  private static class Fixture implements AutoCloseable {
     private final DefaultTableRuntime runtime;
-    private final OptimizingQueue queue;
-    private final TaskRuntime<?> task;
+    private final OptimizingControlPlaneRuntime controlPlane;
+    private final OptimizingGroupCoordinator group;
+    private final OptimizingTask task;
     private final long processId;
 
     private Fixture(
-        DefaultTableRuntime runtime, OptimizingQueue queue, TaskRuntime<?> task, long processId) {
+        DefaultTableRuntime runtime,
+        OptimizingControlPlaneRuntime controlPlane,
+        OptimizingGroupCoordinator group,
+        OptimizingTask task,
+        long processId) {
       this.runtime = runtime;
-      this.queue = queue;
+      this.controlPlane = controlPlane;
+      this.group = group;
       this.task = task;
       this.processId = processId;
+    }
+
+    @Override
+    public void close() {
+      controlPlane.close();
+      group.close();
     }
   }
 

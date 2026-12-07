@@ -20,8 +20,6 @@ package org.apache.amoro.server.controlplane.optimizing;
 
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.server.optimizing.TaskRuntime.Status;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -29,11 +27,11 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 /** Task storage and its committed projections, accessed under the owning process lock. */
 final class ManagedTasks {
-  private static final Logger LOG = LoggerFactory.getLogger(ManagedTasks.class);
   private final long tableId;
   private final long generation;
   private final QuotaLedger quota;
@@ -41,6 +39,7 @@ final class ManagedTasks {
   private final Map<Integer, ManagedTask> taskMap = new LinkedHashMap<>();
   private final ArrayDeque<ManagedTask> readyTaskQueue = new ArrayDeque<>();
   private int unfinished;
+  private int acked;
   private int successes;
 
   ManagedTasks(
@@ -68,6 +67,8 @@ final class ManagedTasks {
       }
       if (task.status() == Status.PLANNED) {
         readyTaskQueue.add(task);
+      } else if (task.status() == Status.ACKED) {
+        acked++;
       }
     }
   }
@@ -98,6 +99,10 @@ final class ManagedTasks {
     return unfinished;
   }
 
+  int acked() {
+    return acked;
+  }
+
   int successes() {
     return successes;
   }
@@ -117,27 +122,63 @@ final class ManagedTasks {
     quota.onScheduled(tableId);
   }
 
+  void ack(ManagedTask task) {
+    task.runtime.setStatus(Status.ACKED);
+    acked++;
+  }
+
   void reset(ManagedTask task) {
-    task.clearAssignment();
+    clearAssignment(task);
     task.runtime.setStatus(Status.PLANNED);
     readyTaskQueue.add(task);
   }
 
-  void terminal(ManagedTask task, Status status) {
+  private void clearAssignment(ManagedTask task) {
+    if (task.status() == Status.ACKED) {
+      acked--;
+    }
     task.clearAssignment();
+  }
+
+  void completeTerminal(ManagedTask task, Status status, long outputBytes) {
+    clearAssignment(task);
     task.runtime.setStatus(status);
     unfinished--;
     if (status == Status.SUCCESS) {
       successes++;
     }
-    try {
-      task.runtime.getTaskDescriptor().setInput(null);
-    } catch (RuntimeException failure) {
-      // The descriptor sets input before recalculating its summary.
-      LOG.warn("Could not refresh summary for finished task {}", task.runtime.getTaskId(), failure);
-    } finally {
-      budget.releasePayload(tableId, generation, task.inputBytes);
+    task.releaseInput();
+    task.outputBytes = outputBytes;
+  }
+
+  boolean tradeTaskPayload(long releaseInputBytes, long reserveOutputBytes, long[] actualReleased) {
+    return budget.tradePayload(
+        tableId, generation, releaseInputBytes, reserveOutputBytes, actualReleased);
+  }
+
+  void revertTaskPayload(long outputBytes, long actualReleasedInput) {
+    budget.tradePayload(tableId, generation, outputBytes, actualReleasedInput);
+  }
+
+  void releaseCompletedOutputs() {
+    for (ManagedTask task : taskMap.values()) {
+      if (task.outputBytes > 0L) {
+        long bytes = task.outputBytes;
+        task.releaseOutput();
+        budget.releasePayload(tableId, generation, bytes);
+      }
     }
+  }
+
+  void terminal(ManagedTask task, Status status) {
+    clearAssignment(task);
+    task.runtime.setStatus(status);
+    unfinished--;
+    if (status == Status.SUCCESS) {
+      successes++;
+    }
+    task.releaseInput();
+    budget.releasePayload(tableId, generation, task.inputBytes);
   }
 
   void cancelUnfinished() {
@@ -164,6 +205,10 @@ final class ManagedTasks {
         tableId, taskMap.values().stream().map(ManagedTask::status).collect(Collectors.toList()));
   }
 
+  List<org.apache.amoro.server.optimizing.TaskRuntime<?>> runtimes() {
+    return taskMap.values().stream().map(task -> task.runtime).collect(Collectors.toList());
+  }
+
   List<ManagedTask.Attempt> inFlight() {
     List<ManagedTask.Attempt> attempts = new ArrayList<>();
     for (ManagedTask task : taskMap.values()) {
@@ -172,5 +217,9 @@ final class ManagedTasks {
       }
     }
     return attempts;
+  }
+
+  void forEachAcked(Consumer<ManagedTask> consumer) {
+    taskMap.values().stream().filter(task -> task.status() == Status.ACKED).forEach(consumer);
   }
 }

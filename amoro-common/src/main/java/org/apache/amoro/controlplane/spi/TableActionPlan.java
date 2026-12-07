@@ -18,6 +18,7 @@
 
 package org.apache.amoro.controlplane.spi;
 
+import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TaskProperties;
 import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
@@ -71,6 +72,7 @@ public final class TableActionPlan {
   private final Map<String, Long> fromSequence;
   private final Map<String, Long> toSequence;
   private final int maxTaskRetries;
+  @Nullable private final OptimizingType optimizingType;
 
   private TableActionPlan(
       PlanStatus status,
@@ -83,7 +85,9 @@ public final class TableActionPlan {
       @Nullable ExternalAsyncJobSpec externalJobSpec,
       @Nullable Map<String, Long> fromSequence,
       @Nullable Map<String, Long> toSequence,
-      int maxTaskRetries) {
+      int maxTaskRetries,
+      @Nullable OptimizingType optimizingType) {
+    this.optimizingType = optimizingType;
     this.status = Objects.requireNonNull(status, "PlanStatus must not be null");
     this.mode = Objects.requireNonNull(mode, "ExecutionMode must not be null");
     this.descriptor = Objects.requireNonNull(descriptor, "ActionDescriptor must not be null");
@@ -152,6 +156,29 @@ public final class TableActionPlan {
       @Nullable Map<String, Long> fromSequence,
       @Nullable Map<String, Long> toSequence,
       int maxTaskRetries) {
+    return optimizerTasks(
+        descriptor,
+        pinnedVersion,
+        plannedProcessId,
+        requiresCentralCommit,
+        tasks,
+        fromSequence,
+        toSequence,
+        maxTaskRetries,
+        null);
+  }
+
+  /** Creates an optimizer-task plan retaining the legacy optimizing classification. */
+  public static TableActionPlan optimizerTasks(
+      ActionDescriptor descriptor,
+      TableVersionStamp pinnedVersion,
+      long plannedProcessId,
+      boolean requiresCentralCommit,
+      List<? extends StagedTaskDescriptor<?, ?, ?>> tasks,
+      @Nullable Map<String, Long> fromSequence,
+      @Nullable Map<String, Long> toSequence,
+      int maxTaskRetries,
+      @Nullable OptimizingType optimizingType) {
     Objects.requireNonNull(tasks, "tasks list must not be null");
     if (tasks.isEmpty()) {
       return new TableActionPlan(
@@ -165,7 +192,8 @@ public final class TableActionPlan {
           null,
           fromSequence,
           toSequence,
-          maxTaskRetries);
+          maxTaskRetries,
+          null);
     }
     return new TableActionPlan(
         PlanStatus.READY,
@@ -178,7 +206,8 @@ public final class TableActionPlan {
         null,
         fromSequence,
         toSequence,
-        maxTaskRetries);
+        maxTaskRetries,
+        optimizingType);
   }
 
   /** Creates a plan delegated to an asynchronous external or local {@code TableProcess} engine. */
@@ -199,7 +228,8 @@ public final class TableActionPlan {
         externalJobSpec,
         null,
         null,
-        externalJobSpec.getMaxRetries());
+        externalJobSpec.getMaxRetries(),
+        null);
   }
 
   /** Creates an explicit {@link PlanStatus#EMPTY} plan indicating no work is required. */
@@ -219,7 +249,8 @@ public final class TableActionPlan {
         null,
         null,
         null,
-        0);
+        0,
+        null);
   }
 
   /**
@@ -242,7 +273,8 @@ public final class TableActionPlan {
         null,
         null,
         null,
-        0);
+        0,
+        null);
   }
 
   private static List<StagedTaskDescriptor<?, ?, ?>> validateAndEnrichTasks(
@@ -423,6 +455,11 @@ public final class TableActionPlan {
     return maxTaskRetries;
   }
 
+  @Nullable
+  public OptimizingType getOptimizingType() {
+    return optimizingType;
+  }
+
   @Override
   public boolean equals(Object o) {
     if (this == o) {
@@ -435,6 +472,7 @@ public final class TableActionPlan {
     return plannedProcessId == that.plannedProcessId
         && requiresCentralCommit == that.requiresCentralCommit
         && maxTaskRetries == that.maxTaskRetries
+        && optimizingType == that.optimizingType
         && status == that.status
         && mode == that.mode
         && descriptor.equals(that.descriptor)
@@ -458,7 +496,8 @@ public final class TableActionPlan {
         externalJobSpec,
         fromSequence,
         toSequence,
-        maxTaskRetries);
+        maxTaskRetries,
+        optimizingType);
   }
 
   @Override

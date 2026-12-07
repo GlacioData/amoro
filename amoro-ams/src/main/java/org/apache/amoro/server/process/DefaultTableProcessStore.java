@@ -30,6 +30,7 @@ import org.apache.amoro.server.persistence.NestedSqlSession;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Lists;
+import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -240,6 +241,41 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
   private TableProcessMeta currentMeta() {
     TableProcessMeta pending = pendingMeta.get();
     return pending == null ? meta : pending;
+  }
+
+  /**
+   * Refreshes the cached snapshot when persistence advanced on another holder (e.g. after
+   * failover).
+   */
+  public void syncFromPersisted(TableProcessMeta persisted) {
+    if (persisted == null || persisted.getProcessId() != getProcessId()) {
+      return;
+    }
+    tableProcessLock.lock();
+    try {
+      boolean newerVersion = persisted.getStateVersion() > meta.getStateVersion();
+      boolean newlyPersistedExternalId =
+          persisted.getStateVersion() == meta.getStateVersion()
+              && StringUtils.isBlank(meta.getExternalProcessIdentifier())
+              && StringUtils.isNotBlank(persisted.getExternalProcessIdentifier());
+      if (newerVersion || newlyPersistedExternalId) {
+        applyMetaLocked(persisted);
+      }
+    } finally {
+      tableProcessLock.unlock();
+    }
+  }
+
+  private void applyMetaLocked(TableProcessMeta committed) {
+    meta.setExternalProcessIdentifier(committed.getExternalProcessIdentifier());
+    meta.setFailMessage(committed.getFailMessage());
+    meta.setRetryNumber(committed.getRetryNumber());
+    meta.setCreateTime(committed.getCreateTime());
+    meta.setFinishTime(committed.getFinishTime());
+    meta.setProcessParameters(committed.getProcessParameters());
+    meta.setSummary(committed.getSummary());
+    meta.setStatus(committed.getStatus());
+    meta.setStateVersion(committed.getStateVersion());
   }
 
   /** Dispose this store and clean persisted state. */
@@ -708,15 +744,7 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
         if (meta.getStateVersion() >= committed.getStateVersion()) {
           return;
         }
-        meta.setExternalProcessIdentifier(committed.getExternalProcessIdentifier());
-        meta.setFailMessage(committed.getFailMessage());
-        meta.setRetryNumber(committed.getRetryNumber());
-        meta.setCreateTime(committed.getCreateTime());
-        meta.setFinishTime(committed.getFinishTime());
-        meta.setProcessParameters(committed.getProcessParameters());
-        meta.setSummary(committed.getSummary());
-        meta.setStatus(committed.getStatus());
-        meta.setStateVersion(committed.getStateVersion());
+        applyMetaLocked(committed);
       } finally {
         tableProcessLock.unlock();
       }

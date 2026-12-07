@@ -33,6 +33,7 @@ import org.apache.amoro.server.AmoroServiceConstants;
 import org.apache.amoro.server.optimizing.OptimizingProcess;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.optimizing.TaskRuntime;
+import org.apache.amoro.server.persistence.NestedSqlSession;
 import org.apache.amoro.server.persistence.TableRuntimeState;
 import org.apache.amoro.server.persistence.mapper.OptimizerMapper;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
@@ -45,6 +46,7 @@ import org.apache.amoro.table.FormatPendingInput;
 import org.apache.amoro.table.StateKey;
 import org.apache.amoro.table.TableCleanupState;
 import org.apache.amoro.table.TableRuntimeStore;
+import org.apache.amoro.table.TableRuntimeStore.TableRuntimeOperation;
 import org.apache.amoro.table.TableSummary;
 import org.apache.amoro.table.health.TableAnalysisKey;
 import org.apache.amoro.table.health.TableHealthDetails;
@@ -62,6 +64,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntSupplier;
+import java.util.function.LongPredicate;
 import java.util.function.Supplier;
 
 /** Default table runtime implementation. */
@@ -89,9 +92,12 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
   protected static final StateKey<Long> PROCESS_ID_KEY =
       StateKey.stateKey("process_id").longType().defaultValue(0L);
 
+  static final StateKey<Long> LEGACY_COMMIT_GUARD_KEY =
+      StateKey.stateKey("optimizing_commit_guard").longType().defaultValue(0L);
+
   public static final List<StateKey<?>> REQUIRED_STATES =
       Lists.newArrayList(
-          OPTIMIZING_STATE_KEY, PROCESS_ID_KEY, CLEANUP_STATE_KEY, OptimizingCommitGuard.STATE_KEY);
+          OPTIMIZING_STATE_KEY, PROCESS_ID_KEY, CLEANUP_STATE_KEY, LEGACY_COMMIT_GUARD_KEY);
   private final TableOptimizingMetrics optimizingMetrics;
   private final TableOrphanFilesCleaningMetrics orphanFilesCleaningMetrics;
   protected final TableSummaryMetrics tableSummaryMetrics;
@@ -756,17 +762,164 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
     return necessary.get();
   }
 
-  public long getProcessId() {
-    TableRuntimeState state =
-        getAs(
-            TableRuntimeMapper.class,
-            mapper ->
-                mapper.getState(
-                    getTableIdentifier().getId(), DefaultTableRuntime.PROCESS_ID_KEY.getKey()));
-    if (state == null || state.getStateValue() == null) {
-      return 0L;
+  private volatile boolean managedLifecycle;
+  private volatile long managedProcessId = -1L;
+  private volatile Runnable managedRefresh = () -> {};
+
+  public void bindManagedRefresh(Runnable refresh) {
+    this.managedRefresh = refresh;
+  }
+
+  private volatile Runnable managedEvaluation = () -> {};
+  private volatile LongPredicate managedEvaluationAwait =
+      ignored -> {
+        managedEvaluation.run();
+        return false;
+      };
+  private volatile Runnable managedDrop = () -> {};
+
+  public void bindManagedDrop(Runnable afterDrop) {
+    managedDrop = afterDrop;
+  }
+
+  public void refreshManagedLifecycle() {
+    managedRefresh.run();
+  }
+
+  public void bindManagedEvaluation(Runnable evaluation) {
+    managedEvaluation = evaluation;
+    managedEvaluationAwait =
+        ignored -> {
+          evaluation.run();
+          return false;
+        };
+  }
+
+  public void bindManagedEvaluation(Runnable evaluation, LongPredicate evaluationAwait) {
+    managedEvaluation = evaluation;
+    managedEvaluationAwait = evaluationAwait;
+  }
+
+  public void requestManagedEvaluation() {
+    managedEvaluation.run();
+  }
+
+  public boolean requestManagedEvaluationAndAwait(long timeoutMillis) {
+    return managedEvaluationAwait.test(timeoutMillis);
+  }
+
+  public boolean isManagedEvaluationDeadlineDue() {
+    return isEvaluationDeadlineDue(System.currentTimeMillis());
+  }
+
+  public void enableManagedLifecycle() {
+    managedLifecycle = true;
+  }
+
+  public boolean hasManagedLifecycle() {
+    return managedLifecycle;
+  }
+
+  /** The lifecycle publisher calls this only after the owning transaction commits. */
+  public synchronized void publishManagedProcess(OptimizingProcess process) {
+    optimizingProcess = process;
+    if (process != null) {
+      managedProcessId = process.getProcessId();
     }
-    return Long.parseLong(state.getStateValue());
+  }
+
+  /** Projects the durable managed process id even while no live attempt handle is mounted. */
+  public void publishManagedProcessId(long processId) {
+    managedProcessId = processId;
+  }
+
+  /** Persists the legacy history projection while the controller holds the runtime row fence. */
+  public void persistManagedCompletion(
+      NestedSqlSession session,
+      long processId,
+      OptimizingType type,
+      long planTime,
+      long targetSnapshot,
+      long targetChangeSnapshot,
+      boolean success,
+      long staleSkippedAt) {
+    TableRuntimeMapper mapper = getMapper(session, TableRuntimeMapper.class);
+    long tableId = getTableIdentifier().getId();
+    DefaultTableRuntimeStore runtimeStore = (DefaultTableRuntimeStore) store();
+    TableRuntimeState state = mapper.getCurrentState(tableId, OPTIMIZING_STATE_KEY.getKey());
+    if (state == null) {
+      return;
+    }
+    TableRuntimeOptimizingState optimizing =
+        OPTIMIZING_STATE_KEY.deserialize(state.getStateValue());
+    if (staleSkippedAt > 0L) {
+      FullCompactionCompletion.advanceRetry(
+          optimizing,
+          processId,
+          new FullCompactionCompletion.Decision(
+              staleSkippedAt,
+              getOptimizingConfig().getFullSkipRetryInitialDelayMs(),
+              getOptimizingConfig().getFullSkipRetryMaxDelayMs()));
+    } else {
+      recordCompletion(optimizing, type, planTime, targetSnapshot, targetChangeSnapshot, success);
+    }
+    writeManagedState(
+        session, mapper, runtimeStore, state, OPTIMIZING_STATE_KEY.serialize(optimizing));
+    TableRuntimeState pending = mapper.getCurrentState(tableId, pendingInputKey.getKey());
+    if (pending != null) {
+      String empty = pendingInputKey.serialize(pendingInputKey.getDefaultValue());
+      if (!Objects.equals(pending.getStateValue(), empty)) {
+        writeManagedState(session, mapper, runtimeStore, pending, empty);
+      }
+    }
+    TableRuntimeState owner = mapper.getCurrentState(tableId, PROCESS_ID_KEY.getKey());
+    if (owner != null && Long.toString(processId).equals(owner.getStateValue())) {
+      writeManagedState(session, mapper, runtimeStore, owner, "0");
+    }
+    NestedSqlSession.registerAfterCommit(
+        () -> {
+          invalidateCurrentAnalysisKey();
+          optimizingMetrics.processComplete(type, success, planTime);
+        });
+  }
+
+  private static void writeManagedState(
+      NestedSqlSession session,
+      TableRuntimeMapper mapper,
+      DefaultTableRuntimeStore store,
+      TableRuntimeState state,
+      String value) {
+    long tableId = state.getTableId();
+    String key = state.getStateKey();
+    long version = state.getStateVersion();
+    if (mapper.setStateValueIfVersion(tableId, key, version, value) != 1) {
+      throw new org.apache.amoro.exception.RuntimeStateConflictException(tableId, key);
+    }
+    state.setStateValue(value);
+    state.setStateVersion(version + 1);
+    session.afterCommitProjection(() -> store.publishCommittedState(state));
+  }
+
+  public long shardEpoch() {
+    return store() instanceof DefaultTableRuntimeStore
+        ? ((DefaultTableRuntimeStore) store()).shardEpoch()
+        : 0L;
+  }
+
+  public long getProcessId() {
+    OptimizingProcess active = optimizingProcess;
+    if (active != null) {
+      return active.getProcessId();
+    }
+    if (managedLifecycle && managedProcessId >= 0L) {
+      return managedProcessId;
+    }
+    TableRuntimeStore runtimeStore = store();
+    Long processId =
+        runtimeStore instanceof DefaultTableRuntimeStore
+            ? ((DefaultTableRuntimeStore) runtimeStore).getCommittedState(PROCESS_ID_KEY)
+            : runtimeStore.getState(PROCESS_ID_KEY);
+    return processId == null ? 0L : processId;
   }
 
   public boolean tryAcquireProcessOwner(long processId) {
@@ -782,26 +935,34 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
   }
 
   private boolean compareAndSetProcessOwner(long expected, long next) {
-    TableRuntimeState currentState =
-        getAs(
+    long tableId = getTableIdentifier().getId();
+    String key = PROCESS_ID_KEY.getKey();
+    return updateAs(
             TableRuntimeMapper.class,
-            mapper -> mapper.getState(getTableIdentifier().getId(), PROCESS_ID_KEY.getKey()));
-    if (currentState == null || currentState.getStateValue() == null) {
-      return expected == 0L && next == 0L;
-    }
-    if (!String.valueOf(expected).equals(currentState.getStateValue())) {
-      return false;
-    }
-    long updated =
-        updateAs(
-            TableRuntimeMapper.class,
-            mapper ->
-                mapper.setStateValueIfVersion(
-                    getTableIdentifier().getId(),
-                    PROCESS_ID_KEY.getKey(),
-                    currentState.getStateVersion(),
-                    String.valueOf(next)));
-    return updated == 1L;
+            mapper -> {
+              TableRuntimeState current = mapper.getState(tableId, key);
+              if (current == null || current.getStateValue() == null) {
+                return expected == 0L && next == 0L ? 1 : 0;
+              }
+              if (!String.valueOf(expected).equals(current.getStateValue())
+                  || mapper.setStateValueIfVersion(
+                          tableId, key, current.getStateVersion(), String.valueOf(next))
+                      != 1) {
+                return 0;
+              }
+              if (store() instanceof DefaultTableRuntimeStore) {
+                TableRuntimeState committed = new TableRuntimeState();
+                committed.setTableId(tableId);
+                committed.setStateId(current.getStateId());
+                committed.setStateKey(key);
+                committed.setStateValue(String.valueOf(next));
+                committed.setStateVersion(current.getStateVersion() + 1);
+                NestedSqlSession.registerAfterCommit(
+                    () -> ((DefaultTableRuntimeStore) store()).publishCommittedState(committed));
+              }
+              return 1;
+            })
+        == 1L;
   }
 
   public OptimizingProcess getOptimizingProcess() {
@@ -816,6 +977,10 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
 
   public void addTaskQuota(TaskRuntime.TaskQuota taskQuota) {
     doAsIgnoreError(OptimizingProcessMapper.class, mapper -> mapper.insertTaskQuota(taskQuota));
+    publishTaskQuota(taskQuota);
+  }
+
+  public void publishTaskQuota(TaskRuntime.TaskQuota taskQuota) {
     taskQuotas.add(taskQuota);
     long validTime = System.currentTimeMillis() - AmoroServiceConstants.QUOTA_LOOK_BACK_TIME;
     this.taskQuotas.removeIf(task -> task.checkExpired(validTime));
@@ -892,33 +1057,52 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
     TableConfiguration newConfiguration = TableConfigurations.parseTableConfig(tableConfig);
     String newGroupName = newConfiguration.getOptimizingConfig().getOptimizerGroup();
 
-    if (!Objects.equals(getGroupName(), newGroupName)) {
-      if (optimizingProcess != null) {
-        optimizingProcess.close(false);
-      }
-      this.optimizingMetrics.optimizerGroupChanged(getGroupName());
-    }
-
+    AtomicBoolean groupChanged = new AtomicBoolean();
+    AtomicReference<OptimizingProcess> previousProcess = new AtomicReference<>();
     store()
         .synchronizedInvoke(
             () -> {
-              store()
-                  .begin()
-                  .updateTableConfig(
-                      config -> {
-                        config.clear();
-                        config.putAll(tableConfig);
-                      })
-                  .updateGroup(g -> newGroupName)
-                  .updateState(
-                      OPTIMIZING_STATE_KEY,
-                      s -> {
-                        refreshSnapshots(table, s);
-                        return s;
-                      })
-                  .commit();
-              refreshCurrentAnalysisKey(table);
+              String oldGroupName = getGroupName();
+              TableRuntimeOptimizingState snapshots = store().getState(OPTIMIZING_STATE_KEY);
+              boolean snapshotsChanged = refreshSnapshots(table, snapshots);
+              groupChanged.set(!Objects.equals(oldGroupName, newGroupName));
+              if (groupChanged.get()) {
+                previousProcess.set(getOptimizingProcess());
+              }
+              if (snapshotsChanged
+                  || groupChanged.get()
+                  || !Objects.equals(store().getTableConfig(), tableConfig)) {
+                TableRuntimeOperation operation =
+                    store()
+                        .begin()
+                        .updateTableConfig(
+                            config -> {
+                              config.clear();
+                              config.putAll(tableConfig);
+                            })
+                        .updateGroup(g -> newGroupName);
+                if (snapshotsChanged) {
+                  operation.updateState(OPTIMIZING_STATE_KEY, ignored -> snapshots);
+                }
+                operation.commit();
+              }
+              NestedSqlSession.registerAfterCommit(() -> refreshCurrentAnalysisKey(table));
             });
+    if (groupChanged.get()) {
+      NestedSqlSession.registerAfterCommit(
+          () -> {
+            if (Objects.equals(getGroupName(), newGroupName)) {
+              optimizingMetrics.optimizerGroupChanged(newGroupName);
+              OptimizingProcess oldProcess = previousProcess.get();
+              if (!managedLifecycle && oldProcess != null && oldProcess == getOptimizingProcess()) {
+                oldProcess.close(false);
+              }
+            }
+          });
+    }
+    if (managedLifecycle) {
+      NestedSqlSession.registerAfterCommit(this::refreshManagedLifecycle);
+    }
     return this;
   }
 
@@ -972,6 +1156,19 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
 
   private void completeProcess(OptimizingProcess process, boolean success, boolean strict) {
     Objects.requireNonNull(process, "process is null when completing table process");
+    try (NestedSqlSession session = beginSession()) {
+      try {
+        completeProcessInTransaction(process, success, strict);
+        session.commit();
+      } catch (RuntimeException | Error failure) {
+        rollbackAfterFailure(session, failure);
+        throw failure;
+      }
+    }
+  }
+
+  private void completeProcessInTransaction(
+      OptimizingProcess process, boolean success, boolean strict) {
     if (!tryReleaseProcessOwner(process.getProcessId())) {
       long currentOwner = getProcessId();
       if (!strict && currentOwner != process.getProcessId()) {
@@ -985,30 +1182,27 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
       throw new OptimizingOwnerConflictException(
           "release", getTableIdentifier(), process.getProcessId(), currentOwner);
     }
-    invalidateCurrentAnalysisKey();
     OptimizingType processType = process.getOptimizingType();
     long planTime = process.getPlanTime();
 
+    NestedSqlSession.registerAfterCommit(
+        () -> {
+          detachOptimizingProcess(process);
+          invalidateCurrentAnalysisKey();
+          optimizingMetrics.processComplete(processType, success, planTime);
+        });
     store()
         .begin()
         .updateState(
             OPTIMIZING_STATE_KEY,
             state -> {
-              if (success) {
-                state.setLastOptimizedSnapshotId(process.getTargetSnapshotId());
-                state.setLastOptimizedChangeSnapshotId(process.getTargetChangeSnapshotId());
-              }
-              if (processType == OptimizingType.MINOR) {
-                state.setLastMinorOptimizingTime(planTime);
-              } else if (processType == OptimizingType.MAJOR) {
-                state.setLastMajorOptimizingTime(planTime);
-              } else if (processType == OptimizingType.FULL) {
-                state.setLastFullOptimizingTime(planTime);
-                if (success) {
-                  state.setFullStaleSkipCount(0L);
-                  state.setFullRetryNotBefore(0L);
-                }
-              }
+              recordCompletion(
+                  state,
+                  processType,
+                  planTime,
+                  process.getTargetSnapshotId(),
+                  process.getTargetChangeSnapshotId(),
+                  success);
               return state;
             })
         .updateTableSummary(
@@ -1018,9 +1212,36 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
             })
         .updateStatusCode(code -> OptimizingStatus.IDLE.getCode())
         .commit();
+  }
 
-    optimizingMetrics.processComplete(processType, success, planTime);
-    detachOptimizingProcess(process);
+  private static void recordCompletion(
+      TableRuntimeOptimizingState state,
+      OptimizingType type,
+      long planTime,
+      long targetSnapshot,
+      long targetChangeSnapshot,
+      boolean success) {
+    if (success) {
+      state.setLastOptimizedSnapshotId(targetSnapshot);
+      state.setLastOptimizedChangeSnapshotId(targetChangeSnapshot);
+    }
+    switch (type) {
+      case MINOR:
+        state.setLastMinorOptimizingTime(planTime);
+        break;
+      case MAJOR:
+        state.setLastMajorOptimizingTime(planTime);
+        break;
+      case FULL:
+        state.setLastFullOptimizingTime(planTime);
+        if (success) {
+          state.setFullStaleSkipCount(0L);
+          state.setFullRetryNotBefore(0L);
+        }
+        break;
+      default:
+        throw new IllegalArgumentException("Unsupported optimizing type " + type);
+    }
   }
 
   /**
@@ -1105,10 +1326,11 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
     unregisterMetric();
     // The process reference is volatile. Closing takes the process lock and may reenter the store.
     OptimizingProcess processToClose = optimizingProcess;
-    if (processToClose != null) {
+    if (!managedLifecycle && processToClose != null) {
       processToClose.close(false);
     }
     super.dispose();
+    NestedSqlSession.registerAfterCommit(managedDrop);
   }
 
   @Override
@@ -1143,10 +1365,11 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
         taskQuotas.stream()
             .mapToLong(taskQuota -> taskQuota.getQuotaTime(calculatingStartTime))
             .sum();
-    return optimizingProcess == null
+    OptimizingProcess process = optimizingProcess;
+    return process == null
         ? finishedTaskQuotaTime
         : finishedTaskQuotaTime
-            + optimizingProcess.getRunningQuotaTime(calculatingStartTime, calculatingEndTime);
+            + process.getRunningQuotaTime(calculatingStartTime, calculatingEndTime);
   }
 
   private int getThreadCount() {

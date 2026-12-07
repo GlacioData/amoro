@@ -58,6 +58,7 @@ import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.controlplane.spi.TaskRecoveryCodec;
 import org.apache.amoro.controlplane.spi.VersionPin;
+import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.formats.iceberg.IcebergRuntimeSupport;
 import org.apache.amoro.formats.iceberg.IcebergTable;
 import org.apache.amoro.formats.iceberg.maintainer.IcebergTableMaintainer;
@@ -109,6 +110,8 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SystemProperties;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.hadoop.HadoopTables;
 import org.apache.iceberg.io.ResolvingFileIO;
 import org.apache.iceberg.types.Types;
@@ -322,6 +325,20 @@ public class TestIcebergAndMixedControlPlaneAdapters {
     when(failingWrapper.originalTable()).thenReturn(failingTable);
     assertEquals(ProbeOutcome.INDETERMINATE, probe.probe(failingWrapper, receipt101));
     verify(failingTable).refresh();
+
+    // CommitFailedException (OCC exhaustion) is definitively not published, whereas
+    // CommitStateUnknownException (even wrapping CommitFailedException) remains uncertain.
+    CommitFailedException occExhausted = new CommitFailedException("OCC retries exhausted");
+    assertTrue(IcebergCommitPublicationProbe.definitelyNotPublished(occExhausted));
+    assertTrue(probe.isDefinitelyNotPublished(occExhausted));
+    CommitStateUnknownException unknownState = new CommitStateUnknownException(occExhausted);
+    assertFalse(IcebergCommitPublicationProbe.definitelyNotPublished(unknownState));
+    assertFalse(probe.isDefinitelyNotPublished(unknownState));
+    OptimizingCommitException classified =
+        org.apache.amoro.formats.iceberg.optimizing.UnKeyedTableCommit.classifyCommitFailure(
+            occExhausted);
+    assertTrue(classified.isDefinitelyNotPublished());
+    assertTrue(probe.isDefinitelyNotPublished(classified));
   }
 
   @Test

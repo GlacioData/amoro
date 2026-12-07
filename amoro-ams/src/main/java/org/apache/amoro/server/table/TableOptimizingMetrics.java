@@ -318,7 +318,9 @@ public class TableOptimizingMetrics extends AbstractTableMetrics {
     MetricRegistry metricRegistry = globalRegistry;
     unregister();
     this.optimizerGroup = optimizerGroup;
-    register(metricRegistry);
+    if (metricRegistry != null) {
+      register(metricRegistry);
+    }
   }
 
   /**

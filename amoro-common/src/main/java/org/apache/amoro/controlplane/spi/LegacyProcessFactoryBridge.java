@@ -21,7 +21,6 @@ package org.apache.amoro.controlplane.spi;
 import org.apache.amoro.Action;
 import org.apache.amoro.AmoroTable;
 import org.apache.amoro.IcebergActions;
-import org.apache.amoro.OptimizerProperties;
 import org.apache.amoro.PaimonActions;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
@@ -291,6 +290,11 @@ public final class LegacyProcessFactoryBridge implements FormatLifecyclePlugin {
   }
 
   @Override
+  public boolean isOptimizingEligible(TableRuntime runtime) {
+    return delegate.isOptimizingEligible(runtime);
+  }
+
+  @Override
   public Optional<TableProcess> recoverExternalAction(TableRuntime runtime, TableProcessStore store)
       throws RecoverProcessFailedException {
     Objects.requireNonNull(runtime, "TableRuntime must not be null");
@@ -410,7 +414,7 @@ public final class LegacyProcessFactoryBridge implements FormatLifecyclePlugin {
             tableRuntime,
             table,
             resolveCores(context.getAvailableCores()),
-            resolveMaxInputBytes(context.getMaxInputSizePerThread()),
+            context.getMaxInputSizePerThread(),
             Optional.ofNullable(context.getReusableAnalysis()));
     if (planner == null) {
       throw new IllegalStateException(
@@ -462,7 +466,8 @@ public final class LegacyProcessFactoryBridge implements FormatLifecyclePlugin {
           tasks,
           planResult.getFromSequence(),
           planResult.getToSequence(),
-          maxRetries);
+          maxRetries,
+          planResult.getOptimizingType());
     } catch (Throwable failure) {
       primaryFailure = failure;
       throw failure;
@@ -640,12 +645,6 @@ public final class LegacyProcessFactoryBridge implements FormatLifecyclePlugin {
 
   private static double resolveCores(double availableCores) {
     return availableCores > 0.0D ? availableCores : 1.0D;
-  }
-
-  private static long resolveMaxInputBytes(long maxInputSizePerThread) {
-    return maxInputSizePerThread > 0L
-        ? maxInputSizePerThread
-        : OptimizerProperties.MAX_INPUT_FILE_SIZE_PER_THREAD_DEFAULT;
   }
 
   private static ActionUrgency defaultUrgencyFor(TableActionClass actionClass) {

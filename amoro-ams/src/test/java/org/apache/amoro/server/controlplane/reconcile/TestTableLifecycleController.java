@@ -574,6 +574,149 @@ class TestTableLifecycleController {
   }
 
   @Test
+  void cancelsPlanningThroughTheDurableCheckpointWhilePlannerIsRunning() throws Exception {
+    java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+    java.util.concurrent.CountDownLatch resume = new java.util.concurrent.CountDownLatch(1);
+    doAnswer(
+            invocation -> {
+              entered.countDown();
+              assertTrue(resume.await(5, TimeUnit.SECONDS));
+              return optimizerPlan(invocation.getArgument(0));
+            })
+        .when(plugin)
+        .plan(any());
+    try {
+      start();
+      assertTrue(entered.await(5, TimeUnit.SECONDS));
+      assertTrue(controller.cancelUnmanagedProcess(processId));
+      assertTrue(TableTransitions.persistedCancellation(savedState()));
+      resume.countDown();
+      await(() -> envelope.getPhase() == ControlPhase.IDLE);
+      assertNull(derby.process(processId));
+      assertTrue(pins.loadOrGetActivePins(id.getId()).isEmpty());
+      assertEquals(0, ring.readyTaskCount());
+    } finally {
+      resume.countDown();
+    }
+  }
+
+  @Test
+  void recoveryReplayPersistsNativeIdentityBeforePublication() throws Exception {
+    long tableId = id.getId();
+    derby.createRunningProcess(tableId, processId);
+    LifecycleCheckpoint saved =
+        LifecycleCheckpoint.initial(envelope)
+            .recovered(
+                ControlPhase.COMMITTING, processId, ACTION, VERSION, ExecutionMode.OPTIMIZER_TASKS);
+    saved.recoveryReplay = true;
+    derby.write(
+        TableRuntimeMapper.class,
+        mapper -> mapper.saveState(tableId, TableTransitions.STATE_KEY, saved.encode()));
+    derby.write(
+        OptimizingProcessMapper.class,
+        mapper -> mapper.insertInternalProcessState(tableId, processId, 41, -1, null, null));
+    String nativeToken = "native-user-and-identifier";
+    when(plugin.recoveryCommitToken(any())).thenReturn(Optional.of(nativeToken));
+    when(plugin.createCommitter(any()))
+        .thenReturn(
+            Optional.of(
+                () -> {
+                  CommitReceipt receipt = new CommitReceiptStore().loadOrGetReceipt(tableId);
+                  assertEquals(nativeToken, receipt.getCommitToken());
+                  assertEquals(CommitReceipt.State.IN_FLIGHT, receipt.getState());
+                  nativeCommits.incrementAndGet();
+                  throw new IllegalStateException("Publication acknowledgement unavailable");
+                }));
+    when(plugin.publicationProbe(TableFormat.ICEBERG))
+        .thenReturn(
+            (table, receipt) -> {
+              assertEquals(nativeToken, receipt.getCommitToken());
+              return ProbeOutcome.PUBLISHED;
+            });
+    scheduler.registerAndWake(envelope);
+    await(() -> controller.commitProbeResolutions() == 1);
+    assertEquals(ProcessStatus.SUCCESS, derby.process(processId).getStatus());
+    assertEquals(1, nativeCommits.get());
+    assertFalse(receipts.loadOrGetReceipt(tableId).isBound());
+  }
+
+  @Test
+  void legacyExecutingTakeoverPersistsNativeTokenBeforeCommitWithoutRecoveryReplay()
+      throws Exception {
+    long tableId = id.getId();
+    derby.createRunningProcess(tableId, processId);
+    LifecycleCheckpoint saved =
+        LifecycleCheckpoint.initial(envelope)
+            .recovered(
+                ControlPhase.COMMITTING, processId, ACTION, VERSION, ExecutionMode.OPTIMIZER_TASKS);
+    saved.recoveryReplay = false;
+    derby.write(
+        TableRuntimeMapper.class,
+        mapper -> mapper.saveState(tableId, TableTransitions.STATE_KEY, saved.encode()));
+    derby.write(
+        OptimizingProcessMapper.class,
+        mapper -> mapper.insertInternalProcessState(tableId, processId, 41, -1, null, null));
+    String nativeToken = "paimon-native-executing-takeover-token";
+    when(plugin.recoveryCommitToken(any())).thenReturn(Optional.of(nativeToken));
+    when(plugin.createCommitter(any()))
+        .thenReturn(
+            Optional.of(
+                () -> {
+                  CommitReceipt receipt = new CommitReceiptStore().loadOrGetReceipt(tableId);
+                  assertEquals(nativeToken, receipt.getCommitToken());
+                  assertEquals(CommitReceipt.State.IN_FLIGHT, receipt.getState());
+                  nativeCommits.incrementAndGet();
+                }));
+    scheduler.registerAndWake(envelope);
+    await(
+        () ->
+            nativeCommits.get() == 1
+                && derby.process(processId).getStatus() == ProcessStatus.SUCCESS);
+    assertFalse(receipts.loadOrGetReceipt(tableId).isBound());
+  }
+
+  @Test
+  void missingProcessRowStillProbesClearsReceiptAndClearsLegacyOwner() throws Exception {
+    long missing = processId + 2;
+    derby.write(
+        TableRuntimeMapper.class,
+        mapper -> mapper.saveState(id.getId(), "process_id", Long.toString(missing)));
+    receipts.markInFlight(id.getId(), missing, EPOCH, "missing-process-native-token", 1, EPOCH);
+    when(plugin.publicationProbe(TableFormat.ICEBERG))
+        .thenReturn(
+            (table, receipt) -> {
+              assertEquals("missing-process-native-token", receipt.getCommitToken());
+              return ProbeOutcome.PUBLISHED;
+            });
+    scheduler.registerAndWake(envelope);
+    await(() -> controller.commitProbeResolutions() == 1);
+    await(() -> !new CommitReceiptStore().loadOrGetReceipt(id.getId()).isBound());
+    assertEquals(0, nativeCommits.get());
+    assertEquals(0, envelope.getActiveProcessId());
+    TableRuntimeState ownerState =
+        derby.read(
+            TableRuntimeMapper.class, mapper -> mapper.getCurrentState(id.getId(), "process_id"));
+    assertEquals(
+        0L,
+        ownerState == null || ownerState.getStateValue() == null
+            ? 0L
+            : Long.parseLong(ownerState.getStateValue()));
+  }
+
+  @Test
+  void unknownOwnershipBacksOffAndKeepsTheMailbox() {
+    AtomicReference<org.apache.amoro.server.optimizing.OptimizingOwnership> ownership =
+        new AtomicReference<>(org.apache.amoro.server.optimizing.OptimizingOwnership.UNKNOWN);
+    controller.bindOwnership(ownership::get);
+    assertTrue(controller.recoverAtStartup() > 0);
+    assertTrue(controller.reconcile().isLeft());
+    assertFalse(envelope.isDetached());
+    ownership.set(org.apache.amoro.server.optimizing.OptimizingOwnership.OWNED);
+    assertEquals(0, controller.recoverAtStartup());
+    assertTrue(controller.reconcile().isRight());
+  }
+
+  @Test
   void rejectsMigratedShardBeforeAnyMutationAndDoesNoColdIdleWrites() {
     assertEquals(TransitionResult.COMPLETED, controller.invoke());
     assertEquals(1, controller.zeroWriteIdleChecks());

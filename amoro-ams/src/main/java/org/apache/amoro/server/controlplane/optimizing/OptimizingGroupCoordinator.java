@@ -26,6 +26,8 @@ import org.apache.amoro.controlplane.spi.CapabilityTag;
 import org.apache.amoro.controlplane.spi.CommitPublicationProbe;
 import org.apache.amoro.controlplane.spi.CommitReceipt;
 import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.controlplane.spi.TableActionClass;
+import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.optimizing.TableOptimizingCommitter.CommitMode;
 import org.apache.amoro.process.ProcessStatus;
@@ -39,8 +41,11 @@ import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxSchedul
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.optimizing.sorter.SorterFactory;
+import org.apache.amoro.server.persistence.OptimizingPayloadCodec;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 
+import java.util.Collection;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
@@ -53,7 +58,10 @@ import java.util.function.ToLongFunction;
 /** Routes optimizers and table events to the owners of planning, task and publication state. */
 public final class OptimizingGroupCoordinator {
   private final String groupName;
-  private final Config config;
+  private volatile Config config;
+  private Function<byte[], TaskCompletion> decodeOutput =
+      bytes ->
+          TaskCompletion.decodeOutput(bytes, OptimizingPayloadCodec.defaultMaxUncompressedBytes());
   private final PlanningAdmissionCoordinator planning;
   private final ManagedReadyProcessRing ready;
   private final OwnerReconciler owners;
@@ -87,8 +95,131 @@ public final class OptimizingGroupCoordinator {
     for (int index = 0; index < statusCounts.length; index++) {
       statusCounts[index] = new LongAdder();
     }
-    planning.configure(groupName, config.planningSlots);
-    ready.configure(groupName, config.taskQuota, config.sorter);
+    configure(config);
+  }
+
+  void bindOutputDecoder(Function<byte[], TaskCompletion> decoder) {
+    this.decodeOutput = decoder;
+  }
+
+  public void configure(Config updated) {
+    planning.configure(groupName, updated.planningSlots);
+    ready.configure(groupName, updated.taskQuota, updated.sorter, updated.availableCores);
+    config = updated;
+  }
+
+  public void close() {
+    planning.removeGroup(groupName);
+    ready.removeGroup(groupName);
+    tables.clear();
+  }
+
+  public String groupName() {
+    return groupName;
+  }
+
+  public ManagedOptimizingProcess createProcess(
+      TableControlEnvelope envelope,
+      long processId,
+      TableActionClass action,
+      OptimizingType type,
+      CapabilityTag capability,
+      boolean allowPartial,
+      boolean replan,
+      Collection<ManagedTask> tasks) {
+    return createProcess(
+        envelope,
+        processId,
+        action,
+        type,
+        capability,
+        allowPartial,
+        replan,
+        tasks,
+        (Supplier<ManagedOptimizingProcess.CommitReadiness>) null);
+  }
+
+  public ManagedOptimizingProcess createProcess(
+      TableControlEnvelope envelope,
+      long processId,
+      TableActionClass action,
+      OptimizingType type,
+      CapabilityTag capability,
+      boolean allowPartial,
+      boolean replan,
+      Collection<ManagedTask> tasks,
+      Supplier<ManagedOptimizingProcess.CommitReadiness> commitReadiness) {
+    return new ManagedOptimizingProcess(
+        envelope,
+        processId,
+        action,
+        type,
+        capability,
+        allowPartial,
+        replan,
+        quota,
+        planning.budget(),
+        tasks,
+        decodeOutput,
+        commitReadiness);
+  }
+
+  public void coresChanged() {
+    ready.coresChanged(groupName);
+  }
+
+  public long availableCores() {
+    return Math.max(1, config.availableCores.getAsLong());
+  }
+
+  public int pendingTaskCount() {
+    return ready.pendingTasks(groupName);
+  }
+
+  public int executingTaskCount() {
+    return ready.ackedTasks(groupName);
+  }
+
+  public List<TaskRuntime<?>> tasks() {
+    return ready.processes(groupName).stream()
+        .flatMap(process -> process.taskRuntimes().stream())
+        .collect(java.util.stream.Collectors.toList());
+  }
+
+  public void reap(long now, Predicate<String> deadToken) {
+    ready
+        .processes(groupName)
+        .forEach(process -> timeouts.reap(process, now, config.maxTimeoutRetries, deadToken));
+  }
+
+  public void evict(long now, String token) {
+    ready
+        .processes(groupName)
+        .forEach(process -> timeouts.evict(process, now, config.maxTimeoutRetries, token));
+  }
+
+  public boolean reconcileCancellation(long pid) {
+    ManagedOptimizingProcess process = process(pid);
+    return process != null && process.reconcileCancellation(System.currentTimeMillis(), commits);
+  }
+
+  public boolean reconcileExecution(long pid) {
+    ManagedOptimizingProcess process = process(pid);
+    return process != null && process.reconcileExecution(System.currentTimeMillis(), commits);
+  }
+
+  public void finished(TableControlEnvelope envelope, long pid) {
+    ready.remove(pid, envelope.getShardEpoch());
+    recovery.forget(envelope.getTableId(), pid, envelope.getShardEpoch());
+    onTableChanged(envelope);
+  }
+
+  public boolean reserveAnalysis(TableControlEnvelope envelope, long bytes) {
+    return planning.reserveAnalysis(envelope, bytes) == bytes;
+  }
+
+  public void releaseAnalysis(TableControlEnvelope envelope) {
+    planning.budget().releaseAnalysis(envelope.getTableId(), envelope.getSpecGeneration());
   }
 
   public QuotaLedger quota() {
@@ -98,6 +229,7 @@ public final class OptimizingGroupCoordinator {
   public OptimizingTask pollTask(
       Set<CapabilityTag> capabilities, String token, int threadId, long waitNanos)
       throws InterruptedException {
+    ready.resetStaleTasks(groupName, token, threadId);
     return ready.poll(groupName, capabilities, config.breakQuotaLimit, token, threadId, waitNanos);
   }
 
@@ -107,9 +239,22 @@ public final class OptimizingGroupCoordinator {
   }
 
   public boolean completeTask(String token, OptimizingTaskResult result) {
-    ManagedOptimizingProcess process = process(result.getTaskId().getProcessId());
-    return process != null
-        && process.complete(token, result, System.currentTimeMillis(), config.maxExecuteRetries);
+    long pid = result.getTaskId().getProcessId();
+    ManagedOptimizingProcess process = process(pid);
+    if (process == null) {
+      return false;
+    }
+    DefaultTableRuntime runtime = ready.runtime(pid);
+    int maxRetries =
+        runtime == null
+            ? config.maxExecuteRetries
+            : Math.max(0, runtime.getOptimizingConfig().getMaxExecuteRetryCount());
+    return process.complete(
+        token,
+        result,
+        System.currentTimeMillis(),
+        maxRetries,
+        runtime == null ? ignored -> {} : runtime::publishTaskQuota);
   }
 
   public boolean cancelProcess(long pid) {
@@ -143,6 +288,14 @@ public final class OptimizingGroupCoordinator {
 
   public boolean admit(
       ManagedOptimizingProcess process, DefaultTableRuntime sorterView, Runnable wakeup) {
+    return admit(process, sorterView, wakeup, false);
+  }
+
+  public boolean admit(
+      ManagedOptimizingProcess process,
+      DefaultTableRuntime sorterView,
+      Runnable wakeup,
+      boolean canceled) {
     TableControlEnvelope envelope = process.getEnvelope();
     boolean admitted =
         groupName.equals(envelope.getGroupName())
@@ -150,7 +303,7 @@ public final class OptimizingGroupCoordinator {
                 groupName,
                 process,
                 ControlPhase.EXECUTING,
-                false,
+                canceled,
                 sorterView,
                 () -> {
                   onTableChanged(envelope);
@@ -171,6 +324,28 @@ public final class OptimizingGroupCoordinator {
       Function<byte[], TaskCompletion> decode,
       ToLongFunction<TaskRuntime<?>> retainedBytes,
       SingleFlightMailBoxScheduler scheduler) {
+    return recover(
+        envelope,
+        plugin,
+        allowPartial,
+        capability,
+        sorterView,
+        decode,
+        retainedBytes,
+        scheduler,
+        null);
+  }
+
+  public OptimizingRecoveryCoordinator.Result recover(
+      TableControlEnvelope envelope,
+      FormatLifecyclePlugin plugin,
+      boolean allowPartial,
+      CapabilityTag capability,
+      DefaultTableRuntime sorterView,
+      Function<byte[], TaskCompletion> decode,
+      ToLongFunction<TaskRuntime<?>> retainedBytes,
+      SingleFlightMailBoxScheduler scheduler,
+      Supplier<ManagedOptimizingProcess.CommitReadiness> commitReadiness) {
     OptimizingRecoveryCoordinator.Result result =
         recovery.recover(
             envelope,
@@ -181,7 +356,8 @@ public final class OptimizingGroupCoordinator {
             sorterView,
             decode,
             retainedBytes,
-            scheduler);
+            scheduler,
+            commitReadiness);
     onTableChanged(envelope);
     return result;
   }
@@ -273,6 +449,12 @@ public final class OptimizingGroupCoordinator {
         });
   }
 
+  public void dispatchPriorityChanged(TableControlEnvelope envelope) {
+    if (envelope.getActiveProcessId() > 0) {
+      ready.rankChanged(envelope.getActiveProcessId());
+    }
+  }
+
   public void onTableChanged(TableControlEnvelope envelope) {
     tables.compute(
         envelope.getTableId(),
@@ -309,7 +491,7 @@ public final class OptimizingGroupCoordinator {
     return statusCounts[status.ordinal()].sum();
   }
 
-  private ManagedOptimizingProcess process(long pid) {
+  public ManagedOptimizingProcess process(long pid) {
     ManagedOptimizingProcess process = ready.get(pid);
     return process != null && groupName.equals(process.getEnvelope().getGroupName())
         ? process
@@ -323,6 +505,7 @@ public final class OptimizingGroupCoordinator {
     private final int maxTimeoutRetries;
     private final boolean breakQuotaLimit;
     private final SorterFactory sorter;
+    private final java.util.function.LongSupplier availableCores;
 
     public Config(
         int planningSlots,
@@ -331,6 +514,24 @@ public final class OptimizingGroupCoordinator {
         int maxTimeoutRetries,
         boolean breakQuotaLimit,
         SorterFactory sorter) {
+      this(
+          planningSlots,
+          taskQuota,
+          maxExecuteRetries,
+          maxTimeoutRetries,
+          breakQuotaLimit,
+          sorter,
+          () -> 1);
+    }
+
+    public Config(
+        int planningSlots,
+        int taskQuota,
+        int maxExecuteRetries,
+        int maxTimeoutRetries,
+        boolean breakQuotaLimit,
+        SorterFactory sorter,
+        java.util.function.LongSupplier availableCores) {
       if (planningSlots <= 0 || taskQuota <= 0 || maxExecuteRetries < 0 || maxTimeoutRetries < 0) {
         throw new IllegalArgumentException("Invalid optimizing group limits");
       }
@@ -340,6 +541,7 @@ public final class OptimizingGroupCoordinator {
       this.maxTimeoutRetries = maxTimeoutRetries;
       this.breakQuotaLimit = breakQuotaLimit;
       this.sorter = sorter;
+      this.availableCores = availableCores;
     }
   }
 }

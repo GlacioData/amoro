@@ -21,15 +21,34 @@ package org.apache.amoro.exception;
 public class OptimizingCommitException extends Exception {
 
   private final boolean retryable;
+  private final boolean definitelyNotPublished;
 
   public OptimizingCommitException(String message, boolean retryable) {
     super(message);
     this.retryable = retryable;
+    this.definitelyNotPublished = false;
   }
 
   public OptimizingCommitException(String message, Throwable cause) {
+    this(message, cause, false);
+  }
+
+  private OptimizingCommitException(
+      String message, Throwable cause, boolean definitelyNotPublished) {
     super(message, cause);
-    this.retryable = false;
+    this.retryable =
+        definitelyNotPublished
+            && cause instanceof OptimizingCommitException
+            && ((OptimizingCommitException) cause).isRetryable();
+    this.definitelyNotPublished = definitelyNotPublished;
+  }
+
+  public static OptimizingCommitException beforePublication(String message, Throwable cause) {
+    return new OptimizingCommitException(message, cause, true);
+  }
+
+  public boolean isDefinitelyNotPublished() {
+    return definitelyNotPublished;
   }
 
   public boolean isRetryable() {

@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -32,16 +33,19 @@ import com.mysql.cj.conf.PropertyKey;
 import com.mysql.cj.jdbc.JdbcConnection;
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
+import org.apache.amoro.TableRuntime;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.metrics.MetricRegistry;
 import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.server.AmoroManagementConf;
+import org.apache.amoro.server.DefaultOptimizingService;
 import org.apache.amoro.server.catalog.CatalogManager;
 import org.apache.amoro.server.manager.MetricManager;
-import org.apache.amoro.server.optimizing.OptimizingOwnership;
-import org.apache.amoro.server.optimizing.OptimizingQueue;
-import org.apache.amoro.server.process.ProcessFactoryRouter;
+import org.apache.amoro.server.optimizing.OptimizingStatus;
+import org.apache.amoro.server.persistence.mapper.ResourceMapper;
+import org.apache.amoro.server.resource.OptimizerManager;
 import org.apache.amoro.server.table.DefaultTableRuntime;
+import org.apache.amoro.server.table.TableService;
 import org.apache.commons.dbcp2.BasicDataSource;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Param;
@@ -61,6 +65,8 @@ import org.slf4j.LoggerFactory;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
+
+import javax.sql.DataSource;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -352,6 +358,9 @@ class TestJdbcConnectionTimeoutWithMySQL {
     try (PersistenceFailureReporter.StartupScope scope =
         PersistenceFailureReporter.startupScope()) {
       long start = System.nanoTime();
+      // DataSourceFactory uses testWhileIdle (with testOnBorrow=false), so run idle eviction
+      // validation to hit PING and discard the unresponsive connection before borrowing a new one.
+      dataSource.evict();
       try (Connection c = dataSource.getConnection()) {
         assertTrue(connectionId(c) != originalId);
       }
@@ -371,6 +380,29 @@ class TestJdbcConnectionTimeoutWithMySQL {
     try (Connection c = dataSource.getConnection()) {
       c.setAutoCommit(true);
     }
+    Configurations schemaConfig = new Configurations();
+    schemaConfig.set(AmoroManagementConf.DB_TYPE, AmoroManagementConf.DB_TYPE_MYSQL);
+    schemaConfig.set(AmoroManagementConf.DB_CONNECTION_URL, MYSQL.getJdbcUrl());
+    schemaConfig.set(AmoroManagementConf.DB_DRIVER_CLASS_NAME, MYSQL.getDriverClassName());
+    schemaConfig.set(AmoroManagementConf.DB_USER_NAME, MYSQL.getUsername());
+    schemaConfig.set(AmoroManagementConf.DB_PASSWORD, MYSQL.getPassword());
+    schemaConfig.set(AmoroManagementConf.DB_AUTO_CREATE_TABLES, true);
+    DataSource schemaDs = DataSourceFactory.createDataSource(schemaConfig);
+    DynFields.UnboundField<SqlSessionFactory> factoryField =
+        DynFields.builder()
+            .hiddenImpl(SqlSessionFactoryProvider.class, "sqlSessionFactory")
+            .build();
+    SqlSessionFactory previousFactory =
+        factoryField.bind(SqlSessionFactoryProvider.getInstance()).get();
+    SqlSessionFactoryProvider localProvider = new SqlSessionFactoryProvider();
+    localProvider.init(schemaDs);
+    try (SqlSession session = localProvider.get().openSession(true)) {
+      session
+          .getMapper(ResourceMapper.class)
+          .insertResourceGroup(
+              new ResourceGroup.Builder("mysql-blackhole-startup", "local").build());
+    }
+
     DynFields.UnboundField<MetricManager> managerField =
         DynFields.builder().hiddenImpl(MetricManager.class, "INSTANCE").build();
     MetricManager previous = managerField.asStatic().get();
@@ -381,6 +413,9 @@ class TestJdbcConnectionTimeoutWithMySQL {
     DefaultTableRuntime remaining = mock(DefaultTableRuntime.class);
     when(first.getTableIdentifier())
         .thenReturn(ServerTableIdentifier.of(1L, "catalog", "db", "first", TableFormat.PAIMON));
+    when(first.getFormat()).thenReturn(TableFormat.PAIMON);
+    when(first.getGroupName()).thenReturn("missing-group");
+    when(first.getOptimizingStatus()).thenReturn(OptimizingStatus.MAJOR_OPTIMIZING);
     when(first.getProcessId())
         .thenAnswer(
             invocation -> {
@@ -390,36 +425,45 @@ class TestJdbcConnectionTimeoutWithMySQL {
                 throw new org.apache.ibatis.exceptions.PersistenceException(failure);
               }
             });
-    List<DefaultTableRuntime> tables = new ArrayList<>(Collections.nCopies(1780, remaining));
+    List<TableRuntime> tables = new ArrayList<>(Collections.nCopies(1780, remaining));
     tables.set(0, first);
+    TableService tableService = mock(TableService.class);
+    when(tableService.isCurrentRuntime(any())).thenReturn(true);
+
     MySqlFaultProxy.Fault fault =
         proxy.armPersistent("SET autocommit=0", MySqlFaultProxy.Mode.DROP_REQUEST);
     managerField.asStatic().set(manager);
+    factoryField.bind(SqlSessionFactoryProvider.getInstance()).set(localProvider.get());
+    DefaultOptimizingService service =
+        new DefaultOptimizingService(
+            new Configurations(),
+            mock(CatalogManager.class),
+            mock(OptimizerManager.class),
+            tableService,
+            null,
+            null,
+            Collections.emptyList());
     try (PersistenceFailureReporter.StartupScope scope =
         PersistenceFailureReporter.startupScope()) {
       long start = System.nanoTime();
       assertThrows(
           PersistenceUnavailableDuringStartupException.class,
-          () ->
-              new OptimizingQueue(
-                  mock(CatalogManager.class),
-                  new ResourceGroup.Builder("mysql-blackhole-startup", "local").build(),
-                  ignored -> 1,
-                  Runnable::run,
-                  tables,
-                  1,
-                  mock(ProcessFactoryRouter.class),
-                  ignored -> OptimizingOwnership.NOT_OWNED));
+          () -> service.getTableRuntimeHandler().initialize(tables));
       assertSocketTimeout("persistent-activation-1780-tables", start, 7000);
       assertThrows(PersistenceUnavailableDuringStartupException.class, scope::check);
       verify(remaining, never()).getProcessId();
       verify(remaining, never()).getTableIdentifier();
       assertTrue(
-          registry.getMetrics().isEmpty(), "A failed queue must not retain its metric gauges");
+          registry.getMetrics().isEmpty(), "A failed startup must not retain its metric gauges");
       assertEquals(
           2, fault.hits(), "Only the failed idle connection and one replacement may time out");
     } finally {
+      service.dispose();
+      factoryField.bind(SqlSessionFactoryProvider.getInstance()).set(previousFactory);
       managerField.asStatic().set(previous);
+      if (schemaDs instanceof AutoCloseable) {
+        ((AutoCloseable) schemaDs).close();
+      }
     }
     assertPoolDiscarded();
     proxy.clearFault();

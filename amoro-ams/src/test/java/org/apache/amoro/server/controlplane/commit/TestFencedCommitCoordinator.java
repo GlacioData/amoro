@@ -46,6 +46,8 @@ import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
 import org.apache.amoro.server.table.blocker.TableBlocker;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Collections;
 import java.util.concurrent.CountDownLatch;
@@ -138,6 +140,83 @@ class TestFencedCommitCoordinator {
             },
             CommitPublicationProbe.unsupported()));
     assertEquals(CommitReceipt.State.SEALED, receipts.loadOrGetReceipt(id()).getState());
+  }
+
+  @Test
+  void definitiveIcebergValidationFailureSettlesWithoutProbing() {
+    org.apache.amoro.formats.iceberg.controlplane.IcebergCommitPublicationProbe classifier =
+        new org.apache.amoro.formats.iceberg.controlplane.IcebergCommitPublicationProbe();
+    CommitPublicationProbe probe =
+        new CommitPublicationProbe() {
+          @Override
+          public ProbeOutcome probe(AmoroTable<?> ignored, CommitReceipt receipt) {
+            throw new AssertionError("A definitive failure must not be probed");
+          }
+
+          @Override
+          public boolean isDefinitelyNotPublished(Exception failure) {
+            return classifier.isDefinitelyNotPublished(failure);
+          }
+        };
+    assertEquals(
+        CommitOutcome.DEFINITELY_NOT_PUBLISHED,
+        coordinator.commit(
+            id(),
+            processId,
+            EPOCH,
+            token(),
+            table,
+            () -> false,
+            () -> {
+              throw new org.apache.iceberg.exceptions.ValidationException("Rejected");
+            },
+            probe));
+    assertFinalized(ProcessStatus.FAILED, EPOCH);
+    assertFalse(
+        classifier.isDefinitelyNotPublished(
+            new org.apache.iceberg.exceptions.CommitStateUnknownException(
+                new org.apache.iceberg.exceptions.ValidationException("Unknown"))));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void publicationAndTerminalProjectionRollBackTogether(boolean detachedDuringPublish) {
+    IllegalStateException failure = new IllegalStateException("terminal write interrupted");
+    org.junit.jupiter.api.Assertions.assertThrows(
+        IllegalStateException.class,
+        () ->
+            coordinator.commit(
+                id(),
+                processId,
+                EPOCH,
+                token(),
+                table,
+                () -> false,
+                () -> {
+                  if (detachedDuringPublish) {
+                    coordinator.forget(id());
+                  }
+                },
+                CommitPublicationProbe.unsupported(),
+                (session, status, reason) -> {
+                  throw failure;
+                }));
+    assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
+    assertEquals(CommitReceipt.State.IN_FLIGHT, receipts.loadOrGetReceipt(id()).getState());
+    assertEquals(1, pins.loadOrGetActivePins(id()).size());
+    assertEquals(1, lanes.loadOrGetActiveLanes(id()).size());
+    assertEquals(
+        detachedDuringPublish ? CommitOutcome.RECONCILED_PUBLISHED : CommitOutcome.COMMITTED,
+        coordinator.reconcileInFlightCommit(
+            id(),
+            processId,
+            EPOCH,
+            table,
+            (target, receipt) -> {
+              assertTrue(detachedDuringPublish, "The current owner already confirmed publication");
+              return ProbeOutcome.PUBLISHED;
+            }));
+    assertFinalized(ProcessStatus.SUCCESS, EPOCH);
   }
 
   @Test
@@ -241,9 +320,11 @@ class TestFencedCommitCoordinator {
     assertEquals(0, derby.process(processId).getFinishTime());
     assertEquals(1, pins.loadOrGetActivePins(id()).size());
     assertEquals(1, lanes.loadOrGetActiveLanes(id()).size());
+    FencedCommitCoordinator restarted =
+        new FencedCommitCoordinator(new CommitReceiptStore(), pins, lanes);
     assertEquals(
         CommitOutcome.RECONCILED_PUBLISHED,
-        coordinator.reconcileInFlightCommit(
+        restarted.reconcileInFlightCommit(
             id(), processId, EPOCH, table, (target, receipt) -> ProbeOutcome.PUBLISHED));
     assertFinalized(ProcessStatus.SUCCESS, EPOCH);
   }

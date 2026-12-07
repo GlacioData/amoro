@@ -29,6 +29,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 
 /** Compact per-table state. Durable fields are projected by callers after persistence commits. */
 public final class TableControlEnvelope {
@@ -65,6 +67,28 @@ public final class TableControlEnvelope {
   private volatile long lastPlanTimeMs;
   private volatile long lastOptimizingTimeMs;
   private volatile double quotaOccupancy;
+  private volatile double targetQuota = Double.NaN;
+
+  private volatile boolean dispatchBlocked;
+
+  public boolean isDispatchBlocked() {
+    return dispatchBlocked;
+  }
+
+  public boolean setDispatchBlocked(boolean blocked) {
+    boolean changed = dispatchBlocked != blocked;
+    dispatchBlocked = blocked;
+    return changed;
+  }
+
+  public double getTargetQuota() {
+    return targetQuota;
+  }
+
+  public void setTargetQuota(double targetQuota) {
+    this.targetQuota = targetQuota;
+  }
+
   private volatile long observedVersionId = -1L;
   private volatile long observedChangeVersionId = -1L;
   private volatile long lastReconciledVersionId = -1L;
@@ -72,6 +96,7 @@ public final class TableControlEnvelope {
   private volatile long minPinnedVersionId = Long.MAX_VALUE;
   private volatile int activeActionMask;
   private volatile int configProfileId;
+  private volatile long configVersion;
   private volatile String groupName;
   private final AtomicInteger mailBoxBits = new AtomicInteger(0);
   private volatile long nextDesiredNanos;
@@ -80,6 +105,24 @@ public final class TableControlEnvelope {
 
   // Only the intrusive heap accesses this field, under its scheduler's heap lock.
   int heapIndex = -1;
+
+  private Consumer<org.apache.amoro.server.persistence.TableRuntimeMeta> runtimeProjection;
+  private LongConsumer processProjection;
+
+  public void bindRuntimeProjection(
+      Consumer<org.apache.amoro.server.persistence.TableRuntimeMeta> projection) {
+    this.runtimeProjection = projection;
+  }
+
+  public void bindRuntimeProcessProjection(LongConsumer projection) {
+    this.processProjection = projection;
+  }
+
+  public void publishRuntimeMeta(org.apache.amoro.server.persistence.TableRuntimeMeta meta) {
+    if (runtimeProjection != null) {
+      runtimeProjection.accept(meta);
+    }
+  }
 
   public TableControlEnvelope(long tableId, byte formatCode) {
     this.tableId = tableId;
@@ -114,8 +157,8 @@ public final class TableControlEnvelope {
     return stateVersion;
   }
 
-  public void setStateVersion(long stateVersion) {
-    this.stateVersion = stateVersion;
+  public synchronized void setStateVersion(long stateVersion) {
+    this.stateVersion = Math.max(this.stateVersion, stateVersion);
   }
 
   public long getSpecGeneration() {
@@ -160,6 +203,9 @@ public final class TableControlEnvelope {
       return false;
     }
     activeProcessId = pid;
+    if (processProjection != null) {
+      processProjection.accept(pid);
+    }
     projectOptimizingState(next, type, 0);
     return true;
   }
@@ -216,7 +262,15 @@ public final class TableControlEnvelope {
   }
 
   public void setActiveProcessId(long activeProcessId) {
+    setActiveProcessId(activeProcessId, activeProcessId);
+  }
+
+  /** Updates the envelope reservation id while projecting only persisted process ids to runtime. */
+  public void setActiveProcessId(long activeProcessId, long runtimeProcessId) {
     this.activeProcessId = activeProcessId;
+    if (processProjection != null) {
+      processProjection.accept(runtimeProcessId);
+    }
   }
 
   public long getObservedVersionId() {
@@ -274,8 +328,17 @@ public final class TableControlEnvelope {
     return configProfileId;
   }
 
-  public void setConfigProfileId(int configProfileId) {
+  public long getConfigVersion() {
+    return configVersion;
+  }
+
+  public synchronized long incrementConfigVersion() {
+    return ++configVersion;
+  }
+
+  public synchronized void setConfigProfileId(int configProfileId) {
     this.configProfileId = configProfileId;
+    this.configVersion++;
   }
 
   public String getGroupName() {
@@ -377,6 +440,8 @@ public final class TableControlEnvelope {
         + activeActionMask
         + ", configProfileId="
         + configProfileId
+        + ", configVersion="
+        + configVersion
         + ", groupName="
         + groupName
         + ", mailboxState="

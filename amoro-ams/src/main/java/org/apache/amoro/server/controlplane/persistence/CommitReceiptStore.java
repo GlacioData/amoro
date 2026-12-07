@@ -65,6 +65,46 @@ public class CommitReceiptStore
         });
   }
 
+  public void bindRecoveryIdentity(long tableId, CommitReceipt identity, long epoch) {
+    mutate(
+        tableId,
+        epoch,
+        current -> {
+          CommitReceipt receipt = current.receipt;
+          current.checkProcess(identity.getProcessId());
+          Preconditions.checkState(
+              !receipt.isBound()
+                  || (receipt.getState() == State.EMPTY
+                      && receipt.getShardEpoch() == epoch
+                      && receipt.getProcessId() == identity.getProcessId()
+                      && (receipt.getCommitToken().equals(identity.getCommitToken())
+                          || receipt
+                              .getCommitToken()
+                              .equals(CommitReceipt.defaultCommitToken(receipt.getProcessId())))),
+              "Cannot change the identity of an attempted commit");
+          return current.withReceipt(identity);
+        });
+  }
+
+  public void adoptEmpty(long tableId, long processId, long epoch, long now) {
+    mutate(
+        tableId,
+        epoch,
+        current -> {
+          CommitReceipt receipt = current.receipt;
+          if (!receipt.isBound() || receipt.getShardEpoch() == epoch) {
+            return current;
+          }
+          Preconditions.checkState(
+              receipt.getState() == State.EMPTY
+                  && receipt.getProcessId() == processId
+                  && receipt.getShardEpoch() < epoch,
+              "Only an unstarted receipt may be adopted");
+          return current.withReceipt(
+              CommitReceipt.empty(processId, epoch, receipt.getCommitToken(), now));
+        });
+  }
+
   public void markInFlight(
       long tableId, long processId, long shardEpoch, String commitToken, long now) {
     markInFlight(tableId, processId, shardEpoch, commitToken, now, null);

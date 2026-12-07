@@ -57,6 +57,53 @@ public final class PlanningMemoryBudget {
     return replace(tableId, generation, bytes, true);
   }
 
+  /**
+   * Trades released task input bytes for retained decoded output bytes in one capacity check.
+   *
+   * @param actualReleased optional single-element array receiving the input bytes actually released
+   */
+  public boolean tradePayload(
+      long tableId, long generation, long releaseInputBytes, long reserveOutputBytes) {
+    return tradePayload(tableId, generation, releaseInputBytes, reserveOutputBytes, null);
+  }
+
+  boolean tradePayload(
+      long tableId,
+      long generation,
+      long releaseInputBytes,
+      long reserveOutputBytes,
+      long[] actualReleased) {
+    if (releaseInputBytes < 0 || reserveOutputBytes < 0) {
+      throw new IllegalArgumentException("Negative payload trade");
+    }
+    if (releaseInputBytes == 0 && reserveOutputBytes == 0) {
+      if (actualReleased != null) {
+        actualReleased[0] = 0L;
+      }
+      return true;
+    }
+    boolean[] traded = {false};
+    reservations.compute(
+        tableId,
+        (id, old) -> {
+          if (old != null && old.generation != generation) {
+            return old;
+          }
+          long oldBytes = old == null ? 0L : old.bytes;
+          long released = old == null ? 0L : Math.min(releaseInputBytes, oldBytes);
+          long nextBytes = oldBytes - released + reserveOutputBytes;
+          if (!adjust(nextBytes - oldBytes)) {
+            return old;
+          }
+          if (actualReleased != null) {
+            actualReleased[0] = released;
+          }
+          traded[0] = true;
+          return nextBytes == 0L ? null : new Reservation(generation, nextBytes, true);
+        });
+    return traded[0];
+  }
+
   private boolean replace(long tableId, long generation, long bytes, boolean payload) {
     if (bytes < 0) {
       throw new IllegalArgumentException("Negative reservation");
@@ -66,7 +113,7 @@ public final class PlanningMemoryBudget {
         reservations.compute(
             tableId,
             (id, old) -> {
-              if (old != null && (old.generation != generation || old.payload)) {
+              if (old != null && (old.generation != generation || (old.payload && !payload))) {
                 return old;
               }
               return adjust(bytes - (old == null ? 0 : old.bytes)) ? next : old;

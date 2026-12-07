@@ -21,44 +21,59 @@ package org.apache.amoro.server.table;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
-import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 
+import org.apache.amoro.Action;
+import org.apache.amoro.AmoroTable;
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
+import org.apache.amoro.TableRuntime;
+import org.apache.amoro.api.OptimizingTask;
+import org.apache.amoro.api.OptimizingTaskId;
 import org.apache.amoro.api.OptimizingTaskResult;
+import org.apache.amoro.config.Configurations;
+import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.exception.PersistenceException;
 import org.apache.amoro.formats.paimon.PaimonCatalogFactory;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionExecutor;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionInput;
 import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
+import org.apache.amoro.optimizing.OptimizingType;
+import org.apache.amoro.optimizing.TableOptimizingCommitter;
+import org.apache.amoro.optimizing.TableOptimizingPlanner;
 import org.apache.amoro.optimizing.TableRuntimeOptimizingState;
+import org.apache.amoro.optimizing.TaskProperties;
+import org.apache.amoro.process.ExecuteEngine;
+import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.process.ProcessStatus;
-import org.apache.amoro.resource.ResourceGroup;
-import org.apache.amoro.server.catalog.CatalogManager;
-import org.apache.amoro.server.optimizing.OptimizingProcess;
-import org.apache.amoro.server.optimizing.OptimizingQueue;
+import org.apache.amoro.process.StagedTaskDescriptor;
+import org.apache.amoro.process.TableProcess;
+import org.apache.amoro.process.TableProcessStore;
+import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
+import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcess;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingControlPlaneRuntime;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
+import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
-import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.OptimizingPayloadCodec;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.SqlSessionFactoryProvider;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
+import org.apache.amoro.server.persistence.TableRuntimeState;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableMetaMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
 import org.apache.amoro.server.process.ProcessFactoryRouter;
-import org.apache.amoro.server.resource.OptimizerThread;
 import org.apache.amoro.server.scheduler.inline.TableRuntimeRefreshExecutor;
 import org.apache.amoro.table.TableIdentifier;
 import org.apache.amoro.table.TableRuntimeFactory.TableRuntimeCreator;
@@ -99,18 +114,25 @@ import java.sql.PreparedStatement;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 class TestPaimonFullSkipE2E extends PersistentBase {
+  private static final String GROUP_NAME = "full-e2e";
+
   @BeforeAll
   static void database() {
     FullSkipTestDatabase.initialize();
@@ -178,8 +200,7 @@ class TestPaimonFullSkipE2E extends PersistentBase {
       throws Exception {
     ServerTableIdentifier id =
         ServerTableIdentifier.of("full-e2e", "db", "table", TableFormat.PAIMON);
-    ExecutorService executor = Executors.newSingleThreadExecutor();
-    OptimizingQueue queue = null;
+    OptimizingControlPlaneRuntime controlPlane = null;
     try (Catalog catalog =
         PaimonCatalogFactory.paimonCatalog(
             Collections.singletonMap("warehouse", warehouse.toUri().toString()),
@@ -192,7 +213,7 @@ class TestPaimonFullSkipE2E extends PersistentBase {
       options.put("changelog-producer", changelog ? "full-compaction" : "none");
       options.put("write-only", "true");
       options.put("self-optimizing.enabled", "true");
-      options.put("self-optimizing.group", "full-e2e");
+      options.put("self-optimizing.group", GROUP_NAME);
       options.put("self-optimizing.minor.trigger.file-count", "99");
       if (persistedOutput != null) {
         options.put("self-optimizing.minor.trigger.interval", "600000");
@@ -215,30 +236,50 @@ class TestPaimonFullSkipE2E extends PersistentBase {
       AtomicBoolean failSnapshotRead = new AtomicBoolean(false);
       AtomicInteger snapshotReadFailures = new AtomicInteger();
       FileStoreTable observedTable =
-          readFailures == 0
+          (readFailures == 0 && persistedOutput == null)
               ? nativeTable
               : snapshotReadFailureTable(nativeTable, failSnapshotRead, snapshotReadFailures);
-      PaimonTable table =
-          new PaimonTable(TableIdentifier.of("full-e2e", "db", "table"), observedTable);
+      TableIdentifier tableIdentifier = TableIdentifier.of("full-e2e", "db", "table");
+      PaimonTable table = new PaimonTable(tableIdentifier, nativeTable);
+      PaimonTable faultyTable = new PaimonTable(tableIdentifier, observedTable);
+      // Fault injection applies to the AMS metadata read; faultyTable only fails when
+      // failSnapshotRead is armed.
+      Supplier<PaimonTable> tableLoader =
+          () -> (readFailures > 0 || persistedOutput != null) ? faultyTable : table;
       doAs(TableMetaMapper.class, m -> m.insertTable(id));
       TableRuntimeMeta meta = new TableRuntimeMeta();
       meta.setTableId(id.getId());
-      meta.setGroupName("full-e2e");
+      meta.setGroupName(GROUP_NAME);
       meta.setStatusCode(OptimizingStatus.IDLE.getCode());
       meta.setTableConfig(options);
       doAs(TableRuntimeMapper.class, m -> m.insertRuntime(meta));
-      PaimonProcessFactory factory = new PaimonProcessFactory();
-      factory.open(Collections.singletonMap(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true"));
+      PaimonProcessFactory realFactory = new PaimonProcessFactory();
+      realFactory.open(
+          Collections.singletonMap(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true"));
       DefaultTableRuntimeFactory runtimeFactory = new DefaultTableRuntimeFactory();
-      runtimeFactory.initialize(Collections.singletonList(factory));
-      runtimeFactory.withTableLoader(ignored -> table);
+      runtimeFactory.initialize(Collections.singletonList(realFactory));
+      runtimeFactory.withTableLoader(ignored -> tableLoader.get());
       TableRuntimeCreator creator = runtimeFactory.accept(id, options).get();
       DefaultTableRuntimeStore store =
           new DefaultTableRuntimeStore(
               id, meta, creator.requiredStateKeys(), Collections.emptyList());
       DefaultTableRuntime runtime = spy((DefaultTableRuntime) creator.create(store));
       runtime.refresh(table);
+
+      AtomicInteger commitInvocations = new AtomicInteger();
+      AtomicBoolean injectLostPublishResponse = new AtomicBoolean(false);
+      AtomicBoolean failProbeOnPublishLoss = new AtomicBoolean(false);
+      ProcessFactory observedFactory =
+          new ObservedCommitPaimonFactory(
+              realFactory,
+              table,
+              commitInvocations,
+              injectLostPublishResponse,
+              failProbeOnPublishLoss,
+              failSnapshotRead);
+
       if (persistedOutput != null) {
+        long plannedSnapshot = nativeTable.snapshotManager().latestSnapshotId();
         store
             .begin()
             .updateState(
@@ -252,19 +293,42 @@ class TestPaimonFullSkipE2E extends PersistentBase {
             .commit();
         refresh(table, runtime);
         assertEquals(OptimizingStatus.PENDING, runtime.getOptimizingStatus());
-        queue = queue(table, runtime, factory, executor);
-        executeOne(queue, runtime);
+        controlPlane = createControlPlane(observedFactory);
+        OptimizingGroupCoordinator group = createGroup(controlPlane);
+        controlPlane.attach(runtime, group);
+        runtime.requestManagedEvaluation();
+        long firstId =
+            executeOneTaskToCommit(
+                group,
+                runtime,
+                () -> {
+                  injectLostPublishResponse.set(true);
+                  failProbeOnPublishLoss.set(true);
+                });
+        await(
+            () ->
+                snapshotReadFailures.get() > 0
+                    && nativeTable.snapshotManager().latestSnapshotId() == plannedSnapshot + 1L
+                    && receiptValue(id.getId()).contains("IN_FLIGHT")
+                    && lifecycleValue(id.getId()).contains("RECONCILING_COMMIT"));
+        controlPlane.close();
+        controlPlane = null;
+        failSnapshotRead.set(false);
         assertPublishedFullRecovery(
+            id,
             nativeTable,
-            runtime,
-            queue,
-            runtime.getOptimizingProcess(),
+            plannedSnapshot,
+            firstId,
+            creator,
+            tableLoader,
             persistedOutput,
+            observedFactory,
             failSnapshotRead,
             snapshotReadFailures,
             readFailures > 0);
         return;
       }
+
       store
           .begin()
           .updateState(
@@ -301,67 +365,87 @@ class TestPaimonFullSkipE2E extends PersistentBase {
       assertEquals(runtime.getCurrentSnapshotId(), runtime.getLastOptimizedSnapshotId());
       assertEquals(
           runtime.getCurrentChangeSnapshotId(), runtime.getLastOptimizedChangeSnapshotId());
-      queue = queue(table, runtime, factory, executor);
-      executeOne(queue, runtime);
-      OptimizingProcess first = runtime.getOptimizingProcess();
-      long firstId = first.getProcessId();
+
+      AtomicBoolean failPersistence = new AtomicBoolean(!"none".equals(persistenceFailure));
+      if (staleSkip && !"none".equals(persistenceFailure)) {
+        doAnswer(
+                call -> {
+                  if ("before".equals(persistenceFailure) && failPersistence.getAndSet(false)) {
+                    throw new PersistenceException("injected before FULL completion persistence");
+                  }
+                  Object result = call.callRealMethod();
+                  if ("after".equals(persistenceFailure) && failPersistence.getAndSet(false)) {
+                    throw new PersistenceException("injected lost FULL completion response");
+                  }
+                  return result;
+                })
+            .when(runtime)
+            .persistManagedCompletion(
+                any(), anyLong(), any(), anyLong(), anyLong(), anyLong(), anyBoolean(), anyLong());
+      }
+
+      controlPlane = createControlPlane(observedFactory);
+      OptimizingGroupCoordinator group = createGroup(controlPlane);
+      controlPlane.attach(runtime, group);
+      runtime.requestManagedEvaluation();
+
       if (!staleSkip) {
         List<String> expected = rows(nativeTable);
-        first.commit();
+        DefaultTableRuntime readyRuntime = runtime;
+        long firstId = executeOneTaskToCommit(group, readyRuntime, () -> {});
+        await(
+            () ->
+                readyRuntime.getProcessId() == 0L
+                    && readyRuntime.getOptimizingStatus() == OptimizingStatus.IDLE);
         assertEquals(
             ProcessStatus.SUCCESS,
             getAs(TableProcessMapper.class, m -> m.getProcessMeta(firstId)).getStatus());
         assertEquals(expected, rows(nativeTable));
-        assertTrue(runtime.getLastFullOptimizingTime() > oldFull);
-        assertEquals(0L, runtime.getFullRetryNotBefore());
+        assertTrue(readyRuntime.getLastFullOptimizingTime() > oldFull);
+        assertEquals(0L, readyRuntime.getFullRetryNotBefore());
         return;
       }
-      if (readFailures == 0) {
-        write(nativeTable, 1, 99);
-      }
-      List<String> visible = rows(nativeTable);
-      long snapshot = nativeTable.latestSnapshot().get().id();
-      AtomicBoolean failPersistence = new AtomicBoolean(!"none".equals(persistenceFailure));
-      doAnswer(
-              call -> {
-                if ("before".equals(persistenceFailure) && failPersistence.getAndSet(false)) {
-                  throw new PersistenceException("injected before FULL completion persistence");
+
+      AtomicReference<List<String>> visibleRef = new AtomicReference<>();
+      AtomicLong snapshotRef = new AtomicLong();
+
+      OptimizingControlPlaneRuntime activeControlPlane = controlPlane;
+      DefaultTableRuntime activeRuntime = runtime;
+      long firstId =
+          executeOneTaskToCommit(
+              group,
+              runtime,
+              () -> {
+                if (readFailures == 0) {
+                  try {
+                    write(nativeTable, 1, 99);
+                  } catch (Exception e) {
+                    throw new RuntimeException(e);
+                  }
                 }
-                Object result = call.callRealMethod();
-                if ("after".equals(persistenceFailure) && failPersistence.getAndSet(false)) {
-                  throw new PersistenceException("injected lost FULL completion response");
+                try {
+                  visibleRef.set(rows(nativeTable));
+                  snapshotRef.set(nativeTable.latestSnapshot().get().id());
+                } catch (Exception e) {
+                  throw new RuntimeException(e);
                 }
-                return result;
-              })
-          .when(runtime)
-          .completeSkippedFull(anyLong(), any(), any());
-      failSnapshotRead.set(readFailures > 0);
-      try {
-        if ("none".equals(persistenceFailure)) {
-          first.commit();
-        } else {
-          assertThrows(PersistenceException.class, first::commit);
-        }
-      } finally {
-        failSnapshotRead.set(false);
-      }
+                if (readFailures > 0) {
+                  failSnapshotRead.set(true);
+                }
+              });
+      await(
+          () ->
+              activeRuntime.getProcessId() == 0L
+                  && activeRuntime.getOptimizingStatus() == OptimizingStatus.IDLE);
+      failSnapshotRead.set(false);
+      List<String> visible = visibleRef.get();
+      long snapshot = snapshotRef.get();
       if (readFailures > 0) {
         assertTrue(snapshotReadFailures.get() > 0, "snapshot read fault must actually fire");
       }
-      if (!"none".equals(persistenceFailure)) {
-        queue.retryPendingRecoveries(Long.MAX_VALUE);
-      }
+      assertEquals(1, commitInvocations.get());
       assertEquals(snapshot, nativeTable.latestSnapshot().get().id());
-      assertEquals(
-          "0",
-          getAs(TableRuntimeMapper.class, TableRuntimeMapper::selectAllStates).stream()
-              .filter(
-                  s ->
-                      s.getTableId() == id.getId()
-                          && s.getStateKey().equals(OptimizingCommitGuard.STATE_KEY.getKey()))
-              .findFirst()
-              .get()
-              .getStateValue());
+      assertClearedReceipt(id.getId());
       assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
       assertEquals(visible, rows(nativeTable));
       assertEquals(oldFull, runtime.getLastFullOptimizingTime());
@@ -373,8 +457,8 @@ class TestPaimonFullSkipE2E extends PersistentBase {
               getAs(TableProcessMapper.class, m -> m.getProcessMeta(firstId))));
       long deadline = runtime.getFullRetryNotBefore();
       assertTrue(deadline > System.currentTimeMillis());
-      queue.dispose();
-      queue = null;
+      activeControlPlane.close();
+      controlPlane = null;
 
       DefaultTableRuntimeStore restored =
           new DefaultTableRuntimeStore(
@@ -386,7 +470,7 @@ class TestPaimonFullSkipE2E extends PersistentBase {
                   .collect(Collectors.toList()));
       runtime = (DefaultTableRuntime) creator.create(restored);
       assertEquals(deadline, runtime.getFullRetryNotBefore());
-      assertFalse(factory.createPlanner(runtime, table, 1, 64L * 1024 * 1024).isNecessary());
+      assertFalse(realFactory.createPlanner(runtime, table, 1, 64L * 1024 * 1024).isNecessary());
       runtime.refresh(table);
       assertFalse(runtime.evaluatePendingInputAndTransition(table, 20, false));
       assertEquals(runtime.getCurrentSnapshotId(), runtime.getLastOptimizedSnapshotId());
@@ -407,25 +491,29 @@ class TestPaimonFullSkipE2E extends PersistentBase {
           .commit();
       refresh(table, runtime);
       assertEquals(OptimizingStatus.PENDING, runtime.getOptimizingStatus());
-      queue = queue(table, runtime, factory, executor);
-      executeOne(queue, runtime);
-      OptimizingProcess second = runtime.getOptimizingProcess();
-      long secondId = second.getProcessId();
+      controlPlane = createControlPlane(observedFactory);
+      OptimizingGroupCoordinator secondGroup = createGroup(controlPlane);
+      controlPlane.attach(runtime, secondGroup);
+      runtime.requestManagedEvaluation();
+      DefaultTableRuntime secondRuntime = runtime;
+      long secondId;
       if (readFailures > 1) {
         int previousFaults = snapshotReadFailures.get();
-        failSnapshotRead.set(true);
-        try {
-          second.commit();
-        } finally {
-          failSnapshotRead.set(false);
-        }
+        secondId =
+            executeOneTaskToCommit(secondGroup, secondRuntime, () -> failSnapshotRead.set(true));
+        await(
+            () ->
+                secondRuntime.getProcessId() == 0L
+                    && secondRuntime.getOptimizingStatus() == OptimizingStatus.IDLE);
+        failSnapshotRead.set(false);
         assertTrue(snapshotReadFailures.get() > previousFaults);
         assertEquals(snapshot, nativeTable.latestSnapshot().get().id());
-        assertEquals(oldFull, runtime.getLastFullOptimizingTime());
-        assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
-        assertEquals(0L, runtime.getProcessId());
-        assertTrue(runtime.getFullRetryNotBefore() > System.currentTimeMillis());
-        assertFalse(factory.createPlanner(runtime, table, 1, 64L * 1024 * 1024).isNecessary());
+        assertEquals(oldFull, secondRuntime.getLastFullOptimizingTime());
+        assertEquals(OptimizingStatus.IDLE, secondRuntime.getOptimizingStatus());
+        assertEquals(0L, secondRuntime.getProcessId());
+        assertTrue(secondRuntime.getFullRetryNotBefore() > System.currentTimeMillis());
+        assertFalse(
+            realFactory.createPlanner(secondRuntime, table, 1, 64L * 1024 * 1024).isNecessary());
         restored
             .begin()
             .updateState(
@@ -435,13 +523,18 @@ class TestPaimonFullSkipE2E extends PersistentBase {
                   return current;
                 })
             .commit();
-        refresh(table, runtime);
-        assertEquals(OptimizingStatus.PENDING, runtime.getOptimizingStatus());
-        executeOne(queue, runtime);
-        second = runtime.getOptimizingProcess();
+        assertTrue(
+            realFactory.createPlanner(secondRuntime, table, 1, 64L * 1024 * 1024).isNecessary());
+        refresh(table, secondRuntime);
+        secondRuntime.requestManagedEvaluation();
+      } else {
+        secondId = firstId;
       }
-      long successfulId = second.getProcessId();
-      second.commit();
+      long successfulId = executeOneTaskToCommit(secondGroup, secondRuntime, () -> {});
+      await(
+          () ->
+              secondRuntime.getProcessId() == 0L
+                  && secondRuntime.getOptimizingStatus() == OptimizingStatus.IDLE);
       assertEquals(
           ProcessStatus.SUCCESS,
           getAs(TableProcessMapper.class, m -> m.getProcessMeta(successfulId)).getStatus());
@@ -474,11 +567,9 @@ class TestPaimonFullSkipE2E extends PersistentBase {
       assertEquals(readFailures > 1 ? secondId : firstId, state.getLastFullStaleProcessId());
       assertTrue(state.getLastFullOptimizingTime() > oldFull);
     } finally {
-      if (queue != null) {
-        queue.dispose();
+      if (controlPlane != null) {
+        controlPlane.close();
       }
-      executor.shutdownNow();
-      assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
       if (id.getId() != null) {
         doAs(
             OptimizingProcessMapper.class,
@@ -495,56 +586,177 @@ class TestPaimonFullSkipE2E extends PersistentBase {
   }
 
   private void assertPublishedFullRecovery(
+      ServerTableIdentifier id,
       FileStoreTable nativeTable,
-      DefaultTableRuntime runtime,
-      OptimizingQueue queue,
-      OptimizingProcess process,
+      long plannedSnapshot,
+      long processId,
+      TableRuntimeCreator creator,
+      Supplier<PaimonTable> tableLoader,
       PersistedOutput persistedOutput,
+      ProcessFactory observedFactory,
       AtomicBoolean failSnapshotRead,
       AtomicInteger snapshotReadFailures,
       boolean retrySnapshotRead)
       throws Exception {
-    long processId = process.getProcessId();
-    long plannedSnapshot = nativeTable.snapshotManager().latestSnapshotId();
-    doThrow(new PersistenceException("injected AMS failure after publication"))
-        .when(runtime)
-        .completeProcessStrict(any(), eq(true));
-
-    process.commit();
     Snapshot published = nativeTable.snapshotManager().latestSnapshot();
     assertEquals(plannedSnapshot + 1L, published.id());
     assertEquals(Snapshot.CommitKind.COMPACT, published.commitKind());
     assertEquals(processId, published.commitIdentifier());
     List<String> visible = rows(nativeTable);
     assertEquals(Arrays.asList("1:10", "2:20"), visible);
-    assertEquals(OptimizingStatus.COMMITTING, runtime.getOptimizingStatus());
     assertEquals(
         ProcessStatus.RUNNING,
         getAs(TableProcessMapper.class, m -> m.getProcessMeta(processId)).getStatus());
     replacePersistedOutput(processId, persistedOutput);
 
-    if (retrySnapshotRead) {
-      failSnapshotRead.set(true);
-      try {
-        queue.retryPendingRecoveries(Long.MAX_VALUE);
-        assertTrue(snapshotReadFailures.get() > 0);
-        assertEquals(processId, runtime.getProcessId());
-        assertEquals(OptimizingStatus.COMMITTING, runtime.getOptimizingStatus());
-      } finally {
-        failSnapshotRead.set(false);
+    DefaultTableRuntimeStore restored =
+        new DefaultTableRuntimeStore(
+            id,
+            getAs(TableRuntimeMapper.class, m -> m.selectRuntime(id.getId())),
+            creator.requiredStateKeys(),
+            getAs(TableRuntimeMapper.class, TableRuntimeMapper::selectAllStates).stream()
+                .filter(s -> s.getTableId() == id.getId())
+                .collect(Collectors.toList()));
+    DefaultTableRuntime recoveryRuntime = (DefaultTableRuntime) creator.create(restored);
+    recoveryRuntime.refresh(tableLoader.get());
+    OptimizingControlPlaneRuntime recoveryPlane = createControlPlane(observedFactory);
+    try {
+      OptimizingGroupCoordinator recoveryGroup = createGroup(recoveryPlane);
+      if (retrySnapshotRead) {
+        int prevFaults = snapshotReadFailures.get();
+        failSnapshotRead.set(true);
+        try {
+          recoveryPlane.attachAndRecover(recoveryRuntime, recoveryGroup);
+          await(() -> snapshotReadFailures.get() > prevFaults);
+          assertEquals(processId, recoveryRuntime.getProcessId());
+          assertEquals(OptimizingStatus.COMMITTING, recoveryRuntime.getOptimizingStatus());
+        } finally {
+          failSnapshotRead.set(false);
+        }
+        recoveryPlane.refresh(recoveryRuntime);
+      } else {
+        recoveryPlane.attachAndRecover(recoveryRuntime, recoveryGroup);
       }
-    }
-    queue.retryPendingRecoveries(Long.MAX_VALUE);
+      await(
+          () ->
+              recoveryRuntime.getProcessId() == 0L
+                  && recoveryRuntime.getOptimizingStatus() == OptimizingStatus.IDLE);
 
-    assertEquals(0L, runtime.getProcessId());
-    assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
-    assertEquals(
-        "REPLAN_PUBLISHED",
-        getAs(TableProcessMapper.class, m -> m.getProcessMeta(processId))
-            .getProcessParameters()
-            .get(FullCompactionCompletion.REASON_KEY));
-    assertEquals(published.id(), nativeTable.snapshotManager().latestSnapshotId());
-    assertEquals(visible, rows(nativeTable));
+      assertEquals(0L, recoveryRuntime.getProcessId());
+      assertEquals(OptimizingStatus.IDLE, recoveryRuntime.getOptimizingStatus());
+      assertEquals(
+          ProcessStatus.SUCCESS,
+          getAs(TableProcessMapper.class, m -> m.getProcessMeta(processId)).getStatus());
+      assertClearedReceipt(id.getId());
+      assertEquals(published.id(), nativeTable.snapshotManager().latestSnapshotId());
+      assertEquals(visible, rows(nativeTable));
+    } finally {
+      failSnapshotRead.set(false);
+      recoveryPlane.close();
+    }
+  }
+
+  private OptimizingControlPlaneRuntime createControlPlane(ProcessFactory factory) {
+    return new OptimizingControlPlaneRuntime(
+        new Configurations(),
+        new ProcessFactoryRouter(Collections.singletonList(factory)),
+        ignored -> true,
+        new TaskTimeoutReaper(60_000L, 60_000L));
+  }
+
+  private OptimizingGroupCoordinator createGroup(OptimizingControlPlaneRuntime controlPlane) {
+    return controlPlane.createGroup(
+        GROUP_NAME, new OptimizingGroupCoordinator.Config(1, 1, 1, 1, false, null));
+  }
+
+  private long executeOneTaskToCommit(
+      OptimizingGroupCoordinator group, DefaultTableRuntime runtime, Runnable beforeComplete)
+      throws Exception {
+    OptimizingTask protocol = pollUntilTask(group);
+    long processId = protocol.getTaskId().getProcessId();
+    long attemptId =
+        Long.parseLong(protocol.getProperties().getOrDefault(TaskProperties.TASK_ATTEMPT_ID, "1"));
+    assertTrue(ackTask(group, "full-e2e", 1, protocol.getTaskId(), attemptId));
+    ManagedOptimizingProcess process = group.process(processId);
+    assertNotNull(process);
+    PaimonPrimaryKeyCompactionInput input =
+        (PaimonPrimaryKeyCompactionInput)
+            process.taskRuntimes().get(0).getTaskDescriptor().getInput();
+    assertTrue(input.isFullCompaction());
+    ByteBuffer outputBytes =
+        SerializationUtil.simpleSerialize(new PaimonPrimaryKeyCompactionExecutor(input).execute());
+    beforeComplete.run();
+    assertTrue(
+        group.completeTask(
+            "full-e2e",
+            new OptimizingTaskResult(protocol.getTaskId(), 1).setTaskOutput(outputBytes)));
+    return processId;
+  }
+
+  private static boolean ackTask(
+      OptimizingGroupCoordinator group,
+      String token,
+      int threadId,
+      OptimizingTaskId taskId,
+      long attemptId) {
+    ManagedOptimizingProcess process = group.process(taskId.getProcessId());
+    return process != null && process.ack(taskId, token, threadId, attemptId);
+  }
+
+  private OptimizingTask pollUntilTask(OptimizingGroupCoordinator group) throws Exception {
+    long deadline = System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(30);
+    while (System.currentTimeMillis() < deadline) {
+      OptimizingTask task =
+          group.pollTask(Collections.singleton(CapabilityTag.CPU_GENERAL), "full-e2e", 1, 0L);
+      if (task != null) {
+        return task;
+      }
+      Thread.sleep(20);
+    }
+    throw new AssertionError("Timed out waiting for FULL task from production control plane");
+  }
+
+  private void assertClearedReceipt(long tableId) {
+    String value = receiptValue(tableId);
+    assertFalse(value.contains("IN_FLIGHT"), value);
+    if (!"0".equals(value)) {
+      assertTrue(value.contains("\"state\":\"EMPTY\""), value);
+      assertTrue(value.contains("\"processId\":0"), value);
+    }
+  }
+
+  private String receiptValue(long tableId) {
+    return getAs(TableRuntimeMapper.class, TableRuntimeMapper::selectAllStates).stream()
+        .filter(
+            s -> s.getTableId() == tableId && s.getStateKey().equals(CommitReceiptStore.STATE_KEY))
+        .map(TableRuntimeState::getStateValue)
+        .findFirst()
+        .orElse("0");
+  }
+
+  private String lifecycleValue(long tableId) {
+    return getAs(TableRuntimeMapper.class, TableRuntimeMapper::selectAllStates).stream()
+        .filter(
+            s ->
+                s.getTableId() == tableId
+                    && s.getStateKey()
+                        .equals(
+                            org.apache.amoro.server.controlplane.reconcile.TableTransitions
+                                .STATE_KEY))
+        .map(TableRuntimeState::getStateValue)
+        .findFirst()
+        .orElse("");
+  }
+
+  private static void await(BooleanSupplier condition) throws InterruptedException {
+    long deadline = System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(30);
+    while (System.currentTimeMillis() < deadline) {
+      if (condition.getAsBoolean()) {
+        return;
+      }
+      Thread.sleep(20);
+    }
+    assertTrue(condition.getAsBoolean(), "Condition did not converge within 30s");
   }
 
   private static void replacePersistedOutput(long processId, PersistedOutput persistedOutput)
@@ -585,6 +797,133 @@ class TestPaimonFullSkipE2E extends PersistentBase {
     CORRUPT,
     WRONG_TYPE,
     LEGACY
+  }
+
+  private static final class ObservedCommitPaimonFactory implements ProcessFactory {
+    private final PaimonProcessFactory delegate;
+    private final AmoroTable<?> plannerTable;
+    private final AtomicInteger commitInvocations;
+    private final AtomicBoolean injectLostPublishResponse;
+    private final AtomicBoolean failProbeOnPublishLoss;
+    private final AtomicBoolean failSnapshotRead;
+
+    private ObservedCommitPaimonFactory(
+        PaimonProcessFactory delegate,
+        AmoroTable<?> plannerTable,
+        AtomicInteger commitInvocations,
+        AtomicBoolean injectLostPublishResponse,
+        AtomicBoolean failProbeOnPublishLoss,
+        AtomicBoolean failSnapshotRead) {
+      this.delegate = delegate;
+      this.plannerTable = plannerTable;
+      this.commitInvocations = commitInvocations;
+      this.injectLostPublishResponse = injectLostPublishResponse;
+      this.failProbeOnPublishLoss = failProbeOnPublishLoss;
+      this.failSnapshotRead = failSnapshotRead;
+    }
+
+    @Override
+    public String name() {
+      return delegate.name();
+    }
+
+    @Override
+    public void open(Map<String, String> properties) {
+      delegate.open(properties);
+    }
+
+    @Override
+    public void close() {
+      delegate.close();
+    }
+
+    @Override
+    public void availableExecuteEngines(Collection<ExecuteEngine> allAvailableEngines) {
+      delegate.availableExecuteEngines(allAvailableEngines);
+    }
+
+    @Override
+    public Set<TableFormat> supportedFormats() {
+      return delegate.supportedFormats();
+    }
+
+    @Override
+    public boolean isOptimizingEligible(TableRuntime runtime) {
+      return delegate.isOptimizingEligible(runtime);
+    }
+
+    @Override
+    public boolean replanOnRecovery(Supplier<AmoroTable<?>> table, OptimizingType type) {
+      return delegate.replanOnRecovery(table, type);
+    }
+
+    @Override
+    public TableOptimizingPlanner createPlanner(
+        TableRuntime tableRuntime,
+        AmoroTable<?> table,
+        double availableCores,
+        long maxInputSizePerThread) {
+      return delegate.createPlanner(
+          tableRuntime, plannerTable, availableCores, maxInputSizePerThread);
+    }
+
+    @Override
+    public TableOptimizingPlanner createPlanner(
+        TableRuntime tableRuntime,
+        AmoroTable<?> table,
+        double availableCores,
+        long maxInputSizePerThread,
+        Optional<org.apache.amoro.optimizing.FormatTableAnalysis> tableAnalysis) {
+      return delegate.createPlanner(
+          tableRuntime, plannerTable, availableCores, maxInputSizePerThread, tableAnalysis);
+    }
+
+    @Override
+    public TableOptimizingCommitter createCommitter(
+        AmoroTable<?> table,
+        long targetSnapshotId,
+        long targetChangeSnapshotId,
+        Collection<? extends StagedTaskDescriptor<?, ?, ?>> tasks,
+        Map<String, Long> fromSequence,
+        Map<String, Long> toSequence) {
+      TableOptimizingCommitter real =
+          delegate.createCommitter(
+              table, targetSnapshotId, targetChangeSnapshotId, tasks, fromSequence, toSequence);
+      return new TableOptimizingCommitter() {
+        @Override
+        public void commit() throws OptimizingCommitException {
+          commit(CommitMode.NORMAL);
+        }
+
+        @Override
+        public void commit(CommitMode mode) throws OptimizingCommitException {
+          commitInvocations.incrementAndGet();
+          real.commit(mode);
+          if (injectLostPublishResponse.compareAndSet(true, false)) {
+            if (failProbeOnPublishLoss.compareAndSet(true, false)) {
+              failSnapshotRead.set(true);
+            }
+            throw new OptimizingCommitException(
+                "injected lost commit response after publication", true);
+          }
+        }
+      };
+    }
+
+    @Override
+    public Map<TableFormat, Set<Action>> supportedActions() {
+      return delegate.supportedActions();
+    }
+
+    @Override
+    public Optional<TableProcess> trigger(TableRuntime tableRuntime, Action action) {
+      return delegate.trigger(tableRuntime, action);
+    }
+
+    @Override
+    public TableProcess recover(TableRuntime tableRuntime, TableProcessStore store) {
+      return delegate.recover(tableRuntime, store);
+    }
   }
 
   private static FileStoreTable snapshotReadFailureTable(
@@ -631,47 +970,6 @@ class TestPaimonFullSkipE2E extends PersistentBase {
     } finally {
       refresh.gracefulShutdown();
     }
-  }
-
-  private OptimizingQueue queue(
-      PaimonTable table,
-      DefaultTableRuntime runtime,
-      PaimonProcessFactory factory,
-      ExecutorService executor) {
-    CatalogManager catalogs = mock(CatalogManager.class);
-    doReturn(table).when(catalogs).loadTable(any());
-    return new OptimizingQueue(
-        catalogs,
-        new ResourceGroup.Builder("full-e2e", "local").build(),
-        ignored -> 1,
-        executor,
-        Collections.singletonList(runtime),
-        1,
-        new ProcessFactoryRouter(Collections.singletonList(factory)));
-  }
-
-  private static void executeOne(OptimizingQueue queue, DefaultTableRuntime runtime)
-      throws Exception {
-    OptimizerThread thread =
-        new OptimizerThread(1, null) {
-          @Override
-          public String getToken() {
-            return "full-e2e";
-          }
-        };
-    TaskRuntime<?> task = queue.pollTask(thread, 5000);
-    assertNotNull(task);
-    queue.ackTask(task.getTaskId(), thread);
-    PaimonPrimaryKeyCompactionInput input =
-        (PaimonPrimaryKeyCompactionInput) task.getTaskDescriptor().getInput();
-    assertTrue(input.isFullCompaction());
-    queue.completeTask(
-        thread,
-        new OptimizingTaskResult(task.getTaskId(), 1)
-            .setTaskOutput(
-                SerializationUtil.simpleSerialize(
-                    new PaimonPrimaryKeyCompactionExecutor(input).execute())));
-    assertEquals(OptimizingStatus.COMMITTING, runtime.getOptimizingStatus());
   }
 
   private static void write(FileStoreTable table, int id, int value) throws Exception {

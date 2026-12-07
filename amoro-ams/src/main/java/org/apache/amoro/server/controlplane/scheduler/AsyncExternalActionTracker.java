@@ -151,6 +151,12 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
     }
   }
 
+  public boolean isClosed() {
+    synchronized (handles) {
+      return closed;
+    }
+  }
+
   public boolean isTracked(long tableId, long processId) {
     return findActive(tableId, processId) != null;
   }
@@ -262,7 +268,9 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
     if (handle.completion != null) {
       return persistCompletion(handle);
     }
-    if (handle.externalId == null) {
+    if (handle.externalId == null
+        && storedStatus != ProcessStatus.PENDING
+        && storedStatus != ProcessStatus.UNKNOWN) {
       handle.externalId = handle.store.getExternalProcessIdentifier();
       if (!isPresent(handle.externalId)) {
         handle.externalId = null;

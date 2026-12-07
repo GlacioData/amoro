@@ -29,35 +29,37 @@ import org.apache.amoro.api.OptimizingTaskResult;
 import org.apache.amoro.client.AmsServerInfo;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.config.TableConfiguration;
+import org.apache.amoro.controlplane.spi.CapabilityTag;
 import org.apache.amoro.exception.ForbiddenException;
-import org.apache.amoro.exception.IllegalTaskStateException;
 import org.apache.amoro.exception.ObjectNotExistsException;
 import org.apache.amoro.exception.OptimizingClosedException;
 import org.apache.amoro.exception.PluginRetryAuthException;
 import org.apache.amoro.exception.TaskNotFoundException;
+import org.apache.amoro.exception.TaskRuntimeException;
 import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.resource.Resource;
 import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.resource.ResourceType;
 import org.apache.amoro.server.catalog.CatalogManager;
 import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
+import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcess;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingControlPlaneRuntime;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
 import org.apache.amoro.server.controlplane.sharding.TableRemovalCause;
 import org.apache.amoro.server.ha.HighAvailabilityContainer;
+import org.apache.amoro.server.manager.MetricManager;
+import org.apache.amoro.server.optimizing.OptimizerGroupMetrics;
 import org.apache.amoro.server.optimizing.OptimizingOwnership;
-import org.apache.amoro.server.optimizing.OptimizingProcess;
-import org.apache.amoro.server.optimizing.OptimizingQueue;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.optimizing.dra.DynamicAllocationConfig;
+import org.apache.amoro.server.persistence.PersistenceFailureReporter;
 import org.apache.amoro.server.persistence.StatedPersistentBase;
 import org.apache.amoro.server.persistence.mapper.OptimizerMapper;
 import org.apache.amoro.server.persistence.mapper.ResourceMapper;
-import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.process.ProcessFactoryRouter;
-import org.apache.amoro.server.process.TableProcessMeta;
 import org.apache.amoro.server.resource.OptimizerInstance;
 import org.apache.amoro.server.resource.OptimizerManager;
-import org.apache.amoro.server.resource.OptimizerThread;
 import org.apache.amoro.server.resource.QuotaProvider;
 import org.apache.amoro.server.resource.TwoPhaseResourceManager;
 import org.apache.amoro.server.table.DefaultTableRuntime;
@@ -67,6 +69,7 @@ import org.apache.amoro.server.table.TableService;
 import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Sets;
 import org.apache.amoro.shade.guava32.com.google.common.util.concurrent.ThreadFactoryBuilder;
+import org.apache.amoro.utils.CompatiblePropertyUtil;
 import org.jetbrains.annotations.NotNull;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -82,12 +85,9 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.DelayQueue;
 import java.util.concurrent.Delayed;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -114,8 +114,6 @@ public class DefaultOptimizingService extends StatedPersistentBase
   private final TaskTimeoutReaper taskTimeoutReaper;
   private final TwoPhaseResourceManager resourceLifecycle = new TwoPhaseResourceManager();
   private final Map<String, Long> dirtyTouchTimes = new ConcurrentHashMap<>();
-  private final Map<OptimizingQueue, ReentrantReadWriteLock> dispatchLocks =
-      new ConcurrentHashMap<>();
   private final Object optimizerRegistryLock = new Object();
   private final ScheduledExecutorService maintenance =
       Executors.newScheduledThreadPool(
@@ -125,11 +123,12 @@ public class DefaultOptimizingService extends StatedPersistentBase
               .setDaemon(true)
               .build());
   private final int maxPlanningParallelism;
+  private final int maxTimeoutRetries;
   private final long pollingTimeout;
   private final boolean breakQuotaLimit;
   private final long refreshGroupInterval;
-  private final Map<String, OptimizingQueue> optimizingQueueByGroup = new ConcurrentHashMap<>();
-  private final Map<String, OptimizingQueue> optimizingQueueByToken = new ConcurrentHashMap<>();
+  private final Map<String, GroupRegistration> groups = new ConcurrentHashMap<>();
+  private final OptimizingControlPlaneRuntime controlPlane;
   private final Map<String, OptimizerInstance> authOptimizers = new ConcurrentHashMap<>();
   private final OptimizerKeeper optimizerKeeper = new OptimizerKeeper("optimizer-keeper-thread");
   private final OptimizerGroupKeeper optimizerGroupKeeper =
@@ -139,7 +138,6 @@ public class DefaultOptimizingService extends StatedPersistentBase
   private final OptimizerManager optimizerManager;
   private final TableService tableService;
   private final RuntimeHandlerChain tableHandlerChain;
-  private final ExecutorService planExecutor;
   private final BucketAssignStore bucketAssignStore;
   private final HighAvailabilityContainer haContainer;
   private final boolean isMasterSlaveMode;
@@ -162,6 +160,8 @@ public class DefaultOptimizingService extends StatedPersistentBase
     long taskExecuteTimeout =
         serviceConfig.getDurationInMillis(AmoroManagementConf.OPTIMIZER_TASK_EXECUTE_TIMEOUT);
     this.taskTimeoutReaper = new TaskTimeoutReaper(taskAckTimeout, taskExecuteTimeout);
+    this.maxTimeoutRetries =
+        serviceConfig.getInteger(AmoroManagementConf.SELF_OPTIMIZING_MAX_TIMEOUT_RETRY_COUNT);
     this.refreshGroupInterval =
         serviceConfig.getDurationInMillis(AmoroManagementConf.OPTIMIZING_REFRESH_GROUP_INTERVAL);
     this.maxPlanningParallelism =
@@ -193,12 +193,9 @@ public class DefaultOptimizingService extends StatedPersistentBase
         new ProcessFactoryRouter(
             Optional.ofNullable(processFactories).orElseGet(Collections::emptyList));
     this.tableHandlerChain = new TableRuntimeHandlerImpl();
-    this.planExecutor =
-        Executors.newCachedThreadPool(
-            new ThreadFactoryBuilder()
-                .setNameFormat("plan-executor-thread-%d")
-                .setDaemon(true)
-                .build());
+    this.controlPlane =
+        new OptimizingControlPlaneRuntime(
+            serviceConfig, router, taskTimeoutReaper, this::currentOwnership);
     LOG.info(
         "Optimizing router initialised: delegates={} formats={}",
         router.delegates().stream().map(ProcessFactory::name).collect(Collectors.toList()),
@@ -209,61 +206,31 @@ public class DefaultOptimizingService extends StatedPersistentBase
     return tableHandlerChain;
   }
 
-  private void loadOptimizingQueues(List<DefaultTableRuntime> tableRuntimeList) {
-    List<ResourceGroup> optimizerGroups =
-        getAs(ResourceMapper.class, ResourceMapper::selectResourceGroups);
-    Map<String, List<DefaultTableRuntime>> groupToTableRuntimes =
-        tableRuntimeList.stream().collect(Collectors.groupingBy(TableRuntime::getGroupName));
-    optimizerGroups.forEach(
-        group -> {
-          String groupName = group.getName();
-          List<DefaultTableRuntime> tableRuntimes = groupToTableRuntimes.remove(groupName);
-          OptimizingQueue optimizingQueue =
-              new OptimizingQueue(
-                  catalogManager,
-                  group,
-                  this,
-                  planExecutor,
-                  Optional.ofNullable(tableRuntimes).orElseGet(ArrayList::new),
-                  maxPlanningParallelism,
-                  router,
-                  this::currentOwnership);
-          optimizingQueueByGroup.put(groupName, optimizingQueue);
-          optimizerGroupKeeper.keepInTouch(groupName, 1);
-        });
+  public OptimizingControlPlaneRuntime controlPlane() {
+    return controlPlane;
+  }
+
+  private void loadGroups(List<DefaultTableRuntime> tableRuntimeList) {
+    PersistenceFailureReporter.throwIfStartupFailed();
+    getAs(ResourceMapper.class, ResourceMapper::selectResourceGroups)
+        .forEach(this::createResourceGroup);
     synchronized (optimizerRegistryLock) {
       getAs(OptimizerMapper.class, OptimizerMapper::selectAll).forEach(this::registerOptimizer);
     }
-    // Avoid keeping the tables in processing/pending status forever in below cases:
-    // 1) Resource group does not exist
-    // 2) The AMS restarts after the tables disable self-optimizing but before the optimizing
-    // process is closed, which may cause the optimizing status of the tables to be still
-    // PLANNING/PENDING after AMS is restarted.
-    groupToTableRuntimes.forEach(
-        (groupName, trs) -> {
-          trs.stream()
-              .filter(
-                  tr ->
-                      tr.getOptimizingStatus() == OptimizingStatus.PLANNING
-                          || tr.getOptimizingStatus() == OptimizingStatus.PENDING)
-              .forEach(
-                  tr -> {
-                    LOG.warn(
-                        "Release {} optimizing process for table {}, since its resource group {} does not exist",
-                        tr.getOptimizingStatus().name(),
-                        tr.getTableIdentifier(),
-                        groupName);
-                    tr.completeEmptyProcess();
-                  });
-        });
+    PersistenceFailureReporter.throwIfStartupFailed();
+    for (DefaultTableRuntime runtime : tableRuntimeList) {
+      PersistenceFailureReporter.throwIfStartupFailed();
+      attachTableStartup(runtime);
+      PersistenceFailureReporter.throwIfStartupFailed();
+    }
   }
 
   private void registerOptimizer(OptimizerInstance optimizer) {
-    OptimizingQueue queue = optimizingQueueByGroup.get(optimizer.getGroupName());
-    if (queue != null) {
-      queue.addOptimizer(optimizer);
-      optimizingQueueByToken.put(optimizer.getToken(), queue);
+    GroupRegistration group = groups.get(optimizer.getGroupName());
+    if (group != null) {
+      group.metrics.addOptimizer(optimizer);
       authOptimizers.put(optimizer.getToken(), optimizer);
+      group.coordinator.coresChanged();
       optimizerKeeper.keepInTouch(optimizer);
     }
   }
@@ -274,19 +241,20 @@ public class DefaultOptimizingService extends StatedPersistentBase
   }
 
   public void evictOptimizerNow(String token) {
-    OptimizerInstance optimizer;
-    OptimizingQueue queue;
+    GroupRegistration group = null;
     synchronized (optimizerRegistryLock) {
-      optimizer = authOptimizers.remove(token);
-      queue = optimizingQueueByToken.remove(token);
+      OptimizerInstance optimizer = authOptimizers.remove(token);
       dirtyTouchTimes.remove(token);
-      if (queue != null && optimizer != null) {
-        queue.removeOptimizer(optimizer);
+      if (optimizer != null) {
+        group = groups.get(optimizer.getGroupName());
+        if (group != null) {
+          group.metrics.removeOptimizer(optimizer);
+          group.coordinator.coresChanged();
+        }
       }
     }
-    if (queue != null) {
-      reapQueue(
-          queue, activeShardProcesses(), task -> token.equals(task.getToken()), token::equals);
+    if (group != null) {
+      group.coordinator.evict(System.currentTimeMillis(), token);
     }
   }
 
@@ -294,7 +262,7 @@ public class DefaultOptimizingService extends StatedPersistentBase
   public void ping() {}
 
   public List<TaskRuntime<?>> listTasks(String optimizerGroup) {
-    return getQueueByGroup(optimizerGroup).collectTasks();
+    return getGroup(optimizerGroup).coordinator.tasks();
   }
 
   @Override
@@ -351,10 +319,6 @@ public class DefaultOptimizingService extends StatedPersistentBase
     }
   }
 
-  private ReentrantReadWriteLock dispatchLock(OptimizingQueue queue) {
-    return dispatchLocks.computeIfAbsent(queue, ignored -> new ReentrantReadWriteLock(true));
-  }
-
   private OptimizerInstance getAuthenticatedOptimizer(String authToken) {
     Preconditions.checkArgument(authToken != null, "authToken can not be null");
     return Optional.ofNullable(authOptimizers.get(authToken))
@@ -363,60 +327,54 @@ public class DefaultOptimizingService extends StatedPersistentBase
 
   @Override
   public OptimizingTask pollTask(String authToken, int threadId) {
-    LOG.debug("Optimizer {} (threadId {}) try polling task", authToken, threadId);
-    OptimizingQueue queue = getQueueByToken(authToken);
-    Lock lock = dispatchLock(queue).readLock();
-    lock.lock();
+    OptimizerInstance optimizer = getAuthenticatedOptimizer(authToken);
+    optimizer.getThread(threadId);
+    OptimizingGroupCoordinator group = getGroup(optimizer.getGroupName()).coordinator;
+    Set<CapabilityTag> capabilities =
+        OptimizerProperties.parseCapabilities(optimizer.getProperties());
     try {
-      OptimizerThread thread = getAuthenticatedOptimizer(authToken).getThread(threadId);
-      TaskRuntime<?> task = queue.pollTask(thread, pollingTimeout, breakQuotaLimit);
-      if (task != null) {
-        try {
-          getAuthenticatedOptimizer(authToken);
-        } catch (PluginRetryAuthException revoked) {
-          // Eviction can scan before this poll schedules its task.
-          try {
-            queue.retryTask(task);
-          } catch (RuntimeException retryFailure) {
-            LOG.warn(
-                "Failed to requeue task {} after optimizer eviction",
-                task.getTaskId(),
-                retryFailure);
-            revoked.addSuppressed(retryFailure);
-          }
-          throw revoked;
-        }
-        return task.extractProtocolTask();
+      OptimizingTask task =
+          group.pollTask(
+              capabilities, authToken, threadId, TimeUnit.MILLISECONDS.toNanos(pollingTimeout));
+      if (task != null && !authOptimizers.containsKey(authToken)) {
+        group.evict(System.currentTimeMillis(), authToken);
+        throw new PluginRetryAuthException("Optimizer has not been authenticated");
       }
+      return task;
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
       return null;
-    } finally {
-      lock.unlock();
     }
   }
 
   @Override
   public void ackTask(String authToken, int threadId, OptimizingTaskId taskId) {
-    OptimizingQueue queue = getQueueByToken(authToken);
-    Lock lock = dispatchLock(queue).readLock();
-    lock.lock();
-    try {
-      queue.ackTask(taskId, getAuthenticatedOptimizer(authToken).getThread(threadId));
-    } finally {
-      lock.unlock();
+    OptimizerInstance optimizer = getAuthenticatedOptimizer(authToken);
+    optimizer.getThread(threadId);
+    OptimizingGroupCoordinator group = getGroup(optimizer.getGroupName()).coordinator;
+    if (!group.ackTask(authToken, threadId, taskId)) {
+      checkTaskState(group, taskId);
+      throw new TaskRuntimeException("Task has been reset or not yet scheduled, taskId:%s", taskId);
     }
   }
 
   @Override
-  public void completeTask(String authToken, OptimizingTaskResult taskResult) {
-    OptimizingQueue queue = getQueueByToken(authToken);
-    Lock lock = dispatchLock(queue).readLock();
-    lock.lock();
-    try {
-      OptimizerThread thread =
-          getAuthenticatedOptimizer(authToken).getThread(taskResult.getThreadId());
-      queue.completeTask(thread, taskResult);
-    } finally {
-      lock.unlock();
+  public void completeTask(String authToken, OptimizingTaskResult result) {
+    OptimizerInstance optimizer = getAuthenticatedOptimizer(authToken);
+    optimizer.getThread(result.getThreadId());
+    OptimizingGroupCoordinator group = getGroup(optimizer.getGroupName()).coordinator;
+    if (!group.completeTask(authToken, result)) {
+      checkTaskState(group, result.getTaskId());
+    }
+  }
+
+  private void checkTaskState(OptimizingGroupCoordinator group, OptimizingTaskId id) {
+    ManagedOptimizingProcess process = group.process(id.getProcessId());
+    if (process == null || !process.hasTask(id)) {
+      throw new TaskNotFoundException(id);
+    }
+    if (process.isDetached() || process.isCancelRequested()) {
+      throw new OptimizingClosedException(id.getProcessId());
     }
   }
 
@@ -438,33 +396,19 @@ public class DefaultOptimizingService extends StatedPersistentBase
               }
             });
 
-    OptimizingQueue queue = getQueueByGroup(registerInfo.getGroupName());
-    OptimizerInstance optimizer = new OptimizerInstance(registerInfo, queue.getContainerName());
     synchronized (optimizerRegistryLock) {
+      GroupRegistration group = getGroup(registerInfo.getGroupName());
+      OptimizerInstance optimizer =
+          new OptimizerInstance(registerInfo, group.resource.getContainer());
       resourceLifecycle.authenticate(optimizer);
       registerOptimizer(optimizer);
+      return optimizer.getToken();
     }
-    return optimizer.getToken();
   }
 
   @Override
   public boolean cancelProcess(long processId) {
-    TableProcessMeta processMeta =
-        getAs(TableProcessMapper.class, m -> m.getProcessMeta(processId));
-    if (processMeta == null) {
-      return false;
-    }
-    long tableId = processMeta.getTableId();
-    DefaultTableRuntime tableRuntime = (DefaultTableRuntime) tableService.getRuntime(tableId);
-    if (tableRuntime == null) {
-      return false;
-    }
-    OptimizingProcess process = tableRuntime.getOptimizingProcess();
-    if (process == null || process.getProcessId() != processId) {
-      return false;
-    }
-    process.close(true);
-    return true;
+    return controlPlane.cancelProcess(processId);
   }
 
   @Override
@@ -489,25 +433,55 @@ public class DefaultOptimizingService extends StatedPersistentBase
     }
   }
 
-  /**
-   * Get optimizing queue.
-   *
-   * @return OptimizeQueueItem
-   */
-  private OptimizingQueue getQueueByGroup(String optimizerGroup) {
-    return getOptionalQueueByGroup(optimizerGroup)
-        .orElseThrow(() -> new ObjectNotExistsException("Optimizer group " + optimizerGroup));
+  private GroupRegistration getGroup(String name) {
+    return Optional.ofNullable(groups.get(name))
+        .orElseThrow(() -> new ObjectNotExistsException("Optimizer group " + name));
   }
 
-  private Optional<OptimizingQueue> getOptionalQueueByGroup(String optimizerGroup) {
-    Preconditions.checkArgument(optimizerGroup != null, "optimizerGroup can not be null");
-    return Optional.ofNullable(optimizingQueueByGroup.get(optimizerGroup));
+  private void attachTable(DefaultTableRuntime runtime) {
+    runtime.setMaxInputSizePerThreadResolver(this::getMaxInputSizePerThread);
+    if (controlPlane.supports(runtime.getFormat())) {
+      runtime.enableManagedLifecycle();
+      runtime.bindManagedRefresh(() -> refreshTable(runtime));
+    }
+    refreshTable(runtime);
   }
 
-  private OptimizingQueue getQueueByToken(String token) {
-    Preconditions.checkArgument(token != null, "optimizer token can not be null");
-    return Optional.ofNullable(optimizingQueueByToken.get(token))
-        .orElseThrow(() -> new PluginRetryAuthException("Optimizer has not been authenticated"));
+  private void attachTableStartup(DefaultTableRuntime runtime) {
+    runtime.setMaxInputSizePerThreadResolver(this::getMaxInputSizePerThread);
+    if (controlPlane.supports(runtime.getFormat())) {
+      runtime.enableManagedLifecycle();
+      runtime.bindManagedRefresh(() -> refreshTable(runtime));
+    }
+    if (currentOwnership(runtime) == OptimizingOwnership.NOT_OWNED) {
+      PersistenceFailureReporter.throwIfStartupFailed();
+      return;
+    }
+    try {
+      GroupRegistration registration = groups.get(runtime.getGroupName());
+      if (registration != null) {
+        controlPlane.attachAndRecover(runtime, registration.coordinator);
+      } else if (runtime.getOptimizingStatus() != null
+          && (runtime.getProcessId() != 0
+              || runtime.getOptimizingStatus() != OptimizingStatus.IDLE)) {
+        controlPlane.retireUnassigned(runtime);
+      }
+    } catch (RuntimeException failure) {
+      PersistenceFailureReporter.record(PersistenceFailureReporter.Phase.STATEMENT, failure);
+      PersistenceFailureReporter.throwIfStartupFailed();
+      throw failure;
+    }
+  }
+
+  private void refreshTable(DefaultTableRuntime runtime) {
+    if (currentOwnership(runtime) != OptimizingOwnership.OWNED) {
+      return;
+    }
+    GroupRegistration registration = groups.get(runtime.getGroupName());
+    OptimizingGroupCoordinator next = registration == null ? null : registration.coordinator;
+    if (!controlPlane.settlePreviousConfiguration(runtime, next) && next != null) {
+      controlPlane.attach(runtime, next);
+    }
   }
 
   public void deleteOptimizer(String group, String resourceId) {
@@ -520,43 +494,99 @@ public class DefaultOptimizingService extends StatedPersistentBase
         });
   }
 
-  public void createResourceGroup(ResourceGroup resourceGroup) {
-    doAsTransaction(
-        () -> {
-          OptimizingQueue optimizingQueue =
-              new OptimizingQueue(
-                  catalogManager,
-                  resourceGroup,
-                  this,
-                  planExecutor,
-                  new ArrayList<>(),
-                  maxPlanningParallelism,
-                  router,
-                  this::currentOwnership);
-          String groupName = resourceGroup.getName();
-          optimizingQueueByGroup.put(groupName, optimizingQueue);
-          optimizerGroupKeeper.keepInTouch(groupName, 1);
+  public synchronized void createResourceGroup(ResourceGroup resource) {
+    if (shuttingDown) {
+      return;
+    }
+    String name = resource.getName();
+    if (controlPlane.isRetiringGroup(name)) {
+      return;
+    }
+    groups.computeIfAbsent(
+        name,
+        ignored -> {
+          OptimizingGroupCoordinator coordinator =
+              controlPlane.createGroup(name, groupConfig(resource));
+          OptimizerGroupMetrics metrics =
+              new OptimizerGroupMetrics(
+                  name, MetricManager.getInstance().getGlobalRegistry(), coordinator);
+          metrics.register();
+          optimizerGroupKeeper.keepInTouch(name, 1);
+          return new GroupRegistration(resource, coordinator, metrics);
         });
   }
 
-  public void deleteResourceGroup(String groupName) {
-    OptimizingQueue optimizingQueue = optimizingQueueByGroup.remove(groupName);
-    optimizingQueue.dispose();
+  private OptimizingGroupCoordinator.Config groupConfig(ResourceGroup resource) {
+    return new OptimizingGroupCoordinator.Config(
+        maxPlanningParallelism,
+        1,
+        3,
+        maxTimeoutRetries,
+        breakQuotaLimit,
+        org.apache.amoro.server.optimizing.SchedulingPolicy.sorterFor(resource),
+        () -> getTotalQuota(resource.getName()));
   }
 
-  public void updateResourceGroup(ResourceGroup resourceGroup) {
-    Optional.ofNullable(optimizingQueueByGroup.get(resourceGroup.getName()))
-        .ifPresent(queue -> queue.updateOptimizerGroup(resourceGroup));
+  public synchronized void deleteResourceGroup(String name) {
+    if (shuttingDown) {
+      return;
+    }
+    GroupRegistration group;
+    synchronized (optimizerRegistryLock) {
+      group = groups.remove(name);
+      if (group == null) {
+        return;
+      }
+      authOptimizers.forEach(
+          (token, optimizer) -> {
+            if (name.equals(optimizer.getGroupName()) && authOptimizers.remove(token, optimizer)) {
+              dirtyTouchTimes.remove(token);
+            }
+          });
+    }
+    group.metrics.unregister();
+    controlPlane.retireGroup(group.coordinator);
+  }
+
+  public synchronized void updateResourceGroup(ResourceGroup resource) {
+    if (shuttingDown) {
+      return;
+    }
+    GroupRegistration group = groups.get(resource.getName());
+    if (group != null) {
+      group.coordinator.configure(groupConfig(resource));
+      group.resource = resource;
+    }
   }
 
   public long getMaxInputSizePerThread(String groupName) {
-    if (groupName != null) {
-      OptimizingQueue queue = optimizingQueueByGroup.get(groupName);
-      if (queue != null) {
-        return queue.getMaxInputSizePerThread();
-      }
+    GroupRegistration group = groupName == null ? null : groups.get(groupName);
+    return group == null
+        ? OptimizerProperties.MAX_INPUT_FILE_SIZE_PER_THREAD_DEFAULT
+        : CompatiblePropertyUtil.propertyAsLong(
+            group.resource.getProperties(),
+            OptimizerProperties.MAX_INPUT_FILE_SIZE_PER_THREAD,
+            OptimizerProperties.MAX_INPUT_FILE_SIZE_PER_THREAD_DEFAULT);
+  }
+
+  private static final class GroupRegistration {
+    private volatile ResourceGroup resource;
+    private final OptimizingGroupCoordinator coordinator;
+    private final OptimizerGroupMetrics metrics;
+
+    private GroupRegistration(
+        ResourceGroup resource,
+        OptimizingGroupCoordinator coordinator,
+        OptimizerGroupMetrics metrics) {
+      this.resource = resource;
+      this.coordinator = coordinator;
+      this.metrics = metrics;
     }
-    return OptimizerProperties.MAX_INPUT_FILE_SIZE_PER_THREAD_DEFAULT;
+
+    private void close() {
+      metrics.unregister();
+      coordinator.close();
+    }
   }
 
   OptimizingOwnership currentOwnership(DefaultTableRuntime tableRuntime) {
@@ -596,6 +626,10 @@ public class DefaultOptimizingService extends StatedPersistentBase
   }
 
   public void dispose() {
+    synchronized (this) {
+      shuttingDown = true;
+    }
+    optimizingConfigWatcher.dispose();
     maintenance.shutdown();
     optimizerKeeper.dispose();
     optimizerGroupKeeper.dispose();
@@ -604,11 +638,8 @@ public class DefaultOptimizingService extends StatedPersistentBase
     } catch (RuntimeException e) {
       LOG.warn("Failed to flush optimizer heartbeats on shutdown", e);
     }
-    planExecutor.shutdown();
-    // shutdown sync group first, stop syncing group
-    optimizingConfigWatcher.dispose();
-    // dispose all queues
-    optimizingQueueByGroup.values().forEach(OptimizingQueue::dispose);
+    controlPlane.close();
+    groups.values().forEach(GroupRegistration::close);
     router
         .delegates()
         .forEach(
@@ -620,99 +651,48 @@ public class DefaultOptimizingService extends StatedPersistentBase
               }
             });
     tableHandlerChain.dispose();
-    optimizingQueueByGroup.clear();
-    optimizingQueueByToken.clear();
+    groups.clear();
     authOptimizers.clear();
-    dispatchLocks.clear();
   }
 
   @Override
   public int getTotalQuota(String resourceGroup) {
-    return authOptimizers.values().stream()
-        .filter(optimizer -> optimizer.getGroupName().equals(resourceGroup))
-        .mapToInt(OptimizerInstance::getThreadCount)
-        .sum();
+    GroupRegistration group = groups.get(resourceGroup);
+    return group == null ? 0 : group.metrics.getThreadCount();
   }
 
   private class TableRuntimeHandlerImpl extends RuntimeHandlerChain {
 
     @Override
-    public void handleStatusChanged(TableRuntime tableRuntime, OptimizingStatus originalStatus) {
-      DefaultTableRuntime defaultTableRuntime = (DefaultTableRuntime) tableRuntime;
-      OptimizingStatus status = defaultTableRuntime.getOptimizingStatus();
-      if (status == OptimizingStatus.PENDING || status == OptimizingStatus.IDLE) {
-        getOptionalQueueByGroup(defaultTableRuntime.getGroupName())
-            .ifPresent(q -> q.refreshTable(defaultTableRuntime));
-      }
+    public void handleStatusChanged(TableRuntime runtime, OptimizingStatus originalStatus) {
+      controlPlane.refresh((DefaultTableRuntime) runtime);
     }
 
     @Override
     public void handleConfigChanged(TableRuntime runtime, TableConfiguration originalConfig) {
-      DefaultTableRuntime tableRuntime = (DefaultTableRuntime) runtime;
-      String originalGroup = originalConfig.getOptimizingConfig().getOptimizerGroup();
-      Optional<OptimizingQueue> newQueue = getOptionalQueueByGroup(tableRuntime.getGroupName());
-      if (!tableRuntime.getGroupName().equals(originalGroup)) {
-        getOptionalQueueByGroup(originalGroup).ifPresent(q -> q.releaseTable(tableRuntime));
-        // If the new group doesn't exist, close the process to avoid the table in limbo(PENDING)
-        // status.
-        if (!newQueue.isPresent()) {
-          LOG.warn(
-              "Cannot find the resource group: {}, try to release optimizing process of table {} directly",
-              tableRuntime.getGroupName(),
-              tableRuntime.getTableIdentifier());
-          tableRuntime.completeEmptyProcess();
-        }
-      }
-
-      // Reconcile against the refreshed raw table properties before binding the table for future
-      // planning. The queue owns Process/Task lifecycle and applies ownership and commit fences.
-      newQueue.ifPresent(q -> q.reconcileTableConfig(tableRuntime));
+      DefaultTableRuntime local = (DefaultTableRuntime) runtime;
+      controlPlane.refreshConfiguration(local);
+      refreshTable(local);
     }
 
     @Override
     public void handleTableAdded(AmoroTable<?> table, TableRuntime runtime) {
-      DefaultTableRuntime tableRuntime = (DefaultTableRuntime) runtime;
-      tableRuntime.setMaxInputSizePerThreadResolver(
-          DefaultOptimizingService.this::getMaxInputSizePerThread);
-      OptimizingOwnership ownership = currentOwnership(tableRuntime);
-      if (ownership == OptimizingOwnership.OWNED) {
-        getOptionalQueueByGroup(tableRuntime.getGroupName())
-            .ifPresent(queue -> queue.recoverOwnedTable(tableRuntime));
-      } else {
-        LOG.debug(
-            "Optimizing reconciliation trigger=OWNERSHIP_GAINED table={} processId={}"
-                + " eligibility=NOT_EVALUATED ownership={} action=SKIP"
-                + " result=OWNERSHIP_CHANGED",
-            tableRuntime.getTableIdentifier(),
-            tableRuntime.getProcessId(),
-            ownership);
-      }
+      attachTable((DefaultTableRuntime) runtime);
     }
 
     @Override
     public void handleTableRemoved(TableRuntime runtime) {
-      handleTableRemoved(runtime, TableRemovalCause.TABLE_DROPPED);
+      controlPlane.detach((DefaultTableRuntime) runtime);
     }
 
     @Override
     protected void handleTableRemoved(TableRuntime runtime, TableRemovalCause cause) {
-      DefaultTableRuntime tableRuntime = (DefaultTableRuntime) runtime;
-      OptimizingOwnership ownership = currentOwnership(tableRuntime);
-      getOptionalQueueByGroup(tableRuntime.getGroupName())
-          .ifPresent(
-              queue -> {
-                if (cause == TableRemovalCause.TABLE_DROPPED) {
-                  queue.releaseTable(tableRuntime);
-                } else {
-                  queue.detachTable(tableRuntime);
-                  LOG.info(
-                      "Optimizing reconciliation trigger=OWNERSHIP_LOST table={} processId={}"
-                          + " eligibility=NOT_EVALUATED ownership={} action=DETACH result=SUCCESS",
-                      tableRuntime.getTableIdentifier(),
-                      tableRuntime.getProcessId(),
-                      ownership);
-                }
-              });
+      if (cause == TableRemovalCause.TABLE_DROPPED) {
+        ((DefaultTableRuntime) runtime)
+            .bindManagedDrop(() -> controlPlane.detach((DefaultTableRuntime) runtime));
+      } else {
+        controlPlane.detach((DefaultTableRuntime) runtime);
+      }
     }
 
     @Override
@@ -727,7 +707,16 @@ public class DefaultOptimizingService extends StatedPersistentBase
           tr ->
               tr.setMaxInputSizePerThreadResolver(
                   DefaultOptimizingService.this::getMaxInputSizePerThread));
-      loadOptimizingQueues(defaultRuntimes);
+      try {
+        loadGroups(defaultRuntimes);
+      } catch (RuntimeException | Error failure) {
+        controlPlane.close();
+        groups.values().forEach(GroupRegistration::close);
+        groups.clear();
+        authOptimizers.clear();
+        PersistenceFailureReporter.throwIfStartupFailed();
+        throw failure;
+      }
       startMaintenance();
       optimizerKeeper.start();
       optimizerGroupKeeper.start();
@@ -958,104 +947,53 @@ public class DefaultOptimizingService extends StatedPersistentBase
                     key ->
                         getAs(OptimizerMapper.class, mapper -> mapper.selectTouchTime(key))
                             == null);
-    Map<Long, DefaultTableRuntime> runtimesByProcess = activeShardProcesses();
-    optimizingQueueByGroup
-        .values()
-        .forEach(queue -> reapQueue(queue, runtimesByProcess, task -> true, deadToken));
+    long now = System.currentTimeMillis();
+    groups.values().forEach(group -> group.coordinator.reap(now, deadToken));
   }
 
-  private Map<Long, DefaultTableRuntime> activeShardProcesses() {
-    Map<Long, DefaultTableRuntime> runtimesByProcess = new HashMap<>();
-    if (isMasterSlaveMode && tableService instanceof DefaultTableService) {
-      for (TableRuntime runtime : ((DefaultTableService) tableService).localTableRuntimes()) {
-        if (runtime instanceof DefaultTableRuntime) {
-          DefaultTableRuntime local = (DefaultTableRuntime) runtime;
-          OptimizingProcess process = local.getOptimizingProcess();
-          if (process != null) {
-            runtimesByProcess.put(process.getProcessId(), local);
-          }
-        }
-      }
-    }
-    return runtimesByProcess;
-  }
-
-  private void reapQueue(
-      OptimizingQueue queue,
-      Map<Long, DefaultTableRuntime> runtimesByProcess,
-      Predicate<TaskRuntime<?>> filter,
-      Predicate<String> deadToken) {
-    Predicate<TaskRuntime<?>> owned =
-        task -> {
-          if (!isMasterSlaveMode) {
-            return true;
-          }
-          DefaultTableRuntime runtime = runtimesByProcess.get(task.getTaskId().getProcessId());
-          return runtime != null && currentOwnership(runtime) == OptimizingOwnership.OWNED;
-        };
-    List<TaskRuntime<?>> tasks =
-        queue.collectTasks(
-            filter.and(
-                task ->
-                    !isMasterSlaveMode
-                        || runtimesByProcess.containsKey(task.getTaskId().getProcessId())));
-    taskTimeoutReaper.reap(
-        tasks,
-        System.currentTimeMillis(),
-        owned,
-        deadToken,
-        (task, guard) -> {
-          Lock lock = dispatchLock(queue).writeLock();
-          lock.lock();
-          try {
-            if (filter.test(task) && guard.test(task)) {
-              queue.retryTask(task);
-            }
-          } catch (IllegalTaskStateException
-              | OptimizingClosedException
-              | TaskNotFoundException e) {
-            LOG.debug("Task {} changed during timeout reaping", task.getTaskId(), e);
-          } finally {
-            lock.unlock();
-          }
-        });
-  }
+  private volatile boolean shuttingDown;
 
   private class OptimizingConfigWatcher implements Runnable {
     private final ScheduledExecutorService scheduler =
         Executors.newSingleThreadScheduledExecutor(
-            new ThreadFactoryBuilder().setNameFormat("resource-group-watcher-%d").build());
+            new ThreadFactoryBuilder()
+                .setNameFormat("resource-group-watcher-%d")
+                .setDaemon(true)
+                .build());
 
     void start() {
       run();
-      scheduler.scheduleAtFixedRate(
-          this, refreshGroupInterval, refreshGroupInterval, TimeUnit.MILLISECONDS);
+      synchronized (DefaultOptimizingService.this) {
+        if (!shuttingDown) {
+          scheduler.scheduleAtFixedRate(
+              this, refreshGroupInterval, refreshGroupInterval, TimeUnit.MILLISECONDS);
+        }
+      }
     }
 
     @Override
     public void run() {
       syncGroups();
-      long now = System.currentTimeMillis();
-      optimizingQueueByGroup.values().forEach(queue -> queue.retryPendingRecoveries(now));
     }
 
     private void syncGroups() {
+      if (shuttingDown) {
+        return;
+      }
       try {
         List<ResourceGroup> resourceGroups = optimizerManager.listResourceGroups();
         Set<String> groupNames =
             resourceGroups.stream().map(ResourceGroup::getName).collect(Collectors.toSet());
-        Sets.difference(optimizingQueueByGroup.keySet(), groupNames)
+        Sets.difference(groups.keySet(), groupNames)
             .forEach(DefaultOptimizingService.this::deleteResourceGroup);
         resourceGroups.forEach(
             resourceGroup -> {
-              boolean newGroup = !optimizingQueueByGroup.containsKey(resourceGroup.getName());
+              boolean newGroup = !groups.containsKey(resourceGroup.getName());
               if (newGroup) {
                 createResourceGroup(resourceGroup);
               } else {
-                if (!optimizingQueueByGroup
-                    .get(resourceGroup.getName())
-                    .getOptimizerGroup()
-                    .equals(resourceGroup)) {
+                GroupRegistration current = groups.get(resourceGroup.getName());
+                if (current != null && !current.resource.equals(resourceGroup)) {
                   updateResourceGroup(resourceGroup);
                 }
               }
@@ -1066,7 +1004,14 @@ public class DefaultOptimizingService extends StatedPersistentBase
     }
 
     void dispose() {
-      scheduler.shutdown();
+      scheduler.shutdownNow();
+      try {
+        if (!scheduler.awaitTermination(30, TimeUnit.SECONDS)) {
+          LOG.warn("Resource group watcher did not terminate");
+        }
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
     }
   }
 
@@ -1105,11 +1050,8 @@ public class DefaultOptimizingService extends StatedPersistentBase
     }
 
     public ResourceGroup getResourceGroup() {
-      OptimizingQueue optimizingQueue = optimizingQueueByGroup.get(groupName);
-      if (optimizingQueue == null) {
-        return null;
-      }
-      return optimizingQueue.getOptimizerGroup();
+      GroupRegistration group = groups.get(groupName);
+      return group == null ? null : group.resource;
     }
 
     public String getGroupName() {

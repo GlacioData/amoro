@@ -130,6 +130,16 @@ import java.util.zip.GZIPOutputStream;
 public class TestPaimonControlPlaneAdapters {
 
   @Test
+  void fullRecoveryReplansOnlyPrimaryKeyWork(@TempDir Path warehouse) throws Exception {
+    PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
+    PaimonTable append = createAppendTable(warehouse, "append_full");
+    PaimonTable primaryKey = createPrimaryKeyTable(warehouse, "pk_full");
+    assertFalse(plugin.supportsReplanOnRecovery(() -> append, OptimizingType.FULL));
+    assertTrue(plugin.supportsReplanOnRecovery(() -> primaryKey, OptimizingType.FULL));
+    assertFalse(plugin.supportsReplanOnRecovery(() -> primaryKey, OptimizingType.MAJOR));
+  }
+
+  @Test
   @DisplayName(
       "PaimonCommitPublicationProbe detects real Paimon COMPACT commits and rejects non-COMPACT or unreadable history")
   void testPaimonCommitPublicationProbeRealAndMocked(@TempDir Path warehouse) throws Exception {
@@ -528,6 +538,7 @@ public class TestPaimonControlPlaneAdapters {
     assertTrue(input.getCommitIdentifier() > 0L);
 
     Optional<String> extractedAppendToken = plugin.extractCommitToken(plan);
+    assertEquals(extractedAppendToken, plugin.recoveryCommitToken(plan.getTasks()));
     assertTrue(extractedAppendToken.isPresent());
     assertEquals(
         PaimonCommitPublicationProbe.encodeCommitToken(

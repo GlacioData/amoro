@@ -285,7 +285,7 @@ public class TestPaimonOptimizingE2E {
     // Note: firstTask kept intentionally — it has executed but is not committed. The committer
     // needs in its input collection (a real AMS keeps it on TableOptimizingProcess.taskMap too).
 
-    // --- Phase 4: re-materialise tasks the way OptimizingQueue.loadTaskRuntimes does. ---
+    // --- Phase 4: Re-materialise persisted task runtimes. ---
     @SuppressWarnings("unchecked")
     Map<Integer, BaseOptimizingInput> reloaded =
         (Map<Integer, BaseOptimizingInput>) SerializationUtil.simpleDeserialize(persistedBytes);
@@ -314,7 +314,7 @@ public class TestPaimonOptimizingE2E {
 
       @SuppressWarnings("unchecked")
       PaimonCompactionTask paimonDescriptor = (PaimonCompactionTask) descriptor;
-      // Bind input back the same way OptimizingQueue.bindLoadedInput does.
+      // Bind the corresponding persisted input to each task descriptor.
       paimonDescriptor.setInput((PaimonCompactionInput) reloadedInput);
       resumedTasks.add(paimonDescriptor);
     }
@@ -567,7 +567,7 @@ public class TestPaimonOptimizingE2E {
   // ---------------------------------------------------------------------------------------------
   // Fixtures
   // ---------------------------------------------------------------------------------------------
-  private static Catalog fsCatalog(Path warehouse) {
+  public static Catalog fsCatalog(Path warehouse) {
     Map<String, String> props = new HashMap<>();
     props.put(CatalogOptions.WAREHOUSE.key(), warehouse.toUri().toString());
     return PaimonCatalogFactory.paimonCatalog(props, new Configuration());
@@ -578,8 +578,8 @@ public class TestPaimonOptimizingE2E {
    * each. With {@code target-file-size=1 kb} and {@code compaction.min.file-num=2} this reliably
    * produces multiple tiny files the planner can coalesce.
    */
-  private static Table createBucketUnawareAppendTable(
-      Catalog catalog, String tableName, int commits) throws Exception {
+  public static Table createBucketUnawareAppendTable(Catalog catalog, String tableName, int commits)
+      throws Exception {
     catalog.createDatabase("db1", true);
     // Match PaimonOptimizingEligibility's explicit admission flags. Paimon's write-only option
     // skips native compaction and snapshot expiration; Amoro self-optimizing must be enabled:

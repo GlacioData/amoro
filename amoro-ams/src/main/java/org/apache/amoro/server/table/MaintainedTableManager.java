@@ -49,6 +49,14 @@ public interface MaintainedTableManager {
   /** Get the table process meta. */
   TableProcessMeta getTableProcessMeta(long processId);
 
+  /**
+   * Returns whether {@code processId} identifies the table's active pre-persistence lifecycle
+   * process (such as {@code PLANNING}) before its {@code table_process} row exists.
+   */
+  default boolean isActivePlanningProcess(long tableId, long processId) {
+    return false;
+  }
+
   /** Get the table runtime meta. */
   TableRuntimeMeta getTableRuntimeMata(ServerTableIdentifier id);
 

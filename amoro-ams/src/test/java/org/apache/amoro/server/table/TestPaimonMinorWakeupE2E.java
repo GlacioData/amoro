@@ -25,10 +25,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
+import org.apache.amoro.api.CatalogMeta;
+import org.apache.amoro.api.OptimizerRegisterInfo;
+import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.api.OptimizingTaskResult;
+import org.apache.amoro.config.Configurations;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.optimizing.PaimonPendingInput;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionExecutor;
@@ -38,20 +43,20 @@ import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.resource.ResourceGroup;
+import org.apache.amoro.server.AmoroManagementConf;
+import org.apache.amoro.server.DefaultOptimizingService;
 import org.apache.amoro.server.catalog.CatalogManager;
-import org.apache.amoro.server.optimizing.OptimizingProcess;
-import org.apache.amoro.server.optimizing.OptimizingQueue;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.optimizing.SchedulingPolicy;
-import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
+import org.apache.amoro.server.persistence.mapper.OptimizerMapper;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
+import org.apache.amoro.server.persistence.mapper.ResourceMapper;
 import org.apache.amoro.server.persistence.mapper.TableMetaMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
-import org.apache.amoro.server.process.ProcessFactoryRouter;
-import org.apache.amoro.server.resource.OptimizerThread;
+import org.apache.amoro.server.resource.OptimizerManager;
 import org.apache.amoro.server.scheduler.inline.TableRuntimeRefreshExecutor;
 import org.apache.amoro.table.TableRuntimeFactory.TableRuntimeCreator;
 import org.apache.amoro.utils.SerializationUtil;
@@ -75,13 +80,12 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
@@ -107,8 +111,10 @@ class TestPaimonMinorWakeupE2E extends PersistentBase {
       throws Exception {
     ServerTableIdentifier id =
         ServerTableIdentifier.of("minor-e2e", "db", "table", TableFormat.PAIMON);
-    ExecutorService executor = Executors.newSingleThreadExecutor();
-    OptimizingQueue queue = null;
+    DefaultOptimizingService service = null;
+    DefaultTableService liveTables = null;
+    String token = null;
+    boolean groupCreated = false;
     try (Catalog catalog = PaimonPrimaryKeyIntervalTestSupport.catalog(warehouse)) {
       Map<String, String> options = PaimonPrimaryKeyIntervalTestSupport.options(false);
       options.put("bucket", bucket);
@@ -130,7 +136,7 @@ class TestPaimonMinorWakeupE2E extends PersistentBase {
         PaimonPrimaryKeyIntervalTestSupport.append(
             target, GenericRow.of(1, 11, 21, 2L), GenericRow.of(3, 30, 40, 2L));
       }
-      PaimonTable table = PaimonPrimaryKeyIntervalTestSupport.wrap(nativeTable);
+      PaimonTable table = new PaimonTable(id.getIdentifier(), nativeTable);
       doAs(TableMetaMapper.class, m -> m.insertTable(id));
       TableRuntimeMeta meta = new TableRuntimeMeta();
       meta.setTableId(id.getId());
@@ -202,11 +208,45 @@ class TestPaimonMinorWakeupE2E extends PersistentBase {
       runtime.setLastPlanTime(0L);
       assertEquals(
           Collections.singletonList(runtime), scheduler.scheduleTables(Collections.emptySet(), 1));
-      queue = queue(table, runtime, factory, executor);
-      executeOne(queue, runtime);
-      OptimizingProcess process = runtime.getOptimizingProcess();
-      long processId = process.getProcessId();
-      process.commit();
+      ResourceGroup group = new ResourceGroup.Builder("minor-e2e", "local").build();
+      doAs(ResourceMapper.class, mapper -> mapper.insertResourceGroup(group));
+      groupCreated = true;
+      CatalogManager catalogs = mock(CatalogManager.class);
+      CatalogMeta catalogMeta = new CatalogMeta();
+      catalogMeta.setCatalogName(id.getCatalog());
+      when(catalogs.listCatalogMetas()).thenReturn(Collections.singletonList(catalogMeta));
+      doReturn(table).when(catalogs).loadTable(any());
+      OptimizerManager manager = mock(OptimizerManager.class);
+      when(manager.listResourceGroups()).thenReturn(Collections.singletonList(group));
+      Configurations config = new Configurations();
+      config.set(AmoroManagementConf.OPTIMIZER_POLLING_TIMEOUT, Duration.ofMillis(100));
+      liveTables = new DefaultTableService(config, catalogs, runtimeFactory);
+      service =
+          new DefaultOptimizingService(
+              config,
+              catalogs,
+              manager,
+              liveTables,
+              null,
+              null,
+              Collections.singletonList(factory));
+      liveTables.addHandlerChain(service.getTableRuntimeHandler());
+      liveTables.initialize();
+      scheduler.removeTable(runtime);
+      runtime = (DefaultTableRuntime) liveTables.getRuntime(id.getId());
+      scheduler.addTable(runtime);
+      token =
+          service.authenticate(
+              new OptimizerRegisterInfo()
+                  .setGroupName(group.getName())
+                  .setStartTime(System.currentTimeMillis())
+                  .setThreadCount(1)
+                  .setProperties(Collections.emptyMap()));
+      long processId = executeOne(service, token);
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+      while (runtime.getProcessId() != 0L && System.nanoTime() < deadline) {
+        Thread.sleep(10);
+      }
       assertEquals(
           ProcessStatus.SUCCESS,
           getAs(TableProcessMapper.class, m -> m.getProcessMeta(processId)).getStatus());
@@ -220,14 +260,26 @@ class TestPaimonMinorWakeupE2E extends PersistentBase {
       assertEquals(changelog(control), changelog(nativeTable));
       refresh(table, runtime);
       refresh(table, runtime);
+      long settle = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (runtime.getOptimizingStatus() != OptimizingStatus.IDLE && System.nanoTime() < settle) {
+        Thread.sleep(10);
+      }
       assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
       assertTrue(scheduler.scheduleTables(Collections.emptySet(), 1).isEmpty());
     } finally {
-      if (queue != null) {
-        queue.dispose();
+      if (service != null) {
+        service.dispose();
       }
-      executor.shutdownNow();
-      assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+      if (liveTables != null) {
+        liveTables.dispose();
+      }
+      if (token != null) {
+        String currentToken = token;
+        doAs(OptimizerMapper.class, mapper -> mapper.deleteOptimizer(currentToken));
+      }
+      if (groupCreated) {
+        doAs(ResourceMapper.class, mapper -> mapper.deleteResourceGroup("minor-e2e"));
+      }
       if (id.getId() != null) {
         doAs(
             OptimizingProcessMapper.class,
@@ -302,45 +354,33 @@ class TestPaimonMinorWakeupE2E extends PersistentBase {
     }
   }
 
-  private OptimizingQueue queue(
-      PaimonTable table,
-      DefaultTableRuntime runtime,
-      PaimonProcessFactory factory,
-      ExecutorService executor) {
-    CatalogManager catalogs = mock(CatalogManager.class);
-    doReturn(table).when(catalogs).loadTable(any());
-    return new OptimizingQueue(
-        catalogs,
-        new ResourceGroup.Builder("minor-e2e", "local").build(),
-        ignored -> 1,
-        executor,
-        Collections.singletonList(runtime),
-        1,
-        new ProcessFactoryRouter(Collections.singletonList(factory)));
-  }
-
-  private static void executeOne(OptimizingQueue queue, DefaultTableRuntime runtime)
-      throws Exception {
-    OptimizerThread thread =
-        new OptimizerThread(1, null) {
-          @Override
-          public String getToken() {
-            return "minor-e2e";
-          }
-        };
-    TaskRuntime<?> task = queue.pollTask(thread, 5000);
+  private static long executeOne(DefaultOptimizingService service, String token) throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    OptimizingTask task;
+    do {
+      task = service.pollTask(token, 0);
+      if (task == null) {
+        Thread.sleep(10);
+      }
+    } while (task == null && System.nanoTime() < deadline);
     assertNotNull(task);
-    queue.ackTask(task.getTaskId(), thread);
-    PaimonPrimaryKeyCompactionInput input =
-        (PaimonPrimaryKeyCompactionInput) task.getTaskDescriptor().getInput();
-    assertFalse(input.isFullCompaction());
-    assertEquals(OptimizingType.MINOR, input.getOptimizingType());
-    queue.completeTask(
-        thread,
-        new OptimizingTaskResult(task.getTaskId(), 1)
-            .setTaskOutput(
-                SerializationUtil.simpleSerialize(
-                    new PaimonPrimaryKeyCompactionExecutor(input).execute())));
-    assertEquals(OptimizingStatus.COMMITTING, runtime.getOptimizingStatus());
+    long processId = task.getTaskId().getProcessId();
+    do {
+      assertEquals(processId, task.getTaskId().getProcessId());
+      service.ackTask(token, 0, task.getTaskId());
+      PaimonPrimaryKeyCompactionInput input =
+          SerializationUtil.simpleDeserialize(task.getTaskInput());
+      assertFalse(input.isFullCompaction());
+      assertEquals(OptimizingType.MINOR, input.getOptimizingType());
+      service.completeTask(
+          token,
+          new OptimizingTaskResult(task.getTaskId(), 0)
+              .setSummary(task.getProperties())
+              .setTaskOutput(
+                  SerializationUtil.simpleSerialize(
+                      new PaimonPrimaryKeyCompactionExecutor(input).execute())));
+      task = service.pollTask(token, 0);
+    } while (task != null);
+    return processId;
   }
 }

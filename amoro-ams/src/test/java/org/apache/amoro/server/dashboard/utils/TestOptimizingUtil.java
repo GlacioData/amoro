@@ -21,23 +21,18 @@ package org.apache.amoro.server.dashboard.utils;
 import org.apache.amoro.BasicTableTestHelper;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableTestHelper;
+import org.apache.amoro.api.OptimizerRegisterInfo;
+import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.api.OptimizingTaskId;
 import org.apache.amoro.api.OptimizingTaskResult;
 import org.apache.amoro.catalog.BasicCatalogTestHelper;
 import org.apache.amoro.catalog.CatalogTestHelper;
-import org.apache.amoro.formats.iceberg.process.IcebergProcessFactory;
 import org.apache.amoro.io.MixedDataTestHelpers;
 import org.apache.amoro.optimizing.RewriteFilesOutput;
 import org.apache.amoro.optimizing.TableOptimizing;
-import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.server.AmoroServiceConstants;
-import org.apache.amoro.server.optimizing.OptimizingQueue;
-import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.optimizing.OptimizingTaskMeta;
 import org.apache.amoro.server.optimizing.TaskRuntime;
-import org.apache.amoro.server.process.ProcessFactoryRouter;
-import org.apache.amoro.server.resource.OptimizerThread;
-import org.apache.amoro.server.resource.QuotaProvider;
 import org.apache.amoro.server.table.AMSTableTestBase;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Lists;
@@ -56,26 +51,9 @@ import org.junit.runners.Parameterized;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.Executor;
-import java.util.concurrent.Executors;
 
 @RunWith(Parameterized.class)
 public class TestOptimizingUtil extends AMSTableTestBase {
-  private final long MAX_POLLING_TIME = 5000;
-  private final Executor planExecutor = Executors.newSingleThreadExecutor();
-  private final QuotaProvider quotaProvider = resourceGroup -> 1;
-  private final ProcessFactoryRouter router =
-      new ProcessFactoryRouter(Collections.singletonList(new IcebergProcessFactory()));
-
-  private final OptimizerThread optimizerThread =
-      new OptimizerThread(1, null) {
-
-        @Override
-        public String getToken() {
-          return "aah";
-        }
-      };
-
   public TestOptimizingUtil(CatalogTestHelper catalogTestHelper, TableTestHelper tableTestHelper) {
     super(catalogTestHelper, tableTestHelper, true);
   }
@@ -88,23 +66,40 @@ public class TestOptimizingUtil extends AMSTableTestBase {
   }
 
   @Test
-  public void testCalculateQuotaOccupy() {
+  public void testCalculateQuotaOccupy() throws InterruptedException {
     long endTime = System.currentTimeMillis();
     long startTime = endTime - AmoroServiceConstants.QUOTA_LOOK_BACK_TIME;
 
     Assertions.assertEquals(0, OptimizingUtil.calculateQuotaOccupy(null, null, startTime, endTime));
 
-    DefaultTableRuntime tableRuntime = initTableWithFiles();
-    OptimizingQueue queue = buildOptimizingGroupService(tableRuntime);
-    Assert.assertEquals(0, queue.collectTasks().size());
-    TaskRuntime<?> task = queue.pollTask(optimizerThread, MAX_POLLING_TIME);
-    queue.ackTask(task.getTaskId(), optimizerThread);
-    Assert.assertEquals(
-        1, queue.collectTasks(t -> t.getStatus() == TaskRuntime.Status.ACKED).size());
-    Assert.assertNotNull(task);
-    queue.completeTask(
-        optimizerThread,
-        buildOptimizingTaskResult(task.getTaskId(), optimizerThread.getThreadId()));
+    initTableWithFiles();
+    String group = defaultResourceGroup().getName();
+    String token =
+        optimizingService()
+            .authenticate(
+                new OptimizerRegisterInfo()
+                    .setGroupName(group)
+                    .setThreadCount(1)
+                    .setStartTime(System.currentTimeMillis())
+                    .setProperties(Collections.emptyMap()));
+    OptimizingTask polled;
+    long deadline = System.currentTimeMillis() + 10_000L;
+    do {
+      polled = optimizingService().pollTask(token, 0);
+      if (polled == null) {
+        Thread.sleep(25L);
+      }
+    } while (polled == null && System.currentTimeMillis() < deadline);
+    Assert.assertNotNull(polled);
+    OptimizingTaskId taskId = polled.getTaskId();
+    optimizingService().ackTask(token, 0, taskId);
+    TaskRuntime<?> task =
+        optimizingService().listTasks(group).stream()
+            .filter(current -> taskId.equals(current.getTaskId()))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("Missing dispatched task"));
+    Assert.assertEquals(TaskRuntime.Status.ACKED, task.getStatus());
+    optimizingService().completeTask(token, buildOptimizingTaskResult(taskId, 0));
     Assert.assertEquals(TaskRuntime.Status.SUCCESS, task.getStatus());
 
     List<TaskRuntime.TaskQuota> quotas = new ArrayList<>();
@@ -130,28 +125,13 @@ public class TestOptimizingUtil extends AMSTableTestBase {
             > OptimizingUtil.calculateQuotaOccupy(tasks, null, startTime, endTime));
   }
 
-  protected OptimizingQueue buildOptimizingGroupService(DefaultTableRuntime tableRuntime) {
-    return new OptimizingQueue(
-        CATALOG_MANAGER,
-        testResourceGroup(),
-        quotaProvider,
-        planExecutor,
-        Collections.singletonList(tableRuntime),
-        1,
-        router);
-  }
-
-  protected static ResourceGroup testResourceGroup() {
-    return new ResourceGroup.Builder("test", "local").build();
-  }
-
   protected DefaultTableRuntime initTableWithFiles() {
     MixedTable mixedTable =
         (MixedTable) tableService().loadTable(serverTableIdentifier()).originalTable();
     appendData(mixedTable.asUnkeyedTable(), 1);
     appendData(mixedTable.asUnkeyedTable(), 2);
     DefaultTableRuntime tableRuntime =
-        buildTableRuntimeMeta(OptimizingStatus.PENDING, defaultResourceGroup());
+        (DefaultTableRuntime) tableService().getRuntime(serverTableIdentifier().getId());
 
     tableRuntime.refresh(tableService().loadTable(serverTableIdentifier()));
     return tableRuntime;
@@ -166,21 +146,6 @@ public class TestOptimizingUtil extends AMSTableTestBase {
     AppendFiles appendFiles = table.newAppend();
     dataFiles.forEach(appendFiles::appendFile);
     appendFiles.commit();
-  }
-
-  private DefaultTableRuntime buildTableRuntimeMeta(
-      OptimizingStatus status, ResourceGroup resourceGroup) {
-    MixedTable mixedTable =
-        (MixedTable) tableService().loadTable(serverTableIdentifier()).originalTable();
-    DefaultTableRuntime tableRuntime =
-        (DefaultTableRuntime) tableService().getRuntime(serverTableIdentifier().getId());
-    tableRuntime
-        .store()
-        .begin()
-        .updateStatusCode(code -> status.getCode())
-        .updateGroup(any -> resourceGroup.getName())
-        .commit();
-    return tableRuntime;
   }
 
   private OptimizingTaskResult buildOptimizingTaskResult(OptimizingTaskId taskId, int threadId) {

@@ -122,7 +122,8 @@ public class TestTableRuntimeRefreshExecutorForPaimon extends AMSServiceTestBase
     }
     paimonRuntime = runtime;
     // This class verifies the inline refresh executor in isolation. Config lifecycle reconciliation
-    // belongs to DefaultOptimizingService/OptimizingQueue and has its own persisted-process tests.
+    // belongs to DefaultOptimizingService and has its own persisted-process
+    // tests.
     ((DefaultTableRuntimeStore) paimonRuntime.store()).setRuntimeHandler(null);
 
     // The optimizer handler chain may have already transitioned the runtime to PENDING

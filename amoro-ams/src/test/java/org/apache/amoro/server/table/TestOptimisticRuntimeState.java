@@ -118,6 +118,6 @@ class TestOptimisticRuntimeState extends PersistentBase {
     assertFalse(
         StateKey.stateKey("legacy").longType().defaultValue(0L).usesOptimisticConcurrency());
     assertFalse(DefaultTableRuntime.DEFAULT_PENDING_INPUT_KEY.usesOptimisticConcurrency());
-    assertFalse(OptimizingCommitGuard.STATE_KEY.usesOptimisticConcurrency());
+    assertFalse(DefaultTableRuntime.LEGACY_COMMIT_GUARD_KEY.usesOptimisticConcurrency());
   }
 }
