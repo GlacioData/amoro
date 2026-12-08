@@ -44,7 +44,6 @@ import java.security.PrivilegedAction;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
@@ -196,8 +195,21 @@ public class PaimonPrimaryKeyCompactionExecutor
           "PaimonPrimaryKeyCompactionExecutor does not support pk-clustering-override=true.");
     }
 
-    if (shouldSkipStaleFull(table)) {
-      return PaimonPrimaryKeyCompactionOutput.staleFull();
+    Snapshot fullSnapshot = null;
+    PaimonPrimaryKeyFullScope fullScope = null;
+    if (input.getOptimizingType() == OptimizingType.FULL) {
+      // Freeze the snapshot checked here for native writer restore.
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/AbstractFileStoreWrite.java#L446-L504
+      fullSnapshot = table.latestSnapshot().orElse(null);
+      fullScope =
+          new PaimonPrimaryKeyFullScope(
+              table,
+              input.getTargetSnapshotId(),
+              input.getUnits(),
+              input.getFullTargetSnapshotIdentity());
+      if (!fullScope.isFresh(fullSnapshot)) {
+        return PaimonPrimaryKeyCompactionOutput.staleFull();
+      }
     }
 
     PaimonPrimaryKeySnapshotWriteRestore restore;
@@ -206,7 +218,7 @@ public class PaimonPrimaryKeyCompactionExecutor
       checkActive(cancellation);
       restore =
           new PaimonPrimaryKeySnapshotWriteRestore(
-              table, input.getTargetSnapshotId(), input.getUnits(), scan);
+              table, input.getTargetSnapshotId(), input.getUnits(), scan, fullSnapshot);
     } catch (RuntimeException e) {
       throw new IllegalStateException(
           "Failed to prepare Paimon compaction inputs: table="
@@ -310,7 +322,8 @@ public class PaimonPrimaryKeyCompactionExecutor
                 metrics.inputRecords(),
                 metrics.outputFiles(),
                 metrics.outputBytes());
-        output.setReadDependency(restore.readDependency(table));
+        output.setReadDependency(
+            restore.readDependency(table, fullScope == null ? null : fullScope.targetIdentity()));
         output.setRewriteRecords(metrics.inputRecords(), metrics.outputRecords());
         LOG.info(
             "Paimon primary-key compaction produced commit messages: table={}, type={}, "
@@ -452,14 +465,6 @@ public class PaimonPrimaryKeyCompactionExecutor
         throw new IllegalStateException(
             "Unsupported Paimon primary-key optimizing type: " + input.getOptimizingType());
     }
-  }
-
-  private boolean shouldSkipStaleFull(FileStoreTable table) {
-    if (input.getOptimizingType() != OptimizingType.FULL) {
-      return false;
-    }
-    Optional<Snapshot> latestSnapshot = table.latestSnapshot();
-    return !latestSnapshot.isPresent() || latestSnapshot.get().id() != input.getTargetSnapshotId();
   }
 
   private static String[] sanitizeSpillDirs(String[] candidateDirs) {

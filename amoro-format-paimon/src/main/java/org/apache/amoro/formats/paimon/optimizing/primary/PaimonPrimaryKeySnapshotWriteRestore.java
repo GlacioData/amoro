@@ -105,12 +105,24 @@ final class PaimonPrimaryKeySnapshotWriteRestore implements WriteRestore {
       long snapshotId,
       List<PaimonBucketCompactionUnit> units,
       PaimonPrimaryKeyManifestCache.ScanLease scanLease) {
+    this(table, snapshotId, units, scanLease, null);
+  }
+
+  PaimonPrimaryKeySnapshotWriteRestore(
+      FileStoreTable table,
+      long snapshotId,
+      List<PaimonBucketCompactionUnit> units,
+      PaimonPrimaryKeyManifestCache.ScanLease scanLease,
+      Snapshot validatedFullSnapshot) {
     this.snapshotManager = table.snapshotManager();
     this.latestKnownSnapshotId = snapshotId;
     FileStore<?> store = table.store();
     this.indexFileHandler = store.newIndexFileHandler();
     CoreOptions coreOptions = CoreOptions.fromMap(table.options());
-    this.snapshot = latestReachableSnapshot();
+    // The FULL check and native WriteRestore must read the same immutable snapshot.
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/AbstractFileStoreWrite.java#L446-L504
+    this.snapshot =
+        validatedFullSnapshot == null ? latestReachableSnapshot() : validatedFullSnapshot;
     this.dynamicIndex = table.bucketMode() == BucketMode.HASH_DYNAMIC;
     this.deletionVectors = coreOptions.deletionVectorsEnabled();
     // Paimon 1.4.2 AbstractFileStoreWrite#createWriterContainer creates a bucket writer after
@@ -222,9 +234,9 @@ final class PaimonPrimaryKeySnapshotWriteRestore implements WriteRestore {
     }
   }
 
-  PaimonPrimaryKeyReadDependency readDependency(FileStoreTable table) {
-    return PaimonPrimaryKeyReadDependency.required(table)
-        ? new PaimonPrimaryKeyReadDependency(table, snapshot.id(), prepared)
+  PaimonPrimaryKeyReadDependency readDependency(FileStoreTable table, String fullTargetIdentity) {
+    return fullTargetIdentity != null || PaimonPrimaryKeyReadDependency.required(table)
+        ? new PaimonPrimaryKeyReadDependency(table, snapshot.id(), prepared, fullTargetIdentity)
         : null;
   }
 

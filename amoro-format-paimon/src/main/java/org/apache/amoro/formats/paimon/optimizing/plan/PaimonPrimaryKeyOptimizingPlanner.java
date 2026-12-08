@@ -37,6 +37,7 @@ import org.apache.amoro.optimizing.TableOptimizingPlanner;
 import org.apache.amoro.optimizing.TaskProperties;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Maps;
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.table.BucketMode;
@@ -73,6 +74,7 @@ public class PaimonPrimaryKeyOptimizingPlanner implements TableOptimizingPlanner
   private OptimizingType optimizingType = OptimizingType.MINOR;
   private boolean fullCompaction;
   private long targetSnapshotId = -1L;
+  private String fullTargetSnapshotIdentity;
   private String commitUser;
   private PaimonPrimaryKeySnapshotAnalysis usedAnalysis;
   private int fallbackScanCount;
@@ -227,6 +229,13 @@ public class PaimonPrimaryKeyOptimizingPlanner implements TableOptimizingPlanner
     if (!evaluation.necessary()) {
       return cacheEmpty(evaluation.fullCompaction());
     }
+    if (evaluation.optimizingType() == OptimizingType.FULL) {
+      // Rollback removes newer snapshots and a later commit can reuse their IDs.
+      // Keep the identity of the snapshot already captured by FULL evaluation.
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/table/RollbackHelper.java#L84-L101
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L806-L814
+      fullTargetSnapshotIdentity = healthContext.snapshot().map(Snapshot::toJson).orElse(null);
+    }
     return cache(evaluation.units(), evaluation.optimizingType(), evaluation.fullCompaction());
   }
 
@@ -318,7 +327,8 @@ public class PaimonPrimaryKeyOptimizingPlanner implements TableOptimizingPlanner
               fullCompaction,
               targetSnapshotId,
               commitUser,
-              processId);
+              processId,
+              fullTargetSnapshotIdentity);
       Map<String, String> props = Maps.newHashMap();
       props.put(
           TaskProperties.TASK_EXECUTOR_FACTORY_IMPL,
