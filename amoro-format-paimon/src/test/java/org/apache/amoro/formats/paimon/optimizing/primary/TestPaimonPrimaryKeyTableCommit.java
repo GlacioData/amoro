@@ -162,22 +162,28 @@ class TestPaimonPrimaryKeyTableCommit {
       writeCommits(catalog.getTable(id), 2);
       List<PaimonPrimaryKeyCompactionTask> tasks = fullTasks(catalog, id);
       FileStoreTable real = (FileStoreTable) catalog.getTable(id);
-      FileStoreTable table = mockCommitTable();
-      when(table.latestSnapshot())
-          .thenReturn(real.latestSnapshot())
-          .thenThrow(new UncheckedIOException(new IOException("post-commit read failed")));
-      TableCommitImpl nativeCommit = mock(TableCommitImpl.class);
-      when(table.newCommit(any())).thenReturn(nativeCommit);
-      doThrow(new RuntimeException("ambiguous native failure"))
-          .when(nativeCommit)
-          .commit(org.mockito.ArgumentMatchers.anyLong(), any());
+      AtomicBoolean attempted = new AtomicBoolean();
+      FileStoreTable table =
+          TestPaimonPrimaryKeyProtectedCommit.intercept(
+                  real,
+                  () -> {
+                    if (attempted.get()) {
+                      throw new IOException("post-commit read failed");
+                    }
+                    return real.latestSnapshot();
+                  },
+                  (delegate, snapshot, branch, stats) -> {
+                    assertTrue(attempted.compareAndSet(false, true));
+                    throw new IOException("ambiguous native failure");
+                  },
+                  false)
+              .copy(Collections.singletonMap("commit.max-retries", "0"));
       OptimizingCommitException failure =
           assertThrows(
               OptimizingCommitException.class,
               () -> new PaimonPrimaryKeyTableCommit(table, tasks).commit());
       assertFalse(failure instanceof OptimizingCommitSkippedException);
-      verify(nativeCommit).commit(org.mockito.ArgumentMatchers.anyLong(), any());
-      verify(nativeCommit, never()).filterAndCommit(anyMap());
+      assertTrue(attempted.get());
     }
   }
 
@@ -1076,24 +1082,20 @@ class TestPaimonPrimaryKeyTableCommit {
       writeCommits(catalog.getTable(id), 2);
       List<PaimonPrimaryKeyCompactionTask> tasks = fullTasks(catalog, id);
       FileStoreTable real = (FileStoreTable) catalog.getTable(id);
-      FileStoreTable guarded = org.mockito.Mockito.spy(real);
-      when(guarded.copy(anyMap())).thenReturn(guarded);
-      when(guarded.copyWithoutTimeTravel(anyMap())).thenReturn(guarded);
-      TableCommitImpl direct = mock(TableCommitImpl.class);
-      org.mockito.Mockito.doAnswer(
-              call -> {
-                if (published) {
-                  try (org.apache.paimon.table.sink.StreamTableCommit nativeCommit =
-                      real.newCommit(tasks.get(0).getInput().getCommitUser())) {
-                    nativeCommit.commit(call.getArgument(0), call.getArgument(1));
-                  }
-                }
-                writeCommit(catalog.getTable(id), 99, "concurrent");
-                throw new RuntimeException("ambiguous direct response");
-              })
-          .when(direct)
-          .commit(org.mockito.ArgumentMatchers.anyLong(), any());
-      org.mockito.Mockito.doReturn(direct).when(guarded).newCommit(any());
+      AtomicBoolean attempted = new AtomicBoolean();
+      FileStoreTable guarded =
+          TestPaimonPrimaryKeyProtectedCommit.intercept(
+                  real,
+                  (delegate, snapshot, branch, stats) -> {
+                    assertTrue(attempted.compareAndSet(false, true));
+                    if (published) {
+                      assertTrue(delegate.commit(snapshot, branch, stats));
+                    }
+                    writeCommit(catalog.getTable(id), 99, "concurrent");
+                    throw new IOException("ambiguous direct response");
+                  },
+                  false)
+              .copy(Collections.singletonMap("commit.max-retries", "0"));
       PaimonPrimaryKeyTableCommit committer = new PaimonPrimaryKeyTableCommit(guarded, tasks);
       if (published) {
         committer.commit();
@@ -1102,10 +1104,10 @@ class TestPaimonPrimaryKeyTableCommit {
             assertThrows(OptimizingCommitSkippedException.class, committer::commit)
                 .isPublicationUncertain());
       }
+      assertTrue(attempted.get());
       assertEquals(published ? 4L : 3L, latestSnapshotId(catalog, id));
       assertTrue(readRows(catalog.getTable(id)).contains("99|concurrent"));
-      verify(guarded, times(1)).newCommit(any());
-      verify(direct, never()).filterAndCommit(anyMap());
+      assertEquals(1, committer.lastGuard().snapshotCommitAttempts());
     }
   }
 

@@ -59,6 +59,9 @@ final class PaimonPrimaryKeyReadDependency implements Serializable {
   final String branch;
   final long snapshotId;
   final List<Bucket> buckets;
+  // Null in legacy payloads and for MINOR/MAJOR. Scope membership comes from the task units.
+  final String fullTargetIdentity;
+  final Boolean fullDeletionVectors;
 
   static boolean isBucketedDeletionVectorMode(FileStoreTable table) {
     if (table == null) {
@@ -82,6 +85,16 @@ final class PaimonPrimaryKeyReadDependency implements Serializable {
 
   PaimonPrimaryKeyReadDependency(
       FileStoreTable table, long snapshotId, Map<BinaryRow, Map<Integer, RestoreFiles>> restored) {
+    this(table, snapshotId, restored, null);
+  }
+
+  PaimonPrimaryKeyReadDependency(
+      FileStoreTable table,
+      long snapshotId,
+      Map<BinaryRow, Map<Integer, RestoreFiles>> restored,
+      String fullTargetIdentity) {
+    this.fullTargetIdentity = fullTargetIdentity;
+    this.fullDeletionVectors = fullTargetIdentity == null ? null : required(table);
     this.version = 1;
     this.location = table.location().toString();
     this.uuid = table.uuid();

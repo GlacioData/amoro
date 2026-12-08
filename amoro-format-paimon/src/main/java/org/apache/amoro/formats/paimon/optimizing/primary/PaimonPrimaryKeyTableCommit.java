@@ -265,8 +265,8 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
     try {
       FullStatus status =
           paimonTable == null
-              ? inspectFull(identity, observation, "reconcile")
-              : paimonTable.doAs(() -> inspectFull(identity, observation, "reconcile"));
+              ? inspectFull(identity, observation, "reconcile", false)
+              : paimonTable.doAs(() -> inspectFull(identity, observation, "reconcile", false));
       if (status == FullStatus.ALREADY_PUBLISHED) {
         if (skippedBeforeExecute) {
           throw new OptimizingCommitException(
@@ -362,13 +362,14 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
       throws OptimizingCommitException {
     if (!skippedBeforeExecute
         && !messages.isEmpty()
-        && PaimonPrimaryKeyCommitGuard.applies(table, successTasks)) {
+        && (identity.optimizingType == OptimizingType.FULL
+            || PaimonPrimaryKeyCommitGuard.applies(table, successTasks))) {
       commitProtected(messages, identity, mode, observation);
       return;
     }
     FullStatus fullStatus;
     try {
-      fullStatus = inspectFull(identity, observation, "preflight");
+      fullStatus = inspectFull(identity, observation, "preflight", !skippedBeforeExecute);
     } catch (RuntimeException failure) {
       // Only this NORMAL preflight is known not to have attempted publication. Do not apply
       // this conversion to reconciliation, recovery replay, or the post-commit identity probe.
@@ -431,10 +432,25 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
             identity.targetSnapshotId);
     this.lastGuard = guard;
     try {
-      if (inspectProtected(guard, observation)) {
-        return;
+      // FULL uses the same guarded Paimon COMPACT pipeline with or without deletion vectors.
+      // Native retries reconstruct the candidate from the new parent before checking conflicts.
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L784-L884
+      try {
+        if (inspectProtected(guard, observation)) {
+          return;
+        }
+      } catch (Exception failure) {
+        if (mode == CommitMode.NORMAL
+            && identity.optimizingType == OptimizingType.FULL
+            && !PaimonPrimaryKeyReadDependency.required(table)
+            && ExceptionUtils.indexOfType(failure, IOException.class) >= 0) {
+          OptimizingCommitSkippedException skipped =
+              staleFull(identity, "PRE_COMMIT_SNAPSHOT_READ_FAILED");
+          skipped.initCause(failure);
+          throw skipped;
+        }
+        throw failure;
       }
-      checkProtectedFull(identity, guard);
       guard.prepare(messages);
       guard.preflight();
       FileStoreTable committingTable = guard.commitTable();
@@ -461,13 +477,7 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
           throw failure;
         }
         try {
-          checkProtectedFull(identity, guard);
-        } catch (OptimizingCommitSkippedException skipped) {
-          skipped.addSuppressed(failure);
-          throw skipped;
-        }
-        guard.preflight();
-        try {
+          guard.preflight();
           protectedAttempt(
               committingTable, messages, identity, true, "fallback", guard, observation);
           return;
@@ -505,10 +515,9 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
         throw new OptimizingCommitException(
             "Cannot establish protected Paimon publication", unresolved);
       }
-      if (guard.rejected()
-          && !guard.publicationUncertain()
-          && identity.optimizingType == OptimizingType.FULL) {
-        OptimizingCommitSkippedException skipped = staleFull(identity, failure.getMessage());
+      if (guard.rejected() && identity.optimizingType == OptimizingType.FULL) {
+        OptimizingCommitSkippedException skipped =
+            staleFull(identity, failure.getMessage(), guard.publicationUncertain());
         skipped.initCause(failure);
         throw skipped;
       }
@@ -533,18 +542,6 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
       return true;
     }
     return false;
-  }
-
-  private void checkProtectedFull(CommitIdentity identity, PaimonPrimaryKeyCommitGuard guard)
-      throws OptimizingCommitSkippedException {
-    if (identity.optimizingType == OptimizingType.FULL
-        && !java.util.Objects.equals(
-            table.snapshotManager().latestSnapshotId(), identity.targetSnapshotId)) {
-      throw new OptimizingCommitSkippedException(
-          OptimizingCommitSkippedException.Reason.STALE_FULL,
-          "Paimon FULL target changed before protected publication",
-          guard.publicationUncertain());
-    }
   }
 
   private void protectedAttempt(
@@ -766,7 +763,10 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
    * @return the freshness or bounded exact-identity result; never publishes messages
    */
   private FullStatus inspectFull(
-      CommitIdentity identity, PaimonCommitObservation observation, String phase) {
+      CommitIdentity identity,
+      PaimonCommitObservation observation,
+      String phase,
+      boolean checkScope) {
     if (identity == null || identity.optimizingType != OptimizingType.FULL) {
       observation.record("full_inspection", phase, -1, "not_applicable");
       return FullStatus.FRESH;
@@ -774,7 +774,7 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
     long start = System.nanoTime();
     String result = "failed";
     try {
-      FullStatus status = inspectFull(identity);
+      FullStatus status = inspectFull(identity, checkScope);
       result = status.name();
       return status;
     } finally {
@@ -782,13 +782,15 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
     }
   }
 
-  private FullStatus inspectFull(CommitIdentity identity) {
+  private FullStatus inspectFull(CommitIdentity identity, boolean checkScope) {
     if (identity == null || identity.optimizingType != OptimizingType.FULL) {
       return FullStatus.FRESH;
     }
     Optional<Snapshot> latest = table.latestSnapshot();
     if (latest.isPresent() && latest.get().id() == identity.targetSnapshotId) {
-      return FullStatus.FRESH;
+      return !checkScope || noMessageScopeFresh(identity, latest.get())
+          ? FullStatus.FRESH
+          : FullStatus.NOT_FOUND;
     }
     long latestId = latest.map(Snapshot::id).orElse(0L);
     int probes = 0;
@@ -819,6 +821,9 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
     if (probes == MAX_IDENTITY_SNAPSHOT_PROBES) {
       result = FullStatus.BUDGET_EXHAUSTED;
     }
+    if (checkScope && latest.isPresent() && noMessageScopeFresh(identity, latest.get())) {
+      return FullStatus.FRESH;
+    }
     LOG.info(
         "Paimon FULL stale: table={} user={} identifier={} target={} latest={} probes={} result={}",
         name(),
@@ -829,6 +834,31 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
         probes,
         result);
     return result;
+  }
+
+  private boolean noMessageScopeFresh(CommitIdentity identity, Snapshot observed) {
+    List<PaimonBucketCompactionUnit> units = new ArrayList<>();
+    String targetIdentity = null;
+    for (PaimonPrimaryKeyCompactionTask task : successTasks) {
+      PaimonPrimaryKeyCompactionInput input = task.getInput();
+      units.addAll(input.getUnits());
+      PaimonPrimaryKeyReadDependency dependency = task.getOutput().getReadDependency();
+      String capturedIdentity =
+          dependency == null || dependency.fullTargetIdentity == null
+              ? input.getFullTargetSnapshotIdentity()
+              : dependency.fullTargetIdentity;
+      if (capturedIdentity != null) {
+        if (targetIdentity != null && !targetIdentity.equals(capturedIdentity)) {
+          return false;
+        }
+        targetIdentity = capturedIdentity;
+      }
+    }
+    if (units.isEmpty()) {
+      return observed.id() == identity.targetSnapshotId;
+    }
+    return new PaimonPrimaryKeyFullScope(table, identity.targetSnapshotId, units, targetIdentity)
+        .isFresh(observed);
   }
 
   /**
@@ -902,6 +932,11 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
   }
 
   private OptimizingCommitSkippedException staleFull(CommitIdentity identity, String detail) {
+    return staleFull(identity, detail, false);
+  }
+
+  private OptimizingCommitSkippedException staleFull(
+      CommitIdentity identity, String detail, boolean publicationUncertain) {
     return new OptimizingCommitSkippedException(
         OptimizingCommitSkippedException.Reason.STALE_FULL,
         "Paimon FULL skipped: table="
@@ -911,7 +946,8 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
             + " identifier="
             + identity.commitIdentifier
             + " reason="
-            + detail);
+            + detail,
+        publicationUncertain);
   }
 
   void commitMessages(
@@ -970,7 +1006,7 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
     // A direct attempt may publish and then fail while closing, or race with another writer.
     // Recheck under the same doAs before allowing native fallback to publish anything.
     try {
-      FullStatus fullStatus = inspectFull(identity, observation, "before_fallback");
+      FullStatus fullStatus = inspectFull(identity, observation, "before_fallback", false);
       if (fullStatus == FullStatus.ALREADY_PUBLISHED) {
         observation.outcome = "already_published";
         return;

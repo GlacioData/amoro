@@ -34,6 +34,8 @@ public class PaimonPrimaryKeyCompactionInput extends BaseOptimizingInput {
   private OptimizingType optimizingType;
   private boolean fullCompaction;
   private long targetSnapshotId;
+  // Nullable for legacy plans and for MINOR/MAJOR.
+  private String fullTargetSnapshotIdentity;
   private String commitUser;
   private long commitIdentifier;
 
@@ -47,6 +49,27 @@ public class PaimonPrimaryKeyCompactionInput extends BaseOptimizingInput {
       long targetSnapshotId,
       String commitUser,
       long commitIdentifier) {
+    this(
+        table,
+        units,
+        optimizingType,
+        fullCompaction,
+        targetSnapshotId,
+        commitUser,
+        commitIdentifier,
+        null);
+  }
+
+  public PaimonPrimaryKeyCompactionInput(
+      PaimonTable table,
+      List<PaimonBucketCompactionUnit> units,
+      OptimizingType optimizingType,
+      boolean fullCompaction,
+      long targetSnapshotId,
+      String commitUser,
+      long commitIdentifier,
+      String fullTargetSnapshotIdentity) {
+    this.fullTargetSnapshotIdentity = fullTargetSnapshotIdentity;
     this.table = table;
     this.units = units;
     this.optimizingType = optimizingType;
@@ -74,6 +97,10 @@ public class PaimonPrimaryKeyCompactionInput extends BaseOptimizingInput {
 
   public long getTargetSnapshotId() {
     return targetSnapshotId;
+  }
+
+  String getFullTargetSnapshotIdentity() {
+    return fullTargetSnapshotIdentity;
   }
 
   public String getCommitUser() {

@@ -20,6 +20,7 @@ package org.apache.amoro.formats.paimon.optimizing.primary;
 
 import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
 
+import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.KeyValueFileStore;
@@ -139,9 +140,13 @@ final class PaimonPrimaryKeyCommitGuard {
   private final String user;
   private final long identifier;
   private final long plannedSnapshot;
+  private final boolean full;
+  private PaimonPrimaryKeyFullScope fullScope;
+  private boolean legacyFullDvEvidence;
   private final Map<Pair<BinaryRow, Integer>, PaimonPrimaryKeyReadDependency.Bucket> buckets =
       new HashMap<>();
   private String verifiedSnapshot;
+  private String fullAttemptParent;
   private ReadConflict rejected;
   private boolean uncertain;
   private boolean published;
@@ -160,6 +165,14 @@ final class PaimonPrimaryKeyCommitGuard {
     this.user = user;
     this.identifier = identifier;
     this.plannedSnapshot = plannedSnapshot;
+    this.full =
+        tasks != null
+            && tasks.stream()
+                .anyMatch(
+                    task ->
+                        task != null
+                            && task.getInput() != null
+                            && task.getInput().getOptimizingType() == OptimizingType.FULL);
   }
 
   static boolean applies(FileStoreTable table, Collection<PaimonPrimaryKeyCompactionTask> tasks) {
@@ -173,7 +186,9 @@ final class PaimonPrimaryKeyCommitGuard {
                     t ->
                         t != null
                             && t.getOutput() != null
-                            && t.getOutput().getReadDependency() != null));
+                            && t.getOutput().getReadDependency() != null
+                            && !Boolean.FALSE.equals(
+                                t.getOutput().getReadDependency().fullDeletionVectors)));
   }
 
   boolean publicationUncertain() {
@@ -197,7 +212,7 @@ final class PaimonPrimaryKeyCommitGuard {
   }
 
   Publication inspectPublication() throws IOException {
-    return inspectPublication(false);
+    return inspectPublication(full);
   }
 
   Publication inspectPublication(boolean searchRetainedHistory) throws IOException {
@@ -211,8 +226,11 @@ final class PaimonPrimaryKeyCommitGuard {
     boolean missingOutput =
         tasks.stream().anyMatch(task -> task == null || task.getOutput() == null);
     SnapshotManager manager = table.snapshotManager();
-    Snapshot latest = manager.latestSnapshot();
-    if (latest == null || lower < 1 || latest.id() < lower) {
+    Snapshot latest = full ? table.latestSnapshot().orElse(null) : manager.latestSnapshot();
+    if (latest == null || latest.id() < lower) {
+      return full && !missingOutput && !uncertain ? Publication.ABSENT : Publication.UNKNOWN;
+    }
+    if (lower < 1) {
       return Publication.UNKNOWN;
     }
     // Paimon 1.4.2 FileStoreCommitImpl#tryCommitOnce establishes idempotent completion by matching
@@ -307,18 +325,27 @@ final class PaimonPrimaryKeyCommitGuard {
   }
 
   void prepare(List<CommitMessage> messages) {
-    require(
-        PaimonPrimaryKeyReadDependency.required(table),
-        "Table no longer supports the captured DV mode");
+    boolean deletionVectors = PaimonPrimaryKeyReadDependency.required(table);
+    require(full || deletionVectors, "Table no longer supports the captured DV mode");
     require(tasks != null && !tasks.isEmpty(), "Missing compaction tasks");
     String uuid = table.uuid();
+    String targetIdentity = null;
+    List<PaimonBucketCompactionUnit> units = new ArrayList<>();
+    Set<Pair<BinaryRow, Integer>> plannedBuckets = new HashSet<>();
     for (PaimonPrimaryKeyCompactionTask task : tasks) {
       require(
           task != null && task.getOutput() != null,
           "Missing executor compaction output; re-execute the task");
       PaimonPrimaryKeyReadDependency d = task.getOutput().getReadDependency();
-      require(d != null, "Missing executor read dependency; re-execute the old task");
-      validateContext(task, d, uuid);
+      require(
+          full && !deletionVectors || d != null,
+          "Missing executor read dependency; re-execute the old task");
+      if (d != null) {
+        validateContext(task, d, uuid);
+      }
+      require(
+          task.getInput() != null && task.getInput().getUnits() != null,
+          "Missing compaction units");
       Set<Pair<BinaryRow, Integer>> expected = new HashSet<>();
       for (PaimonBucketCompactionUnit unit : task.getInput().getUnits()) {
         require(
@@ -328,6 +355,39 @@ final class PaimonPrimaryKeyCommitGuard {
                     unit.getBucket())),
             "Duplicate input bucket");
       }
+      if (full) {
+        units.addAll(task.getInput().getUnits());
+        require(Collections.disjoint(plannedBuckets, expected), "Duplicate process bucket");
+        plannedBuckets.addAll(expected);
+        String plannedIdentity = task.getInput().getFullTargetSnapshotIdentity();
+        if (plannedIdentity != null) {
+          require(
+              targetIdentity == null || targetIdentity.equals(plannedIdentity),
+              "FULL tasks refer to different target snapshots");
+          targetIdentity = plannedIdentity;
+        }
+      }
+      // Legacy non-DV FULL outputs have no execution evidence. Their executor required the
+      // planned snapshot as the head. Validate their scope from that snapshot on every attempt.
+      if (d == null) {
+        continue;
+      }
+      if (full) {
+        // DV mode can be altered when explicitly enabled. Compaction outputs depend on it.
+        // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/schema/SchemaManager.java#L1209-L1229
+        require(
+            deletionVectors == (d.fullDeletionVectors == null || d.fullDeletionVectors),
+            "Table no longer supports the captured DV mode");
+      }
+      if (full && d.fullTargetIdentity != null) {
+        require(
+            targetIdentity == null || targetIdentity.equals(d.fullTargetIdentity),
+            "FULL tasks refer to different target snapshots");
+        targetIdentity = d.fullTargetIdentity;
+      } else if (full) {
+        require(
+            d.snapshotId == plannedSnapshot, "Legacy FULL did not restore the planned snapshot");
+      }
       for (PaimonPrimaryKeyReadDependency.Bucket bucket : d.buckets) {
         Pair<BinaryRow, Integer> key = Pair.of(bucket.partition(), bucket.bucket);
         require(
@@ -335,6 +395,10 @@ final class PaimonPrimaryKeyCommitGuard {
             "Duplicate or unexpected dependency bucket " + key);
       }
       require(expected.isEmpty(), "Incomplete executor read dependency");
+    }
+    if (full) {
+      fullScope = new PaimonPrimaryKeyFullScope(table, plannedSnapshot, units, targetIdentity);
+      legacyFullDvEvidence = deletionVectors && targetIdentity == null;
     }
     Set<Pair<BinaryRow, Integer>> active = new HashSet<>();
     for (CommitMessage message : messages) {
@@ -349,7 +413,12 @@ final class PaimonPrimaryKeyCommitGuard {
       }
       Pair<BinaryRow, Integer> key = Pair.of(message.partition(), message.bucket());
       PaimonPrimaryKeyReadDependency.Bucket bucket = buckets.get(key);
-      require(bucket != null && active.add(key), "Missing or duplicate commit bucket " + key);
+      require(
+          (bucket != null || full && plannedBuckets.contains(key)) && active.add(key),
+          "Missing or duplicate commit bucket " + key);
+      if (bucket == null) {
+        continue;
+      }
       require(
           Objects.equals(message.totalBuckets(), bucket.totalBuckets),
           "Bucket count changed: " + key);
@@ -442,11 +511,13 @@ final class PaimonPrimaryKeyCommitGuard {
           List<IndexManifestEntry> deltaIndexEntries,
           Snapshot.CommitKind commitKind) {
         conflictChecks++;
-        Optional<RuntimeException> nativeConflict =
-            super.checkConflicts(
-                latestSnapshot, baseEntries, deltaEntries, deltaIndexEntries, commitKind);
-        if (nativeConflict.isPresent()) {
-          return nativeConflict;
+        if (!full) {
+          Optional<RuntimeException> nativeConflict =
+              super.checkConflicts(
+                  latestSnapshot, baseEntries, deltaEntries, deltaIndexEntries, commitKind);
+          if (nativeConflict.isPresent()) {
+            return nativeConflict;
+          }
         }
         try {
           require(
@@ -458,6 +529,13 @@ final class PaimonPrimaryKeyCommitGuard {
             return Optional.of(new AlreadyPublished());
           }
           validate(latestSnapshot);
+          if (full) {
+            // Classify stale FULL before native conflicts such as a missing compact-before file.
+            // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L869-L883
+            fullAttemptParent = verifiedSnapshot;
+            return super.checkConflicts(
+                latestSnapshot, baseEntries, deltaEntries, deltaIndexEntries, commitKind);
+          }
           return Optional.empty();
         } catch (RuntimeException conflict) {
           return Optional.of(conflict);
@@ -490,11 +568,11 @@ final class PaimonPrimaryKeyCommitGuard {
           throw new AlreadyPublished();
         }
         require(newSnapshot.id() > Snapshot.FIRST_SNAPSHOT_ID, "Missing parent snapshot");
-        Snapshot parent = snapshotManager.snapshot(newSnapshot.id() - 1);
+        Snapshot parent = parentSnapshot(snapshotManager, newSnapshot.id() - 1);
         if (checkUncertainPublication(parent)) {
           throw new AlreadyPublished();
         }
-        validate(parent);
+        validateParent(parent);
         Snapshot latest = snapshotManager.latestSnapshot();
         if (latest != null && latest.id() >= newSnapshot.id()) {
           if (checkUncertainPublication(latest)) {
@@ -535,11 +613,11 @@ final class PaimonPrimaryKeyCommitGuard {
           throw rejected;
         }
         require(candidate.id() > Snapshot.FIRST_SNAPSHOT_ID, "Missing parent snapshot");
-        Snapshot parent = manager.snapshot(candidate.id() - 1);
+        Snapshot parent = parentSnapshot(manager, candidate.id() - 1);
         if (checkUncertainPublication(parent)) {
           return false;
         }
-        validate(parent);
+        validateParent(parent);
         boolean previousUncertainty = uncertain;
         uncertain = true;
         boolean success = delegate.commit(candidate, branch, statistics);
@@ -555,6 +633,29 @@ final class PaimonPrimaryKeyCommitGuard {
     };
   }
 
+  private Snapshot parentSnapshot(SnapshotManager manager, long parentId) {
+    if (!full) {
+      return manager.snapshot(parentId);
+    }
+    // Bypass the path-keyed snapshot cache when the parent ID may have been reused after rollback.
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/utils/SnapshotManager.java#L124-L146
+    try {
+      return SnapshotManager.tryFromPath(manager.fileIO(), manager.snapshotPath(parentId));
+    } catch (FileNotFoundException missing) {
+      throw reject("Missing parent snapshot " + parentId);
+    }
+  }
+
+  private void validateParent(Snapshot parent) {
+    validate(parent);
+    // The candidate's manifests are built from the parent used by ConflictDetection.
+    // A rollback that reuses that ID must not publish a candidate built from the old parent.
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L913-L961
+    if (full && !Objects.equals(fullAttemptParent, verifiedSnapshot)) {
+      throw new IllegalStateException("Paimon FULL parent snapshot was replaced: " + parent.id());
+    }
+  }
+
   private void validate(Snapshot snapshot) {
     if (rejected != null) {
       throw rejected;
@@ -562,6 +663,15 @@ final class PaimonPrimaryKeyCommitGuard {
     String identity = snapshot.toJson();
     if (identity.equals(verifiedSnapshot)) {
       return;
+    }
+    if (full) {
+      require(fullScope.isFresh(snapshot), "FULL scope changed: parent=" + snapshot.id());
+      if (!legacyFullDvEvidence) {
+        verifiedSnapshot = identity;
+        return;
+      }
+      // An older DV output only identifies the restored files and indexes. Its snapshot ID
+      // alone cannot prove these are still valid if a rollback reused that ID.
     }
     Set<BinaryRow> partitions = new HashSet<>();
     Map<Pair<BinaryRow, Integer>, Set<String>> missing = new HashMap<>();
@@ -589,7 +699,9 @@ final class PaimonPrimaryKeyCommitGuard {
           require(
               Objects.equals(buckets.get(key).totalBuckets, entry.totalBuckets()),
               "Bucket count changed: " + key);
-          remaining.remove(PaimonPrimaryKeyReadDependency.fileIdentity(entry.file()));
+          boolean wasRestored =
+              remaining.remove(PaimonPrimaryKeyReadDependency.fileIdentity(entry.file()));
+          require(!legacyFullDvEvidence || wasRestored, "New file in legacy FULL bucket: " + key);
         }
       }
       Map<Pair<BinaryRow, Integer>, List<IndexFileMeta>> indexes =
@@ -615,38 +727,42 @@ final class PaimonPrimaryKeyCommitGuard {
 
   private void require(boolean condition, String reason) {
     if (!condition) {
-      if (rejected == null) {
-        rejected =
-            new ReadConflict(
-                "Paimon primary-key read dependency rejected: table="
-                    + table.name()
-                    + " branch="
-                    + table.snapshotManager().branch()
-                    + " user="
-                    + user
-                    + " identifier="
-                    + identifier
-                    + " executionSnapshots="
-                    + (tasks == null
-                        ? "missing"
-                        : tasks.stream()
-                            .map(
-                                task ->
-                                    task == null || task.getOutput() == null
-                                        ? null
-                                        : task.getOutput().getReadDependency())
-                            .map(
-                                dependency ->
-                                    dependency == null
-                                        ? "missing"
-                                        : String.valueOf(dependency.snapshotId))
-                            .distinct()
-                            .collect(java.util.stream.Collectors.joining(",")))
-                    + ": "
-                    + reason);
-      }
-      throw rejected;
+      throw reject(reason);
     }
+  }
+
+  private ReadConflict reject(String reason) {
+    if (rejected == null) {
+      rejected =
+          new ReadConflict(
+              "Paimon primary-key read dependency rejected: table="
+                  + table.name()
+                  + " branch="
+                  + table.snapshotManager().branch()
+                  + " user="
+                  + user
+                  + " identifier="
+                  + identifier
+                  + " executionSnapshots="
+                  + (tasks == null
+                      ? "missing"
+                      : tasks.stream()
+                          .map(
+                              task ->
+                                  task == null || task.getOutput() == null
+                                      ? null
+                                      : task.getOutput().getReadDependency())
+                          .map(
+                              dependency ->
+                                  dependency == null
+                                      ? "missing"
+                                      : String.valueOf(dependency.snapshotId))
+                          .distinct()
+                          .collect(java.util.stream.Collectors.joining(",")))
+                  + ": "
+                  + reason);
+    }
+    return rejected;
   }
 
   static final class ReadConflict extends IllegalStateException {
