@@ -32,6 +32,7 @@ import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.CommitMessageSerializer;
 import org.apache.paimon.table.sink.InnerTableWrite;
 import org.apache.paimon.table.sink.TableWriteImpl;
@@ -105,8 +106,14 @@ public class PaimonPrimaryKeyCompactionExecutor
       submitted = pool.submit(attempt);
       return attempt.get();
     } catch (InterruptedException e) {
-      attempt.cancel(true);
-      Thread.currentThread().interrupt();
+      try {
+        if (!attempt.cancel(true) && !attempt.isCancelled()) {
+          // The worker completed concurrently with interruption. The caller discards its output.
+          attempt.discardFallbackIndexes();
+        }
+      } finally {
+        Thread.currentThread().interrupt();
+      }
       throw executionFailure(e);
     } catch (CancellationException e) {
       throw executionFailure(e);
@@ -155,17 +162,20 @@ public class PaimonPrimaryKeyCompactionExecutor
   }
 
   private PaimonPrimaryKeyCompactionOutput executeAs(
-      UserGroupInformation user, ClassLoader loader, Cancellation cancellation) {
-    Thread thread = Thread.currentThread();
-    ClassLoader original = thread.getContextClassLoader();
-    thread.setContextClassLoader(loader);
-    try {
-      return user.doAs(
-          (PrivilegedAction<PaimonPrimaryKeyCompactionOutput>) () -> compact(cancellation));
-    } finally {
-      Thread.interrupted();
-      thread.setContextClassLoader(original);
-    }
+      UserGroupInformation user, Cancellation cancellation) {
+    return user.doAs(
+        (PrivilegedAction<PaimonPrimaryKeyCompactionOutput>)
+            () -> {
+              try {
+                PaimonPrimaryKeyCompactionOutput output = compact(cancellation);
+                checkActive(cancellation);
+                return output;
+              } catch (RuntimeException | Error failure) {
+                cancellation.prepareCleanup();
+                cancellation.rewriteDvFallback.discardIndexes();
+                throw failure;
+              }
+            });
   }
 
   private PaimonPrimaryKeyCompactionOutput compact(Cancellation cancellation) {
@@ -308,9 +318,27 @@ public class PaimonPrimaryKeyCompactionExecutor
           checkActive(cancellation);
         }
         List<CommitMessage> messages = write.prepareCommit();
-        // prepareCommit hands off immutable output metadata. If the caller has gone away,
-        // keep these unpublished files for Paimon's orphan cleanup. Native abort also
-        // deletes upgraded files which existing snapshots may still reference.
+        // Native abort can delete upgraded files which existing snapshots still reference.
+        // Only the fallback tracks and discards its own unpublished index files.
+        // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L632-L647
+        checkActive(cancellation);
+        PaimonPrimaryKeyReadDependency readDependency =
+            restore.readDependency(table, fullScope == null ? null : fullScope.targetIdentity());
+        if (PaimonPrimaryKeyReadDependency.required(table)) {
+          // Let index writes finish so their returned metadata is available for cancellation
+          // cleanup.
+          cancellation.stopInterrupting();
+          for (CommitMessage message : messages) {
+            checkActive(cancellation);
+            if (message instanceof CommitMessageImpl) {
+              cancellation.rewriteDvFallback.apply(
+                  compactTable, restore, (CommitMessageImpl) message);
+            }
+          }
+        }
+        // The Paimon serializer preserves both index increments alongside compactBefore.
+        // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/table/sink/CommitMessageSerializer.java#L114-L119
+        // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/table/sink/CommitMessageSerializer.java#L141-L157
         checkActive(cancellation);
         PaimonRewriteMetrics metrics = PaimonRewriteMetrics.collect(messages);
         PaimonPrimaryKeyCompactionOutput output =
@@ -322,8 +350,7 @@ public class PaimonPrimaryKeyCompactionExecutor
                 metrics.inputRecords(),
                 metrics.outputFiles(),
                 metrics.outputBytes());
-        output.setReadDependency(
-            restore.readDependency(table, fullScope == null ? null : fullScope.targetIdentity()));
+        output.setReadDependency(readDependency);
         output.setRewriteRecords(metrics.inputRecords(), metrics.outputRecords());
         LOG.info(
             "Paimon primary-key compaction produced commit messages: table={}, type={}, "
@@ -339,6 +366,7 @@ public class PaimonPrimaryKeyCompactionExecutor
             output.getCompactedFileSize(),
             output.getProducedFileCount(),
             output.getProducedFileSize());
+        checkActive(cancellation);
         return output;
       } finally {
         // The pool worker owns the writer, even after its caller returns. Allow native
@@ -380,10 +408,14 @@ public class PaimonPrimaryKeyCompactionExecutor
   }
 
   private final class Attempt extends FutureTask<PaimonPrimaryKeyCompactionOutput> {
+    private final UserGroupInformation user;
+    private final ClassLoader loader;
     private final Cancellation cancellation;
 
     private Attempt(UserGroupInformation user, ClassLoader loader, Cancellation cancellation) {
-      super(() -> executeAs(user, loader, cancellation));
+      super(() -> executeAs(user, cancellation));
+      this.user = user;
+      this.loader = loader;
       this.cancellation = cancellation;
     }
 
@@ -397,15 +429,41 @@ public class PaimonPrimaryKeyCompactionExecutor
 
     @Override
     public void run() {
+      Thread thread = Thread.currentThread();
+      ClassLoader original = thread.getContextClassLoader();
+      thread.setContextClassLoader(loader);
       try {
         super.run();
       } finally {
-        finish(this);
+        try {
+          // Cancellation can win after compact returns but before FutureTask publishes its result.
+          if (isCancelled()) {
+            discardFallbackIndexes();
+          }
+        } finally {
+          Thread.interrupted();
+          thread.setContextClassLoader(original);
+          finish(this);
+        }
+      }
+    }
+
+    private void discardFallbackIndexes() {
+      if (cancellation.rewriteDvFallback.hasWrittenIndexes()) {
+        cancellation.prepareCleanup();
+        user.doAs(
+            (PrivilegedAction<Void>)
+                () -> {
+                  cancellation.rewriteDvFallback.discardIndexes();
+                  return null;
+                });
       }
     }
   }
 
   private static final class Cancellation {
+    private final PaimonPrimaryKeyRewriteDvFallback rewriteDvFallback =
+        new PaimonPrimaryKeyRewriteDvFallback();
     private volatile boolean cancelled;
     private boolean interruptible = true;
 

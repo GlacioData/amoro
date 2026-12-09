@@ -240,6 +240,12 @@ final class PaimonPrimaryKeySnapshotWriteRestore implements WriteRestore {
         : null;
   }
 
+  List<IndexFileMeta> restoredDeletionVectorIndexes(BinaryRow partition, int bucket) {
+    // Share the prepared snapshot's indexes with the writer and the rewrite fallback.
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/AbstractFileStoreWrite.java#L448-L462
+    return preparedFiles(partition, bucket).deleteVectorsIndex();
+  }
+
   @Override
   public long latestCommittedIdentifier(String user) {
     // The compaction writer is short-lived and prepares exactly one commit. Returning MIN_VALUE
@@ -258,17 +264,22 @@ final class PaimonPrimaryKeySnapshotWriteRestore implements WriteRestore {
       throw new IllegalStateException(
           "Writer requested indexes inconsistent with prepared compaction");
     }
-    Map<Integer, RestoreFiles> buckets = prepared.get(partition);
-    RestoreFiles files = buckets == null ? null : buckets.get(bucket);
-    if (files == null) {
-      throw new IllegalStateException("Writer requested an unprepared compaction bucket");
-    }
+    RestoreFiles files = preparedFiles(partition, bucket);
     return new RestoreFiles(
         files.snapshot(),
         files.totalBuckets(),
         new ArrayList<>(files.dataFiles()),
         files.dynamicBucketIndex(),
         files.deleteVectorsIndex() == null ? null : new ArrayList<>(files.deleteVectorsIndex()));
+  }
+
+  private RestoreFiles preparedFiles(BinaryRow partition, int bucket) {
+    Map<Integer, RestoreFiles> buckets = prepared.get(partition);
+    RestoreFiles files = buckets == null ? null : buckets.get(bucket);
+    if (files == null) {
+      throw new IllegalStateException("Writer requested an unprepared compaction bucket");
+    }
+    return files;
   }
 
   // Match Paimon 1.4.2 WriteRestore#extractDataFiles: validate bucket counts per unit and accept
