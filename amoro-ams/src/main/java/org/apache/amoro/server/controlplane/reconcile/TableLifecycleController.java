@@ -259,7 +259,7 @@ public final class TableLifecycleController implements Controller {
       throw TerminalState.INSTANCE;
     }
     if (!invoking.compareAndSet(false, true)) {
-      return Either.right(ReconcileResult.of(TransitionResult.COMPLETED));
+      return Either.right(ReconcileResult.asyncPending());
     }
     try {
       if (pending != null) {
@@ -267,7 +267,7 @@ public final class TableLifecycleController implements Controller {
           if (envelope.getPhase() != ControlPhase.EVALUATING) {
             settleAllEvaluationRequests();
           }
-          return Either.right(ReconcileResult.of(TransitionResult.COMPLETED));
+          return Either.right(ReconcileResult.asyncPending());
         }
         CompletableFuture<ReconcileResult> completed = pending;
         pending = null;
@@ -303,7 +303,7 @@ public final class TableLifecycleController implements Controller {
       }
       pending = CompletableFuture.supplyAsync(() -> transitions.step(this), executor);
       pending.whenComplete((result, failure) -> wakeUp());
-      return Either.right(ReconcileResult.of(TransitionResult.COMPLETED));
+      return Either.right(ReconcileResult.asyncPending());
     } catch (CompletionException failure) {
       return failure(failure.getCause());
     } catch (RuntimeStateConflictException
@@ -462,7 +462,7 @@ public final class TableLifecycleController implements Controller {
     }
   }
 
-  private static final class OwnershipUnknown extends RuntimeException {
+  static final class OwnershipUnknown extends RuntimeException {
     private static final OwnershipUnknown INSTANCE = new OwnershipUnknown();
 
     private OwnershipUnknown() {

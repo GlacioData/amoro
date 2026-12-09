@@ -32,6 +32,7 @@ import org.apache.amoro.controlplane.spi.CommitPublicationProbe.ProbeOutcome;
 import org.apache.amoro.controlplane.spi.CommitReceipt;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.VersionPin;
+import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.exception.RuntimeStateConflictException;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.server.controlplane.ControlPlaneDerbyFixture;
@@ -57,6 +58,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 class TestFencedCommitCoordinator {
   private static final long EPOCH = 7;
@@ -213,10 +215,99 @@ class TestFencedCommitCoordinator {
             EPOCH,
             table,
             (target, receipt) -> {
-              assertTrue(detachedDuringPublish, "The current owner already confirmed publication");
-              return ProbeOutcome.PUBLISHED;
+              return detachedDuringPublish ? ProbeOutcome.PUBLISHED : ProbeOutcome.INDETERMINATE;
             }));
     assertFinalized(ProcessStatus.SUCCESS, EPOCH);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void deterministicFailurePersistsOriginalStackTraceAfterOptionalRollback(boolean rollback) {
+    IllegalStateException conflict = new IllegalStateException("Paimon native file conflict");
+    java.util.function.Supplier<CommitOutcome> commit =
+        () ->
+            coordinator.commit(
+                id(),
+                processId,
+                EPOCH,
+                token(),
+                table,
+                () -> false,
+                () -> {
+                  throw OptimizingCommitException.beforePublication(
+                      "Paimon COMPACT rejected", conflict);
+                },
+                (target, receipt) -> {
+                  throw new AssertionError("A definitive commit failure should settle directly");
+                },
+                rollback
+                    ? (session, status, reason) -> {
+                      throw new IllegalStateException("terminal transaction rolled back");
+                    }
+                    : null);
+    if (rollback) {
+      assertThrows(IllegalStateException.class, commit::get);
+      assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
+      assertEquals(CommitReceipt.State.IN_FLIGHT, receipts.loadOrGetReceipt(id()).getState());
+      assertEquals(
+          CommitOutcome.DEFINITELY_NOT_PUBLISHED,
+          coordinator.reconcileInFlightCommit(
+              id(), processId, EPOCH, table, (target, receipt) -> ProbeOutcome.INDETERMINATE));
+    } else {
+      assertEquals(CommitOutcome.DEFINITELY_NOT_PUBLISHED, commit.get());
+    }
+    assertFinalized(ProcessStatus.FAILED, EPOCH);
+    String message = derby.process(processId).getFailMessage();
+    assertTrue(message.startsWith("Commit publication ruled out: "));
+    assertTrue(
+        message.contains(
+            "Caused by: java.lang.IllegalStateException: Paimon native file conflict"));
+    assertTrue(
+        message.contains(
+            "TestFencedCommitCoordinator.deterministicFailurePersistsOriginalStackTrace"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void probesBeforeApplyingTheExactInFlightDeadline(boolean published) {
+    long startedAt = 1_000L;
+    long deadline = startedAt + FencedCommitCoordinator.IN_FLIGHT_RECONCILE_TIMEOUT_MILLIS;
+    AtomicLong now = new AtomicLong(deadline - 1L);
+    AtomicInteger probes = new AtomicInteger();
+    FencedCommitCoordinator bounded = new FencedCommitCoordinator(receipts, pins, lanes, now::get);
+    receipts.markInFlight(id(), processId, EPOCH, token(), startedAt, EPOCH);
+    CommitPublicationProbe probe =
+        (target, receipt) -> {
+          assertEquals(startedAt, receipt.getUpdatedAt());
+          int attempt = probes.incrementAndGet();
+          if (published && attempt == 2) {
+            return ProbeOutcome.PUBLISHED;
+          }
+          if (attempt == 2) {
+            throw new IllegalStateException("catalog unavailable at the deadline");
+          }
+          return ProbeOutcome.INDETERMINATE;
+        };
+
+    assertEquals(
+        CommitOutcome.INDETERMINATE_RETRY,
+        bounded.reconcileInFlightCommit(id(), processId, EPOCH, table, probe));
+    assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
+    assertEquals(CommitReceipt.State.IN_FLIGHT, receipts.loadOrGetReceipt(id()).getState());
+    assertEquals(1, pins.loadOrGetActivePins(id()).size());
+    assertEquals(1, lanes.loadOrGetActiveLanes(id()).size());
+
+    now.set(deadline);
+    assertEquals(
+        published ? CommitOutcome.RECONCILED_PUBLISHED : CommitOutcome.RECONCILED_NOT_PUBLISHED,
+        bounded.reconcileInFlightCommit(id(), processId, EPOCH, table, probe));
+    assertEquals(2, probes.get());
+    assertFinalized(published ? ProcessStatus.SUCCESS : ProcessStatus.FAILED, EPOCH);
+    if (!published) {
+      assertEquals(
+          "In-flight commit reconciliation timed out after 900000 ms without observed publication",
+          derby.process(processId).getFailMessage());
+    }
   }
 
   @Test

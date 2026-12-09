@@ -41,9 +41,11 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
 import org.apache.amoro.exception.OptimizingCommitException;
+import org.apache.amoro.formats.paimon.controlplane.PaimonCommitPublicationProbe;
 import org.apache.amoro.formats.paimon.optimizing.commit.PaimonTableCommit;
 import org.apache.amoro.optimizing.TableOptimizingCommitter.CommitMode;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.SnapshotCommit;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
@@ -52,6 +54,7 @@ import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.CatalogEnvironment;
@@ -67,14 +70,17 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
@@ -390,6 +396,92 @@ class TestPaimonFixedBucketTableCommit {
       assertEquals(concurrentSnapshot, fixture.table.latestSnapshot().get().id());
       assertEquals(referencedFiles, liveFileNames(fixture));
       assertEquals(rows, fixture.snapshotRows());
+    }
+  }
+
+  @Test
+  void midCommitReadSetRejectionIsDefinitelyUnpublished(@TempDir Path warehouse) throws Exception {
+    try (PaimonFixedBucketTestSupport fixture = fixture(warehouse)) {
+      List<ManifestEntry> selected = fixture.units().get("0:0");
+      PaimonCompactionTask task =
+          execute(input(fixture.table, selected, COMMIT_USER, COMMIT_IDENTIFIER));
+      CatalogEnvironment environment = spy(fixture.table.catalogEnvironment());
+      AtomicInteger nativeCommitters = new AtomicInteger();
+      doAnswer(
+              invocation -> {
+                assertEquals(
+                    1, nativeCommitters.incrementAndGet(), "rejected output cannot be replayed");
+                fixture.commit(fixture.rewrite(selected));
+                return invocation.callRealMethod();
+              })
+          .when(environment)
+          .snapshotCommit(any());
+
+      OptimizingCommitException failure =
+          assertThrows(
+              OptimizingCommitException.class,
+              () ->
+                  committer(
+                          withEnvironment(fixture.table, environment),
+                          Collections.singletonList(task))
+                      .commit());
+      assertTrue(failure.isDefinitelyNotPublished());
+      assertTrue(failure.getMessage().contains("fixed COMPACT rejected"));
+      assertEquals(1, nativeCommitters.get());
+      assertFalse(fixture.table.snapshotManager().latestSnapshotOfUser(COMMIT_USER).isPresent());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"cas", "lock", "io", "io-then-cas"})
+  void classifiesFixedBucketFailuresAtSnapshotCommit(String fault, @TempDir Path warehouse)
+      throws Exception {
+    try (PaimonFixedBucketTestSupport fixture = fixture(warehouse)) {
+      AppendOnlyFileStoreTable bound =
+          (AppendOnlyFileStoreTable)
+              fixture.table.copy(Map.of("commit.max-retries", "1", "commit.min-retry-wait", "1ms"));
+      PaimonCompactionTask task =
+          execute(input(bound, fixture.units().get("0:0"), COMMIT_USER, COMMIT_IDENTIFIER));
+      long head = fixture.table.latestSnapshot().get().id();
+      CatalogEnvironment environment = spy(fixture.table.catalogEnvironment());
+      AtomicInteger attempts = new AtomicInteger();
+      doAnswer(
+              invocation ->
+                  new SnapshotCommit() {
+                    @Override
+                    public boolean commit(
+                        Snapshot snapshot, String branch, List<PartitionStatistics> statistics)
+                        throws Exception {
+                      int attempt = attempts.incrementAndGet();
+                      if ("lock".equals(fault)) {
+                        throw new IllegalStateException(
+                            "Acquire lock failed for table db.tbl (lockId=1) after 10ms. Final lock state: WAITING");
+                      }
+                      if ("io".equals(fault) || ("io-then-cas".equals(fault) && attempt == 1)) {
+                        throw new IOException("snapshot write reply lost");
+                      }
+                      return false;
+                    }
+
+                    @Override
+                    public void close() {}
+                  })
+          .when(environment)
+          .snapshotCommit(any());
+      AppendOnlyFileStoreTable table = withEnvironment(bound, environment);
+
+      OptimizingCommitException failure =
+          assertThrows(
+              OptimizingCommitException.class,
+              () -> committer(table, Collections.singletonList(task)).commit());
+      boolean definitelyNotPublished = "cas".equals(fault) || "lock".equals(fault);
+      assertEquals(definitelyNotPublished, failure.isDefinitelyNotPublished());
+      assertEquals(
+          definitelyNotPublished,
+          new PaimonCommitPublicationProbe().isDefinitelyNotPublished(failure));
+      assertEquals(4, attempts.get(), "two native attempts per direct and fallback commit");
+      assertEquals(1, failure.getSuppressed().length);
+      assertEquals(head, fixture.table.latestSnapshot().get().id());
     }
   }
 

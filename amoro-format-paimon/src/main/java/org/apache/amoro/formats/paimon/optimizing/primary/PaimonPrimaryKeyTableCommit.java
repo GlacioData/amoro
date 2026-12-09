@@ -22,7 +22,9 @@ import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.exception.OptimizingCommitSkippedException;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.controlplane.PaimonCommitPublicationProbe;
+import org.apache.amoro.formats.paimon.optimizing.PaimonCommitFailure;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCommitOptions;
+import org.apache.amoro.formats.paimon.optimizing.PaimonSnapshotCommitTracker;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.optimizing.TableOptimizingCommitter.CommitMode;
@@ -312,8 +314,8 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
       return;
     }
     if (table == null) {
-      throw new OptimizingCommitException(
-          "Paimon primary-key success tasks have no Paimon table", false);
+      throw PaimonCommitFailure.classify(
+          mode, "Paimon primary-key success tasks have no Paimon table", null, true);
     }
 
     CommitIdentity identity;
@@ -326,7 +328,7 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
       messages = collectCommitMessages(observation);
       skippedBeforeExecute = hasSkippedOutput(identity);
       prepared = true;
-    } catch (OptimizingCommitException | IllegalArgumentException failure) {
+    } catch (OptimizingCommitException | RuntimeException failure) {
       throw PaimonCommitPublicationProbe.rejectBeforeCommit(mode, failure);
     } finally {
       observation.record(
@@ -351,8 +353,11 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
       if (e.getCause() instanceof OptimizingCommitException) {
         throw (OptimizingCommitException) e.getCause();
       }
-      throw new OptimizingCommitException(
-          "Paimon primary-key commit failed for table=" + name(), e);
+      throw PaimonCommitFailure.classify(
+          mode,
+          "Paimon primary-key commit failed for table=" + name(),
+          e,
+          PaimonCommitFailure.provesPrePublication(e));
     }
   }
 
@@ -363,10 +368,17 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
       boolean skippedBeforeExecute,
       PaimonCommitObservation observation)
       throws OptimizingCommitException {
-    if (!skippedBeforeExecute
-        && !messages.isEmpty()
-        && (identity.optimizingType == OptimizingType.FULL
-            || PaimonPrimaryKeyCommitGuard.applies(table, successTasks))) {
+    boolean protectedCommit;
+    try {
+      protectedCommit =
+          !skippedBeforeExecute
+              && !messages.isEmpty()
+              && (identity.optimizingType == OptimizingType.FULL
+                  || PaimonPrimaryKeyCommitGuard.applies(table, successTasks));
+    } catch (RuntimeException failure) {
+      throw PaimonCommitPublicationProbe.rejectBeforeCommit(mode, failure);
+    }
+    if (protectedCommit) {
       commitProtected(messages, identity, mode, observation);
       return;
     }
@@ -379,7 +391,7 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
       if (mode != CommitMode.NORMAL
           || identity.optimizingType != OptimizingType.FULL
           || ExceptionUtils.indexOfType(failure, IOException.class) < 0) {
-        throw failure;
+        throw PaimonCommitPublicationProbe.rejectBeforeCommit(mode, failure);
       }
       OptimizingCommitSkippedException skipped =
           staleFull(identity, "PRE_COMMIT_SNAPSHOT_READ_FAILED");
@@ -475,8 +487,12 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
           throw failure;
         }
         observation.directFailure(failure);
-        if (inspectProtected(guard, observation)) {
-          return;
+        try {
+          if (inspectProtected(guard, observation)) {
+            return;
+          }
+        } catch (Exception unresolved) {
+          throw unresolvedProtectedPublication(unresolved, failure);
         }
         // A rejected read set cannot become usable by replaying the same output.
         if (guard.rejected()) {
@@ -501,11 +517,7 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
             return;
           }
         } catch (Exception unresolved) {
-          if (unresolved != skipped) {
-            unresolved.addSuppressed(skipped);
-          }
-          throw new OptimizingCommitException(
-              "Cannot establish protected Paimon publication", unresolved);
+          throw unresolvedProtectedPublication(unresolved, skipped);
         }
       }
       throw skipped;
@@ -523,11 +535,10 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
           return;
         }
       } catch (Exception unresolved) {
-        if (unresolved != failure) {
-          unresolved.addSuppressed(failure);
-        }
-        throw new OptimizingCommitException(
-            "Cannot establish protected Paimon publication", unresolved);
+        throw unresolvedProtectedPublication(unresolved, failure);
+      }
+      if (PaimonCommitFailure.isUnresolved(failure)) {
+        throw (OptimizingCommitException) failure;
       }
       if (guard.rejected() && identity.optimizingType == OptimizingType.FULL) {
         OptimizingCommitSkippedException skipped =
@@ -535,13 +546,29 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
         skipped.initCause(failure);
         throw skipped;
       }
-      throw new OptimizingCommitException(
+      // A native retry may surface a pre-commit conflict after an earlier ambiguous write.
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L784-L804
+      // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java#L869-L884
+      throw PaimonCommitFailure.classify(
+          mode,
           "Protected Paimon primary-key commit failed: table="
               + name()
               + " identifier="
               + identity.commitIdentifier,
-          failure);
+          failure,
+          !guard.publicationUncertain());
     }
+  }
+
+  private static OptimizingCommitException unresolvedProtectedPublication(
+      Exception inspectionFailure, Exception attemptFailure) {
+    OptimizingCommitException unresolved =
+        PaimonCommitFailure.unresolved(
+            "Cannot establish protected Paimon publication", inspectionFailure);
+    if (attemptFailure != inspectionFailure) {
+      unresolved.addSuppressed(attemptFailure);
+    }
+    return unresolved;
   }
 
   private boolean inspectProtected(
@@ -985,8 +1012,11 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
       if (e.getCause() instanceof OptimizingCommitException) {
         throw (OptimizingCommitException) e.getCause();
       }
-      throw new OptimizingCommitException(
-          "Paimon primary-key commit failed for table=" + name(), e);
+      throw PaimonCommitFailure.classify(
+          mode,
+          "Paimon primary-key commit failed for table=" + name(),
+          e,
+          PaimonCommitFailure.provesPrePublication(e));
     }
   }
 
@@ -1000,16 +1030,23 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
       throws OptimizingCommitException {
     if (mode == CommitMode.RECOVERY_REPLAY) {
       try {
-        filterAndCommitOnce(messages, commitUser, commitIdentifier, "recovery", observation);
+        filterAndCommitOnce(table, messages, commitUser, commitIdentifier, "recovery", observation);
       } catch (Exception failure) {
         throw filterFailure(commitIdentifier, mode, "recovery", failure);
       }
       return;
     }
 
+    PaimonSnapshotCommitTracker tracker;
+    try {
+      tracker = PaimonSnapshotCommitTracker.forTable(table, commitUser, commitIdentifier);
+    } catch (RuntimeException failure) {
+      throw PaimonCommitPublicationProbe.rejectBeforeCommit(mode, failure);
+    }
+    FileStoreTable committingTable = tracker == null ? table : tracker.table();
     Exception directFailure;
     try {
-      directCommitOnce(messages, commitUser, commitIdentifier, observation);
+      directCommitOnce(committingTable, messages, commitUser, commitIdentifier, observation);
       observation.outcome = "returned";
       return;
     } catch (Exception failure) {
@@ -1035,21 +1072,23 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
       throw unresolved;
     }
     try {
-      filterAndCommitOnce(messages, commitUser, commitIdentifier, "fallback", observation);
+      filterAndCommitOnce(
+          committingTable, messages, commitUser, commitIdentifier, "fallback", observation);
     } catch (Exception fallbackFailure) {
-      OptimizingCommitException finalFailure =
-          new OptimizingCommitException(
-              "Paimon primary-key direct commit and idempotent fallback failed for table="
-                  + name()
-                  + " identifier="
-                  + commitIdentifier,
-              fallbackFailure);
-      finalFailure.addSuppressed(directFailure);
-      throw finalFailure;
+      PaimonSnapshotCommitTracker.finishFailedFallback(
+          tracker,
+          "Paimon primary-key direct commit and idempotent fallback failed for table="
+              + name()
+              + " identifier="
+              + commitIdentifier,
+          directFailure,
+          fallbackFailure);
+      observation.outcome = "already_published";
     }
   }
 
   private void directCommitOnce(
+      FileStoreTable committingTable,
       List<CommitMessage> messages,
       String commitUser,
       long commitIdentifier,
@@ -1058,7 +1097,7 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
     long start = System.nanoTime();
     boolean returned = false;
     try {
-      try (StreamTableCommit directCommit = table.newCommit(commitUser)) {
+      try (StreamTableCommit directCommit = committingTable.newCommit(commitUser)) {
         directCommit.commit(commitIdentifier, messages);
       }
       returned = true;
@@ -1069,6 +1108,7 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
   }
 
   private int filterAndCommitOnce(
+      FileStoreTable committingTable,
       List<CommitMessage> messages,
       String commitUser,
       long commitIdentifier,
@@ -1079,7 +1119,7 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
     String result = "failed";
     try {
       int committed;
-      try (StreamTableCommit commit = table.newCommit(commitUser)) {
+      try (StreamTableCommit commit = committingTable.newCommit(commitUser)) {
         committed = commit.filterAndCommit(Collections.singletonMap(commitIdentifier, messages));
       }
       if (committed != 0 && committed != 1) {
@@ -1096,7 +1136,8 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
 
   private OptimizingCommitException filterFailure(
       long commitIdentifier, CommitMode mode, String stage, Exception failure) {
-    return new OptimizingCommitException(
+    return PaimonCommitFailure.classify(
+        mode,
         "Paimon primary-key filterAndCommit failed in mode="
             + mode
             + " stage="
@@ -1107,7 +1148,8 @@ public class PaimonPrimaryKeyTableCommit implements TableOptimizingCommitter {
             + commitIdentifier
             + ": "
             + failure.getMessage(),
-        failure);
+        failure,
+        false);
   }
 
   private String name() {

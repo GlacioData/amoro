@@ -271,6 +271,9 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
   }
 
   private static boolean isUrgent(TableControlEnvelope envelope) {
+    if (envelope.getConsecutiveFailures() > 0) {
+      return false;
+    }
     ControlPhase phase = envelope.getPhase();
     return phase.isCommitPhase() || phase == ControlPhase.DRAINING;
   }
@@ -409,8 +412,11 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
       totalReconciles.incrementAndGet();
       Either<ControlFailure, ReconcileResult> outcome = reconciler.invoke(envelope);
       if (outcome.isRight()) {
-        envelope.setConsecutiveFailures(0);
-        delay = outcome.getRight().nextDelayNanos;
+        ReconcileResult result = outcome.getRight();
+        if (result.resetsFailures()) {
+          envelope.setConsecutiveFailures(0);
+        }
+        delay = result.nextDelayNanos;
         honorDirty = true;
       } else {
         ControlFailure failure = outcome.getLeft();
@@ -627,22 +633,29 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
 
   /** Extends the shared transition result with an optional mailbox deadline. */
   public static final class ReconcileResult {
+    private static final ReconcileResult ASYNC_PENDING =
+        new ReconcileResult(TransitionResult.COMPLETED, NO_SCHEDULE, false);
     private static final ReconcileResult[] DEFAULTS =
         new ReconcileResult[TransitionResult.values().length];
 
     static {
       for (TransitionResult result : TransitionResult.values()) {
         DEFAULTS[result.ordinal()] =
-            new ReconcileResult(result, result == TransitionResult.UNCOMPLETED ? 0 : NO_SCHEDULE);
+            new ReconcileResult(
+                result, result == TransitionResult.UNCOMPLETED ? 0 : NO_SCHEDULE, true);
       }
     }
 
     private final TransitionResult transition;
     private final long nextDelayNanos;
 
-    private ReconcileResult(TransitionResult transition, long nextDelayNanos) {
+    private final boolean resetsFailures;
+
+    private ReconcileResult(
+        TransitionResult transition, long nextDelayNanos, boolean resetsFailures) {
       this.transition = Objects.requireNonNull(transition, "transition");
       this.nextDelayNanos = nextDelayNanos;
+      this.resetsFailures = resetsFailures;
     }
 
     public static ReconcileResult of(TransitionResult transition) {
@@ -653,7 +666,15 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
       if (delayNanos < 0 || delayNanos > RetryBackoff.MAX_DELAY_NANOS) {
         throw new IllegalArgumentException("Invalid reconcile delay");
       }
-      return new ReconcileResult(transition, delayNanos);
+      return new ReconcileResult(transition, delayNanos, true);
+    }
+
+    public static ReconcileResult asyncPending() {
+      return ASYNC_PENDING;
+    }
+
+    public boolean resetsFailures() {
+      return resetsFailures;
     }
 
     public TransitionResult transition() {

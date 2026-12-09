@@ -51,6 +51,7 @@ import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.controlplane.spi.TaskRecoveryCodec;
 import org.apache.amoro.controlplane.spi.TaskRecoveryCodecProvider;
 import org.apache.amoro.controlplane.spi.VersionPin;
+import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.formats.paimon.PaimonCatalogFactory;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.controlplane.PaimonCommitPublicationProbe.PaimonCommitIdentity;
@@ -150,6 +151,31 @@ import java.util.zip.GZIPOutputStream;
 /** Unit and integration tests for thin Paimon control-plane SPI adapters ({@code PR-06}). */
 @DisplayName("Paimon Control-Plane Adapters")
 public class TestPaimonControlPlaneAdapters {
+
+  @Test
+  void publicationClassifierRequiresPreWriteEvidenceAcrossBothAttempts() {
+    PaimonCommitPublicationProbe probe = new PaimonCommitPublicationProbe();
+    IOException storage = new IOException("cannot write temp manifest");
+    RuntimeException prepare =
+        new RuntimeException(
+            "Exception occurs when preparing snapshot #3 by user test with hash 1 and kind COMPACT. Clean up.",
+            storage);
+    OptimizingCommitException rejected =
+        new OptimizingCommitException("commit failed during manifest preparation", prepare);
+    assertTrue(probe.isDefinitelyNotPublished(rejected));
+
+    rejected.addSuppressed(
+        new IllegalStateException(
+            "direct attempt lost response", new IOException("catalog commit reply lost")));
+    assertFalse(probe.isDefinitelyNotPublished(rejected));
+    assertFalse(
+        probe.isDefinitelyNotPublished(
+            new OptimizingCommitException("commit response lost", true)));
+    assertFalse(
+        probe.isDefinitelyNotPublished(
+            PaimonCommitPublicationProbe.rejectBeforeCommit(
+                TableOptimizingCommitter.CommitMode.RECOVERY_REPLAY, prepare)));
+  }
 
   @Test
   void fullRecoveryReplansOnlyPrimaryKeyWork(@TempDir Path warehouse) throws Exception {

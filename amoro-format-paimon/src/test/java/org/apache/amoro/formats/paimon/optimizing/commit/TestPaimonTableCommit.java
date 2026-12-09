@@ -37,6 +37,7 @@ import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.formats.paimon.PaimonCatalog;
 import org.apache.amoro.formats.paimon.PaimonCatalogFactory;
 import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.controlplane.PaimonCommitPublicationProbe;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutor;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionOutput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionTask;
@@ -76,6 +77,8 @@ import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.InOrder;
 
 import java.nio.ByteBuffer;
@@ -462,6 +465,7 @@ public class TestPaimonTableCommit {
                 new PaimonTableCommit(table, Collections.emptyList(), "dual-failure-user", 105L)
                     .commitMessages(messages, CommitMode.NORMAL));
 
+    assertTrue(failure.isDefinitelyNotPublished());
     assertSame(fallbackFailure, failure.getCause());
     assertEquals(1, failure.getSuppressed().length);
     assertSame(directFailure, failure.getSuppressed()[0]);
@@ -503,9 +507,10 @@ public class TestPaimonTableCommit {
         "Rows appended after planning must remain visible after compact commit");
   }
 
-  @Test
-  @DisplayName("Commit fails when planned compact-before files were already compacted")
-  void testCommitFailsWhenPlannedFilesWereAlreadyCompacted(@TempDir Path warehouse)
+  @ParameterizedTest
+  @EnumSource(CommitMode.class)
+  @DisplayName("Commit classifies a real native conflict by commit mode")
+  void testCommitFailsWhenPlannedFilesWereAlreadyCompacted(CommitMode mode, @TempDir Path warehouse)
       throws Exception {
     Catalog catalog = fsCatalog(warehouse);
     createTinyAppendTable(catalog, "t_stale_plan", 5);
@@ -524,6 +529,8 @@ public class TestPaimonTableCommit {
         .commit();
 
     PaimonCompactionTask stale = staleTasks.get(0);
+    long winningSnapshot =
+        ((AppendOnlyFileStoreTable) catalog.getTable(id)).latestSnapshot().get().id();
     OptimizingCommitException ex =
         assertThrows(
             OptimizingCommitException.class,
@@ -533,8 +540,17 @@ public class TestPaimonTableCommit {
                         staleTasks,
                         stale.getInput().getCommitUser(),
                         stale.getInput().getCommitIdentifier())
-                    .commit());
-    assertTrue(ex.getMessage().contains("Paimon commit failed"));
+                    .commit(mode));
+    assertTrue(ex.getMessage().contains("Paimon"));
+    assertTrue(
+        Arrays.stream(ex.getCause().getStackTrace())
+            .anyMatch(frame -> frame.getClassName().endsWith(".ConflictDetection")));
+    assertEquals(mode == CommitMode.NORMAL, ex.isDefinitelyNotPublished());
+    assertEquals(
+        mode == CommitMode.NORMAL, new PaimonCommitPublicationProbe().isDefinitelyNotPublished(ex));
+    assertEquals(
+        winningSnapshot,
+        ((AppendOnlyFileStoreTable) catalog.getTable(id)).latestSnapshot().get().id());
   }
 
   @Test

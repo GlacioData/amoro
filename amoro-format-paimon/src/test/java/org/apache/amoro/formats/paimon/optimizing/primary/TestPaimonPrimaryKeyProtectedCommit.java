@@ -45,6 +45,7 @@ import static org.mockito.Mockito.when;
 import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.exception.OptimizingCommitSkippedException;
 import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.controlplane.PaimonCommitPublicationProbe;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableOptimizingCommitter.CommitMode;
 import org.apache.amoro.optimizing.TableOptimizingCommitter.ReconciliationResult;
@@ -68,6 +69,7 @@ import org.apache.paimon.utils.SnapshotManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -116,6 +118,7 @@ class TestPaimonPrimaryKeyProtectedCommit {
       OptimizingCommitException rejected =
           assertThrows(OptimizingCommitException.class, commit::commit);
       assertTrue(rejected.getCause() instanceof PaimonPrimaryKeyCommitGuard.ReadConflict);
+      assertTrue(rejected.isDefinitelyNotPublished());
       assertEquals(1, attempts.get(), "Stale retries must not reach the catalog again");
       assertEquals(2, commit.lastGuard().conflictChecks());
       assertEquals(1, commit.lastGuard().preCommitChecks());
@@ -674,6 +677,99 @@ class TestPaimonPrimaryKeyProtectedCommit {
           "Fallback Stage 2 must recognize already-published COMPACT before writing manifests");
       assertEquals(5L, t.snapshotManager().latestSnapshotId());
       assertEquals(expected, rows(t));
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "MINOR, true, cas", "MAJOR, true, cas",
+    "MINOR, true, lock", "MAJOR, true, lock",
+    "MINOR, true, io", "MAJOR, true, io",
+    "MINOR, false, cas", "MAJOR, false, cas",
+    "MINOR, false, lock", "MAJOR, false, lock",
+    "MINOR, false, io-then-lock", "MAJOR, false, io",
+    "MINOR, false, conflict", "MAJOR, false, conflict",
+    "MAJOR, false, history-io"
+  })
+  void classifiesPrimaryKeyCommitFailures(
+      OptimizingType type, boolean guarded, String fault, @TempDir Path warehouse)
+      throws Exception {
+    try (Catalog catalog = catalog(warehouse)) {
+      FileStoreTable table;
+      if (guarded) {
+        table = fixture(catalog, "lookup");
+      } else {
+        table =
+            PaimonPrimaryKeyIntervalTestSupport.table(
+                catalog, "ordinary_pk", PaimonPrimaryKeyIntervalTestSupport.options(false));
+        append(table, GenericRow.of(1, 10, 10, 1L));
+        append(table, GenericRow.of(1, 11, 11, 2L));
+        append(table, GenericRow.of(2, 12, 12, 3L));
+      }
+      PaimonPrimaryKeyCompactionInput input = input(table, type, 9901L);
+      PaimonPrimaryKeyCompactionTask task =
+          new PaimonPrimaryKeyCompactionTask(1L, "bucket", input, new HashMap<>());
+      task.setOutput(
+          SerializationUtil.simpleSerialize(
+              new PaimonPrimaryKeyCompactionExecutor(input).execute()));
+      assertFalse(task.getOutput().getCommitMessageBytesList().isEmpty());
+      if ("conflict".equals(fault)) {
+        try (StreamTableCommit winner = table.newCommit("concurrent-winner")) {
+          winner.commit(1L, new ArrayList<>(decode(task.getOutput().getCommitMessageBytesList())));
+        }
+      }
+      long head = table.latestSnapshot().get().id();
+      AtomicInteger attempts = new AtomicInteger();
+      FileStoreTable intercepted =
+          intercept(
+                  table,
+                  () -> {
+                    if ("history-io".equals(fault) && attempts.get() > 0) {
+                      throw new IOException("snapshot history unreadable after a clean CAS miss");
+                    }
+                    return table.latestSnapshot();
+                  },
+                  (delegate, snapshot, branch, stats) -> {
+                    int attempt = attempts.incrementAndGet();
+                    if ("io".equals(fault) || ("io-then-lock".equals(fault) && attempt == 1)) {
+                      throw new IOException("ambiguous snapshot write");
+                    }
+                    if (fault.endsWith("lock")) {
+                      throw new IllegalStateException(
+                          "Acquire lock failed for table db.tbl (lockId=1) after 10ms. Final lock state: WAITING");
+                    }
+                    return false;
+                  },
+                  false)
+              .copy(Map.of("commit.max-retries", "1", "commit.min-retry-wait", "1ms"));
+
+      PaimonPrimaryKeyTableCommit commit = committer(intercepted, task);
+      OptimizingCommitException failure =
+          assertThrows(OptimizingCommitException.class, commit::commit);
+      boolean definitelyNotPublished = !fault.contains("io");
+      assertEquals(definitelyNotPublished, failure.isDefinitelyNotPublished());
+      PaimonCommitPublicationProbe probe = new PaimonCommitPublicationProbe();
+      assertEquals(definitelyNotPublished, probe.isDefinitelyNotPublished(failure));
+      assertEquals(guarded, commit.lastGuard() != null);
+      assertEquals(head, table.latestSnapshot().get().id());
+      if ("conflict".equals(fault)) {
+        assertEquals(0, attempts.get());
+        assertTrue(
+            java.util.Arrays.stream(failure.getCause().getStackTrace())
+                .anyMatch(frame -> frame.getClassName().endsWith(".ConflictDetection")));
+      } else if ("history-io".equals(fault)) {
+        assertEquals(1, attempts.get());
+        assertEquals(2, failure.getSuppressed().length);
+        assertTrue(failure.getSuppressed()[1].getMessage().contains("snapshot history unreadable"));
+      } else {
+        assertEquals(4, attempts.get());
+      }
+
+      OptimizingCommitException replay =
+          assertThrows(
+              OptimizingCommitException.class, () -> commit.commit(CommitMode.RECOVERY_REPLAY));
+      assertFalse(replay.isDefinitelyNotPublished());
+      assertFalse(probe.isDefinitelyNotPublished(replay));
     }
   }
 

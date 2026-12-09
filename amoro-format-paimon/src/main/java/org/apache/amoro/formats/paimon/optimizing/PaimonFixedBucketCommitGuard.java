@@ -80,6 +80,7 @@ public final class PaimonFixedBucketCommitGuard {
   private final Set<Path> outputPaths = new HashSet<>();
 
   private long firstUncertainSnapshot;
+  private boolean uncertain;
   private boolean published;
   private RuntimeException rejected;
 
@@ -392,14 +393,22 @@ public final class PaimonFixedBucketCommitGuard {
           rejected = conflict;
           throw conflict;
         }
+        boolean previousUncertainty = uncertain;
+        uncertain = true;
         if (firstUncertainSnapshot == 0) {
           firstUncertainSnapshot = candidate.id();
         }
-        boolean committed = delegate.commit(candidate, branch, statistics);
-        if (committed) {
-          published = true;
-          firstUncertainSnapshot = 0;
+        boolean committed;
+        try {
+          committed = delegate.commit(candidate, branch, statistics);
+        } catch (Exception failure) {
+          if (PaimonCommitFailure.isPreWriteLockFailure(failure)) {
+            restoreUncertainty(previousUncertainty);
+          }
+          throw failure;
         }
+        published |= committed;
+        restoreUncertainty(previousUncertainty);
         return committed;
       }
 
@@ -408,6 +417,17 @@ public final class PaimonFixedBucketCommitGuard {
         delegate.close();
       }
     };
+  }
+
+  public boolean publicationUncertain() {
+    return uncertain;
+  }
+
+  private void restoreUncertainty(boolean previousUncertainty) {
+    uncertain = !published && previousUncertainty;
+    if (!uncertain) {
+      firstUncertainSnapshot = 0;
+    }
   }
 
   void checkCandidate(Snapshot candidate, String commitBranch) {
@@ -429,14 +449,6 @@ public final class PaimonFixedBucketCommitGuard {
       rejected = conflict;
       throw conflict;
     }
-  }
-
-  public boolean validateReplay() {
-    if (isPublished()) {
-      return true;
-    }
-    validateUncommitted();
-    return false;
   }
 
   public void verifyPublication() {
@@ -488,7 +500,7 @@ public final class PaimonFixedBucketCommitGuard {
         remainingBefore.isEmpty() && remainingAfter.isEmpty(),
         "Fixed committed delta does not cover replay input/output");
     published = true;
-    firstUncertainSnapshot = 0;
+    restoreUncertainty(false);
     return true;
   }
 

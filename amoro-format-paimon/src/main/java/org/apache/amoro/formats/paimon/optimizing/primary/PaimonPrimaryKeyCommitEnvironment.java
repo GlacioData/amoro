@@ -18,25 +18,11 @@
 
 package org.apache.amoro.formats.paimon.optimizing.primary;
 
-import org.apache.paimon.CoreOptions;
-import org.apache.paimon.catalog.CatalogContext;
-import org.apache.paimon.catalog.CatalogLoader;
-import org.apache.paimon.catalog.CatalogLockContext;
-import org.apache.paimon.catalog.CatalogLockFactory;
+import org.apache.amoro.formats.paimon.optimizing.PaimonCommitEnvironment;
 import org.apache.paimon.catalog.Identifier;
-import org.apache.paimon.catalog.RenamingSnapshotCommit;
 import org.apache.paimon.catalog.SnapshotCommit;
-import org.apache.paimon.catalog.TableRollback;
-import org.apache.paimon.operation.Lock;
 import org.apache.paimon.table.CatalogEnvironment;
-import org.apache.paimon.table.PartitionMarkDone;
-import org.apache.paimon.table.PartitionModification;
-import org.apache.paimon.table.SchemaModification;
-import org.apache.paimon.table.source.TableQueryAuth;
 import org.apache.paimon.utils.SnapshotLoader;
-import org.apache.paimon.utils.SnapshotManager;
-
-import java.util.function.LongConsumer;
 
 /**
  * Preserves catalog locks, branch copying, and snapshot loading while installing the final parent
@@ -65,104 +51,20 @@ import java.util.function.LongConsumer;
  *       L199-L209</a>) retain {@link PaimonPrimaryKeyCommitGuard} protection.
  * </ul>
  */
-final class PaimonPrimaryKeyCommitEnvironment extends CatalogEnvironment {
+final class PaimonPrimaryKeyCommitEnvironment extends PaimonCommitEnvironment {
   private static final long serialVersionUID = 1L;
-  private final CatalogEnvironment delegate;
   private final PaimonPrimaryKeyCommitGuard guard;
 
   PaimonPrimaryKeyCommitEnvironment(
       CatalogEnvironment delegate, PaimonPrimaryKeyCommitGuard guard) {
-    super(null, null, null, null, null, null, false, false);
-    this.delegate = delegate == null ? CatalogEnvironment.empty() : delegate;
+    super(delegate, guard::wrap);
     this.guard = guard;
   }
 
   @Override
-  public SnapshotCommit snapshotCommit(SnapshotManager manager) {
-    SnapshotCommit commit = delegate.snapshotCommit(manager);
-    // Match AbstractFileStore.newCommit's RenamingSnapshotCommit fallback while preserving
-    // configured catalog locks:
-    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/table/CatalogEnvironment.java#L125-L139
-    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/AbstractFileStore.java#L277-L280
-    return guard.wrap(
-        commit == null ? new RenamingSnapshotCommit(manager, Lock.empty()) : commit, manager);
-  }
-
-  @Override
-  public CatalogEnvironment copy(Identifier identifier) {
-    CatalogEnvironment copied = delegate.copy(identifier);
+  protected CatalogEnvironment withDelegate(CatalogEnvironment copied) {
     return copied instanceof PaimonPrimaryKeyCommitEnvironment
         ? copied
         : new PaimonPrimaryKeyCommitEnvironment(copied, guard);
-  }
-
-  @Override
-  public Identifier identifier() {
-    return delegate.identifier();
-  }
-
-  @Override
-  public String uuid() {
-    return delegate.uuid();
-  }
-
-  @Override
-  public PartitionModification partitionModification() {
-    return delegate.partitionModification();
-  }
-
-  @Override
-  public PartitionMarkDone partitionMarkDone() {
-    return delegate.partitionMarkDone();
-  }
-
-  @Override
-  public boolean supportsVersionManagement() {
-    return delegate.supportsVersionManagement();
-  }
-
-  @Override
-  public SchemaModification schemaModification() {
-    return delegate.schemaModification();
-  }
-
-  @Override
-  public TableRollback catalogTableRollback() {
-    return delegate.catalogTableRollback();
-  }
-
-  @Override
-  public LongConsumer catalogSchemaRollback() {
-    return delegate.catalogSchemaRollback();
-  }
-
-  @Override
-  public SnapshotLoader snapshotLoader() {
-    return delegate.snapshotLoader();
-  }
-
-  @Override
-  public CatalogLockFactory lockFactory() {
-    return delegate.lockFactory();
-  }
-
-  @Override
-  public CatalogLockContext lockContext() {
-    return delegate.lockContext();
-  }
-
-  @Override
-  public CatalogLoader catalogLoader() {
-    return delegate.catalogLoader();
-  }
-
-  @Override
-  public CatalogContext catalogContext() {
-    return delegate.catalogContext();
-  }
-
-  @Override
-  public TableQueryAuth tableQueryAuth(CoreOptions options) {
-    return delegate.tableQueryAuth(options);
   }
 }

@@ -22,6 +22,7 @@ import org.apache.amoro.Action;
 import org.apache.amoro.AmoroTable;
 import org.apache.amoro.api.BlockableOperation;
 import org.apache.amoro.api.OptimizingTaskId;
+import org.apache.amoro.controlplane.TerminalState;
 import org.apache.amoro.controlplane.TransitionResult;
 import org.apache.amoro.controlplane.spi.ActionCommitContext;
 import org.apache.amoro.controlplane.spi.ActionDescriptor;
@@ -38,6 +39,7 @@ import org.apache.amoro.controlplane.spi.TableActionEvaluation;
 import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.controlplane.spi.VersionPin;
+import org.apache.amoro.exception.PersistenceException;
 import org.apache.amoro.exception.RuntimeStateConflictException;
 import org.apache.amoro.optimizing.BaseOptimizingInput;
 import org.apache.amoro.optimizing.OptimizingType;
@@ -66,6 +68,7 @@ import org.apache.amoro.server.controlplane.persistence.ActionLaneEntry;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
 import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
 import org.apache.amoro.server.controlplane.persistence.VersionPinStore;
+import org.apache.amoro.server.controlplane.reconcile.TableLifecycleController.OwnershipUnknown;
 import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker;
 import org.apache.amoro.server.controlplane.scheduler.BoundedAsyncStagePools;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler.ReconcileResult;
@@ -74,6 +77,8 @@ import org.apache.amoro.server.optimizing.OptimizingProcess;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.NestedSqlSession;
+import org.apache.amoro.server.persistence.OptimizingPayloadCodec.PayloadLimitException;
+import org.apache.amoro.server.persistence.OptimizingPayloadException;
 import org.apache.amoro.server.persistence.OptimizingProcessState;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
@@ -91,10 +96,16 @@ import org.apache.amoro.server.table.FullCompactionCompletion;
 import org.apache.amoro.server.table.blocker.TableBlocker;
 import org.apache.amoro.table.TableIdentifier;
 import org.apache.amoro.table.TableSummary;
+import org.apache.amoro.utils.ExceptionUtil;
 import org.apache.amoro.utils.SnowflakeIdGenerator;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.io.InvalidClassException;
+import java.io.StreamCorruptedException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -1135,6 +1146,87 @@ public final class TableTransitions extends PersistentBase {
     return receipt;
   }
 
+  private static AmoroTable<?> loadProbeTable(
+      TableLifecycleController table, CommitReceipt receipt) {
+    try {
+      return table.table.get();
+    } catch (RuntimeException failure) {
+      if (!receipt.isInFlight()
+          || receipt.getUpdatedAt() <= 0L
+          || System.currentTimeMillis() - receipt.getUpdatedAt()
+              < FencedCommitCoordinator.IN_FLIGHT_RECONCILE_TIMEOUT_MILLIS
+          || ExceptionUtils.getThrowableList(failure).stream()
+              .anyMatch(cause -> isFencingFailure(cause) || isPersistenceFailure(cause))) {
+        throw failure;
+      }
+      return null;
+    }
+  }
+
+  private static boolean isDeterministicCommitPreparationFailure(RuntimeException failure) {
+    List<Throwable> causes = ExceptionUtils.getThrowableList(failure);
+    if (causes.stream().anyMatch(TableTransitions::isFencingFailure)) {
+      return false;
+    }
+    // The codec decodes an in-memory byte array. MyBatis wraps decode failures from rewrite_output.
+    if (causes.stream()
+        .anyMatch(
+            cause ->
+                cause instanceof OptimizingPayloadException
+                    || cause instanceof PayloadLimitException
+                    || cause instanceof ClassCastException
+                    || cause instanceof InvalidClassException
+                    || cause instanceof StreamCorruptedException)) {
+      return true;
+    }
+    return (failure instanceof IllegalArgumentException || failure instanceof IllegalStateException)
+        && causes.stream()
+            .noneMatch(
+                cause ->
+                    isPersistenceFailure(cause)
+                        || cause instanceof IOException
+                        || cause instanceof UncheckedIOException);
+  }
+
+  private static boolean isFencingFailure(Throwable failure) {
+    return failure instanceof TerminalState
+        || failure instanceof OwnershipUnknown
+        || failure instanceof RuntimeStateConflictException;
+  }
+
+  private static boolean isPersistenceFailure(Throwable failure) {
+    return failure instanceof PersistenceException
+        || failure instanceof org.apache.ibatis.exceptions.PersistenceException;
+  }
+
+  private ReconcileResult failCommitPreparation(
+      TableLifecycleController table, RuntimeException failure) {
+    if (!isDeterministicCommitPreparationFailure(failure)) {
+      throw failure;
+    }
+    LOG.warn(
+        "Cannot prepare commit for table {} process {}",
+        table.envelope.getTableId(),
+        table.checkpoint.processId,
+        failure);
+    return finish(table, ProcessStatus.FAILED, ExceptionUtil.getErrorMessage(failure));
+  }
+
+  private void bindCommitToken(TableLifecycleController table, long processId, String token) {
+    long id = table.envelope.getTableId();
+    long epoch = table.shardEpoch();
+    CommitReceipt intent = CommitReceipt.empty(processId, epoch, token, System.currentTimeMillis());
+    transaction.execute(
+        id,
+        epoch,
+        session -> {
+          table.requireOwnership();
+          receipts.evictCache(id);
+          receipts.bindRecoveryIdentity(id, intent, epoch);
+          return null;
+        });
+  }
+
   private ReconcileResult commit(TableLifecycleController table) {
     LifecycleCheckpoint current = table.checkpoint;
     long id = table.envelope.getTableId();
@@ -1163,7 +1255,8 @@ public final class TableTransitions extends PersistentBase {
     if (!receipt.isInFlight() && process != null && isTerminal(process.getStatus())) {
       return finish(table, process.getStatus(), process.getFailMessage());
     }
-    AmoroTable<?> target = table.table.get();
+    boolean reconciling = current.phase == ControlPhase.RECONCILING_COMMIT || receipt.isInFlight();
+    AmoroTable<?> target = reconciling ? loadProbeTable(table, receipt) : table.table.get();
     CommitPublicationProbe probe = table.plugin.publicationProbe(table.runtime.getFormat());
     AtomicReference<ProcessStatus> completed = new AtomicReference<>();
     AtomicLong terminalWriteStart = new AtomicLong();
@@ -1188,7 +1281,7 @@ public final class TableTransitions extends PersistentBase {
     CommitOutcome outcome;
     boolean outcomeCommitted = false;
     try {
-      if (current.phase == ControlPhase.RECONCILING_COMMIT || receipt.isInFlight()) {
+      if (reconciling) {
         outcome =
             commits.reconcileInFlightCommit(
                 id, current.processId, epoch, target, probe, finishProbe);
@@ -1208,68 +1301,73 @@ public final class TableTransitions extends PersistentBase {
         OptimizingProcessState state =
             getAs(
                 OptimizingProcessMapper.class, mapper -> mapper.getProcessState(current.processId));
-        List<StagedTaskDescriptor<?, ?, ?>> tasks =
-            loadTasks(id, current.processId).stream()
-                .filter(task -> task.getStatus() == TaskRuntime.Status.SUCCESS)
-                .map(TaskRuntime::getTaskDescriptor)
-                .collect(Collectors.toList());
-        String defaultToken = CommitReceipt.defaultCommitToken(current.processId);
-        String token = receipt.isBound() ? receipt.getCommitToken() : defaultToken;
-        if (!receipt.isBound()
-            || (receipt.getState() == CommitReceipt.State.EMPTY && defaultToken.equals(token))) {
-          Optional<String> nativeToken;
-          try {
-            nativeToken =
-                table.plugin.recoveryCommitToken(tasks).filter(candidate -> !candidate.isEmpty());
-          } catch (IllegalArgumentException invalid) {
-            return finish(table, ProcessStatus.FAILED, invalid.getMessage());
-          }
-          if (nativeToken.isPresent()) {
-            token = nativeToken.get();
-          }
-          if (current.recoveryReplay || nativeToken.isPresent()) {
-            CommitReceipt recoveryIntent =
-                CommitReceipt.empty(current.processId, epoch, token, System.currentTimeMillis());
-            transaction.execute(
-                id,
-                epoch,
-                session -> {
-                  table.requireOwnership();
-                  receipts.evictCache(id);
-                  receipts.bindRecoveryIdentity(id, recoveryIntent, epoch);
-                  return null;
-                });
-          }
+        if (state == null) {
+          String reason = "Missing optimizing process state for process " + current.processId;
+          LOG.warn("{} on table {}", reason, id);
+          return finish(table, ProcessStatus.FAILED, reason);
         }
-        ActionCommitContext context =
-            ActionCommitContext.builder(target, current.action)
-                .processId(current.processId)
-                .shardEpoch(epoch)
-                .commitToken(token)
-                .targetVersionId(state.getTargetSnapshotId())
-                .targetChangeVersionId(state.getTargetChangeSnapshotId())
-                .successTasks(tasks)
-                .fromSequence(state.getFromSequence())
-                .toSequence(state.getToSequence())
-                .build();
-        long buildStart = System.nanoTime();
-        boolean built = false;
+        String defaultToken = CommitReceipt.defaultCommitToken(current.processId);
+        String currentToken = receipt.isBound() ? receipt.getCommitToken() : defaultToken;
+        boolean resolveNativeToken =
+            !receipt.isBound()
+                || (receipt.getState() == CommitReceipt.State.EMPTY
+                    && defaultToken.equals(currentToken));
+        List<StagedTaskDescriptor<?, ?, ?>> tasks;
+        Optional<String> nativeToken;
+        try {
+          tasks =
+              loadTasks(id, current.processId).stream()
+                  .filter(task -> task.getStatus() == TaskRuntime.Status.SUCCESS)
+                  .map(TaskRuntime::getTaskDescriptor)
+                  .collect(Collectors.toList());
+          nativeToken =
+              resolveNativeToken
+                  ? table
+                      .plugin
+                      .recoveryCommitToken(tasks)
+                      .filter(candidate -> !candidate.isEmpty())
+                  : Optional.empty();
+        } catch (RuntimeException failure) {
+          return failCommitPreparation(table, failure);
+        }
+        String commitToken = nativeToken.orElse(currentToken);
+        if (resolveNativeToken && (current.recoveryReplay || nativeToken.isPresent())) {
+          bindCommitToken(table, current.processId, commitToken);
+        }
+
         Optional<TableOptimizingCommitter> committer;
         try {
-          committer = table.plugin.createCommitter(context);
-          built = committer.isPresent();
-        } finally {
-          recordCommitStage(
-              table,
-              current.processId,
-              type,
-              mode,
-              "committer_build",
-              buildStart,
-              built ? "returned" : "failed",
-              committingSince,
-              false,
-              -1L);
+          ActionCommitContext context =
+              ActionCommitContext.builder(target, current.action)
+                  .processId(current.processId)
+                  .shardEpoch(epoch)
+                  .commitToken(commitToken)
+                  .targetVersionId(state.getTargetSnapshotId())
+                  .targetChangeVersionId(state.getTargetChangeSnapshotId())
+                  .successTasks(tasks)
+                  .fromSequence(state.getFromSequence())
+                  .toSequence(state.getToSequence())
+                  .build();
+          long buildStart = System.nanoTime();
+          boolean built = false;
+          try {
+            committer = table.plugin.createCommitter(context);
+            built = committer.isPresent();
+          } finally {
+            recordCommitStage(
+                table,
+                current.processId,
+                type,
+                mode,
+                "committer_build",
+                buildStart,
+                built ? "returned" : "failed",
+                committingSince,
+                false,
+                -1L);
+          }
+        } catch (RuntimeException failure) {
+          return failCommitPreparation(table, failure);
         }
         if (!committer.isPresent()) {
           advance(table, current.at(ControlPhase.DRAINING));
@@ -1281,7 +1379,7 @@ public final class TableTransitions extends PersistentBase {
                 id,
                 current.processId,
                 epoch,
-                context.getCommitToken(),
+                commitToken,
                 target,
                 () -> {
                   table.requireOwnership();

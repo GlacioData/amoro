@@ -38,6 +38,7 @@ import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
@@ -435,6 +436,57 @@ class TestSingleFlightMailBoxScheduler {
       List<Long> remainingFour = Arrays.asList(take(order), take(order), take(order), take(order));
       assertEquals(Arrays.asList(2L, 3L, 4L, 5L), remainingFour);
       assertEquals(0, scheduler.queuedCount());
+    } finally {
+      releaseBlocker.countDown();
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = ControlPhase.class,
+      names = {"COMMITTING", "RECONCILING_COMMIT"})
+  void overdueCommitRetryYieldsToFreshCommit(ControlPhase phase) {
+    AtomicLong now = new AtomicLong();
+    CountDownLatch blockerEntered = new CountDownLatch(1);
+    CountDownLatch releaseBlocker = new CountDownLatch(1);
+    BlockingQueue<Long> order = new LinkedBlockingQueue<>();
+    TableControlEnvelope retrying = table(1);
+    TableControlEnvelope blocker = table(2);
+    TableControlEnvelope fresh = table(3);
+    retrying.setPhase(phase);
+    fresh.setPhase(ControlPhase.COMMITTING);
+
+    try (SingleFlightMailBoxScheduler scheduler =
+        new SingleFlightMailBoxScheduler(
+            1,
+            current -> {
+              order.add(current.getTableId());
+              if (current == retrying && current.getConsecutiveFailures() == 0) {
+                return TRANSIENT;
+              }
+              if (current == blocker) {
+                blockerEntered.countDown();
+                await(releaseBlocker);
+              }
+              return IDLE;
+            },
+            now::get,
+            RetryBackoff.DEFAULT,
+            bound -> 0)) {
+      scheduler.registerAndWake(retrying);
+      assertEquals(1L, take(order));
+      scheduler.registerAndWake(blocker);
+      await(blockerEntered);
+      assertEquals(2L, take(order));
+      assertEquals(1, retrying.getConsecutiveFailures());
+      assertFalse(retrying.isQueuedUrgent());
+      now.set(retrying.getNextDesiredNanos() + 1);
+      scheduler.registerAndWake(fresh);
+      assertTrue(fresh.isQueuedUrgent());
+
+      releaseBlocker.countDown();
+      assertEquals(3L, take(order));
+      assertEquals(1L, take(order));
     } finally {
       releaseBlocker.countDown();
     }

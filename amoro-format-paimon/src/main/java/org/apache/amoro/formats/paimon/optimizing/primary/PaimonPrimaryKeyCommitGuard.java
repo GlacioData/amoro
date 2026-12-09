@@ -20,6 +20,7 @@ package org.apache.amoro.formats.paimon.optimizing.primary;
 
 import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
 
+import org.apache.amoro.formats.paimon.optimizing.PaimonCommitFailure;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValue;
@@ -620,7 +621,15 @@ final class PaimonPrimaryKeyCommitGuard {
         validateParent(parent);
         boolean previousUncertainty = uncertain;
         uncertain = true;
-        boolean success = delegate.commit(candidate, branch, statistics);
+        boolean success;
+        try {
+          success = delegate.commit(candidate, branch, statistics);
+        } catch (Exception failure) {
+          if (PaimonCommitFailure.isPreWriteLockFailure(failure)) {
+            uncertain = !published && previousUncertainty;
+          }
+          throw failure;
+        }
         published |= success;
         uncertain = !published && previousUncertainty;
         return success;
@@ -765,7 +774,8 @@ final class PaimonPrimaryKeyCommitGuard {
     return rejected;
   }
 
-  static final class ReadConflict extends IllegalStateException {
+  static final class ReadConflict extends IllegalStateException
+      implements PaimonCommitFailure.PrePublicationRejection {
     private static final long serialVersionUID = 1L;
 
     private ReadConflict(String message) {

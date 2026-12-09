@@ -29,6 +29,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import org.apache.amoro.Action;
@@ -38,6 +40,7 @@ import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
 import org.apache.amoro.api.BlockableOperation;
 import org.apache.amoro.api.OptimizingTask;
+import org.apache.amoro.api.OptimizingTaskId;
 import org.apache.amoro.controlplane.ControlFailure;
 import org.apache.amoro.controlplane.Either;
 import org.apache.amoro.controlplane.TerminalState;
@@ -95,9 +98,12 @@ import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxSchedul
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.NestedSqlSession;
+import org.apache.amoro.server.persistence.OptimizingPayloadException;
+import org.apache.amoro.server.persistence.OptimizingPayloadException.FailureReason;
 import org.apache.amoro.server.persistence.SqlSessionFactoryProvider;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
 import org.apache.amoro.server.persistence.TableRuntimeState;
+import org.apache.amoro.server.persistence.TaskFilesPersistence;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableBlockerMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
@@ -111,20 +117,30 @@ import org.apache.amoro.table.health.TableAnalysisKey;
 import org.apache.amoro.table.health.TableHealthComponent;
 import org.apache.amoro.table.health.TableHealthDetails;
 import org.apache.amoro.table.health.TableHealthStructure;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.ibatis.executor.statement.StatementHandler;
 import org.apache.ibatis.mapping.MappedStatement;
 import org.apache.ibatis.plugin.Interceptor;
 import org.apache.ibatis.plugin.Intercepts;
 import org.apache.ibatis.plugin.Invocation;
 import org.apache.ibatis.plugin.Signature;
+import org.apache.ibatis.session.SqlSession;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
+import java.sql.PreparedStatement;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -164,6 +180,7 @@ class TestTableLifecycleController {
   private final AtomicLong localEpoch = new AtomicLong(EPOCH);
   private final AtomicInteger nativeCommits = new AtomicInteger();
 
+  private final AtomicReference<RuntimeException> tableLoadFailure = new AtomicReference<>();
   private final AtomicReference<Throwable> lastFailure = new AtomicReference<>();
 
   private ServerTableIdentifier id;
@@ -248,7 +265,13 @@ class TestTableLifecycleController {
             envelope,
             runtime,
             plugin,
-            () -> target,
+            () -> {
+              RuntimeException failure = tableLoadFailure.get();
+              if (failure != null) {
+                throw failure;
+              }
+              return target;
+            },
             localEpoch::get,
             () -> maintenanceDue.getAndSet(false),
             e -> scheduler.wakeUp(e, 0),
@@ -596,6 +619,295 @@ class TestTableLifecycleController {
   }
 
   @Test
+  void asyncCommitProbeKeepsFibonacciBackoffAndWarnsOnFourthFailure() throws Exception {
+    seedInFlight(System.currentTimeMillis());
+    AtomicInteger probes = new AtomicInteger();
+    when(plugin.publicationProbe(TableFormat.ICEBERG))
+        .thenReturn(
+            (target, receipt) ->
+                probes.incrementAndGet() == 5
+                    ? ProbeOutcome.PUBLISHED
+                    : ProbeOutcome.INDETERMINATE);
+    AtomicLong now = new AtomicLong(1L);
+    long[] backoff = {3, 3, 5, 8};
+    scheduler.close();
+    scheduler =
+        new SingleFlightMailBoxScheduler(
+            1,
+            controller::reconcile,
+            now::get,
+            Arrays.stream(backoff).map(TimeUnit.SECONDS::toNanos).toArray());
+
+    Logger backend = (Logger) LogManager.getLogger(SingleFlightMailBoxScheduler.class);
+    List<String> warnings = new CopyOnWriteArrayList<>();
+    AbstractAppender appender =
+        new AbstractAppender("async-probe-backoff", null, null, false, Property.EMPTY_ARRAY) {
+          @Override
+          public void append(LogEvent event) {
+            if (event.getLevel() == Level.WARN
+                && event.getMessage().getFormattedMessage().contains("table " + id.getId() + " ")) {
+              warnings.add(event.getMessage().getFormattedMessage());
+            }
+          }
+        };
+    appender.start();
+    backend.addAppender(appender);
+    try {
+      assertTrue(scheduler.registerAndWake(envelope));
+      for (int i = 0; i < backoff.length; i++) {
+        int attempt = i + 1;
+        await(
+            () ->
+                envelope.mailboxState() == TableControlEnvelope.QUEUED
+                    && envelope.getConsecutiveFailures() == attempt
+                    && envelope.getNextDesiredNanos() > now.get());
+        assertEquals(attempt, probes.get());
+        assertFalse(envelope.isQueuedUrgent());
+        long deadline = envelope.getNextDesiredNanos();
+        long minimum = TimeUnit.SECONDS.toNanos(backoff[i]);
+        assertTrue(deadline - now.get() >= minimum);
+        assertTrue(deadline - now.get() <= minimum + TimeUnit.MILLISECONDS.toNanos(250));
+        assertEquals(attempt == 4 ? 1 : 0, warnings.size());
+        now.set(deadline);
+        scheduler.signalTimeAdvanced();
+      }
+      await(
+          () -> envelope.getPhase() == ControlPhase.IDLE && envelope.getConsecutiveFailures() == 0);
+      assertTrue(warnings.get(0).contains("attempt=4"));
+      assertTrue(warnings.get(0).contains("commit-uncertain"));
+      assertEquals(5, probes.get());
+      assertEquals(0, nativeCommits.get());
+      assertEquals(ProcessStatus.SUCCESS, derby.process(processId).getStatus());
+      assertReleased();
+    } finally {
+      backend.removeAppender(appender);
+      appender.stop();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void expiredInFlightCommitSettlesEvenIfTableCannotBeLoaded(boolean unloadable) throws Exception {
+    seedInFlight(
+        System.currentTimeMillis() - FencedCommitCoordinator.IN_FLIGHT_RECONCILE_TIMEOUT_MILLIS);
+    if (unloadable) {
+      tableLoadFailure.set(new IllegalStateException("catalog unavailable"));
+    }
+    AtomicInteger probes = new AtomicInteger();
+    when(plugin.publicationProbe(TableFormat.ICEBERG))
+        .thenReturn(
+            (target, receipt) -> {
+              probes.incrementAndGet();
+              return ProbeOutcome.INDETERMINATE;
+            });
+    assertTrue(scheduler.registerAndWake(envelope));
+    await(
+        () -> controller.commitProbeResolutions() == 1 && envelope.getPhase() == ControlPhase.IDLE);
+    assertEquals(unloadable ? 0 : 1, probes.get());
+    assertEquals(ProcessStatus.FAILED, derby.process(processId).getStatus());
+    assertTrue(
+        derby
+            .process(processId)
+            .getFailMessage()
+            .startsWith("In-flight commit reconciliation timed out after "));
+    assertEquals(0, nativeCommits.get());
+    assertReleased();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"missing-state", "corrupt-payload", "committer-builder"})
+  void deterministicPreparationFailureSettlesBeforeNativeCommit(String fault) throws Exception {
+    seedCommitPreparation(!"missing-state".equals(fault));
+    if ("corrupt-payload".equals(fault)) {
+      derby.write(
+          OptimizingProcessMapper.class,
+          mapper -> mapper.updateEncodedProcessInputFiles(processId, new byte[] {1, 2, 3}));
+    }
+    if ("committer-builder".equals(fault)) {
+      when(plugin.createCommitter(any())).thenThrow(new IllegalStateException("schema drift"));
+    }
+    assertTrue(scheduler.registerAndWake(envelope));
+    await(
+        () ->
+            envelope.getPhase() == ControlPhase.IDLE
+                && derby.process(processId).getStatus() == ProcessStatus.FAILED);
+    String failMessage = derby.process(processId).getFailMessage();
+    switch (fault) {
+      case "missing-state":
+        assertEquals("Missing optimizing process state for process " + processId, failMessage);
+        verify(plugin, never()).createCommitter(any());
+        break;
+      case "corrupt-payload":
+        assertTrue(failMessage.contains("OptimizingPayloadException"));
+        assertTrue(failMessage.contains("rewrite_input"));
+        verify(plugin, never()).createCommitter(any());
+        break;
+      case "committer-builder":
+        assertTrue(failMessage.contains("java.lang.IllegalStateException: schema drift"));
+        break;
+      default:
+        throw new AssertionError(fault);
+    }
+    assertEquals(0, nativeCommits.get());
+    assertReleased();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"rewrite_input", "rewrite_output"})
+  void corruptPersistedPayloadSettlesBeforeNativeCommit(String field) throws Exception {
+    seedCommitPreparation(true);
+    OptimizingPayloadException decodeFailure;
+    if ("rewrite_input".equals(field)) {
+      derby.write(
+          OptimizingProcessMapper.class,
+          mapper ->
+              mapper.updateEncodedProcessInputFiles(
+                  processId, new byte[] {0x1f, (byte) 0x8b, 0x08, 1, 2}));
+      decodeFailure =
+          assertThrows(
+              OptimizingPayloadException.class,
+              () -> TaskFilesPersistence.loadTaskInputs(processId));
+      assertEquals(FailureReason.CORRUPT_GZIP, decodeFailure.getReason());
+    } else {
+      TaskRuntime<RewriteStageTask> task =
+          new TaskRuntime<>(
+              new OptimizingTaskId(processId, 1),
+              new RewriteStageTask(id.getId(), "", null, Collections.emptyMap()));
+      task.setStatus(TaskRuntime.Status.SUCCESS);
+      derby.write(
+          OptimizingProcessMapper.class,
+          mapper -> mapper.insertTaskRuntimes(Collections.singletonList(task)));
+      try (SqlSession session = SqlSessionFactoryProvider.getInstance().get().openSession(true);
+          PreparedStatement statement =
+              session
+                  .getConnection()
+                  .prepareStatement(
+                      "UPDATE task_runtime SET rewrite_output = ? WHERE process_id = ? AND task_id = ?")) {
+        statement.setBytes(1, new byte[] {(byte) 0xac, (byte) 0xed, 0, 5});
+        statement.setLong(2, processId);
+        statement.setInt(3, 1);
+        assertEquals(1, statement.executeUpdate());
+      }
+      PersistenceException failure =
+          assertThrows(
+              PersistenceException.class,
+              () ->
+                  derby.read(
+                      OptimizingProcessMapper.class,
+                      mapper -> mapper.selectTaskRuntimes(id.getId(), processId)));
+      assertTrue(failure.getCause() instanceof org.apache.ibatis.exceptions.PersistenceException);
+      decodeFailure =
+          ExceptionUtils.getThrowableList(failure).stream()
+              .filter(OptimizingPayloadException.class::isInstance)
+              .map(OptimizingPayloadException.class::cast)
+              .findFirst()
+              .orElseThrow(AssertionError::new);
+      assertEquals(FailureReason.DESERIALIZATION_FAILED, decodeFailure.getReason());
+    }
+    assertTrue(ExceptionUtils.getRootCause(decodeFailure) instanceof IOException);
+
+    assertTrue(scheduler.registerAndWake(envelope));
+    await(
+        () ->
+            envelope.getConsecutiveFailures() > 0
+                || (envelope.getPhase() == ControlPhase.IDLE
+                    && derby.process(processId).getStatus() == ProcessStatus.FAILED));
+    assertEquals(0, envelope.getConsecutiveFailures());
+    String message = derby.process(processId).getFailMessage();
+    assertTrue(message.contains(decodeFailure.getMessage()));
+    assertTrue(message.contains("java.io.EOFException"));
+    verify(plugin, never()).createCommitter(any());
+    assertEquals(0, nativeCommits.get());
+    assertReleased();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void transientPreparationFailureKeepsTheUnstartedReceipt(boolean unloadable) throws Exception {
+    seedCommitPreparation(true);
+    AtomicBoolean first = new AtomicBoolean(true);
+    if (unloadable) {
+      tableLoadFailure.set(new IllegalStateException("transient catalog load failure"));
+    } else {
+      when(plugin.createCommitter(any()))
+          .thenAnswer(
+              invocation -> {
+                if (first.getAndSet(false)) {
+                  throw new IllegalStateException(
+                      "transient committer build failure",
+                      new IOException("catalog response unavailable"));
+                }
+                return Optional.of((TableOptimizingCommitter) nativeCommits::incrementAndGet);
+              });
+    }
+    assertTrue(scheduler.registerAndWake(envelope));
+    await(
+        () ->
+            envelope.getPhase() == ControlPhase.COMMITTING
+                && envelope.mailboxState() == TableControlEnvelope.QUEUED
+                && envelope.getConsecutiveFailures() == 1);
+    assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
+    assertEquals(CommitReceipt.State.EMPTY, receipts.loadOrGetReceipt(id.getId()).getState());
+    assertEquals(0, nativeCommits.get());
+
+    tableLoadFailure.set(null);
+    assertTrue(scheduler.wakeUp(envelope, 0));
+    await(
+        () ->
+            envelope.getPhase() == ControlPhase.IDLE
+                && derby.process(processId).getStatus() == ProcessStatus.SUCCESS);
+    assertEquals(1, nativeCommits.get());
+    assertReleased();
+  }
+
+  private void seedCommitPreparation(boolean hasProcessState) {
+    long tableId = id.getId();
+    seedActiveProcess();
+    LifecycleCheckpoint saved =
+        LifecycleCheckpoint.initial(envelope)
+            .recovered(
+                ControlPhase.COMMITTING, processId, ACTION, VERSION, ExecutionMode.OPTIMIZER_TASKS);
+    derby.write(
+        TableRuntimeMapper.class,
+        mapper -> mapper.saveState(tableId, TableTransitions.STATE_KEY, saved.encode()));
+    receipts.bindEmpty(tableId, CommitReceipt.empty(processId, EPOCH, 1L), EPOCH);
+    if (hasProcessState) {
+      derby.write(
+          OptimizingProcessMapper.class,
+          mapper -> mapper.insertInternalProcessState(tableId, processId, 41, -1, null, null));
+    }
+  }
+
+  private void seedInFlight(long updatedAt) {
+    seedActiveProcess();
+    receipts.markInFlight(
+        id.getId(),
+        processId,
+        EPOCH,
+        CommitReceipt.defaultCommitToken(processId),
+        updatedAt,
+        EPOCH);
+  }
+
+  private void seedActiveProcess() {
+    long tableId = id.getId();
+    derby.createRunningProcess(tableId, processId);
+    pins.addPin(
+        tableId, VersionPin.of(processId, TableActionClass.REWRITE_DATA, 41, 100, 1), EPOCH);
+    lanes.registerLane(
+        tableId,
+        new ActionLaneEntry(
+            processId,
+            TableActionClass.REWRITE_DATA,
+            "MAJOR",
+            ActionUrgency.REWRITE,
+            "AMORO",
+            null,
+            1),
+        EPOCH);
+  }
+
+  @Test
   void externalActionsPersistTheirEngineIdentifierAndReleasePinsOnCompletion() throws Exception {
     TableProcess job = mock(TableProcess.class);
     when(job.getAction()).thenReturn(Action.register(ACTION.getActionName()));
@@ -793,23 +1105,7 @@ class TestTableLifecycleController {
 
   @Test
   void reconstructsInFlightCommitFromControlRowsWhenCursorIsMissing() throws Exception {
-    long tableId = id.getId();
-    derby.createRunningProcess(tableId, processId);
-    pins.addPin(
-        tableId, VersionPin.of(processId, TableActionClass.REWRITE_DATA, 41, 100, 1), EPOCH);
-    lanes.registerLane(
-        tableId,
-        new ActionLaneEntry(
-            processId,
-            TableActionClass.REWRITE_DATA,
-            "MAJOR",
-            ActionUrgency.REWRITE,
-            "AMORO",
-            null,
-            1),
-        EPOCH);
-    receipts.markInFlight(
-        tableId, processId, EPOCH, CommitReceipt.defaultCommitToken(processId), 1, EPOCH);
+    seedInFlight(1L);
     assertNull(savedState());
     when(plugin.publicationProbe(TableFormat.ICEBERG))
         .thenReturn((target, receipt) -> ProbeOutcome.PUBLISHED);

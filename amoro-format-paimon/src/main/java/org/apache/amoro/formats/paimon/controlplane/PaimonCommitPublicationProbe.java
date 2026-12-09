@@ -25,6 +25,7 @@ import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.optimizing.PaimonCommitFailure;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionInput;
 import org.apache.amoro.formats.paimon.optimizing.plan.PaimonOptimizingPlanner;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionInput;
@@ -40,16 +41,10 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.util.ArrayDeque;
-import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -164,36 +159,16 @@ public final class PaimonCommitPublicationProbe implements CommitPublicationProb
         : Optional.of(encodeCommitToken(resolvedUser, resolvedId));
   }
 
-  /** Tags a local preflight rejection while preserving uncertain failures and legacy replay. */
+  /** Classifies a rejection raised before entering the native commit. */
   public static OptimizingCommitException rejectBeforeCommit(CommitMode mode, Exception failure) {
-    if (mode == CommitMode.NORMAL && !hasAmbiguousCause(failure)) {
-      return OptimizingCommitException.beforePublication(failure.getMessage(), failure);
-    }
-    return failure instanceof OptimizingCommitException
-        ? (OptimizingCommitException) failure
-        : new OptimizingCommitException(failure.getMessage(), failure);
+    return PaimonCommitFailure.classify(mode, failure.getMessage(), failure, true);
   }
 
-  private static boolean hasAmbiguousCause(Throwable failure) {
-    Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-    ArrayDeque<Throwable> remaining = new ArrayDeque<>();
-    remaining.add(failure);
-    while (!remaining.isEmpty()) {
-      Throwable cause = remaining.removeFirst();
-      if (!visited.add(cause)) {
-        continue;
-      }
-      if (cause instanceof IOException
-          || cause instanceof UncheckedIOException
-          || "CommitStateUnknownException".equals(cause.getClass().getSimpleName())) {
-        return true;
-      }
-      if (cause.getCause() != null) {
-        remaining.add(cause.getCause());
-      }
-      Collections.addAll(remaining, cause.getSuppressed());
-    }
-    return false;
+  @Override
+  public boolean isDefinitelyNotPublished(Exception failure) {
+    return CommitPublicationProbe.super.isDefinitelyNotPublished(failure)
+        || (failure instanceof OptimizingCommitException
+            && PaimonCommitFailure.provesPrePublication(failure));
   }
 
   /** Resolved Paimon snapshot commit identity pair derived from a fenced {@link CommitReceipt}. */
