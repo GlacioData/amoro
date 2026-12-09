@@ -1929,6 +1929,9 @@ public final class TableTransitions extends PersistentBase {
     TableRuntimeMeta runtime = mapper.selectRuntime(tableId);
     int projected = OptimizingStatusProjector.project(phase, type, urgency).getCode();
     boolean changed = !Objects.equals(runtime.getStatusCode(), projected);
+    if (changed) {
+      runtime.setStatusCode(projected);
+    }
     if (projected == OptimizingStatus.PENDING.getCode()
         && envelope != null
         && runtime.getTableSummary() != null
@@ -1948,7 +1951,6 @@ public final class TableTransitions extends PersistentBase {
       changed = true;
     }
     if (changed) {
-      runtime.setStatusCode(projected);
       if (mapper.updateRuntimeIfVersion(runtime, epoch, runtime.getStateVersion()) != 1) {
         throw new RuntimeStateConflictException(tableId, "table_runtime");
       }

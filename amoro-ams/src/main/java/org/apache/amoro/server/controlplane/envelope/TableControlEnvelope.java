@@ -100,11 +100,13 @@ public final class TableControlEnvelope {
   private volatile String groupName;
   private final AtomicInteger mailBoxBits = new AtomicInteger(0);
   private volatile long nextDesiredNanos;
-  private volatile short backoffStep;
+  private volatile int consecutiveFailures;
   private volatile int schedulerId;
 
   // Only the intrusive heap accesses this field, under its scheduler's heap lock.
   int heapIndex = -1;
+  // Only the owning mailbox scheduler accesses this field, under its heap lock.
+  private boolean queuedUrgent;
 
   private Consumer<org.apache.amoro.server.persistence.TableRuntimeMeta> runtimeProjection;
   private LongConsumer processProjection;
@@ -399,13 +401,23 @@ public final class TableControlEnvelope {
     this.nextDesiredNanos = nextDesiredNanos;
   }
 
-  public short getBackoffStep() {
-    return backoffStep;
+  /** Scheduler SPI. Only the owning scheduler may access under its heap lock. */
+  public boolean isQueuedUrgent() {
+    return queuedUrgent;
   }
 
-  /** Scheduler SPI. The running worker owns the backoff counter. */
-  public void setBackoffStep(short backoffStep) {
-    this.backoffStep = backoffStep;
+  /** Scheduler SPI. Only the owning scheduler may mutate under its heap lock. */
+  public void setQueuedUrgent(boolean queuedUrgent) {
+    this.queuedUrgent = queuedUrgent;
+  }
+
+  public int getConsecutiveFailures() {
+    return consecutiveFailures;
+  }
+
+  /** Scheduler SPI. The running worker owns the consecutive failure counter. */
+  public void setConsecutiveFailures(int consecutiveFailures) {
+    this.consecutiveFailures = consecutiveFailures;
   }
 
   /** Best-effort diagnostic view of the current volatile fields. */
@@ -448,8 +460,8 @@ public final class TableControlEnvelope {
         + mailboxState()
         + ", nextDesiredNanos="
         + nextDesiredNanos
-        + ", backoffStep="
-        + backoffStep
+        + ", consecutiveFailures="
+        + consecutiveFailures
         + "}";
   }
 }

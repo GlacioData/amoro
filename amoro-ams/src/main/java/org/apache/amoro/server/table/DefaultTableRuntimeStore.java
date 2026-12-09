@@ -352,8 +352,8 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
     Map<String, String> previousConfig = meta.getTableConfig();
     Map<String, String> nextConfig = committed.getTableConfig();
     meta.setGroupName(committed.getGroupName());
-    meta.setStatusCode(committed.getStatusCode());
-    meta.setStatusCodeUpdateTime(committed.getStatusCodeUpdateTime());
+    meta.setStatusCodeWithUpdateTime(
+        committed.getStatusCode(), committed.getStatusCodeUpdateTime());
     meta.setTableSummary(committed.getTableSummary());
     if (!Objects.equals(previousConfig, nextConfig)) {
       meta.setTableConfig(nextConfig == null ? new HashMap<>() : new HashMap<>(nextConfig));

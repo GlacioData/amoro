@@ -30,6 +30,7 @@ import org.apache.amoro.controlplane.Controller;
 import org.apache.amoro.controlplane.Either;
 import org.apache.amoro.controlplane.TerminalState;
 import org.apache.amoro.controlplane.TransitionResult;
+import org.apache.amoro.server.controlplane.envelope.ControlPhase;
 import org.apache.amoro.server.controlplane.envelope.IndexedEnvelopeHeap;
 import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
 import org.apache.amoro.shade.guava32.com.google.common.util.concurrent.ThreadFactoryBuilder;
@@ -67,7 +68,8 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
 
   private final ReentrantLock heapLock = new ReentrantLock();
   private final Condition headChanged = heapLock.newCondition();
-  private final IndexedEnvelopeHeap heap = new IndexedEnvelopeHeap();
+  private final IndexedEnvelopeHeap urgentHeap = new IndexedEnvelopeHeap();
+  private final IndexedEnvelopeHeap normalHeap = new IndexedEnvelopeHeap();
   private final Map<Long, TableControlEnvelope> registry = new HashMap<>();
   private final Map<Long, TableControlEnvelope> replacements = new HashMap<>();
   private Thread timedWaiter;
@@ -212,10 +214,7 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
         if (bits == IDLE) {
           enqueue(envelope, bits, deadline);
         } else {
-          TableControlEnvelope previousHead = heap.peek();
-          long previousDeadline = previousHead.getNextDesiredNanos();
-          heap.expedite(envelope, deadline);
-          signalEarlierHead(previousDeadline);
+          updateQueuedEnvelope(envelope, deadline);
         }
         return true;
       } finally {
@@ -257,8 +256,10 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
         bits, (state == RUNNING ? RUNNING : IDLE) | DETACHED));
 
     if (state == QUEUED) {
-      boolean wasHead = heap.peek() == envelope;
-      heap.remove(envelope);
+      IndexedEnvelopeHeap targetHeap = heapFor(envelope.isQueuedUrgent());
+      boolean wasHead = targetHeap.peek() == envelope;
+      targetHeap.remove(envelope);
+      envelope.setQueuedUrgent(false);
       if (wasHead) {
         signalHeadChanged();
       }
@@ -269,25 +270,50 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
     envelopeCount--;
   }
 
+  private static boolean isUrgent(TableControlEnvelope envelope) {
+    ControlPhase phase = envelope.getPhase();
+    return phase.isCommitPhase() || phase == ControlPhase.DRAINING;
+  }
+
+  private IndexedEnvelopeHeap heapFor(boolean urgent) {
+    return urgent ? urgentHeap : normalHeap;
+  }
+
+  private void updateQueuedEnvelope(TableControlEnvelope envelope, long deadline) {
+    boolean urgent = isUrgent(envelope);
+    IndexedEnvelopeHeap currentHeap = heapFor(envelope.isQueuedUrgent());
+    IndexedEnvelopeHeap targetHeap = heapFor(urgent);
+    long oldDeadline = envelope.getNextDesiredNanos();
+    if (currentHeap == targetHeap) {
+      currentHeap.expedite(envelope, deadline);
+      if (currentHeap.peek() == envelope && deadline - oldDeadline < 0) {
+        signalHeadChanged();
+      }
+      return;
+    }
+
+    boolean removedHead = currentHeap.peek() == envelope;
+    currentHeap.remove(envelope);
+    envelope.setQueuedUrgent(urgent);
+    targetHeap.add(envelope, deadline - oldDeadline < 0 ? deadline : oldDeadline);
+    // The dispatch order can change even when the earliest deadline across both heaps is equal.
+    if (removedHead || targetHeap.peek() == envelope) {
+      signalHeadChanged();
+    }
+  }
+
   private boolean enqueue(TableControlEnvelope envelope, int bits, long deadline) {
-    TableControlEnvelope previousHead = heap.peek();
-    long previousDeadline = previousHead == null ? deadline : previousHead.getNextDesiredNanos();
     if (!envelope.compareAndSetMailboxState(bits, QUEUED)) {
       return false;
     }
+    boolean urgent = isUrgent(envelope);
+    IndexedEnvelopeHeap heap = heapFor(urgent);
+    envelope.setQueuedUrgent(urgent);
     heap.add(envelope, deadline);
-    if (previousHead == null) {
+    if (heap.peek() == envelope) {
       signalHeadChanged();
-    } else {
-      signalEarlierHead(previousDeadline);
     }
     return true;
-  }
-
-  private void signalEarlierHead(long previousDeadline) {
-    if (heap.peek().getNextDesiredNanos() - previousDeadline < 0) {
-      signalHeadChanged();
-    }
   }
 
   private void signalHeadChanged() {
@@ -310,24 +336,33 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
     heapLock.lockInterruptibly();
     try {
       while (!closed) {
-        TableControlEnvelope head = heap.peek();
-        if (head == null) {
+        TableControlEnvelope urgentHead = urgentHeap.peek();
+        TableControlEnvelope normalHead = normalHeap.peek();
+        if (urgentHead == null && normalHead == null) {
           headChanged.await();
           continue;
         }
-        long remaining = head.getNextDesiredNanos() - clock.nanoTime();
-        if (remaining <= 0) {
-          heap.remove(head);
-          if (head.compareAndSetMailboxState(QUEUED, RUNNING)) {
-            return head;
+        long now = clock.nanoTime();
+        // Compare relative times so a deadline beyond the nanoTime wrap stays in the future.
+        long urgentRemaining = remainingNanos(urgentHead, now);
+        long normalRemaining = remainingNanos(normalHead, now);
+        if (urgentRemaining <= 0 || normalRemaining <= 0) {
+          IndexedEnvelopeHeap heap = heapFor(urgentRemaining <= 0);
+          TableControlEnvelope due = heap.peek();
+          heap.remove(due);
+          due.setQueuedUrgent(false);
+          if (due.compareAndSetMailboxState(QUEUED, RUNNING)) {
+            return due;
           }
-        } else if (timedWaiter != null) {
+          continue;
+        }
+        if (timedWaiter != null) {
           headChanged.await();
         } else {
           Thread current = Thread.currentThread();
           timedWaiter = current;
           try {
-            headChanged.awaitNanos(remaining);
+            headChanged.awaitNanos(Math.min(urgentRemaining, normalRemaining));
           } finally {
             if (timedWaiter == current) {
               timedWaiter = null;
@@ -337,11 +372,15 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
       }
       return null;
     } finally {
-      if (timedWaiter == null && heap.peek() != null) {
+      if (timedWaiter == null && (urgentHeap.peek() != null || normalHeap.peek() != null)) {
         headChanged.signal();
       }
       heapLock.unlock();
     }
+  }
+
+  private static long remainingNanos(TableControlEnvelope head, long now) {
+    return head == null ? Long.MAX_VALUE : head.getNextDesiredNanos() - now;
   }
 
   private void runWorker() {
@@ -370,18 +409,34 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
       totalReconciles.incrementAndGet();
       Either<ControlFailure, ReconcileResult> outcome = reconciler.invoke(envelope);
       if (outcome.isRight()) {
-        envelope.setBackoffStep((short) 0);
+        envelope.setConsecutiveFailures(0);
         delay = outcome.getRight().nextDelayNanos;
         honorDirty = true;
       } else {
         ControlFailure failure = outcome.getLeft();
         if (failure.isRecoverable()) {
-          LOG.debug(
-              "Retrying reconcile for table {}: {}",
-              envelope.getTableId(),
-              failure,
-              failure.getCause());
-          delay = retryDelay(envelope);
+          int attempt = recordTransientFailure(envelope);
+          delay = retryDelay(attempt);
+          long retryDelayMs = TimeUnit.NANOSECONDS.toMillis(delay);
+          if ("reconcile-step".equals(failure.getCode()) || attempt >= 4) {
+            LOG.warn(
+                "Retrying reconcile for table {} in phase {} (attempt={}, retryDelayMs={}): {}",
+                envelope.getTableId(),
+                envelope.getPhase(),
+                attempt,
+                retryDelayMs,
+                failure,
+                failure.getCause());
+          } else {
+            LOG.debug(
+                "Retrying reconcile for table {} in phase {} (attempt={}, retryDelayMs={}): {}",
+                envelope.getTableId(),
+                envelope.getPhase(),
+                attempt,
+                retryDelayMs,
+                failure,
+                failure.getCause());
+          }
         } else {
           LOG.warn(
               "Reconcile failed for table {}: {}",
@@ -401,19 +456,31 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
         heapLock.unlock();
       }
     } catch (RuntimeException failure) {
-      LOG.debug("Transient reconcile failure for table {}", envelope.getTableId(), failure);
-      delay = retryDelay(envelope);
+      int attempt = recordTransientFailure(envelope);
+      delay = retryDelay(attempt);
+      LOG.warn(
+          "Transient reconcile failure for table {} in phase {} (attempt={}, retryDelayMs={})",
+          envelope.getTableId(),
+          envelope.getPhase(),
+          attempt,
+          TimeUnit.NANOSECONDS.toMillis(delay),
+          failure);
     } finally {
       activeWorkers.decrementAndGet();
       release(envelope, delay, honorDirty);
     }
   }
 
-  private long retryDelay(TableControlEnvelope envelope) {
+  private int recordTransientFailure(TableControlEnvelope envelope) {
     totalTransientFailures.incrementAndGet();
-    short step = envelope.getBackoffStep();
-    envelope.setBackoffStep(backoff.advance(step));
-    return backoff.delay(step) + randomBelow.applyAsLong(RetryBackoff.MAX_JITTER_NANOS + 1);
+    int failures = envelope.getConsecutiveFailures();
+    int attempt = failures == Integer.MAX_VALUE ? failures : failures + 1;
+    envelope.setConsecutiveFailures(attempt);
+    return attempt;
+  }
+
+  private long retryDelay(int attempt) {
+    return backoff.delay(attempt - 1) + randomBelow.applyAsLong(RetryBackoff.MAX_JITTER_NANOS + 1);
   }
 
   private void release(TableControlEnvelope envelope, long delay, boolean honorDirty) {
@@ -459,7 +526,12 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
   }
 
   public int queuedCount() {
-    return heap.size();
+    heapLock.lock();
+    try {
+      return urgentHeap.size() + normalHeap.size();
+    } finally {
+      heapLock.unlock();
+    }
   }
 
   public int activeWorkerCount() {
@@ -483,8 +555,10 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
     heapLock.lock();
     try {
       closed = true;
-      heap.clear();
+      urgentHeap.clear();
+      normalHeap.clear();
       for (TableControlEnvelope envelope : registry.values()) {
+        envelope.setQueuedUrgent(false);
         int bits;
         do {
           bits = envelope.mailboxState();

@@ -60,6 +60,7 @@ import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionInput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionOutput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonOptimizingEligibility;
 import org.apache.amoro.formats.paimon.optimizing.plan.PaimonOptimizingPlanner;
+import org.apache.amoro.formats.paimon.optimizing.primary.PaimonBucketCompactionUnit;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionExecutorFactory;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionInput;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionOutput;
@@ -72,6 +73,7 @@ import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.process.TableProcessStore;
 import org.apache.amoro.table.TableIdentifier;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.hive.conf.HiveConf;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
@@ -79,15 +81,35 @@ import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.ResolvingFileIO;
+import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.hive.HiveCatalogLoader;
+import org.apache.paimon.hive.HiveCatalogLockContext;
+import org.apache.paimon.hive.HiveCatalogLockFactory;
+import org.apache.paimon.hive.SerializableHiveConf;
+import org.apache.paimon.jdbc.JdbcCatalogLoader;
+import org.apache.paimon.jdbc.JdbcCatalogLockContext;
+import org.apache.paimon.jdbc.JdbcCatalogLockFactory;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.privilege.AllGrantedPrivilegeChecker;
+import org.apache.paimon.privilege.FileBasedPrivilegeManagerLoader;
+import org.apache.paimon.privilege.PrivilegeCheckerImpl;
+import org.apache.paimon.privilege.PrivilegeType;
+import org.apache.paimon.privilege.PrivilegedCatalogLoader;
+import org.apache.paimon.privilege.PrivilegedFileStoreTable;
+import org.apache.paimon.rest.RESTCatalogLoader;
 import org.apache.paimon.rest.RESTToken;
 import org.apache.paimon.rest.RESTTokenFileIO;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.AppendOnlyFileStoreTable;
+import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.ExpireSnapshots;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
@@ -721,6 +743,141 @@ public class TestPaimonControlPlaneAdapters {
     combined.close();
   }
 
+  @Test
+  void hiveCatalogAndWrappedTablesRoundTripThroughAllowlist(@TempDir Path warehouse)
+      throws Exception {
+    PaimonTaskRecoveryCodecProvider provider = new PaimonTaskRecoveryCodecProvider();
+    TaskRecoveryCodec appendCodec =
+        provider.codecsByExecutorFactory().get(PaimonCompactionExecutorFactory.class.getName());
+    TaskRecoveryCodec pkCodec =
+        provider
+            .codecsByExecutorFactory()
+            .get(PaimonPrimaryKeyCompactionExecutorFactory.class.getName());
+    assertNotNull(appendCodec);
+    assertNotNull(pkCodec);
+
+    PaimonTable basePk = createPrimaryKeyTable(warehouse, "pk_hive_allowlist");
+    FileStoreTable storeTable = (FileStoreTable) basePk.originalTable();
+    String warehouseUri = warehouse.toUri().toString();
+    Map<String, String> singleProp =
+        Collections.singletonMap(CatalogOptions.WAREHOUSE.key(), warehouseUri);
+    Options ioOptions = Options.fromMap(singleProp);
+    CatalogContext ioContext = CatalogContext.create(ioOptions, new Configuration());
+    FileIO fileIO = new LocalFileIO();
+    HiveConf hiveConf = new HiveConf();
+    hiveConf.set("hive.metastore.uris", "thrift://127.0.0.1:9083");
+    String clientClass = "org.apache.hadoop.hive.metastore.HiveMetaStoreClient";
+    HiveCatalogLoader hiveCatalogLoader =
+        new HiveCatalogLoader(
+            fileIO, new SerializableHiveConf(hiveConf), clientClass, ioContext, warehouseUri);
+    HiveCatalogLockContext hiveLockContext =
+        new HiveCatalogLockContext(new SerializableHiveConf(hiveConf), clientClass, ioOptions);
+    CatalogEnvironment hiveEnv =
+        new CatalogEnvironment(
+            Identifier.create("db1", "pk_hive_allowlist"),
+            "uuid-hive-pk",
+            hiveCatalogLoader,
+            new HiveCatalogLockFactory(),
+            hiveLockContext,
+            ioContext,
+            false,
+            false);
+    FileStoreTable hiveBackedPk =
+        FileStoreTableFactory.create(
+            fileIO, storeTable.location(), storeTable.schema(), new Options(), hiveEnv);
+    FileStoreTable fallbackTable = new FallbackReadFileStoreTable(hiveBackedPk, hiveBackedPk, true);
+    FileStoreTable privilegedFallback =
+        PrivilegedFileStoreTable.wrap(
+            fallbackTable,
+            new PrivilegeCheckerImpl(
+                "alice",
+                Collections.singletonMap(
+                    "db1.pk_hive_allowlist", Collections.singleton(PrivilegeType.SELECT))),
+            Identifier.create("db1", "pk_hive_allowlist"));
+
+    // Single-entry catalogProperties exercises Guava32 SingletonImmutableBiMap ->
+    // ImmutableBiMap$SerializedForm.
+    PaimonTable wrappedPkTable =
+        new PaimonTable(
+            TableIdentifier.of("hive_paimon", "db1", "pk_hive_allowlist"),
+            privilegedFallback,
+            singleProp);
+    PaimonPrimaryKeyCompactionInput pkInput =
+        new PaimonPrimaryKeyCompactionInput(
+            wrappedPkTable,
+            Collections.singletonList(
+                new PaimonBucketCompactionUnit(new byte[] {1, 2}, 0, 2L, 1L, 128L, 10L, 1000L)),
+            OptimizingType.MINOR,
+            false,
+            1L,
+            "hive-commit-user",
+            42L);
+    PaimonPrimaryKeyCompactionInput restored =
+        (PaimonPrimaryKeyCompactionInput) assertAllSerializedClassesAllowed(pkCodec, pkInput);
+    assertEquals("hive-commit-user", restored.getCommitUser());
+    assertEquals(42L, restored.getCommitIdentifier());
+    PrivilegedFileStoreTable restoredPk =
+        (PrivilegedFileStoreTable) restored.getTable().originalTable();
+    FallbackReadFileStoreTable restoredFallback = (FallbackReadFileStoreTable) restoredPk.wrapped();
+    CatalogEnvironment restoredEnv = restoredFallback.wrapped().catalogEnvironment();
+    assertTrue(restoredEnv.catalogLoader() instanceof HiveCatalogLoader);
+    assertHiveMetastoreUri(restoredEnv);
+
+    String appendName = "append_hive_allowlist";
+    Identifier appendId = Identifier.create("db1", appendName);
+    FileStoreTable baseAppend =
+        (FileStoreTable) createAppendTable(warehouse, appendName).originalTable();
+    PrivilegedCatalogLoader privilegedCatalogLoader =
+        new PrivilegedCatalogLoader(
+            hiveCatalogLoader,
+            new FileBasedPrivilegeManagerLoader(
+                warehouseUri, fileIO, "test-user", "test-password"));
+    CatalogEnvironment appendEnv =
+        new CatalogEnvironment(
+            appendId,
+            "uuid-hive-append",
+            privilegedCatalogLoader,
+            new HiveCatalogLockFactory(),
+            hiveLockContext,
+            ioContext,
+            false,
+            false);
+    FileStoreTable hiveBackedAppend =
+        FileStoreTableFactory.create(
+            fileIO, baseAppend.location(), baseAppend.schema(), new Options(), appendEnv);
+    PaimonTable wrappedAppendTable =
+        new PaimonTable(
+            TableIdentifier.of("hive_paimon", "db1", appendName),
+            PrivilegedFileStoreTable.wrap(
+                hiveBackedAppend, new AllGrantedPrivilegeChecker(), appendId),
+            singleProp);
+    PaimonCompactionInput appendInput =
+        new PaimonCompactionInput(
+            wrappedAppendTable, new byte[] {1, 2}, 1, "hive-append-user", "", 1L, 43L);
+    PaimonCompactionInput restoredAppend =
+        (PaimonCompactionInput) assertAllSerializedClassesAllowed(appendCodec, appendInput);
+    PrivilegedFileStoreTable restoredAppendTable =
+        (PrivilegedFileStoreTable) restoredAppend.getTable().originalTable();
+    assertTrue(restoredAppendTable.wrapped() instanceof AppendOnlyFileStoreTable);
+    assertTrue(
+        restoredAppendTable.catalogEnvironment().catalogLoader()
+            instanceof PrivilegedCatalogLoader);
+    assertHiveMetastoreUri(restoredAppendTable.catalogEnvironment());
+
+    assertAllSerializedClassesAllowed(
+        appendCodec, new JdbcCatalogLoader(fileIO, "jdbc-test", ioContext, warehouseUri));
+    assertAllSerializedClassesAllowed(
+        appendCodec, new JdbcCatalogLockContext("jdbc-test", ioOptions));
+    assertAllSerializedClassesAllowed(appendCodec, new JdbcCatalogLockFactory());
+    assertAllSerializedClassesAllowed(appendCodec, new RESTCatalogLoader(ioContext));
+  }
+
+  private static void assertHiveMetastoreUri(CatalogEnvironment environment) {
+    HiveCatalogLockContext lockContext = (HiveCatalogLockContext) environment.lockContext();
+    assertEquals(
+        "thrift://127.0.0.1:9083", lockContext.hiveConf().conf().get("hive.metastore.uris"));
+  }
+
   @FunctionalInterface
   private interface ThrowingSupplier {
     Object get() throws Exception;
@@ -736,7 +893,7 @@ public class TestPaimonControlPlaneAdapters {
     assertAllSerializedClassesAllowed(codec, supplier.get());
   }
 
-  private static void assertAllSerializedClassesAllowed(TaskRecoveryCodec codec, Object payload)
+  private static Object assertAllSerializedClassesAllowed(TaskRecoveryCodec codec, Object payload)
       throws Exception {
     ByteArrayOutputStream bos = new ByteArrayOutputStream();
     try (GZIPOutputStream gzip = new GZIPOutputStream(bos);
@@ -744,6 +901,7 @@ public class TestPaimonControlPlaneAdapters {
       oos.writeObject(payload);
     }
     List<String> disallowed = new ArrayList<>();
+    Object decoded;
     try (GZIPInputStream gunzip = new GZIPInputStream(new ByteArrayInputStream(bos.toByteArray()));
         ObjectInputStream ois =
             new ObjectInputStream(gunzip) {
@@ -757,11 +915,13 @@ public class TestPaimonControlPlaneAdapters {
                 return super.resolveClass(desc);
               }
             }) {
-      assertNotNull(ois.readObject());
+      decoded = ois.readObject();
     }
     assertTrue(
         disallowed.isEmpty(),
         "Missing serialized classes from TaskRecoveryCodec allowlist: " + disallowed);
+    assertNotNull(decoded);
+    return decoded;
   }
 
   private static void assertRejectsDisallowedPayload(TaskRecoveryCodec codec, Object payload)

@@ -246,7 +246,9 @@ public class FullCompactionCompletion extends PersistentBase {
           state.setStateVersion(state.getStateVersion() + 1);
           checkpoint.accept("state");
           int previous = meta.getStatusCode();
-          meta.setStatusCode(OptimizingStatus.IDLE.getCode());
+          if (previous != OptimizingStatus.IDLE.getCode()) {
+            meta.setStatusCode(OptimizingStatus.IDLE.getCode());
+          }
           meta.getTableSummary().setPendingFileCount(0);
           meta.getTableSummary().setPendingFileSize(0L);
           require(

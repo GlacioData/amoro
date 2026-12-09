@@ -26,13 +26,42 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import org.apache.amoro.TableFormat;
 import org.apache.amoro.controlplane.spi.TaskRecoveryCodec;
 import org.apache.amoro.controlplane.spi.TaskRecoveryCodecProvider;
+import org.apache.amoro.formats.paimon.PaimonCatalogFactory;
+import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.controlplane.PaimonTaskRecoveryCodecProvider;
+import org.apache.amoro.formats.paimon.optimizing.primary.PaimonBucketCompactionUnit;
+import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionExecutorFactory;
+import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionInput;
 import org.apache.amoro.optimizing.BaseOptimizingInput;
+import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TaskMetricsSummary;
 import org.apache.amoro.process.StagedTaskDescriptor;
+import org.apache.amoro.table.TableIdentifier;
 import org.apache.amoro.utils.SerializationUtil;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.hive.conf.HiveConf;
+import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.hive.HiveCatalogLoader;
+import org.apache.paimon.hive.HiveCatalogLockContext;
+import org.apache.paimon.hive.HiveCatalogLockFactory;
+import org.apache.paimon.hive.SerializableHiveConf;
+import org.apache.paimon.options.CatalogOptions;
+import org.apache.paimon.options.Options;
+import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.CatalogEnvironment;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
@@ -50,8 +79,10 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Collections;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -156,6 +187,102 @@ public class TestOptimizingPayloadCodecSecurity {
             MIB,
             names::contains);
     assertEquals(12, array[0][0].number);
+  }
+
+  @Test
+  void roundTripsHiveBackedPaimonPrimaryKeyInputThroughSpiAndFailsWithoutSerializableHiveConf(
+      @TempDir Path warehouse) throws Exception {
+    Map<String, String> catalogProps =
+        Collections.singletonMap(CatalogOptions.WAREHOUSE.key(), warehouse.toUri().toString());
+    Identifier identifier = Identifier.create("db1", "pk_hive_table");
+    FileStoreTable storeTable;
+    try (Catalog catalog = PaimonCatalogFactory.paimonCatalog(catalogProps, new Configuration())) {
+      catalog.createDatabase("db1", true);
+      catalog.createTable(
+          identifier,
+          Schema.newBuilder()
+              .column("id", DataTypes.INT())
+              .column("name", DataTypes.STRING())
+              .primaryKey("id")
+              .option("bucket", "1")
+              .build(),
+          true);
+      storeTable = (FileStoreTable) catalog.getTable(identifier);
+    }
+
+    Options ioOptions = Options.fromMap(catalogProps);
+    CatalogContext ioContext = CatalogContext.create(ioOptions, new Configuration());
+    FileIO fileIO = new LocalFileIO();
+    HiveConf hiveConf = new HiveConf();
+    hiveConf.set("hive.metastore.uris", "thrift://127.0.0.1:9083");
+    String clientClass = "org.apache.hadoop.hive.metastore.HiveMetaStoreClient";
+    HiveCatalogLoader hiveCatalogLoader =
+        new HiveCatalogLoader(
+            fileIO,
+            new SerializableHiveConf(hiveConf),
+            clientClass,
+            ioContext,
+            warehouse.toUri().toString());
+    HiveCatalogLockContext hiveLockContext =
+        new HiveCatalogLockContext(new SerializableHiveConf(hiveConf), clientClass, ioOptions);
+    CatalogEnvironment hiveEnv =
+        new CatalogEnvironment(
+            identifier,
+            "uuid-hive-test",
+            hiveCatalogLoader,
+            new HiveCatalogLockFactory(),
+            hiveLockContext,
+            ioContext,
+            false,
+            false);
+    FileStoreTable hiveBacked =
+        FileStoreTableFactory.create(
+            fileIO, storeTable.location(), storeTable.schema(), new Options(), hiveEnv);
+    FallbackReadFileStoreTable fallback =
+        new FallbackReadFileStoreTable(hiveBacked, hiveBacked, true);
+    PaimonTable paimonTable =
+        new PaimonTable(
+            TableIdentifier.of("hive_cat", "db1", "pk_hive_table"), fallback, catalogProps);
+    PaimonPrimaryKeyCompactionInput input =
+        new PaimonPrimaryKeyCompactionInput(
+            paimonTable,
+            Collections.singletonList(
+                new PaimonBucketCompactionUnit(new byte[] {1, 2}, 0, 3L, 2L, 512L, 20L, 1000L)),
+            OptimizingType.MINOR,
+            false,
+            7L,
+            "hive-commit-user",
+            99L);
+
+    byte[] encoded = OptimizingPayloadCodec.encode(input);
+    PaimonPrimaryKeyCompactionInput decoded = OptimizingPayloadCodec.decode(encoded);
+    assertEquals("hive-commit-user", decoded.getCommitUser());
+    assertEquals(99L, decoded.getCommitIdentifier());
+    assertEquals(TableFormat.PAIMON, decoded.getTable().format());
+    assertTrue(decoded.getTable().originalTable() instanceof FallbackReadFileStoreTable);
+    FallbackReadFileStoreTable decodedFallback =
+        (FallbackReadFileStoreTable) decoded.getTable().originalTable();
+    CatalogEnvironment decodedEnv = decodedFallback.wrapped().catalogEnvironment();
+    assertTrue(decodedEnv.catalogLoader() instanceof HiveCatalogLoader);
+    HiveCatalogLockContext decodedLock = (HiveCatalogLockContext) decodedEnv.lockContext();
+    assertEquals(
+        "thrift://127.0.0.1:9083", decodedLock.hiveConf().conf().get("hive.metastore.uris"));
+
+    TaskRecoveryCodec pkCodec =
+        new PaimonTaskRecoveryCodecProvider()
+            .codecsByExecutorFactory()
+            .get(PaimonPrimaryKeyCompactionExecutorFactory.class.getName());
+    InvalidClassException missingHiveConf =
+        assertThrows(
+            InvalidClassException.class,
+            () ->
+                OptimizingPayloadCodec.decode(
+                    encoded,
+                    OptimizingPayloadCodec.defaultMaxUncompressedBytes(),
+                    name ->
+                        !SerializableHiveConf.class.getName().equals(name)
+                            && pkCodec.isClassAllowed(name)));
+    assertEquals(SerializableHiveConf.class.getName(), missingHiveConf.classname);
   }
 
   @Test

@@ -479,7 +479,7 @@ class TestControlPlaneChaosTlaRegression {
       await(() -> scheduler.totalTransientFailures() == 1 && scheduler.queuedCount() == 1);
       assertEquals(ControlPhase.PLANNING, envelope.getPhase());
       assertEquals(processId, envelope.getActiveProcessId());
-      assertEquals(1, envelope.getBackoffStep());
+      assertEquals(1, envelope.getConsecutiveFailures());
       assertFalse(envelope.isDetached());
       assertEquals(1, scheduler.envelopeCount());
       assertEquals(0, plans.get());
@@ -496,7 +496,7 @@ class TestControlPlaneChaosTlaRegression {
       await(() -> ring.readyTaskCount() == 1);
       assertEquals(ControlPhase.EXECUTING, envelope.getPhase());
       assertEquals(1, plans.get());
-      assertEquals(0, envelope.getBackoffStep());
+      assertEquals(0, envelope.getConsecutiveFailures());
 
       TaskRuntime<?> task = ring.pollTask(GROUP, null, "tla06-opt", 0, transitions::scheduleTask);
       assertNotNull(task);

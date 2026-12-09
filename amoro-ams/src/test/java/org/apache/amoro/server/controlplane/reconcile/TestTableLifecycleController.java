@@ -46,6 +46,7 @@ import org.apache.amoro.controlplane.spi.ActionDescriptor;
 import org.apache.amoro.controlplane.spi.ActionEvalContext;
 import org.apache.amoro.controlplane.spi.ActionPlanContext;
 import org.apache.amoro.controlplane.spi.ActionUrgency;
+import org.apache.amoro.controlplane.spi.CapabilityTag;
 import org.apache.amoro.controlplane.spi.CommitPublicationProbe.ProbeOutcome;
 import org.apache.amoro.controlplane.spi.CommitReceipt;
 import org.apache.amoro.controlplane.spi.ExecutionMode;
@@ -58,6 +59,7 @@ import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.controlplane.spi.VersionPin;
 import org.apache.amoro.exception.PersistenceException;
 import org.apache.amoro.optimizing.FormatTableAnalysis;
+import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.RewriteFilesInput;
 import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
@@ -68,10 +70,12 @@ import org.apache.amoro.process.ProcessStatusInfo;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.server.controlplane.ControlPlaneDerbyFixture;
 import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator;
+import org.apache.amoro.server.controlplane.commit.FencedTableTransaction;
 import org.apache.amoro.server.controlplane.dispatch.ReadyProcessRing;
 import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
 import org.apache.amoro.server.controlplane.envelope.ControlPhase;
 import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
+import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcess;
 import org.apache.amoro.server.controlplane.optimizing.ManagedProcessFinalizer;
 import org.apache.amoro.server.controlplane.optimizing.ManagedReadyProcessRing;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
@@ -87,6 +91,7 @@ import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker
 import org.apache.amoro.server.controlplane.scheduler.BoundedAsyncStagePools;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler.ReconcileResult;
+import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.NestedSqlSession;
 import org.apache.amoro.server.persistence.SqlSessionFactoryProvider;
@@ -1082,6 +1087,80 @@ class TestTableLifecycleController {
     } finally {
       managedGroup.close();
     }
+  }
+
+  @Test
+  void updatesStatusCodeUpdateTimeOnlyWhenProjectedStatusChanges() {
+    ServerTableIdentifier statusId =
+        derby.createTable("status-update-time-projection", TableFormat.PAIMON, EPOCH);
+    long olderTime = 1_234_567L;
+    TableRuntimeMeta initial =
+        derby.read(TableRuntimeMapper.class, mapper -> mapper.selectRuntime(statusId.getId()));
+    initial.setStatusCode(OptimizingStatus.PENDING.getCode());
+    initial.setStatusCodeUpdateTime(olderTime);
+    derby.write(
+        TableRuntimeMapper.class,
+        mapper ->
+            assertEquals(
+                1, mapper.updateRuntimeIfVersion(initial, EPOCH, initial.getStateVersion())));
+
+    TableRuntimeMeta seeded =
+        derby.read(TableRuntimeMapper.class, mapper -> mapper.selectRuntime(statusId.getId()));
+    assertEquals(olderTime, seeded.getStatusCodeUpdateTime());
+
+    List<StateKey<?>> requiredStates = new ArrayList<>(DefaultTableRuntime.REQUIRED_STATES);
+    requiredStates.add(DefaultTableRuntime.DEFAULT_PENDING_INPUT_KEY);
+    DefaultTableRuntimeStore runtimeStore =
+        new DefaultTableRuntimeStore(statusId, seeded, requiredStates, Collections.emptyList());
+
+    TableControlEnvelope statusEnvelope = new TableControlEnvelope(statusId.getId(), (byte) 1);
+    statusEnvelope.setShardEpoch(EPOCH);
+    statusEnvelope.setGroupName("group");
+    statusEnvelope.bindRuntimeProjection(runtimeStore::publishControlProjection);
+
+    statusEnvelope.updatePlanningSummary(7, 4096L, System.currentTimeMillis());
+    FencedTableTransaction tx = new FencedTableTransaction();
+    tx.execute(
+        statusId.getId(),
+        EPOCH,
+        session -> {
+          TableTransitions.projectManagedIdle(
+              session, statusId.getId(), 0L, EPOCH, 1, statusEnvelope);
+          return null;
+        });
+
+    TableRuntimeMeta afterSummaryOnly =
+        derby.read(TableRuntimeMapper.class, mapper -> mapper.selectRuntime(statusId.getId()));
+    assertEquals(OptimizingStatus.PENDING.getCode(), afterSummaryOnly.getStatusCode());
+    assertEquals(7, afterSummaryOnly.getTableSummary().getPendingFileCount());
+    assertEquals(4096L, afterSummaryOnly.getTableSummary().getPendingFileSize());
+    assertEquals(olderTime, afterSummaryOnly.getStatusCodeUpdateTime());
+    assertEquals(olderTime, runtimeStore.getStatusCodeUpdateTime());
+
+    ManagedOptimizingProcess managedProcess = mock(ManagedOptimizingProcess.class);
+    when(managedProcess.getEnvelope()).thenReturn(statusEnvelope);
+    when(managedProcess.getProcessId()).thenReturn(processId);
+    when(managedProcess.getShardEpoch()).thenReturn(EPOCH);
+    when(managedProcess.getSpecGeneration()).thenReturn(statusEnvelope.getSpecGeneration());
+    when(managedProcess.getActionClass()).thenReturn(TableActionClass.REWRITE_DATA);
+    when(managedProcess.getOptimizingType()).thenReturn(OptimizingType.MINOR);
+    when(managedProcess.getCapabilityTag()).thenReturn(CapabilityTag.CPU_GENERAL);
+
+    tx.execute(
+        statusId.getId(),
+        EPOCH,
+        session -> {
+          TableTransitions.writeManagedPhase(
+              session, managedProcess, ControlPhase.COMMITTING, false, null);
+          return null;
+        });
+
+    TableRuntimeMeta afterCommitStatus =
+        derby.read(TableRuntimeMapper.class, mapper -> mapper.selectRuntime(statusId.getId()));
+    assertEquals(OptimizingStatus.COMMITTING.getCode(), afterCommitStatus.getStatusCode());
+    assertTrue(afterCommitStatus.getStatusCodeUpdateTime() > olderTime);
+    assertEquals(
+        afterCommitStatus.getStatusCodeUpdateTime(), runtimeStore.getStatusCodeUpdateTime());
   }
 
   private static TableAnalysisKey idleAnalysisKey(ServerTableIdentifier id, long snapshotId) {

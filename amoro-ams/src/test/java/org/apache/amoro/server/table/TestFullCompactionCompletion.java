@@ -126,6 +126,30 @@ class TestFullCompactionCompletion extends PersistentBase {
         2L, getAs(TableRuntimeMapper.class, m -> m.selectRuntime(id.getId())).getStateVersion());
   }
 
+  @Test
+  void replanPreservesTransitionTimeWhenRuntimeIsAlreadyIdle() {
+    create();
+    long lastStatusChange = 1_234_567L;
+    doAs(
+        TableRuntimeMapper.class,
+        mapper -> {
+          TableRuntimeMeta meta = mapper.selectRuntime(id.getId());
+          meta.setStatusCodeWithUpdateTime(OptimizingStatus.IDLE.getCode(), lastStatusChange);
+          assertEquals(
+              1, mapper.updateRuntimeIfVersion(meta, meta.getShardEpoch(), meta.getStateVersion()));
+        });
+
+    new FullCompactionCompletion()
+        .complete(store, processId, FullCompactionCompletion.Decision.replan(1000L, true), null);
+
+    TableRuntimeMeta meta =
+        getAs(TableRuntimeMapper.class, mapper -> mapper.selectRuntime(id.getId()));
+    assertEquals(OptimizingStatus.IDLE.getCode(), meta.getStatusCode());
+    assertEquals(0, meta.getTableSummary().getPendingFileCount());
+    assertEquals(lastStatusChange, meta.getStatusCodeUpdateTime());
+    assertEquals(lastStatusChange, store.getStatusCodeUpdateTime());
+  }
+
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.EnumSource(
       value = ProcessStatus.class,

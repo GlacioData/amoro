@@ -40,8 +40,7 @@ public class TableRuntimeMeta {
     TableRuntimeMeta meta = new TableRuntimeMeta();
     meta.setTableId(this.tableId);
     meta.setGroupName(this.groupName);
-    meta.setStatusCode(this.statusCode);
-    meta.setStatusCodeUpdateTime(this.statusCodeUpdateTime);
+    meta.setStatusCodeWithUpdateTime(this.statusCode, this.statusCodeUpdateTime);
     meta.setTableConfig(Maps.newHashMap(this.tableConfig));
     meta.setTableSummary(this.tableSummary.copy());
     meta.setBucketId(this.bucketId);
@@ -103,8 +102,13 @@ public class TableRuntimeMeta {
   }
 
   public void setStatusCode(Integer statusCode) {
+    setStatusCodeWithUpdateTime(statusCode, System.currentTimeMillis());
+  }
+
+  /** Copies a status together with its persisted transition time. */
+  public void setStatusCodeWithUpdateTime(Integer statusCode, long statusCodeUpdateTime) {
     this.statusCode = statusCode;
-    this.statusCodeUpdateTime = System.currentTimeMillis();
+    this.statusCodeUpdateTime = statusCodeUpdateTime;
   }
 
   public void setStatusCodeUpdateTime(long statusCodeUpdateTime) {

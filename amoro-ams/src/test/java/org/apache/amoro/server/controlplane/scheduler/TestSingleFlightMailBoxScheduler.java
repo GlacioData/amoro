@@ -27,9 +27,18 @@ import org.apache.amoro.controlplane.ControlFailure;
 import org.apache.amoro.controlplane.Either;
 import org.apache.amoro.controlplane.TerminalState;
 import org.apache.amoro.controlplane.TransitionResult;
+import org.apache.amoro.server.controlplane.envelope.ControlPhase;
 import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler.ReconcileResult;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -225,7 +234,7 @@ class TestSingleFlightMailBoxScheduler {
       for (int i = 0; i < delays.length; i++) {
         if (i == 9) {
           flush(scheduler, invoked, -20L);
-          assertEquals(0, table.getBackoffStep());
+          assertEquals(0, table.getConsecutiveFailures());
           assertEquals(0, scheduler.queuedCount());
           assertTrue(scheduler.wakeUp(table, 0));
         }
@@ -365,13 +374,365 @@ class TestSingleFlightMailBoxScheduler {
     }
   }
 
+  @Test
+  void urgentCommitAndDrainPhasesPreemptOverdueNormalEnvelopes() {
+    AtomicLong now = new AtomicLong(TimeUnit.SECONDS.toNanos(100));
+    CountDownLatch blockerEntered = new CountDownLatch(1);
+    CountDownLatch releaseBlocker = new CountDownLatch(1);
+    BlockingQueue<Long> order = new LinkedBlockingQueue<>();
+
+    TableControlEnvelope blocker = table(1);
+    TableControlEnvelope idle = table(2);
+    TableControlEnvelope evaluating = table(3);
+    evaluating.setPhase(ControlPhase.EVALUATING);
+    TableControlEnvelope planning = table(4);
+    planning.setPhase(ControlPhase.PLANNING);
+    TableControlEnvelope executing = table(5);
+    executing.setPhase(ControlPhase.EXECUTING);
+
+    TableControlEnvelope committing = table(6);
+    committing.setPhase(ControlPhase.COMMITTING);
+    TableControlEnvelope reconcilingCommit = table(7);
+    reconcilingCommit.setPhase(ControlPhase.RECONCILING_COMMIT);
+    TableControlEnvelope draining = table(8);
+    draining.setPhase(ControlPhase.DRAINING);
+
+    try (SingleFlightMailBoxScheduler scheduler =
+        new SingleFlightMailBoxScheduler(
+            1,
+            current -> {
+              order.add(current.getTableId());
+              if (current == blocker) {
+                blockerEntered.countDown();
+                await(releaseBlocker);
+              }
+              return IDLE;
+            },
+            now::get,
+            new long[] {TimeUnit.SECONDS.toNanos(1)})) {
+      assertTrue(scheduler.register(blocker));
+      assertTrue(scheduler.wakeUp(blocker, 0));
+      await(blockerEntered);
+      assertEquals(1L, take(order));
+
+      // Queue overdue normal tables first, then urgent tables after advancing the clock slightly
+      // so the urgent items have strictly newer (still due) deadlines than the normal backlog.
+      for (TableControlEnvelope normal : Arrays.asList(idle, evaluating, planning, executing)) {
+        assertTrue(scheduler.register(normal));
+        assertTrue(scheduler.wakeUp(normal, 0));
+      }
+      now.addAndGet(TimeUnit.MILLISECONDS.toNanos(50));
+      for (TableControlEnvelope urgent : Arrays.asList(draining, reconcilingCommit, committing)) {
+        assertTrue(scheduler.register(urgent));
+        assertTrue(scheduler.wakeUp(urgent, 0));
+      }
+      assertEquals(7, scheduler.queuedCount());
+
+      releaseBlocker.countDown();
+
+      List<Long> firstThree = Arrays.asList(take(order), take(order), take(order));
+      assertEquals(Arrays.asList(6L, 7L, 8L), firstThree);
+      List<Long> remainingFour = Arrays.asList(take(order), take(order), take(order), take(order));
+      assertEquals(Arrays.asList(2L, 3L, 4L, 5L), remainingFour);
+      assertEquals(0, scheduler.queuedCount());
+    } finally {
+      releaseBlocker.countDown();
+    }
+  }
+
+  @Test
+  void movesQueuedEnvelopesBetweenTiersWithoutDelayingThem() {
+    AtomicLong now = new AtomicLong(TimeUnit.SECONDS.toNanos(100));
+    CountDownLatch blockerEntered = new CountDownLatch(1);
+    CountDownLatch releaseBlocker = new CountDownLatch(1);
+    BlockingQueue<Long> order = new LinkedBlockingQueue<>();
+
+    TableControlEnvelope blocker = table(1);
+    TableControlEnvelope normalOverdue = table(2);
+    TableControlEnvelope promoted = table(3);
+    promoted.setPhase(ControlPhase.EXECUTING);
+    TableControlEnvelope demoted = table(4);
+    demoted.setPhase(ControlPhase.RECONCILING_COMMIT);
+
+    try (SingleFlightMailBoxScheduler scheduler =
+        new SingleFlightMailBoxScheduler(
+            1,
+            current -> {
+              order.add(current.getTableId());
+              if (current == blocker) {
+                blockerEntered.countDown();
+                await(releaseBlocker);
+              }
+              return IDLE;
+            },
+            now::get,
+            new long[] {TimeUnit.SECONDS.toNanos(1)})) {
+      assertTrue(scheduler.register(blocker));
+      assertTrue(scheduler.wakeUp(blocker, 0));
+      await(blockerEntered);
+      assertEquals(1L, take(order));
+
+      assertTrue(scheduler.register(normalOverdue));
+      assertTrue(scheduler.wakeUp(normalOverdue, 0));
+
+      // Initially queued in normalHeap with a 60s patrol delay.
+      assertTrue(scheduler.register(promoted));
+      assertTrue(scheduler.wakeUp(promoted, TimeUnit.SECONDS.toNanos(60)));
+      assertEquals(2, scheduler.queuedCount());
+      assertFalse(promoted.isQueuedUrgent());
+
+      // Phase advances to COMMITTING while queued; wakeUp must move it to urgentHeap cleanly.
+      now.addAndGet(TimeUnit.MILLISECONDS.toNanos(10));
+      promoted.setPhase(ControlPhase.COMMITTING);
+      assertTrue(scheduler.wakeUp(promoted, 0));
+      assertTrue(promoted.isQueuedUrgent());
+      assertEquals(2, scheduler.queuedCount());
+
+      assertTrue(scheduler.register(demoted));
+      assertTrue(scheduler.wakeUp(demoted, 0));
+      long originalDeadline = demoted.getNextDesiredNanos();
+      demoted.setPhase(ControlPhase.IDLE);
+      assertTrue(scheduler.wakeUp(demoted, TimeUnit.MINUTES.toNanos(1)));
+      assertFalse(demoted.isQueuedUrgent());
+      assertEquals(originalDeadline, demoted.getNextDesiredNanos());
+      assertEquals(3, scheduler.queuedCount());
+
+      releaseBlocker.countDown();
+      assertEquals(3L, take(order));
+      assertEquals(2L, take(order));
+      assertEquals(4L, take(order));
+      assertEquals(0, scheduler.queuedCount());
+    } finally {
+      releaseBlocker.countDown();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void wakesTimedWorkerWhenUrgentHeadBecomesDueAtSameDeadline(boolean promote) {
+    AtomicLong now = new AtomicLong(Long.MAX_VALUE - 5);
+    long delay = TimeUnit.HOURS.toNanos(1);
+    CountDownLatch workerReadClock = new CountDownLatch(1);
+    Thread testThread = Thread.currentThread();
+    BlockingQueue<Long> order = new LinkedBlockingQueue<>();
+    TableControlEnvelope normal = table(1);
+    TableControlEnvelope urgent = table(2);
+
+    try (SingleFlightMailBoxScheduler scheduler =
+        new SingleFlightMailBoxScheduler(
+            1,
+            current -> {
+              order.add(current.getTableId());
+              return IDLE;
+            },
+            () -> {
+              long sampled = now.get();
+              if (Thread.currentThread() != testThread) {
+                workerReadClock.countDown();
+              }
+              return sampled;
+            },
+            new long[] {delay})) {
+      assertTrue(scheduler.register(normal));
+      assertTrue(scheduler.register(urgent));
+      assertTrue(scheduler.wakeUp(normal, delay));
+      if (promote) {
+        assertTrue(scheduler.wakeUp(urgent, 2 * delay));
+      }
+      await(workerReadClock);
+      // The worker sampled the previous time while holding heapLock. Only the urgent wakeup
+      // signals it after the clock advances to the equal deadline.
+      now.addAndGet(delay);
+      urgent.setPhase(ControlPhase.COMMITTING);
+      assertTrue(scheduler.wakeUp(urgent, 0));
+
+      assertEquals(2L, take(order));
+      assertEquals(1L, take(order));
+    }
+  }
+
+  @Test
+  void detachAndCloseCleanBothUrgentAndNormalHeaps() {
+    AtomicLong now = new AtomicLong();
+    long future = TimeUnit.HOURS.toNanos(1);
+    TableControlEnvelope urgentCommit = table(1);
+    urgentCommit.setPhase(ControlPhase.COMMITTING);
+    TableControlEnvelope urgentDrain = table(2);
+    urgentDrain.setPhase(ControlPhase.DRAINING);
+    TableControlEnvelope normalIdle = table(3);
+    TableControlEnvelope normalExec = table(4);
+    normalExec.setPhase(ControlPhase.EXECUTING);
+
+    SingleFlightMailBoxScheduler scheduler =
+        new SingleFlightMailBoxScheduler(1, envelope -> IDLE, now::get, new long[] {future});
+    try {
+      for (TableControlEnvelope env :
+          Arrays.asList(urgentCommit, urgentDrain, normalIdle, normalExec)) {
+        assertTrue(scheduler.register(env));
+        assertTrue(scheduler.wakeUp(env, future));
+      }
+      assertEquals(4, scheduler.queuedCount());
+      assertTrue(scheduler.detach(1));
+      assertTrue(scheduler.detach(3));
+      assertEquals(2, scheduler.queuedCount());
+      assertTrue(urgentCommit.isDetached());
+      assertTrue(normalIdle.isDetached());
+      assertFalse(urgentCommit.isQueuedUrgent());
+      assertFalse(scheduler.wakeUp(urgentCommit, 0));
+      assertFalse(scheduler.wakeUp(normalIdle, 0));
+    } finally {
+      scheduler.close();
+    }
+    assertEquals(0, scheduler.queuedCount());
+    assertEquals(0, scheduler.envelopeCount());
+    assertTrue(urgentDrain.isDetached());
+    assertTrue(normalExec.isDetached());
+    assertFalse(urgentDrain.isQueuedUrgent());
+  }
+
+  @Test
+  void logsWarnForReconcileStepPersistentRetriesAndRuntimeExceptions() {
+    AtomicLong now = new AtomicLong();
+    AtomicInteger calls = new AtomicInteger();
+    BlockingQueue<Long> invoked = new LinkedBlockingQueue<>();
+    TableControlEnvelope table = table(77);
+    table.setPhase(ControlPhase.COMMITTING);
+
+    Logger backend = (Logger) LogManager.getLogger(SingleFlightMailBoxScheduler.class);
+    Level previousLevel = backend.getLevel();
+    List<LogEvent> captured = new ArrayList<>();
+    AbstractAppender appender =
+        new AbstractAppender("scheduler-warn-capture", null, null, false, Property.EMPTY_ARRAY) {
+          @Override
+          public void append(LogEvent event) {
+            synchronized (captured) {
+              captured.add(event.toImmutable());
+            }
+          }
+        };
+    appender.start();
+    backend.addAppender(appender);
+    backend.setLevel(Level.DEBUG);
+    long retryDelay = TimeUnit.SECONDS.toNanos(1);
+    try (SingleFlightMailBoxScheduler scheduler =
+        new SingleFlightMailBoxScheduler(
+            1,
+            current -> {
+              invoked.add(current.getTableId());
+              if (current != table) {
+                return IDLE;
+              }
+              switch (calls.incrementAndGet()) {
+                case 1:
+                  return Either.left(
+                      ControlFailure.recoverable(
+                          "reconcile-step",
+                          "Retry lifecycle transition",
+                          new IllegalStateException("deserialization failure")));
+                case 2:
+                  return IDLE;
+                case 3:
+                  throw new IllegalStateException("uncaught runtime boom");
+                case 4:
+                  return IDLE;
+                case 5:
+                case 8:
+                case 9:
+                  return Either.left(
+                      ControlFailure.recoverable("state-conflict", "Reload control state"));
+                case 6:
+                  return Either.left(
+                      ControlFailure.recoverable("ownership-unknown", "Retry table ownership"));
+                case 7:
+                  return Either.left(
+                      ControlFailure.recoverable("commit-uncertain", "Wait for publication"));
+                default:
+                  return IDLE;
+              }
+            },
+            now::get,
+            new long[] {retryDelay})) {
+      assertTrue(scheduler.register(table));
+      assertTrue(scheduler.wakeUp(table, 0));
+      // A marker reconciled by the same worker confirms the previous invocation has rescheduled.
+      flushTable(scheduler, invoked, 77L, -1L);
+      now.addAndGet(TimeUnit.SECONDS.toNanos(2));
+      scheduler.signalTimeAdvanced();
+      flushTable(scheduler, invoked, 77L, -2L);
+
+      assertTrue(scheduler.wakeUp(table, 0));
+      flushTable(scheduler, invoked, 77L, -3L);
+      now.addAndGet(TimeUnit.SECONDS.toNanos(2));
+      scheduler.signalTimeAdvanced();
+      flushTable(scheduler, invoked, 77L, -4L);
+
+      assertTrue(scheduler.wakeUp(table, 0));
+      for (int i = 0; i < 5; i++) {
+        flushTable(scheduler, invoked, 77L, -10L - i);
+        now.addAndGet(TimeUnit.SECONDS.toNanos(2));
+        scheduler.signalTimeAdvanced();
+      }
+      flushTable(scheduler, invoked, 77L, -99L);
+
+      List<LogEvent> snapshot;
+      synchronized (captured) {
+        snapshot = new ArrayList<>(captured);
+      }
+      List<LogEvent> warnEvents = new ArrayList<>();
+      List<LogEvent> debugRetryEvents = new ArrayList<>();
+      for (LogEvent event : snapshot) {
+        String msg = event.getMessage().getFormattedMessage();
+        if (!msg.contains("table 77")) {
+          continue;
+        }
+        if (event.getLevel() == Level.WARN) {
+          warnEvents.add(event);
+        } else if (event.getLevel() == Level.DEBUG) {
+          debugRetryEvents.add(event);
+        }
+      }
+      assertEquals(3, debugRetryEvents.size());
+      assertTrue(
+          debugRetryEvents.get(0).getMessage().getFormattedMessage().contains("state-conflict"));
+      assertTrue(
+          debugRetryEvents.get(1).getMessage().getFormattedMessage().contains("ownership-unknown"));
+      assertTrue(
+          debugRetryEvents.get(2).getMessage().getFormattedMessage().contains("commit-uncertain"));
+      assertEquals(4, warnEvents.size());
+      assertTrue(warnEvents.get(0).getMessage().getFormattedMessage().contains("attempt=1"));
+      assertTrue(warnEvents.get(0).getMessage().getFormattedMessage().contains("reconcile-step"));
+      assertTrue(warnEvents.get(1).getMessage().getFormattedMessage().contains("attempt=1"));
+      assertTrue(
+          warnEvents
+              .get(1)
+              .getMessage()
+              .getFormattedMessage()
+              .contains("Transient reconcile failure"));
+      assertTrue(warnEvents.get(2).getMessage().getFormattedMessage().contains("attempt=4"));
+      assertTrue(warnEvents.get(2).getMessage().getFormattedMessage().contains("state-conflict"));
+      assertTrue(warnEvents.get(3).getMessage().getFormattedMessage().contains("attempt=5"));
+    } finally {
+      backend.removeAppender(appender);
+      backend.setLevel(previousLevel);
+      appender.stop();
+    }
+  }
+
   private static TableControlEnvelope table(long id) {
     return new TableControlEnvelope(id, (byte) 1);
   }
 
   private static void flush(
       SingleFlightMailBoxScheduler scheduler, BlockingQueue<Long> invoked, long markerId) {
-    assertEquals(1L, take(invoked));
+    flushTable(scheduler, invoked, 1L, markerId);
+  }
+
+  private static void flushTable(
+      SingleFlightMailBoxScheduler scheduler,
+      BlockingQueue<Long> invoked,
+      long tableId,
+      long markerId) {
+    assertEquals(tableId, take(invoked));
     TableControlEnvelope marker = table(markerId);
     assertTrue(scheduler.register(marker));
     assertTrue(scheduler.wakeUp(marker, 0));
