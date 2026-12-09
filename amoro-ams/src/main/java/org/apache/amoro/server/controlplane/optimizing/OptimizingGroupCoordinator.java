@@ -106,6 +106,7 @@ public final class OptimizingGroupCoordinator {
     planning.configure(groupName, updated.planningSlots);
     ready.configure(groupName, updated.taskQuota, updated.sorter, updated.availableCores);
     config = updated;
+    ready.pendingChanged(groupName);
   }
 
   public void close() {
@@ -169,7 +170,31 @@ public final class OptimizingGroupCoordinator {
   }
 
   public long availableCores() {
-    return Math.max(1, config.availableCores.getAsLong());
+    return Math.max(1L, onlineCores());
+  }
+
+  public long onlineCores() {
+    return Math.max(0L, config.availableCores.getAsLong());
+  }
+
+  public void registerPending(
+      TableControlEnvelope envelope,
+      long processId,
+      DefaultTableRuntime runtime,
+      CapabilityTag capability,
+      BooleanSupplier eligible,
+      BooleanSupplier wakeUp) {
+    if (groupName.equals(envelope.getGroupName())) {
+      planning.registerPending(envelope, processId, runtime, capability, eligible, wakeUp);
+    }
+  }
+
+  public boolean hasPlanningGrant(TableControlEnvelope envelope, long processId) {
+    return groupName.equals(envelope.getGroupName()) && planning.hasGrant(envelope, processId);
+  }
+
+  public void withdrawPending(TableControlEnvelope envelope) {
+    planning.withdrawPending(envelope, groupName);
   }
 
   public int pendingTaskCount() {
@@ -230,7 +255,16 @@ public final class OptimizingGroupCoordinator {
       Set<CapabilityTag> capabilities, String token, int threadId, long waitNanos)
       throws InterruptedException {
     ready.resetStaleTasks(groupName, token, threadId);
-    return ready.poll(groupName, capabilities, config.breakQuotaLimit, token, threadId, waitNanos);
+    return ready.poll(
+        groupName,
+        capabilities,
+        config.breakQuotaLimit,
+        token,
+        threadId,
+        waitNanos,
+        (supported, start) ->
+            planning.requestPlanning(
+                groupName, config.sorter, this::onlineCores, supported, start));
   }
 
   public boolean ackTask(String token, int threadId, OptimizingTaskId taskId) {
@@ -266,6 +300,7 @@ public final class OptimizingGroupCoordinator {
     if (!TableTransitions.requestPlanningCancellation(envelope, pid)) {
       return false;
     }
+    withdrawPending(envelope);
     wakeup.run();
     return true;
   }
@@ -279,6 +314,24 @@ public final class OptimizingGroupCoordinator {
         && planning.plan(
             envelope,
             eligible,
+            owned,
+            () ->
+                owners.normalize(envelope.getTableId(), envelope.getShardEpoch())
+                    ? work.get()
+                    : null);
+  }
+
+  public boolean planGranted(
+      TableControlEnvelope envelope,
+      long processId,
+      BooleanSupplier eligible,
+      BooleanSupplier owned,
+      Supplier<PlanningAdmissionCoordinator.PlannedWork> work) {
+    return groupName.equals(envelope.getGroupName())
+        && planning.planGranted(
+            envelope,
+            processId,
+            () -> onlineCores() > 0 && eligible.getAsBoolean(),
             owned,
             () ->
                 owners.normalize(envelope.getTableId(), envelope.getShardEpoch())
@@ -451,7 +504,11 @@ public final class OptimizingGroupCoordinator {
 
   public void dispatchPriorityChanged(TableControlEnvelope envelope) {
     if (envelope.getActiveProcessId() > 0) {
-      ready.rankChanged(envelope.getActiveProcessId());
+      if (envelope.getPhase() == ControlPhase.IDLE) {
+        ready.pendingChanged(groupName);
+      } else {
+        ready.rankChanged(envelope.getActiveProcessId());
+      }
     }
   }
 

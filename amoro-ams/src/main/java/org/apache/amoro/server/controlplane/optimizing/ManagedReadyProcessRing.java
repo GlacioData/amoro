@@ -35,11 +35,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /** Capability-partitioned ready processes. A claim never holds a dispatch lock across SQL. */
@@ -317,7 +317,9 @@ public final class ManagedReadyProcessRing {
     if (group != null) {
       group.waitLock.lock();
       try {
-        group.refreshCoreCount();
+        if (!group.refreshCoreCount()) {
+          group.changed();
+        }
       } finally {
         group.waitLock.unlock();
       }
@@ -343,9 +345,14 @@ public final class ManagedReadyProcessRing {
     if (group == null) {
       return null;
     }
+    return planningStarted(group, Collections.emptySet(), Collections.emptyMap());
+  }
+
+  private Runnable planningStarted(
+      Group group, Set<CapabilityTag> supported, Map<Long, Long> skippedVersions) {
     group.waitLock.lock();
     try {
-      if (group.closed) {
+      if (group.closed || group.hasEligible(supported, skippedVersions)) {
         return null;
       }
       group.activePlans++;
@@ -366,6 +373,23 @@ public final class ManagedReadyProcessRing {
     }
   }
 
+  void pendingChanged(String groupName) {
+    Group group = currentGroup(groupName);
+    if (group != null) {
+      group.waitLock.lock();
+      try {
+        group.changed();
+      } finally {
+        group.waitLock.unlock();
+      }
+    }
+  }
+
+  @FunctionalInterface
+  interface PlanningDemand {
+    long request(Set<CapabilityTag> supported, Supplier<Runnable> start);
+  }
+
   public OptimizingTask poll(
       String groupName,
       Set<CapabilityTag> capabilities,
@@ -373,6 +397,18 @@ public final class ManagedReadyProcessRing {
       String token,
       int threadId,
       long waitNanos)
+      throws InterruptedException {
+    return poll(groupName, capabilities, breakQuotaLimit, token, threadId, waitNanos, null);
+  }
+
+  OptimizingTask poll(
+      String groupName,
+      Set<CapabilityTag> capabilities,
+      boolean breakQuotaLimit,
+      String token,
+      int threadId,
+      long waitNanos,
+      PlanningDemand demand)
       throws InterruptedException {
     Set<CapabilityTag> supported =
         capabilities == null || capabilities.isEmpty()
@@ -383,12 +419,14 @@ public final class ManagedReadyProcessRing {
       return null;
     }
     long deadlineNanos = waitNanos > 0 ? System.nanoTime() + waitNanos : 0L;
-    long remaining = waitNanos;
+    long requestedGeneration = -1;
+    boolean hasIntervalDeadline = false;
+    long intervalDeadline = 0L;
     Map<Long, Long> skippedVersions = Collections.emptyMap();
     for (; ; ) {
-      long seenGen = group.dispatchGen.get();
       Entry candidate;
       long candidateEligibilityVersion = 0L;
+      long requestGeneration = -1;
       int quotaLimit;
       group.waitLock.lockInterruptibly();
       try {
@@ -398,25 +436,34 @@ public final class ManagedReadyProcessRing {
         group.refreshCoreCount();
         candidate = group.best(supported, false, skippedVersions);
         quotaLimit = candidate == null ? group.quotaLimit : tableQuotaLimit(candidate, group);
-        if (candidate == null && breakQuotaLimit && group.activePlans == 0) {
-          candidate = group.best(supported, true, skippedVersions);
-          quotaLimit = Integer.MAX_VALUE;
-        }
-        if (candidate != null) {
-          candidateEligibilityVersion = candidate.eligibilityVersion;
-          dequeue(candidate);
-          candidate.claimed = true;
+        long remaining = waitNanos > 0 ? deadlineNanos - System.nanoTime() : 0L;
+        long intervalRemaining =
+            hasIntervalDeadline ? intervalDeadline - System.nanoTime() : Long.MAX_VALUE;
+        long generation = group.dispatchGen;
+        // A changed generation means conditions may have changed while requesting grants.
+        // Check under the condition lock before waiting to avoid losing the notification.
+        if (candidate == null
+            && demand != null
+            && (requestedGeneration == -1
+                || (remaining > 0
+                    && (generation != requestedGeneration || intervalRemaining <= 0)))) {
+          requestGeneration = generation;
         } else {
-          if (waitNanos > 0) {
-            remaining = Math.min(remaining, deadlineNanos - System.nanoTime());
+          if (candidate == null && breakQuotaLimit && group.activePlans == 0) {
+            candidate = group.best(supported, true, skippedVersions);
+            quotaLimit = Integer.MAX_VALUE;
           }
-          if (remaining <= 0) {
-            return null;
-          }
-          if (group.dispatchGen.get() == seenGen) {
+          if (candidate != null) {
+            candidateEligibilityVersion = candidate.eligibilityVersion;
+            dequeue(candidate);
+            candidate.claimed = true;
+          } else {
+            if (remaining <= 0) {
+              return null;
+            }
             group.waiters++;
             try {
-              remaining = group.waitCond.awaitNanos(remaining);
+              group.waitCond.awaitNanos(Math.min(remaining, intervalRemaining));
             } finally {
               group.waiters--;
             }
@@ -424,6 +471,16 @@ public final class ManagedReadyProcessRing {
         }
       } finally {
         group.waitLock.unlock();
+      }
+      if (requestGeneration != -1) {
+        Map<Long, Long> skipped = skippedVersions;
+        long delay = demand.request(supported, () -> planningStarted(group, supported, skipped));
+        requestedGeneration = requestGeneration;
+        hasIntervalDeadline = delay != Long.MAX_VALUE;
+        if (hasIntervalDeadline) {
+          intervalDeadline = System.nanoTime() + delay;
+        }
+        continue;
       }
       if (candidate != null) {
         OptimizingTask task;
@@ -435,7 +492,9 @@ public final class ManagedReadyProcessRing {
         if (task != null) {
           return task;
         }
-        if (waitNanos > 0 && deadlineNanos - System.nanoTime() <= 0) {
+        if (waitNanos > 0
+            && deadlineNanos - System.nanoTime() <= 0
+            && (demand == null || requestedGeneration != -1)) {
           return null;
         }
         if (skippedVersions.isEmpty()) {
@@ -463,7 +522,7 @@ public final class ManagedReadyProcessRing {
   static final class Group {
     private final ReentrantLock waitLock = new ReentrantLock();
     private final Condition waitCond = waitLock.newCondition();
-    private final AtomicLong dispatchGen = new AtomicLong();
+    private long dispatchGen;
     private final LongAdder pendingTasks = new LongAdder();
     private final LongAdder ackedTasks = new LongAdder();
     private final Map<CapabilityTag, Tiers> partitions = new HashMap<>();
@@ -476,7 +535,7 @@ public final class ManagedReadyProcessRing {
     private long cores = 1;
     private final TaskAssignments assignments = new TaskAssignments();
 
-    private void refreshCoreCount() {
+    private boolean refreshCoreCount() {
       long available = Math.max(1, availableCores.getAsLong());
       if (cores != available) {
         cores = available;
@@ -489,7 +548,9 @@ public final class ManagedReadyProcessRing {
           }
         }
         changed();
+        return true;
       }
+      return false;
     }
 
     private SorterFactory sorter;
@@ -498,7 +559,7 @@ public final class ManagedReadyProcessRing {
     private long sortedVersion;
 
     private void changed() {
-      dispatchGen.incrementAndGet();
+      dispatchGen++;
       waitCond.signalAll();
     }
 
@@ -534,6 +595,16 @@ public final class ManagedReadyProcessRing {
 
     boolean customSorter() {
       return isCustom(sorter);
+    }
+
+    private boolean hasEligible(Set<CapabilityTag> caps, Map<Long, Long> skippedVersions) {
+      for (CapabilityTag cap : caps) {
+        Tiers tiers = partitions.get(cap);
+        if (tiers != null && tiers.eligible.hasAny(skippedVersions)) {
+          return true;
+        }
+      }
+      return false;
     }
 
     private Entry best(Set<CapabilityTag> caps, boolean overflow, Map<Long, Long> skippedVersions) {

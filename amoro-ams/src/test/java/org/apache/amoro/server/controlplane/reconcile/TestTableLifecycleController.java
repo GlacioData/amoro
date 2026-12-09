@@ -37,6 +37,7 @@ import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
 import org.apache.amoro.api.BlockableOperation;
+import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.controlplane.ControlFailure;
 import org.apache.amoro.controlplane.Either;
 import org.apache.amoro.controlplane.TerminalState;
@@ -172,6 +173,7 @@ class TestTableLifecycleController {
   private SingleFlightMailBoxScheduler scheduler;
   private FormatLifecyclePlugin plugin;
   private long processId;
+  private OptimizingGroupCoordinator pullGroup;
 
   @BeforeEach
   void setUp() {
@@ -257,8 +259,223 @@ class TestTableLifecycleController {
   @AfterEach
   void close() {
     scheduler.close();
+    if (pullGroup != null) {
+      pullGroup.close();
+    }
     external.close();
     pools.close();
+  }
+
+  @Test
+  void parksWithoutRetainingWorkAndPublishesPinsOnlyWhenPulled() throws Exception {
+    AtomicLong cores = new AtomicLong();
+    PlanningMemoryBudget budget = bindPullGroup(cores);
+    AtomicInteger planCalls = new AtomicInteger();
+    doAnswer(
+            invocation -> {
+              ActionPlanContext context = invocation.getArgument(0);
+              planCalls.incrementAndGet();
+              assertEquals(6.0, context.getAvailableCores());
+              assertTrue(context.getExpectedPinnedVersion().isEmpty());
+              assertNull(context.getReusableAnalysis());
+              assertTrue(new VersionPinStore().loadOrGetActivePins(id.getId()).isEmpty());
+              assertNull(derby.process(processId));
+              return optimizerPlan(context, VERSION);
+            })
+        .when(plugin)
+        .plan(any());
+    FormatTableAnalysis analysis = mock(FormatTableAnalysis.class);
+    when(analysis.estimatedRetainedBytes()).thenReturn(1L << 20);
+    FormatPendingInput input = mock(FormatPendingInput.class);
+    when(input.getTotalFileCount()).thenReturn(2);
+    when(input.getTotalFileSize()).thenReturn(2048L);
+    when(analysis.pendingInput()).thenReturn(input);
+    when(plugin.evaluateAll(any()))
+        .thenReturn(
+            Collections.singletonList(
+                TableActionEvaluation.necessary(ACTION, VERSION, VERSION, analysis)));
+
+    start();
+    await(() -> envelope.getProjectedStatus() == OptimizingStatus.PENDING);
+    assertEquals(0, pullGroup.onlineCores());
+    assertEquals(1, pullGroup.availableCores());
+    assertNull(pollPullGroup(0));
+    long version = savedState().getStateVersion();
+    long checks = controller.reconcileCount();
+    IdleWriteSpy writes = IdleWriteSpy.register();
+    writes.resetAndEnable();
+    try {
+      scheduler.wakeUp(envelope, 0);
+      await(() -> controller.reconcileCount() > checks && !controller.isTransitionActive());
+      assertEquals(0, writes.executorUpdateCount());
+      assertEquals(0, writes.statementUpdateCount());
+      assertEquals(version, savedState().getStateVersion());
+    } finally {
+      writes.disable();
+    }
+    assertEquals(0, planCalls.get());
+    assertEquals(0, budget.getUsedBytes());
+    assertNull(derby.process(processId));
+    assertNull(
+        derby.read(
+            OptimizingProcessMapper.class,
+            mapper -> mapper.selectOptimizeTaskMeta(id.getId(), processId, 1)));
+    assertTrue(pins.loadOrGetActivePins(id.getId()).isEmpty());
+
+    cores.set(6);
+    pullGroup.coresChanged();
+    assertEquals(OptimizingStatus.PENDING, envelope.getProjectedStatus());
+    assertEquals(0, planCalls.get());
+    OptimizingTask task = pollPullGroup(TimeUnit.SECONDS.toNanos(5));
+    assertNotNull(task);
+    assertEquals(processId, task.getTaskId().getProcessId());
+    assertEquals(1, planCalls.get());
+    assertEquals(ControlPhase.EXECUTING, envelope.getPhase());
+    assertEquals(41L, envelope.getMinPinnedVersionId());
+    assertEquals(1, new VersionPinStore().loadOrGetActivePins(id.getId()).size());
+    assertEquals(0, budget.getAnalysisBytes(id.getId()));
+    assertTrue(controller.requestCancel(id.getId(), processId));
+    await(
+        () ->
+            envelope.getProjectedStatus() == OptimizingStatus.IDLE
+                && envelope.getActiveProcessId() == 0);
+    assertReleased();
+    assertEquals(0, budget.getUsedBytes());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void blockerOrLastOptimizerDisconnectDuringPlanningReleasesTheGrant(boolean blocked)
+      throws Exception {
+    AtomicLong cores = new AtomicLong(1);
+    PlanningMemoryBudget budget = bindPullGroup(cores);
+    AtomicInteger plans = new AtomicInteger();
+    doAnswer(
+            invocation -> {
+              plans.incrementAndGet();
+              if (blocked) {
+                envelope.setDispatchBlocked(true);
+              } else {
+                cores.set(0);
+                pullGroup.coresChanged();
+              }
+              return optimizerPlan(invocation.getArgument(0), VERSION);
+            })
+        .when(plugin)
+        .plan(any());
+
+    start();
+    await(() -> envelope.getProjectedStatus() == OptimizingStatus.PENDING);
+    assertNull(pollPullGroup(TimeUnit.SECONDS.toNanos(1)));
+    assertEquals(1, plans.get());
+    assertEquals(OptimizingStatus.PENDING, envelope.getProjectedStatus());
+    assertFalse(pullGroup.hasPlanningGrant(envelope, processId));
+    assertNull(derby.process(processId));
+    assertTrue(pins.loadOrGetActivePins(id.getId()).isEmpty());
+    assertEquals(0L, budget.getUsedBytes());
+  }
+
+  @Test
+  void interruptedPlanningAtStartupReturnsToUnpinnedPendingWithNoOptimizers() throws Exception {
+    AtomicLong cores = new AtomicLong();
+    PlanningMemoryBudget budget = bindPullGroup(cores);
+    envelope.observeVersions(41, -1);
+    LifecycleCheckpoint saved =
+        LifecycleCheckpoint.initial(envelope)
+            .evaluating(envelope)
+            .planning(processId, ACTION, VERSION, false);
+    derby.write(
+        TableRuntimeMapper.class,
+        mapper -> {
+          mapper.saveState(id.getId(), TableTransitions.STATE_KEY, saved.encode());
+          TableRuntimeMeta meta = mapper.selectRuntime(id.getId());
+          org.apache.amoro.table.TableSummary summary = meta.getTableSummary();
+          summary.setPendingFileCount(7);
+          summary.setPendingFileSize(8192L);
+          meta.setStatusCode(OptimizingStatus.PLANNING.getCode());
+          mapper.updateRuntime(meta);
+        });
+    pins.addPin(
+        id.getId(),
+        VersionPin.of(processId, ACTION.getActionClass(), "default", 41, 100, 100),
+        EPOCH);
+    doAnswer(
+            invocation -> {
+              throw new AssertionError("Recovered planning must wait for poll");
+            })
+        .when(plugin)
+        .plan(any());
+
+    assertEquals(0, controller.recoverAtStartup());
+    start();
+    await(() -> controller.reconcileCount() > 0);
+    assertEquals(ControlPhase.IDLE, TableTransitions.persistedPhase(savedState()));
+    assertEquals(processId, TableTransitions.persistedProcessId(savedState()));
+    assertEquals(OptimizingStatus.PENDING, envelope.getProjectedStatus());
+    org.apache.amoro.table.TableSummary summary =
+        derby
+            .read(TableRuntimeMapper.class, mapper -> mapper.selectRuntime(id.getId()))
+            .getTableSummary();
+    assertEquals(7, summary.getPendingFileCount());
+    assertEquals(8192L, summary.getPendingFileSize());
+    assertTrue(new VersionPinStore().loadOrGetActivePins(id.getId()).isEmpty());
+    assertNull(derby.process(processId));
+    assertNull(pollPullGroup(0));
+    assertEquals(0, budget.getUsedBytes());
+  }
+
+  private PlanningMemoryBudget bindPullGroup(AtomicLong cores) {
+    AmoroTable<?> target = derby.table(id);
+    DefaultTableRuntime runtime = mock(DefaultTableRuntime.class);
+    when(runtime.getTableIdentifier()).thenReturn(id);
+    when(runtime.getFormat()).thenReturn(TableFormat.ICEBERG);
+    org.apache.amoro.config.OptimizingConfig config =
+        mock(org.apache.amoro.config.OptimizingConfig.class);
+    when(runtime.getOptimizingConfig()).thenReturn(config);
+    TableRuntimeMeta meta =
+        derby.read(TableRuntimeMapper.class, mapper -> mapper.selectRuntime(id.getId()));
+    when(runtime.getTableConfig()).thenReturn(meta.getTableConfig());
+    when(runtime.getMaxInputSizePerThread()).thenReturn(1L << 20);
+    FencedCommitCoordinator commits = new FencedCommitCoordinator(receipts, pins, lanes);
+    ManagedReadyProcessRing ready = new ManagedReadyProcessRing();
+    PlanningMemoryBudget budget = new PlanningMemoryBudget(16L << 20);
+    ManagedProcessFinalizer finalizer = new ManagedProcessFinalizer(commits, receipts, pins, lanes);
+    OptimizingRecoveryCoordinator recovery =
+        new OptimizingRecoveryCoordinator(
+            ready, budget, receipts, finalizer, System::currentTimeMillis);
+    pullGroup =
+        new OptimizingGroupCoordinator(
+            "group",
+            new OptimizingGroupCoordinator.Config(1, 1, 0, 0, false, null, cores::get),
+            new PlanningAdmissionCoordinator(budget, ready),
+            ready,
+            new OwnerReconciler(receipts, System::currentTimeMillis),
+            recovery,
+            new TaskTimeoutReaper(0, 0),
+            commits,
+            finalizer);
+    controller =
+        new TableLifecycleController(
+            envelope,
+            runtime,
+            plugin,
+            () -> target,
+            localEpoch::get,
+            () -> false,
+            e -> scheduler.wakeUp(e, 0),
+            transitions);
+    controller.bindOptimizingGroup(
+        pullGroup,
+        () ->
+            pullGroup.recover(
+                envelope, plugin, false, CapabilityTag.CPU_GENERAL, runtime, null, null, scheduler),
+        () -> true);
+    binding.set(controller);
+    return budget;
+  }
+
+  private OptimizingTask pollPullGroup(long waitNanos) throws InterruptedException {
+    return pullGroup.pollTask(null, "optimizer", 0, waitNanos);
   }
 
   @Test
@@ -1328,13 +1545,17 @@ class TestTableLifecycleController {
   }
 
   private TableActionPlan optimizerPlan(ActionPlanContext context) {
+    return optimizerPlan(context, context.getExpectedPinnedVersion());
+  }
+
+  private TableActionPlan optimizerPlan(ActionPlanContext context, TableVersionStamp version) {
     RewriteFilesInput input =
         new RewriteFilesInput(
             new DataFile[0], new DataFile[0], new ContentFile<?>[0], new ContentFile<?>[0], null);
     RewriteStageTask task = new RewriteStageTask(id.getId(), "", input, new HashMap<>());
     return TableActionPlan.optimizerTasks(
         context.getDescriptor(),
-        context.getExpectedPinnedVersion(),
+        version,
         context.getProcessId(),
         true,
         Collections.singletonList(task),

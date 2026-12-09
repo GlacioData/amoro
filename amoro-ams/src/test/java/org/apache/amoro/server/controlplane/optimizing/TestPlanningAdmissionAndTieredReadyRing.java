@@ -147,6 +147,7 @@ class TestPlanningAdmissionAndTieredReadyRing {
       await(oldStarted);
       assertEquals(0, planning.availableSlots("first"));
       planning.detach(envelope);
+      assertEquals(0, planning.availableSlots("first"));
       TableControlEnvelope replacement = new TableControlEnvelope(tableId, (byte) 1);
       replacement.setShardEpoch(OptimizingDerbyFixture.EPOCH);
       replacement.setGroupName("second");

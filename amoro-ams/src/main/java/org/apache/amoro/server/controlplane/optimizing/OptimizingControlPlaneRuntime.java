@@ -177,7 +177,12 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
                 throw TerminalState.INSTANCE;
               }
               if (registration.envelope.getActiveProcessId() > 0) {
-                refreshDispatchBlocker(registration);
+                try {
+                  refreshDispatchBlocker(registration);
+                } catch (RuntimeException failure) {
+                  registration.group.withdrawPending(envelope);
+                  throw failure;
+                }
               }
               Either<ControlFailure, ReconcileResult> result =
                   registration.controller.reconcile(envelope);
@@ -270,10 +275,10 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
             plugin,
             runtime::loadTable,
             runtime::shardEpoch,
+            () -> ownership.apply(runtime),
             () -> reevaluate.getAndSet(false),
             e -> mailbox.wakeUp(e, 0),
             transitions);
-    controller.bindOwnership(() -> ownership.apply(runtime));
     controller.bindOptimizingBlocker(
         () -> blockers.isBlocked(identifier.getIdentifier(), BlockableOperation.OPTIMIZE));
     controller.bindOptimizingGroup(
@@ -304,24 +309,33 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
         });
     Registration registration = new Registration(runtime, envelope, controller, group);
     tables.put(identifier.getId(), registration);
-    refreshDispatchBlocker(registration);
-    group.onTableChanged(envelope);
-    if (group == unassignedGroup || retiringGroups.contains(group)) {
-      controller.retire();
-    }
-    long retryDelayNanos;
     try {
-      retryDelayNanos = recoverSynchronously ? controller.recoverAtStartup() : 0L;
+      refreshDispatchBlocker(registration);
+      group.onTableChanged(envelope);
+      if (group == unassignedGroup || retiringGroups.contains(group)) {
+        controller.retire();
+      }
+      long retryDelayNanos = recoverSynchronously ? controller.recoverAtStartup() : 0L;
+      boolean registered =
+          retryDelayNanos > 0L
+              ? mailbox.register(envelope) && mailbox.wakeUp(envelope, retryDelayNanos)
+              : mailbox.registerAndWake(envelope);
+      if (registered) {
+        return;
+      }
     } catch (TerminalState unowned) {
-      detach(runtime);
-      return;
+      // Ownership was revoked during startup recovery.
+    } catch (RuntimeException | Error failure) {
+      try {
+        detach(runtime);
+      } catch (RuntimeException | Error cleanupFailure) {
+        if (cleanupFailure != failure) {
+          failure.addSuppressed(cleanupFailure);
+        }
+      }
+      throw failure;
     }
-    if (retryDelayNanos > 0L) {
-      mailbox.register(envelope);
-      mailbox.wakeUp(envelope, retryDelayNanos);
-    } else {
-      mailbox.registerAndWake(envelope);
-    }
+    detach(runtime);
   }
 
   private boolean isActivelyManaged(Registration previous) {

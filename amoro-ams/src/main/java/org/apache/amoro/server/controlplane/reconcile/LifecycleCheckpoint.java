@@ -190,8 +190,17 @@ final class LifecycleCheckpoint {
         resolvedActions);
   }
 
+  LifecycleCheckpoint unpinnedPending() {
+    LifecycleCheckpoint pending =
+        planning(processId, action, TableVersionStamp.empty(), pendingSiblings)
+            .at(ControlPhase.IDLE);
+    pending.cancelRequested = cancelRequested;
+    return pending;
+  }
+
   LifecycleCheckpoint executing(
       long plannedProcessId,
+      TableVersionStamp effectivePin,
       ExecutionMode executionMode,
       boolean centralCommit,
       OptimizingType type) {
@@ -200,7 +209,7 @@ final class LifecycleCheckpoint {
             ControlPhase.EXECUTING,
             plannedProcessId,
             action,
-            pin,
+            effectivePin,
             observedBase,
             observedChange,
             reconciledBase,

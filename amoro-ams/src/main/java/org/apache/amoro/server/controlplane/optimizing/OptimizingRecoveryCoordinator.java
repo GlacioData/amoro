@@ -308,7 +308,9 @@ public final class OptimizingRecoveryCoordinator extends PersistentBase {
         return Outcome.of(Route.PROBE, false);
       }
       if (state != null
-          && TableTransitions.persistedPhase(state) == ControlPhase.IDLE
+          && (TableTransitions.persistedPhase(state) == ControlPhase.IDLE
+              || (TableTransitions.persistedPhase(state) == ControlPhase.PLANNING
+                  && TableTransitions.persistedAction(state) != null))
           && !receipt.isBound()) {
         return Outcome.of(Route.NONE, false);
       }

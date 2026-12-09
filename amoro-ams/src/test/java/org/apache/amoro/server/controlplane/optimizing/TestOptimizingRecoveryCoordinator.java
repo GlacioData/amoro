@@ -97,6 +97,64 @@ class TestOptimizingRecoveryCoordinator {
   }
 
   @Test
+  void recoversExecutingWithZeroOnlineCoresUntilAnOptimizerReconnects() throws Exception {
+    OptimizingDerbyFixture fixture = new OptimizingDerbyFixture(1);
+    seedLegacyOwner(fixture, OptimizingStatus.MAJOR_OPTIMIZING);
+    OptimizingRecoveryCoordinator recovery = loaderFor(fixture);
+    OptimizingGroupCoordinator group = group(fixture, recovery);
+    AtomicLong cores = new AtomicLong();
+    group.configure(new OptimizingGroupCoordinator.Config(1, 1, 1, 1, false, null, cores::get));
+    try {
+      assertEquals(Route.RUNNING, recover(fixture, recovery).route);
+      assertEquals(0, group.onlineCores());
+      assertEquals(1, group.pendingTaskCount());
+      assertEquals(ProcessStatus.RUNNING, fixture.derby.process(fixture.pid).getStatus());
+      assertEquals(Collections.singletonList(Status.PLANNED), fixture.statuses());
+
+      cores.set(1);
+      group.coresChanged();
+      OptimizingTask task = group.pollTask(null, TOKEN, THREAD, 0);
+      assertNotNull(task);
+      assertEquals(fixture.pid, task.getTaskId().getProcessId());
+    } finally {
+      group.close();
+    }
+  }
+
+  @Test
+  void recoveredCommitFinishesWithZeroOnlineCores() {
+    OptimizingDerbyFixture fixture = new OptimizingDerbyFixture(1);
+    seedLegacyOwner(fixture, OptimizingStatus.COMMITTING);
+    persistStatus(fixture, 0, Status.SUCCESS);
+    receipts.bindEmpty(
+        fixture.id.getId(),
+        CommitReceipt.empty(
+            fixture.pid, EPOCH - 1, CommitReceipt.defaultCommitToken(fixture.pid), NOW),
+        EPOCH);
+    OptimizingRecoveryCoordinator recovery = loaderFor(fixture);
+    OptimizingGroupCoordinator group = group(fixture, recovery);
+    group.configure(new OptimizingGroupCoordinator.Config(1, 1, 1, 1, false, null, () -> 0));
+    try {
+      assertEquals(0, group.onlineCores());
+      assertEquals(Route.COMMIT, recover(fixture, recovery).route);
+      AtomicInteger publications = new AtomicInteger();
+      assertEquals(
+          CommitOutcome.COMMITTED,
+          group.reconcile(
+              fixture.pid,
+              fixture.derby.table(fixture.id),
+              publications::incrementAndGet,
+              (table, receipt) -> CommitPublicationProbe.ProbeOutcome.INDETERMINATE,
+              false));
+      assertEquals(1, publications.get());
+      assertEquals(ProcessStatus.SUCCESS, fixture.derby.process(fixture.pid).getStatus());
+      assertFalse(receipts.loadOrGetReceipt(fixture.id.getId()).isBound());
+    } finally {
+      group.close();
+    }
+  }
+
+  @Test
   void backfillsLegacyAttemptBeforeLiveAckAndComplete() {
     OptimizingDerbyFixture fixture = new OptimizingDerbyFixture(1);
     seedLegacyOwner(fixture, OptimizingStatus.MAJOR_OPTIMIZING);

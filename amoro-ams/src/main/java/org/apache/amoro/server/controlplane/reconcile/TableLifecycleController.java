@@ -47,6 +47,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /** Single-table controller. Bind {@link #reconcile} to the owning mailbox scheduler. */
@@ -61,7 +62,7 @@ public final class TableLifecycleController implements Controller {
   private final LongSupplier localShardEpoch;
   private Supplier<OptimizingOwnership> tableOwnership;
   private final long shardEpoch;
-  private final Consumer<TableControlEnvelope> wakeUp;
+  private final Predicate<TableControlEnvelope> wakeUp;
   private final AtomicBoolean invoking = new AtomicBoolean();
   private final AtomicLong cancelProcessId = new AtomicLong();
   private final AtomicLong reconcileCount = new AtomicLong();
@@ -121,6 +122,7 @@ public final class TableLifecycleController implements Controller {
 
   public void retire() {
     retiring = true;
+    withdrawPendingPlanning();
     settleAllEvaluationRequests();
     wakeUp();
   }
@@ -164,18 +166,48 @@ public final class TableLifecycleController implements Controller {
       BooleanSupplier maintenanceDue,
       Consumer<TableControlEnvelope> wakeUp,
       TableTransitions transitions) {
+    this(
+        envelope,
+        runtime,
+        plugin,
+        table,
+        localShardEpoch,
+        () -> tableOwned.getAsBoolean() ? OptimizingOwnership.OWNED : OptimizingOwnership.NOT_OWNED,
+        maintenanceDue,
+        reportingWakeUp(wakeUp),
+        transitions);
+    Objects.requireNonNull(tableOwned, "tableOwned");
+  }
+
+  public TableLifecycleController(
+      TableControlEnvelope envelope,
+      TableRuntime runtime,
+      FormatLifecyclePlugin plugin,
+      Supplier<AmoroTable<?>> table,
+      LongSupplier localShardEpoch,
+      Supplier<OptimizingOwnership> tableOwnership,
+      BooleanSupplier maintenanceDue,
+      Predicate<TableControlEnvelope> wakeUp,
+      TableTransitions transitions) {
     this.envelope = Objects.requireNonNull(envelope, "envelope");
     this.runtime = Objects.requireNonNull(runtime, "runtime");
     this.plugin = Objects.requireNonNull(plugin, "plugin");
     this.table = Objects.requireNonNull(table, "table");
     this.localShardEpoch = Objects.requireNonNull(localShardEpoch, "localShardEpoch");
-    Objects.requireNonNull(tableOwned, "tableOwned");
-    this.tableOwnership =
-        () -> tableOwned.getAsBoolean() ? OptimizingOwnership.OWNED : OptimizingOwnership.NOT_OWNED;
+    this.tableOwnership = Objects.requireNonNull(tableOwnership, "tableOwnership");
     this.shardEpoch = envelope.getShardEpoch();
     this.maintenanceDue = Objects.requireNonNull(maintenanceDue, "maintenanceDue");
     this.wakeUp = Objects.requireNonNull(wakeUp, "wakeUp");
     this.transitions = Objects.requireNonNull(transitions, "transitions");
+  }
+
+  private static Predicate<TableControlEnvelope> reportingWakeUp(
+      Consumer<TableControlEnvelope> wakeUp) {
+    Objects.requireNonNull(wakeUp, "wakeUp");
+    return envelope -> {
+      wakeUp.accept(envelope);
+      return true;
+    };
   }
 
   @Override
@@ -196,11 +228,19 @@ public final class TableLifecycleController implements Controller {
         || envelope.getShardEpoch() != shardEpoch
         || localShardEpoch.getAsLong() != shardEpoch) {
       terminated = true;
+      withdrawPendingPlanning();
       settleAllEvaluationRequests();
       throw TerminalState.INSTANCE;
     }
-    OptimizingOwnership ownership = tableOwnership.get();
+    OptimizingOwnership ownership;
+    try {
+      ownership = tableOwnership.get();
+    } catch (RuntimeException failure) {
+      withdrawPendingPlanning();
+      throw failure;
+    }
     if (ownership == OptimizingOwnership.UNKNOWN) {
+      withdrawPendingPlanning();
       settleAllEvaluationRequests();
       return Either.left(ControlFailure.recoverable("ownership-unknown", "Retry table ownership"));
     }
@@ -214,6 +254,7 @@ public final class TableLifecycleController implements Controller {
             ReconcileResult.after(TransitionResult.COMPLETED, TimeUnit.SECONDS.toNanos(1)));
       }
       terminated = true;
+      withdrawPendingPlanning();
       settleAllEvaluationRequests();
       throw TerminalState.INSTANCE;
     }
@@ -231,10 +272,11 @@ public final class TableLifecycleController implements Controller {
         CompletableFuture<ReconcileResult> completed = pending;
         pending = null;
         ReconcileResult completedResult = completed.join();
-        if (hasUnsettledEvaluationRequest()
+        if (completedResult.nextDelayNanos() > 0L
             && checkpoint != null
             && checkpoint.phase == ControlPhase.IDLE
-            && completedResult.nextDelayNanos() > 0L) {
+            && (hasUnsettledEvaluationRequest()
+                || (group != null && group.hasPlanningGrant(envelope, checkpoint.processId)))) {
           return Either.right(ReconcileResult.of(TransitionResult.UNCOMPLETED));
         }
         return Either.right(completedResult);
@@ -268,6 +310,9 @@ public final class TableLifecycleController implements Controller {
         | TableTransitions.RetryCommitProbe
         | OwnershipUnknown failure) {
       return failure(failure);
+    } catch (RuntimeException failure) {
+      withdrawPendingPlanning();
+      throw failure;
     } finally {
       invoking.set(false);
     }
@@ -331,7 +376,14 @@ public final class TableLifecycleController implements Controller {
     return invoking.get() || (inflight != null && !inflight.isDone());
   }
 
+  void withdrawPendingPlanning() {
+    if (group != null) {
+      group.withdrawPending(envelope);
+    }
+  }
+
   private Either<ControlFailure, ReconcileResult> failure(Throwable failure) {
+    withdrawPendingPlanning();
     if (failure instanceof TerminalState) {
       terminated = true;
       settleAllEvaluationRequests();
@@ -374,6 +426,7 @@ public final class TableLifecycleController implements Controller {
       return false;
     }
     cancelProcessId.accumulateAndGet(processId, Math::max);
+    withdrawPendingPlanning();
     wakeUp();
     return true;
   }
@@ -421,8 +474,8 @@ public final class TableLifecycleController implements Controller {
     return shardEpoch;
   }
 
-  void wakeUp() {
-    wakeUp.accept(envelope);
+  boolean wakeUp() {
+    return wakeUp.test(envelope);
   }
 
   void recordProbeResolution() {

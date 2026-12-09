@@ -40,7 +40,6 @@ import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.controlplane.spi.VersionPin;
 import org.apache.amoro.exception.RuntimeStateConflictException;
 import org.apache.amoro.optimizing.BaseOptimizingInput;
-import org.apache.amoro.optimizing.FormatTableAnalysis;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.optimizing.TaskProperties;
@@ -255,7 +254,8 @@ public final class TableTransitions extends PersistentBase {
       probing.version = checkpoint.version;
       checkpoint = probing;
     }
-    if (table.group != null && urgency(checkpoint) > 0) {
+    if (table.group != null
+        && (urgency(checkpoint) > 0 || checkpoint.phase == ControlPhase.PLANNING)) {
       TableSummary summary =
           getAs(TableRuntimeMapper.class, mapper -> mapper.selectRuntime(id)).getTableSummary();
       if (summary != null) {
@@ -266,6 +266,11 @@ public final class TableTransitions extends PersistentBase {
       }
     }
     project(table, checkpoint);
+    if (table.group != null
+        && checkpoint.phase == ControlPhase.PLANNING
+        && !table.group.hasPlanningGrant(table.envelope, checkpoint.processId)) {
+      parkPending(table);
+    }
   }
 
   /**
@@ -397,6 +402,7 @@ public final class TableTransitions extends PersistentBase {
           return ReconcileResult.of(TransitionResult.COMPLETED);
         }
         if (current.phase == ControlPhase.IDLE || current.phase == ControlPhase.PLANNING) {
+          table.withdrawPendingPlanning();
           return discardPlan(table, false);
         }
         if (current.phase == ControlPhase.EXECUTING || current.phase == ControlPhase.COMMITTING) {
@@ -422,6 +428,7 @@ public final class TableTransitions extends PersistentBase {
       if (current.cancelRequested
           && (current.phase == ControlPhase.PLANNING
               || (current.phase == ControlPhase.IDLE && current.processId != 0))) {
+        table.withdrawPendingPlanning();
         return discardPlan(table, false);
       }
       if (current.cancelRequested
@@ -432,23 +439,14 @@ public final class TableTransitions extends PersistentBase {
       }
       switch (current.phase) {
         case IDLE:
+          if (table.group != null && current.processId > 0) {
+            return admitPending(table, current);
+          }
           if (table.group != null
               && table.optimizingAllowed.getAsBoolean()
               && table.optimizingBlocked.getAsBoolean()
               && !current.cancelRequested) {
             return coldPatrol();
-          }
-          if (table.group != null && current.processId > 0) {
-            DefaultTableRuntime runtime = (DefaultTableRuntime) table.runtime;
-            long pause =
-                runtime.getOptimizingConfig().getMinPlanInterval()
-                    - (System.currentTimeMillis() - runtime.getLastPlanTime());
-            if (!current.cancelRequested && table.optimizingAllowed.getAsBoolean() && pause > 0L) {
-              return ReconcileResult.after(
-                  TransitionResult.COMPLETED, TimeUnit.MILLISECONDS.toNanos(pause));
-            }
-            advance(table, current.at(ControlPhase.PLANNING));
-            return NEXT;
           }
           if (table.group != null && !table.optimizingAllowed.getAsBoolean()) {
             if (((DefaultTableRuntime) table.runtime).getOptimizingStatus()
@@ -619,26 +617,14 @@ public final class TableTransitions extends PersistentBase {
                 ActionDescriptor descriptor = chosen.get();
                 TableActionEvaluation evaluation = evaluations.get(descriptor);
                 long processId = processIds.getAsLong();
-                TableVersionStamp pin = evaluation.getPinVersion();
-                if (pin.getDomainVersions().isEmpty() && !pin.isEmpty()) {
-                  // Retention protection needs exact domain identifiers.
-                  return null;
+                TableVersionStamp pin =
+                    table.group == null ? evaluation.getPinVersion() : TableVersionStamp.empty();
+                if (!pin.isEmpty()) {
+                  if (pin.getDomainVersions().isEmpty()) {
+                    return null;
+                  }
+                  addPins(table, processId, descriptor, pin, now);
                 }
-                // An unknown version timestamp gets the earliest retention floor.
-                long pinOrderMillis = Math.max(0L, pin.getRetentionOrderMillis());
-                pin.getDomainVersions()
-                    .forEach(
-                        (domain, version) ->
-                            pins.addPin(
-                                id,
-                                VersionPin.of(
-                                    processId,
-                                    descriptor.getActionClass(),
-                                    domain,
-                                    version,
-                                    pinOrderMillis,
-                                    now),
-                                table.shardEpoch()));
                 LifecycleCheckpoint pending =
                     current.planning(
                         processId, descriptor, pin, evaluateAgain || evaluations.size() > 1);
@@ -650,17 +636,11 @@ public final class TableTransitions extends PersistentBase {
                 }
                 write(
                     table, session, table.group == null ? pending : pending.at(ControlPhase.IDLE));
-                NestedSqlSession.registerAfterCommit(
-                    () -> {
-                      FormatTableAnalysis analysis = evaluation.getReusableAnalysis();
-                      if (analysis != null
-                          && (table.group == null
-                              || table.group.reserveAnalysis(
-                                  table.envelope, analysis.estimatedRetainedBytes()))) {
-                        table.checkpoint.analysis = analysis;
-                      }
-                    });
-                return NEXT;
+                if (table.group == null) {
+                  NestedSqlSession.registerAfterCommit(
+                      () -> table.checkpoint.analysis = evaluation.getReusableAnalysis());
+                }
+                return table.group == null ? NEXT : coldPatrol();
               });
       if (result != null) {
         return result;
@@ -689,6 +669,60 @@ public final class TableTransitions extends PersistentBase {
     }
   }
 
+  private ReconcileResult admitPending(
+      TableLifecycleController table, LifecycleCheckpoint current) {
+    if (!table.optimizingAllowed.getAsBoolean()) {
+      table.withdrawPendingPlanning();
+      return discardPlan(table, false);
+    }
+    if (table.group.hasPlanningGrant(table.envelope, current.processId)) {
+      if (table.group.onlineCores() > 0
+          && !isPlanningBlocked(table)
+          && PlanningAdmissionCoordinator.minPlanDelayMillis(
+                  (DefaultTableRuntime) table.runtime, System.currentTimeMillis())
+              <= 0L) {
+        advance(table, current.at(ControlPhase.PLANNING));
+        return NEXT;
+      }
+      table.group.withdrawPending(table.envelope);
+    }
+    registerPending(table, current);
+    return coldPatrol();
+  }
+
+  private static boolean isPlanningBlocked(TableLifecycleController table) {
+    return table.envelope.isDispatchBlocked() || table.optimizingBlocked.getAsBoolean();
+  }
+
+  private static void registerPending(TableLifecycleController table, LifecycleCheckpoint current) {
+    table.group.registerPending(
+        table.envelope,
+        current.processId,
+        (DefaultTableRuntime) table.runtime,
+        current.action.getRequiredCapability(),
+        () ->
+            !table.retiring
+                && !table.cancelRequested(current.processId)
+                && table.optimizingAllowed.getAsBoolean()
+                && !isPlanningBlocked(table),
+        table::wakeUp);
+  }
+
+  private ReconcileResult parkPending(TableLifecycleController table) {
+    LifecycleCheckpoint current = table.checkpoint;
+    table.group.withdrawPending(table.envelope);
+    transaction.execute(
+        table.envelope.getTableId(),
+        table.shardEpoch(),
+        session -> {
+          table.requireOwnership();
+          releasePin(table, current);
+          write(table, session, current.unpinnedPending());
+          return null;
+        });
+    return coldPatrol();
+  }
+
   private ReconcileResult plan(TableLifecycleController table) {
     if (table.group == null) {
       PlanningAdmissionCoordinator.PlannedWork work = preparePlan(table);
@@ -703,23 +737,22 @@ public final class TableTransitions extends PersistentBase {
       return NEXT;
     }
     if (!table.optimizingAllowed.getAsBoolean()) {
+      table.withdrawPendingPlanning();
       return discardPlan(table, false);
     }
-    if (table.optimizingBlocked.getAsBoolean()) {
-      // Keep the pending cursor and summary until the blocker is released.
-      LifecycleCheckpoint paused = table.checkpoint.at(ControlPhase.IDLE);
-      paused.analysis = null;
-      table.group.releaseAnalysis(table.envelope);
-      advance(table, paused);
-      return coldPatrol();
+    if (!table.group.hasPlanningGrant(table.envelope, table.checkpoint.processId)
+        || table.group.onlineCores() == 0
+        || isPlanningBlocked(table)) {
+      return parkPending(table);
     }
     if (table.runtime instanceof DefaultTableRuntime) {
       OptimizingControlPlaneRuntime.syncDispatchPriority(
           (DefaultTableRuntime) table.runtime, table.envelope, table.group);
     }
     boolean published =
-        table.group.plan(
+        table.group.planGranted(
             table.envelope,
+            table.checkpoint.processId,
             () ->
                 !table.retiring
                     && !table.cancelRequested(table.checkpoint.processId)
@@ -739,7 +772,7 @@ public final class TableTransitions extends PersistentBase {
             || !table.optimizingAllowed.getAsBoolean())) {
       return discardPlan(table, false);
     }
-    return published || table.checkpoint.phase != ControlPhase.PLANNING ? NEXT : activePatrol();
+    return published || table.checkpoint.phase != ControlPhase.PLANNING ? NEXT : parkPending(table);
   }
 
   private PlanningAdmissionCoordinator.PlannedWork preparePlan(TableLifecycleController table) {
@@ -759,8 +792,12 @@ public final class TableTransitions extends PersistentBase {
             .activePins(pins.loadOrGetActivePins(id))
             .reusableAnalysis(current.analysis);
     if (table.group != null) {
+      long cores = table.group.onlineCores();
+      if (cores == 0) {
+        return null;
+      }
       context
-          .availableCores(table.group.availableCores())
+          .availableCores(cores)
           .maxInputSizePerThread(((DefaultTableRuntime) table.runtime).getMaxInputSizePerThread());
     }
     long planningConfigVersion = table.envelope.getConfigVersion();
@@ -780,7 +817,8 @@ public final class TableTransitions extends PersistentBase {
     table.requireOwnership();
     if (plan.isReady()
         && (!current.action.equals(plan.getDescriptor())
-            || !current.pin.agreesWith(plan.getPinnedVersion())
+            || ((table.group == null || !current.pin.isEmpty())
+                && !current.pin.agreesWith(plan.getPinnedVersion()))
             || plan.getPlannedProcessId() <= 0)) {
       discardPlan(table, true);
       return null;
@@ -794,13 +832,22 @@ public final class TableTransitions extends PersistentBase {
       discardPlan(table, false);
       return null;
     }
+    TableVersionStamp effectivePin =
+        table.group != null && current.pin.isEmpty() ? plan.getPinnedVersion() : current.pin;
+    if (table.group != null
+        && !effectivePin.isEmpty()
+        && effectivePin.getDomainVersions().isEmpty()) {
+      discardPlan(table, true);
+      return null;
+    }
     long processId = plan.getPlannedProcessId();
     OptimizingType type =
         plan.getOptimizingType() == null && table.group != null
             ? OptimizingType.MAJOR
             : plan.getOptimizingType();
     LifecycleCheckpoint executing =
-        current.executing(processId, plan.getMode(), plan.isRequiresCentralCommit(), type);
+        current.executing(
+            processId, effectivePin, plan.getMode(), plan.isRequiresCentralCommit(), type);
     boolean replanOnRecovery =
         table.group != null && table.plugin.supportsReplanOnRecovery(() -> target, type);
     ExternalAsyncJobSpec externalSpec = plan.getExternalJobSpec();
@@ -855,11 +902,11 @@ public final class TableTransitions extends PersistentBase {
               new ActionArbiter(table.plugin.conflictPolicy(table.runtime.getFormat()));
           if (table.group != null
               && table.optimizingAllowed.getAsBoolean()
-              && TableBlocker.conflict(
-                  BlockableOperation.OPTIMIZE, blockers(session, target.id(), now))) {
-            LifecycleCheckpoint paused = current.at(ControlPhase.IDLE);
-            paused.analysis = null;
-            write(table, session, paused);
+              && (table.envelope.isDispatchBlocked()
+                  || TableBlocker.conflict(
+                      BlockableOperation.OPTIMIZE, blockers(session, target.id(), now)))) {
+            releasePin(table, current);
+            write(table, session, current.unpinnedPending());
             return false;
           }
           if (table.retiring
@@ -879,6 +926,8 @@ public final class TableTransitions extends PersistentBase {
           }
           if (!current.pin.getDomainVersions().isEmpty()) {
             pins.transferPins(id, current.processId, processId, table.shardEpoch());
+          } else if (table.group != null && !effectivePin.isEmpty()) {
+            addPins(table, processId, current.action, effectivePin, now);
           }
           getMapper(session, TableProcessMapper.class)
               .insertProcessWithActionClass(
@@ -910,8 +959,8 @@ public final class TableTransitions extends PersistentBase {
             mapper.insertInternalProcessState(
                 id,
                 processId,
-                baseVersion(current.pin),
-                changeVersion(current.pin),
+                baseVersion(effectivePin),
+                changeVersion(effectivePin),
                 plan.getFromSequence(),
                 plan.getToSequence());
             mapper.insertTaskRuntimes(tasks);
@@ -944,8 +993,8 @@ public final class TableTransitions extends PersistentBase {
                     ManagedOptimizingProcessView view =
                         new ManagedOptimizingProcessView(
                             process,
-                            baseVersion(current.pin),
-                            changeVersion(current.pin),
+                            baseVersion(effectivePin),
+                            changeVersion(effectivePin),
                             now,
                             table::wakeUp);
                     runtime.publishManagedProcess(view);
@@ -1538,6 +1587,24 @@ public final class TableTransitions extends PersistentBase {
     return terminalStatus;
   }
 
+  private void addPins(
+      TableLifecycleController table,
+      long processId,
+      ActionDescriptor action,
+      TableVersionStamp pin,
+      long now) {
+    // An unknown version timestamp gets the earliest retention floor.
+    long orderMillis = Math.max(0L, pin.getRetentionOrderMillis());
+    pin.getDomainVersions()
+        .forEach(
+            (domain, version) ->
+                pins.addPin(
+                    table.envelope.getTableId(),
+                    VersionPin.of(
+                        processId, action.getActionClass(), domain, version, orderMillis, now),
+                    table.shardEpoch()));
+  }
+
   private void releasePin(TableLifecycleController table, LifecycleCheckpoint current) {
     if (current.processId > 0
         && (current.mode == ExecutionMode.OPTIMIZER_TASKS || !current.pin.isEmpty())) {
@@ -2121,6 +2188,13 @@ public final class TableTransitions extends PersistentBase {
         checkpoint.phase, checkpoint.optimizingType, urgency(checkpoint));
     if (table.group != null) {
       table.group.onTableChanged(envelope);
+      if (checkpoint.phase == ControlPhase.IDLE
+          && checkpoint.processId > 0
+          && checkpoint.action != null
+          && !checkpoint.cancelRequested
+          && !table.retiring) {
+        registerPending(table, checkpoint);
+      }
     }
   }
 

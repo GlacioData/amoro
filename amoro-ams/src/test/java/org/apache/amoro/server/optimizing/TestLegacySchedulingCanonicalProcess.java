@@ -263,17 +263,51 @@ class TestLegacySchedulingCanonicalProcess extends PersistentBase {
   }
 
   @Test
+  void startupRecoveryFailureRemovesTheTableRegistration() throws Exception {
+    DefaultTableRuntime runtime = createRuntimeAndControlPlane(1, false);
+    IllegalStateException failure = new IllegalStateException("startup ownership read failed");
+    AtomicBoolean failOnce = new AtomicBoolean(true);
+    try (OptimizingControlPlaneRuntime plane =
+        new OptimizingControlPlaneRuntime(
+            new Configurations(),
+            new ProcessFactoryRouter(Collections.singletonList(factory)),
+            ignored -> {
+              if (failOnce.getAndSet(false)) {
+                throw failure;
+              }
+              return true;
+            },
+            new TaskTimeoutReaper(60_000L, 60_000L))) {
+      OptimizingGroupCoordinator recoveryGroup =
+          plane.createGroup(GROUP, new OptimizingGroupCoordinator.Config(1, 1, 1, 1, false, null));
+      assertSame(
+          failure,
+          assertThrows(
+              IllegalStateException.class, () -> plane.attachAndRecover(runtime, recoveryGroup)));
+      assertEquals(0L, recoveryGroup.tableCount(OptimizingStatus.IDLE));
+      assertFalse(plane.planning().isPlanning(runtime.getTableIdentifier().getId()));
+
+      plane.attachAndRecover(runtime, recoveryGroup);
+      assertNotNull(pollUntilTask(recoveryGroup, GROUP));
+    }
+  }
+
+  @Test
   void derbyScheduleFailureLeavesTaskPlannedAndPollable() throws Exception {
     DefaultTableRuntime runtime = createRuntimeAndControlPlane(1, true);
-    await(() -> runtime.getProcessId() > 0L && group.process(runtime.getProcessId()) != null);
-    long processId = runtime.getProcessId();
-    // Poll immediately with oversized 51-char token (> VARCHAR(50)) so SQL schedule fails cleanly.
+    // Drive planning and the first dispatch with a 51-char token (> VARCHAR(50)).
+    // SQL scheduling fails after the process is admitted.
     String oversizedToken = String.join("", Collections.nCopies(51, "x"));
     assertThrows(
         org.apache.ibatis.exceptions.PersistenceException.class,
         () ->
             group.pollTask(
-                Collections.singleton(CapabilityTag.CPU_GENERAL), oversizedToken, 9, 0L));
+                Collections.singleton(CapabilityTag.CPU_GENERAL),
+                oversizedToken,
+                9,
+                TimeUnit.SECONDS.toNanos(10)));
+    await(() -> runtime.getProcessId() > 0L && group.process(runtime.getProcessId()) != null);
+    long processId = runtime.getProcessId();
     assertEquals(TaskRuntime.Status.PLANNED, persistedTask(processId).getStatus());
 
     OptimizingTask retry =
@@ -384,6 +418,7 @@ class TestLegacySchedulingCanonicalProcess extends PersistentBase {
 
     controlPlane.attach(runtime, group);
     runtime.requestManagedEvaluation();
+    Future<OptimizingTask> firstPoll = configExecutor.submit(() -> pollUntilTask(group, GROUP));
     assertTrue(enteredPlan.await(10, TimeUnit.SECONDS));
     Future<?> configRefresh =
         configExecutor.submit(
@@ -394,7 +429,7 @@ class TestLegacySchedulingCanonicalProcess extends PersistentBase {
     releasePlan.countDown();
     configRefresh.get(10, TimeUnit.SECONDS);
 
-    OptimizingTask task = pollUntilTask(group, GROUP);
+    OptimizingTask task = firstPoll.get(10, TimeUnit.SECONDS);
     long processId = task.getTaskId().getProcessId();
     OptimizingProcess published = runtime.getOptimizingProcess();
     assertNotNull(published);
@@ -516,7 +551,8 @@ class TestLegacySchedulingCanonicalProcess extends PersistentBase {
         .publishManagedProcess(any());
 
     controlPlane.attach(runtime, group);
-    runtime.requestManagedEvaluation();
+    assertTrue(runtime.requestManagedEvaluationAndAwait(10_000L));
+    assertNull(group.pollTask(null, TOKEN, 1, TimeUnit.SECONDS.toNanos(1)));
     await(
         () -> rejectedRef.get() != null && runtime.getOptimizingStatus() == OptimizingStatus.IDLE);
 

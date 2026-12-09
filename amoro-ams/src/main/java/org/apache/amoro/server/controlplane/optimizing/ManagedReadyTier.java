@@ -63,6 +63,15 @@ final class ManagedReadyTier {
     }
   }
 
+  boolean hasAny(Map<Long, Long> skippedVersions) {
+    for (Entry entry : entries) {
+      if (!entry.isSkipped(skippedVersions)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   Entry head(Map<Long, Long> skippedVersions) {
     if (entries.isEmpty()) {
       return null;

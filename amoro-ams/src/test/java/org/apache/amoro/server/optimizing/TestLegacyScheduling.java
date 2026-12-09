@@ -348,13 +348,15 @@ public class TestLegacyScheduling extends AMSTableTestBase {
 
     OptimizingGroupCoordinator fairGroup =
         buildControlPlane(router, 1, false, tableRuntime1, tableRuntime2);
+    Assert.assertTrue(tableRuntime1.requestManagedEvaluationAndAwait(10_000L));
+    Assert.assertTrue(tableRuntime2.requestManagedEvaluationAndAwait(10_000L));
+    OptimizingTask task2 = pollUntilTask(fairGroup, 1);
     await(
         () ->
             tableRuntime1.getProcessId() > 0L
                 && tableRuntime2.getProcessId() > 0L
                 && fairGroup.process(tableRuntime1.getProcessId()) != null
                 && fairGroup.process(tableRuntime2.getProcessId()) != null);
-    OptimizingTask task2 = pollUntilTask(fairGroup, 1);
     OptimizingTask task3 = pollUntilTask(fairGroup, 1);
     Assert.assertNotNull(task2);
     Assert.assertNotNull(task3);

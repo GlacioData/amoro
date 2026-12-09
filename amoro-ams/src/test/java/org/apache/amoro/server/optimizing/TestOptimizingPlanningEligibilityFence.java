@@ -268,6 +268,9 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
             })) {
       OptimizingGroupCoordinator group = group(controlPlane);
       controlPlane.attachAndRecover(runtime, group);
+      Assert.assertTrue(
+          runtime.requestManagedEvaluationAndAwait(TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS)));
+      Assert.assertNull(poll(group, POLL_WAIT_MILLIS));
       await(() -> finalFenceAttempts.get() >= 1 && runtime.getOptimizingProcess() == null);
 
       long persistedId = persistency.latestProcessId(runtime.getTableIdentifier().getId());
@@ -361,9 +364,9 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
       ownership.set(OptimizingOwnership.OWNED);
       controlPlane.attachAndRecover(runtime, group);
 
-      Assert.assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
+      Assert.assertEquals(OptimizingStatus.PENDING, runtime.getOptimizingStatus());
       Assert.assertEquals(0L, runtime.getProcessId());
-      Assert.assertEquals(1L, group.tableCount(OptimizingStatus.IDLE));
+      Assert.assertEquals(1L, group.tableCount(OptimizingStatus.PENDING));
     }
   }
 
