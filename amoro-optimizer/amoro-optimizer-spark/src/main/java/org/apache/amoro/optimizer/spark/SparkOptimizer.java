@@ -22,7 +22,10 @@ import org.apache.amoro.optimizer.common.Optimizer;
 import org.apache.amoro.optimizer.common.OptimizerConfig;
 import org.apache.amoro.optimizer.common.OptimizerToucher;
 import org.apache.amoro.resource.Resource;
+import org.apache.amoro.shade.guava32.com.google.common.annotations.VisibleForTesting;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.util.ShutdownHookManager;
+import org.apache.spark.SparkConf;
 import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.util.Utils;
@@ -34,7 +37,8 @@ import java.util.concurrent.TimeUnit;
 /** The {@code SparkOptimizer} acts as an entrypoint of the spark program */
 public class SparkOptimizer extends Optimizer {
   private static final Logger LOG = LoggerFactory.getLogger(SparkOptimizer.class);
-  private static final String APP_NAME_FORMAT = "amoro-spark-optimizer-%s";
+  private static final String DEFAULT_APP_NAME = "amoro-spark-optimizer";
+  private static final String APP_NAME_FORMAT = DEFAULT_APP_NAME + "-%s";
   private static final String HADOOP_USER_NAME = "HADOOP_USER_NAME";
   private static final String DEFAULT_HADOOP_USER = "hdfs";
 
@@ -48,10 +52,7 @@ public class SparkOptimizer extends Optimizer {
   public static void main(String[] args) throws Exception {
     System.setProperty(HADOOP_USER_NAME, System.getProperty(HADOOP_USER_NAME, DEFAULT_HADOOP_USER));
     OptimizerConfig config = new OptimizerConfig(args);
-    SparkSession spark =
-        SparkSession.builder()
-            .appName(String.format(APP_NAME_FORMAT, config.getResourceId()))
-            .getOrCreate();
+    SparkSession spark = buildSparkSessionBuilder(config).getOrCreate();
     JavaSparkContext jsc = new JavaSparkContext(spark.sparkContext());
     if (!jsc.getConf().getBoolean("spark.dynamicAllocation.enabled", false)) {
       LOG.warn(
@@ -96,5 +97,31 @@ public class SparkOptimizer extends Optimizer {
             TimeUnit.MILLISECONDS);
     LOG.info("Starting the spark optimizer with configuration:{}", config);
     optimizer.startOptimizing();
+  }
+
+  @VisibleForTesting
+  static SparkSession.Builder buildSparkSessionBuilder(OptimizerConfig config) {
+    // Read spark.app.name from system properties (e.g. spark-submit --name / --conf)
+    // without requiring spark.master.
+    // Source: https://spark.apache.org/docs/3.5.4/api/java/org/apache/spark/SparkConf.html
+    String configuredAppName = new SparkConf(true).get("spark.app.name", null);
+    return SparkSession.builder().appName(resolveAppName(config, configuredAppName));
+  }
+
+  @VisibleForTesting
+  static String resolveAppName(OptimizerConfig config, String configuredAppName) {
+    if (config != null && StringUtils.isNotBlank(config.getResourceId())) {
+      return String.format(APP_NAME_FORMAT, config.getResourceId());
+    }
+    // Treat SparkOptimizer.class.getName() as spark-submit's auto-injected default sentinel
+    // when neither --name nor spark.app.name was explicitly supplied by the user.
+    if (StringUtils.isNotBlank(configuredAppName)
+        && !SparkOptimizer.class.getName().equals(configuredAppName)) {
+      return configuredAppName;
+    }
+    if (config != null && StringUtils.isNotBlank(config.getGroupName())) {
+      return String.format(APP_NAME_FORMAT, config.getGroupName());
+    }
+    return DEFAULT_APP_NAME;
   }
 }

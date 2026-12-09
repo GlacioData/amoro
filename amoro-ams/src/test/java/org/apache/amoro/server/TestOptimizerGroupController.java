@@ -20,6 +20,10 @@ package org.apache.amoro.server;
 
 import static org.junit.Assert.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -31,7 +35,10 @@ import io.javalin.http.Context;
 import io.javalin.validation.Validator;
 import org.apache.amoro.OptimizerProperties;
 import org.apache.amoro.api.OptimizerRegisterInfo;
+import org.apache.amoro.exception.ObjectNotExistsException;
+import org.apache.amoro.resource.Resource;
 import org.apache.amoro.resource.ResourceGroup;
+import org.apache.amoro.resource.ResourceType;
 import org.apache.amoro.server.dashboard.controller.OptimizerGroupController;
 import org.apache.amoro.server.dashboard.model.OptimizerInstanceInfo;
 import org.apache.amoro.server.dashboard.model.OptimizerResourceInfo;
@@ -382,6 +389,65 @@ public class TestOptimizerGroupController {
     assertThrows(NullPointerException.class, () -> controller.getResourceGroup(ctx));
     verify(ctx, never()).json(any());
     verify(optimizerManager, never()).getResourceGroup(any());
+  }
+
+  @Test
+  void scaleOutOptimizerDelegatesToRequestOptimizerResourceWithDefensivePropertiesCopy() {
+    ResourceGroup group =
+        new ResourceGroup.Builder("group1", "flink").addProperty("memory", "2048").build();
+    when(optimizerManager.getResourceGroup("group1")).thenReturn(group);
+    when(ctx.pathParam("optimizerGroup")).thenReturn("group1");
+    when(ctx.bodyAsClass(Map.class)).thenReturn(Collections.singletonMap("parallelism", 4));
+
+    controller.scaleOutOptimizer(ctx);
+
+    ArgumentCaptor<Resource> resourceCaptor = ArgumentCaptor.forClass(Resource.class);
+    verify(optimizerManager).requestOptimizerResource(resourceCaptor.capture());
+    verify(optimizerManager, never()).createResource(any(Resource.class));
+    verify(ctx).json(any(OkResponse.class));
+
+    Resource captured = resourceCaptor.getValue();
+    assertEquals("group1", captured.getGroupName());
+    assertEquals("flink", captured.getContainerName());
+    assertEquals(ResourceType.OPTIMIZER, captured.getType());
+    assertEquals(4, captured.getThreadCount());
+    assertEquals(group.getProperties(), captured.getProperties());
+    assertNotSame(group.getProperties(), captured.getProperties());
+
+    captured.getProperties().put(Resource.PROPERTY_JOB_ID, "job-123");
+    assertFalse(group.getProperties().containsKey(Resource.PROPERTY_JOB_ID));
+  }
+
+  @Test
+  void scaleOutOptimizerHandlesNullGroupProperties() {
+    ResourceGroup group = mock(ResourceGroup.class);
+    when(group.getName()).thenReturn("group1");
+    when(group.getContainer()).thenReturn("flink");
+    when(group.getProperties()).thenReturn(null);
+    when(optimizerManager.getResourceGroup("group1")).thenReturn(group);
+    when(ctx.pathParam("optimizerGroup")).thenReturn("group1");
+    when(ctx.bodyAsClass(Map.class)).thenReturn(Collections.singletonMap("parallelism", 2));
+
+    controller.scaleOutOptimizer(ctx);
+
+    ArgumentCaptor<Resource> resourceCaptor = ArgumentCaptor.forClass(Resource.class);
+    verify(optimizerManager).requestOptimizerResource(resourceCaptor.capture());
+    verify(optimizerManager, never()).createResource(any(Resource.class));
+    Resource captured = resourceCaptor.getValue();
+    assertNotNull(captured.getProperties());
+    assertTrue(captured.getProperties().isEmpty());
+  }
+
+  @Test
+  void scaleOutOptimizerThrowsObjectNotExistsWhenGroupMissing() {
+    when(optimizerManager.getResourceGroup("missing-group")).thenReturn(null);
+    when(ctx.pathParam("optimizerGroup")).thenReturn("missing-group");
+    when(ctx.bodyAsClass(Map.class)).thenReturn(Collections.singletonMap("parallelism", 2));
+
+    assertThrows(ObjectNotExistsException.class, () -> controller.scaleOutOptimizer(ctx));
+    verify(optimizerManager, never()).requestOptimizerResource(any(Resource.class));
+    verify(optimizerManager, never()).createResource(any(Resource.class));
+    verify(ctx, never()).json(any());
   }
 
   @SuppressWarnings("unchecked")

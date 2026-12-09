@@ -18,11 +18,13 @@
 
 package org.apache.amoro.server.resource;
 
+import org.apache.amoro.Constants;
 import org.apache.amoro.OptimizerProperties;
 import org.apache.amoro.exception.ForbiddenException;
 import org.apache.amoro.exception.ObjectNotExistsException;
 import org.apache.amoro.exception.PluginRetryAuthException;
 import org.apache.amoro.resource.Resource;
+import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.server.manager.AbstractOptimizerContainer;
 import org.apache.amoro.server.manager.LocalOptimizerContainer;
 import org.apache.amoro.server.persistence.PersistentBase;
@@ -104,13 +106,30 @@ public final class TwoPhaseResourceManager extends PersistentBase {
     doAs(
         ResourceMapper.class,
         mapper -> {
+          boolean isExternal =
+              Constants.EXTERNAL_RESOURCE_CONTAINER.equals(optimizer.getContainerName());
           String id = optimizer.getResourceId();
-          if (id != null && !id.isEmpty()) {
-            ManagedResource resource = mapper.lockManagedResource(id);
-            if (resource != null
-                || optimizer.getProperties().containsKey(OptimizerProperties.RESOURCE_ID)) {
-              authenticateResource(mapper, optimizer, resource, currentTime.getAsLong());
+          ManagedResource resource =
+              (id != null && !id.isEmpty()) ? mapper.lockManagedResource(id) : null;
+          if (resource != null
+              && !Objects.equals(resource.getGroupName(), optimizer.getGroupName())) {
+            throw new ForbiddenException("Unknown optimizer resource " + id);
+          }
+          if (isExternal) {
+            ResourceGroup persistedGroup = mapper.selectResourceGroup(optimizer.getGroupName());
+            if (persistedGroup != null
+                && !Constants.EXTERNAL_RESOURCE_CONTAINER.equals(persistedGroup.getContainer())) {
+              throw new PluginRetryAuthException(
+                  "Optimizer group container is stale: " + optimizer.getGroupName());
             }
+          }
+          if (resource != null
+              || (!isExternal
+                  && id != null
+                  && !id.isEmpty()
+                  && optimizer.getProperties() != null
+                  && optimizer.getProperties().containsKey(OptimizerProperties.RESOURCE_ID))) {
+            authenticateResource(mapper, optimizer, resource, currentTime.getAsLong());
           }
           doAs(OptimizerMapper.class, optimizers -> optimizers.insertOptimizer(optimizer));
         });
@@ -196,6 +215,9 @@ public final class TwoPhaseResourceManager extends PersistentBase {
       Long expiryCutoff,
       Consumer<? super ManagedResource> releaser,
       Consumer<List<String>> tokenEvictor) {
+    // Capture the claimed resource's group/container so eviction and deletion never touch
+    // unrelated instances (for example, external optimizers) sharing the same resourceId.
+    AtomicReference<ManagedResource> claimedResource = new AtomicReference<>();
     // Publish DRAINING so no new token can appear once release has started.
     long claimed =
         updateAs(
@@ -208,6 +230,7 @@ public final class TwoPhaseResourceManager extends PersistentBase {
                 }
                 return 0;
               }
+              claimedResource.set(resource);
               ResourceStatus status = resource.getResourceStatus();
               if (status == ResourceStatus.DRAINING) {
                 return 1;
@@ -219,9 +242,7 @@ public final class TwoPhaseResourceManager extends PersistentBase {
               }
               // Preserve registration metadata even if the optimizer expires during release.
               List<OptimizerInstance> instances =
-                  getAs(
-                      OptimizerMapper.class,
-                      optimizers -> optimizers.selectByResourceId(resourceId));
+                  ownedInstances(resourceId, resource.getGroupName(), resource.getContainerName());
               if (!instances.isEmpty()) {
                 instances.stream()
                     .map(OptimizerInstance::getProperties)
@@ -235,8 +256,9 @@ public final class TwoPhaseResourceManager extends PersistentBase {
       return;
     }
 
+    ManagedResource owner = claimedResource.get();
     List<OptimizerInstance> instances =
-        getAs(OptimizerMapper.class, mapper -> mapper.selectByResourceId(resourceId));
+        ownedInstances(resourceId, owner.getGroupName(), owner.getContainerName());
     tokenEvictor.accept(
         instances.stream().map(OptimizerInstance::getToken).collect(Collectors.toList()));
     doAs(
@@ -255,6 +277,17 @@ public final class TwoPhaseResourceManager extends PersistentBase {
           mapper.updateResourceStatus(resourceId, ResourceStatus.DRAINING, ResourceStatus.RELEASED);
           mapper.deleteResource(resourceId);
         });
+  }
+
+  private List<OptimizerInstance> ownedInstances(
+      String resourceId, String groupName, String containerName) {
+    return getAs(OptimizerMapper.class, optimizers -> optimizers.selectByResourceId(resourceId))
+        .stream()
+        .filter(
+            instance ->
+                Objects.equals(instance.getGroupName(), groupName)
+                    && Objects.equals(instance.getContainerName(), containerName))
+        .collect(Collectors.toList());
   }
 
   /** Mapper projection for the AMS lifecycle columns. */

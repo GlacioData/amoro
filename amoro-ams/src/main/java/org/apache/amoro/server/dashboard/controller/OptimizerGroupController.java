@@ -19,8 +19,8 @@
 package org.apache.amoro.server.dashboard.controller;
 
 import io.javalin.http.Context;
+import org.apache.amoro.exception.ObjectNotExistsException;
 import org.apache.amoro.resource.Resource;
-import org.apache.amoro.resource.ResourceContainer;
 import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.resource.ResourceType;
 import org.apache.amoro.server.dashboard.model.OptimizerInstanceInfo;
@@ -29,7 +29,6 @@ import org.apache.amoro.server.dashboard.model.TableOptimizingInfo;
 import org.apache.amoro.server.dashboard.response.OkResponse;
 import org.apache.amoro.server.dashboard.response.PageResult;
 import org.apache.amoro.server.dashboard.utils.PropertiesUtil;
-import org.apache.amoro.server.manager.AbstractOptimizerContainer;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.optimizing.dra.DynamicAllocationConfig;
 import org.apache.amoro.server.resource.ContainerMetadata;
@@ -38,7 +37,6 @@ import org.apache.amoro.server.resource.OptimizerInstance;
 import org.apache.amoro.server.resource.OptimizerManager;
 import org.apache.amoro.server.table.TableManager;
 import org.apache.amoro.server.table.TableOptimizingQuery;
-import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.slf4j.Logger;
@@ -250,20 +248,20 @@ public class OptimizerGroupController {
     int parallelism = map.get("parallelism");
 
     ResourceGroup resourceGroup = optimizerManager.getResourceGroup(optimizerGroup);
+    if (resourceGroup == null) {
+      throw new ObjectNotExistsException("Optimizer group " + optimizerGroup);
+    }
+    Map<String, String> properties =
+        resourceGroup.getProperties() == null
+            ? new HashMap<>()
+            : new HashMap<>(resourceGroup.getProperties());
     Resource resource =
         new Resource.Builder(
                 resourceGroup.getContainer(), resourceGroup.getName(), ResourceType.OPTIMIZER)
-            .setProperties(resourceGroup.getProperties())
+            .setProperties(properties)
             .setThreadCount(parallelism)
             .build();
-    ResourceContainer rc = Containers.get(resource.getContainerName());
-    Preconditions.checkState(
-        rc instanceof AbstractOptimizerContainer,
-        "Cannot create optimizer on non-optimizer resource container %s.",
-        resource.getContainerName());
-    ((AbstractOptimizerContainer) rc).requestResource(resource);
-
-    optimizerManager.createResource(resource);
+    optimizerManager.requestOptimizerResource(resource);
     ctx.json(OkResponse.of("success to scaleOut optimizer"));
   }
 

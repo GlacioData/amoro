@@ -19,6 +19,7 @@
 package org.apache.amoro.server.resource;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -36,6 +37,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.javalin.http.Context;
+import org.apache.amoro.Constants;
 import org.apache.amoro.OptimizerProperties;
 import org.apache.amoro.api.OptimizerRegisterInfo;
 import org.apache.amoro.api.OptimizingTask;
@@ -78,6 +80,7 @@ import java.sql.Types;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -87,6 +90,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 class TestTwoPhaseResourceAndOptimizerLifecycle extends PersistentBase {
   private static final Database DATABASE = new Database();
@@ -109,6 +113,171 @@ class TestTwoPhaseResourceAndOptimizerLifecycle extends PersistentBase {
     WRITES.remove();
     FAIL_NEXT_BATCH.remove();
     DATABASE.clear();
+  }
+
+  @Test
+  void externalContainerOptimizerWithResourceIdAuthenticatesWithoutResourceRow() throws Exception {
+    String customResourceId = "external-custom-id";
+    OptimizerInstance external =
+        new OptimizerInstance(
+            registration(customResourceId), Constants.EXTERNAL_RESOURCE_CONTAINER);
+    assertNull(status(customResourceId));
+
+    lifecycle.authenticate(external, System.currentTimeMillis());
+
+    assertNull(status(customResourceId));
+    List<OptimizerInstance> persisted = optimizers(customResourceId);
+    assertEquals(1, persisted.size());
+    assertEquals(external.getToken(), persisted.get(0).getToken());
+    assertEquals(Constants.EXTERNAL_RESOURCE_CONTAINER, persisted.get(0).getContainerName());
+
+    DefaultOptimizingService service = service();
+    try {
+      String externalGroup = "external-group";
+      service.createResourceGroup(new ResourceGroup.Builder(externalGroup).build());
+      OptimizerRegisterInfo info = registration("external-service-id").setGroupName(externalGroup);
+      String token = service.authenticate(info);
+      assertNotNull(token);
+      service.touch(token);
+    } finally {
+      service.dispose();
+    }
+  }
+
+  @Test
+  void managedContainerOptimizerWithResourceIdPropertyStillRequiresResourceRow() {
+    String missingResourceId = "missing-managed-id";
+    OptimizerInstance managed = optimizer(missingResourceId);
+    assertNull(status(missingResourceId));
+
+    assertThrows(
+        PluginRetryAuthException.class,
+        () -> lifecycle.authenticate(managed, System.currentTimeMillis()));
+    assertTrue(optimizers(missingResourceId).isEmpty());
+  }
+
+  @Test
+  void externalOptimizerWithCollidingManagedResourceIdIsRejected() {
+    long now = System.currentTimeMillis();
+    String externalGroup = "external-group";
+    doAs(
+        ResourceMapper.class,
+        mapper -> {
+          mapper.insertResourceGroup(new ResourceGroup.Builder(GROUP, CONTAINER).build());
+          mapper.insertResourceGroup(new ResourceGroup.Builder(externalGroup).build());
+        });
+    Resource managed = resource(2);
+    lifecycle.requestResource(managed, now, 1000, ignored -> {});
+    assertEquals(ResourceStatus.PROVISIONING, status(managed.getResourceId()));
+
+    OptimizerRegisterInfo collidingInfo =
+        registration(managed.getResourceId()).setGroupName(externalGroup);
+    OptimizerInstance external =
+        new OptimizerInstance(collidingInfo, Constants.EXTERNAL_RESOURCE_CONTAINER);
+
+    assertThrows(ForbiddenException.class, () -> lifecycle.authenticate(external, now));
+    assertEquals(ResourceStatus.PROVISIONING, status(managed.getResourceId()));
+    assertTrue(optimizers(managed.getResourceId()).isEmpty());
+  }
+
+  @Test
+  void releasingManagedResourceDoesNotTouchExternalOptimizerWithSameResourceId() {
+    long now = System.currentTimeMillis();
+    String externalGroup = "external-group";
+    doAs(
+        ResourceMapper.class,
+        mapper -> {
+          mapper.insertResourceGroup(new ResourceGroup.Builder(GROUP, CONTAINER).build());
+          mapper.insertResourceGroup(new ResourceGroup.Builder(externalGroup).build());
+        });
+
+    Resource managed = resource(2);
+    String sharedId = managed.getResourceId();
+    Map<String, String> externalProps = new HashMap<>();
+    externalProps.put(OptimizerProperties.RESOURCE_ID, sharedId);
+    externalProps.put("external-prop", "external-value");
+    OptimizerRegisterInfo externalInfo =
+        registration(sharedId).setGroupName(externalGroup).setProperties(externalProps);
+    OptimizerInstance external =
+        new OptimizerInstance(externalInfo, Constants.EXTERNAL_RESOURCE_CONTAINER);
+    lifecycle.authenticate(external, now);
+
+    lifecycle.requestResource(managed, now, 1000, ignored -> {});
+    OptimizerInstance managedOptimizer = optimizer(sharedId);
+    lifecycle.authenticate(managedOptimizer, now);
+    assertEquals(2, optimizers(sharedId).size());
+
+    AbstractOptimizerContainer container = mock(AbstractOptimizerContainer.class);
+    AtomicReference<Resource> releasedResource = new AtomicReference<>();
+    doAnswer(
+            call -> {
+              releasedResource.set(call.getArgument(0));
+              return null;
+            })
+        .when(container)
+        .releaseResource(any(Resource.class));
+    List<String> evictedTokens = new ArrayList<>();
+
+    lifecycle.releaseResource(sharedId, ignored -> container, evictedTokens::addAll);
+
+    assertNull(status(sharedId));
+    assertEquals(Collections.singletonList(managedOptimizer.getToken()), evictedTokens);
+    List<OptimizerInstance> remaining = optimizers(sharedId);
+    assertEquals(1, remaining.size());
+    assertEquals(external.getToken(), remaining.get(0).getToken());
+    assertNotNull(releasedResource.get());
+    assertFalse(releasedResource.get().getProperties().containsKey("external-prop"));
+  }
+
+  @Test
+  void staleExternalGroupCacheRetriesUntilRefreshedToManagedContainer() {
+    long now = System.currentTimeMillis();
+    doAs(
+        ResourceMapper.class,
+        mapper -> mapper.insertResourceGroup(new ResourceGroup.Builder(GROUP, CONTAINER).build()));
+    Resource managed = resource(2);
+    lifecycle.requestResource(managed, now, 1000, ignored -> {});
+
+    OptimizerInstance externalStale =
+        new OptimizerInstance(
+            registration(managed.getResourceId()), Constants.EXTERNAL_RESOURCE_CONTAINER);
+    assertThrows(PluginRetryAuthException.class, () -> lifecycle.authenticate(externalStale, now));
+    OptimizerInstance externalStaleWithoutId =
+        new OptimizerInstance(registration(null), Constants.EXTERNAL_RESOURCE_CONTAINER);
+    assertThrows(
+        PluginRetryAuthException.class, () -> lifecycle.authenticate(externalStaleWithoutId, now));
+    assertEquals(ResourceStatus.PROVISIONING, status(managed.getResourceId()));
+    assertTrue(optimizers(managed.getResourceId()).isEmpty());
+
+    OptimizerInstance refreshed = optimizer(managed.getResourceId());
+    lifecycle.authenticate(refreshed, now);
+    assertEquals(ResourceStatus.AUTHENTICATED, status(managed.getResourceId()));
+    List<OptimizerInstance> persisted = optimizers(managed.getResourceId());
+    assertEquals(1, persisted.size());
+    assertEquals(refreshed.getToken(), persisted.get(0).getToken());
+  }
+
+  @Test
+  void staleExternalGroupRejectsCrossGroupResourceIdCollisionWithForbidden() {
+    long now = System.currentTimeMillis();
+    String groupA = "stale-group-a";
+    doAs(
+        ResourceMapper.class,
+        mapper -> {
+          mapper.insertResourceGroup(new ResourceGroup.Builder(groupA, CONTAINER).build());
+          mapper.insertResourceGroup(new ResourceGroup.Builder(GROUP, CONTAINER).build());
+        });
+    Resource resB = resource(2);
+    lifecycle.requestResource(resB, now, 1000, ignored -> {});
+
+    OptimizerInstance staleCrossGroup =
+        new OptimizerInstance(
+            registration(resB.getResourceId()).setGroupName(groupA),
+            Constants.EXTERNAL_RESOURCE_CONTAINER);
+
+    assertThrows(ForbiddenException.class, () -> lifecycle.authenticate(staleCrossGroup, now));
+    assertEquals(ResourceStatus.PROVISIONING, status(resB.getResourceId()));
+    assertTrue(optimizers(resB.getResourceId()).isEmpty());
   }
 
   @Test
