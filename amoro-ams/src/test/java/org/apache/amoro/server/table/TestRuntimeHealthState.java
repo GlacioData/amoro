@@ -406,6 +406,67 @@ class TestRuntimeHealthState {
     assertFalse(state.snapshot(planningChanged).get().getEvaluation().isStale());
   }
 
+  @Test
+  void formulaVersionUpgradeFromV3ToV4MarksStaleAndTriggersReevaluation() {
+    RuntimeHealthState state =
+        new RuntimeHealthState(TableFormatSupports.instance().healthSupport(TableFormat.PAIMON));
+    TableAnalysisKey v3Key =
+        new TableAnalysisKey(
+            "1",
+            TableFormat.PAIMON,
+            8,
+            -1,
+            1,
+            "paimon-health-v1:" + repeat('a', 64) + ":" + repeat('b', 64),
+            "paimon-primary-key-health-v3+paimon-activity-v3",
+            -1,
+            -1);
+    TableAnalysisKey v4Key =
+        new TableAnalysisKey(
+            "1",
+            TableFormat.PAIMON,
+            8,
+            -1,
+            1,
+            "paimon-health-v1:" + repeat('c', 64) + ":" + repeat('d', 64),
+            "paimon-primary-key-health-v4+paimon-activity-v3",
+            -1,
+            -1);
+    state.update(analysisWithFormula(v3Key, 45, null));
+    assertFalse(state.shouldEvaluate(v3Key));
+    assertTrue(state.shouldEvaluate(v4Key));
+    assertTrue(state.snapshot(v4Key).get().getEvaluation().isStale());
+    assertEquals("STALE", state.snapshot(v4Key).get().getEvaluation().getStatus());
+
+    state.update(analysisWithFormula(v4Key, 60, null));
+    assertFalse(state.shouldEvaluate(v4Key));
+    assertFalse(state.snapshot(v4Key).get().getEvaluation().isStale());
+    assertEquals("SUCCESS", state.snapshot(v4Key).get().getEvaluation().getStatus());
+    assertEquals(60, state.snapshot(v4Key).get().getHealthScore());
+  }
+
+  private static FormatTableAnalysis analysisWithFormula(
+      TableAnalysisKey key, int score, String reason) {
+    FormatTableAnalysis analysis = mock(FormatTableAnalysis.class);
+    FormatPendingInput input = mock(FormatPendingInput.class);
+    when(input.getHealthScore()).thenReturn(score);
+    when(analysis.key()).thenReturn(key);
+    when(analysis.pendingInput()).thenReturn(input);
+    when(analysis.healthDetails())
+        .thenReturn(
+            new TableHealthDetails(
+                key.getFormulaVersion(),
+                key.getSnapshotId(),
+                null,
+                key.getSchemaId(),
+                key.getScoringConfigFingerprint(),
+                key.encoded(),
+                null,
+                null,
+                reason == null ? Collections.emptyList() : Collections.singletonList(reason)));
+    return analysis;
+  }
+
   private static TableAnalysisKey key(long id) {
     return new TableAnalysisKey("1", TableFormat.PAIMON, id, -1, 1, "config", "v3", -1, -1);
   }

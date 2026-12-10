@@ -37,7 +37,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
+import java.util.Optional;
 
 class TestPaimonHealthStructureCollector {
   @TempDir Path warehouse;
@@ -84,7 +87,7 @@ class TestPaimonHealthStructureCollector {
     PaimonHealthStructureCollector forward = collector(true);
     PaimonHealthStructureCollector reverse = collector(true);
     for (int i = 0; i < 100; i++) {
-      for (int f = 0; f < 8; f++) {
+      for (int f = 0; f < 9; f++) {
         forward.addFile(BinaryRow.EMPTY_ROW, i, file(10, 0), 0L);
         reverse.addFile(BinaryRow.EMPTY_ROW, 99 - i, file(10, 0), 0L);
       }
@@ -95,7 +98,71 @@ class TestPaimonHealthStructureCollector {
     assertEquals(20, structure.getProblems().size());
     assertEquals(structure.getProblems(), reverse.finish(true).getProblems());
     assertEquals(Integer.valueOf(0), structure.getProblems().get(0).getBucket());
-    assertEquals("8", structure.getProblems().get(0).getBands().get(0).getSortedRuns());
+    assertEquals("SEVERE", structure.getProblems().get(0).getSeverity());
+    assertEquals("9", structure.getProblems().get(0).getBands().get(0).getSortedRuns());
+  }
+
+  @Test
+  void streamingAndBufferedPathsRequireStrictExceedOfStopTriggerForSevere() throws Exception {
+    // Default (compactionTrigger=5, stopTrigger=8): R=7,8 -> ATTENTION; R=9 -> SEVERE.
+    assertStopTriggerBoundary(5, 8, 4, false, null);
+    assertStopTriggerBoundary(5, 8, 5, true, "ATTENTION");
+    assertStopTriggerBoundary(5, 8, 7, true, "ATTENTION");
+    assertStopTriggerBoundary(5, 8, 8, true, "ATTENTION");
+    assertStopTriggerBoundary(5, 8, 9, true, "SEVERE");
+
+    // Equal triggers (compactionTrigger == stopTrigger): R == stopTrigger stays ATTENTION.
+    assertStopTriggerBoundary(5, 5, 4, false, null);
+    assertStopTriggerBoundary(5, 5, 5, true, "ATTENTION");
+    assertStopTriggerBoundary(5, 5, 6, true, "SEVERE");
+
+    assertStopTriggerBoundary(1, 1, 1, true, "ATTENTION");
+    assertStopTriggerBoundary(1, 1, 2, true, "SEVERE");
+  }
+
+  private void assertStopTriggerBoundary(
+      int compactionTrigger,
+      int stopTrigger,
+      int runs,
+      boolean expectAffected,
+      String expectedSeverity)
+      throws Exception {
+    FileStoreTable table =
+        primaryKeyTable(
+            "pk_" + compactionTrigger + "_" + stopTrigger + "_" + runs,
+            compactionTrigger,
+            stopTrigger);
+    PaimonHealthEvaluationContext context =
+        PaimonHealthEvaluationContext.capture(table, "db.t", null);
+    PaimonHealthStructureCollector streaming = new PaimonHealthStructureCollector(table, context);
+    PaimonHealthStructureCollector buffered = new PaimonHealthStructureCollector(table, context);
+    List<DataFileMeta> files = new ArrayList<>();
+    for (int f = 0; f < runs; f++) {
+      DataFileMeta meta = file(100, 0);
+      files.add(meta);
+      buffered.addFile(BinaryRow.EMPTY_ROW, 0, meta, 0L);
+    }
+    streaming.recordPrimaryKeyBucket(BinaryRow.EMPTY_ROW, 0, files, 0L);
+
+    TableHealthStructure streamedResult = streaming.finish(true);
+    TableHealthStructure bufferedResult = buffered.finish(true);
+    String expectedAffected = expectAffected ? "1" : "0";
+    String expectedSevere = "SEVERE".equals(expectedSeverity) ? "1" : "0";
+    for (TableHealthStructure actual :
+        new TableHealthStructure[] {streamedResult, bufferedResult}) {
+      assertEquals("1", actual.getTotalUnits());
+      assertEquals(expectedAffected, actual.getAffectedUnits());
+      assertEquals(expectedSevere, actual.getSevereUnits());
+      if (!expectAffected) {
+        assertEquals(0, actual.getProblems().size());
+      } else {
+        assertEquals(1, actual.getProblems().size());
+        assertEquals("SORTED_RUN", actual.getProblems().get(0).getCode());
+        assertEquals(expectedSeverity, actual.getProblems().get(0).getSeverity());
+        assertEquals(Integer.toString(runs), actual.getProblems().get(0).getSortedRuns());
+      }
+    }
+    assertEquals(streamedResult.getProblems(), bufferedResult.getProblems());
   }
 
   @Test
@@ -161,11 +228,36 @@ class TestPaimonHealthStructureCollector {
     }
   }
 
+  private FileStoreTable primaryKeyTable(String name, int compactionTrigger, int stopTrigger)
+      throws Exception {
+    try (Catalog catalog =
+        PaimonCatalogFactory.paimonCatalog(
+            Collections.singletonMap("warehouse", warehouse.toUri().toString()),
+            new Configuration())) {
+      catalog.createDatabase("db", true);
+      Schema schema =
+          Schema.newBuilder()
+              .column("id", DataTypes.INT())
+              .primaryKey("id")
+              .option("bucket", "1")
+              .option("target-file-size", "1000 b")
+              .option("compaction.small-file-ratio", "0.7")
+              .option("num-levels", "6")
+              .option("num-sorted-run.compaction-trigger", Integer.toString(compactionTrigger))
+              .option("num-sorted-run.stop-trigger", Integer.toString(stopTrigger))
+              .build();
+      Identifier id = Identifier.create("db", name);
+      catalog.createTable(id, schema, true);
+      return (FileStoreTable) catalog.getTable(id);
+    }
+  }
+
   private static DataFileMeta file(long bytes, int level) {
     DataFileMeta file = mock(DataFileMeta.class);
     when(file.fileSize()).thenReturn(bytes);
     when(file.level()).thenReturn(level);
     when(file.rowCount()).thenReturn(100L);
+    when(file.deleteRowCount()).thenReturn(Optional.of(0L));
     return file;
   }
 }

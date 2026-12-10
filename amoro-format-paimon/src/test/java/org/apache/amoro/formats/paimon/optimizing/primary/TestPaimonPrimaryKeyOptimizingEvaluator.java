@@ -2268,4 +2268,132 @@ class TestPaimonPrimaryKeyOptimizingEvaluator {
       verify(spiedPartReader, org.mockito.Mockito.never()).partitionEntries();
     }
   }
+
+  @Test
+  @DisplayName(
+      "C-18: health score, structure severity (streaming & buffered), and MAJOR scheduling align on strict > stopTrigger")
+  void stopTriggerBoundaryAlignsAcrossHealthStructureAndScheduling(@TempDir Path warehouse)
+      throws Exception {
+    try (Catalog catalog = fsCatalog(warehouse)) {
+      // Case 1: distinct triggers (compactionTrigger=3, stopTrigger=5), span = 3.
+      assertCrossLayerStopTriggerBoundary(catalog, "c18_distinct", 3, 5, 4, 67, "ATTENTION", false);
+      assertCrossLayerStopTriggerBoundary(catalog, "c18_distinct", 3, 5, 5, 60, "ATTENTION", false);
+      assertCrossLayerStopTriggerBoundary(catalog, "c18_distinct", 3, 5, 6, 40, "SEVERE", true);
+
+      // Case 2: equal triggers (compactionTrigger=3, stopTrigger=3), span = 1.
+      // At R == compactionTrigger == stopTrigger, score stays 60 (ATTENTION) and scheduling is
+      // MINOR (never MAJOR); at R == stopTrigger + 1, score drops to 0 (SEVERE) and triggers MAJOR.
+      assertCrossLayerStopTriggerBoundary(catalog, "c18_equal", 3, 3, 2, 100, null, false);
+      assertCrossLayerStopTriggerBoundary(catalog, "c18_equal", 3, 3, 3, 60, "ATTENTION", false);
+      assertCrossLayerStopTriggerBoundary(catalog, "c18_equal", 3, 3, 4, 0, "SEVERE", true);
+    }
+  }
+
+  private static void assertCrossLayerStopTriggerBoundary(
+      Catalog catalog,
+      String prefix,
+      int compactionTrigger,
+      int stopTrigger,
+      int runs,
+      int expectedScore,
+      String expectedSeverity,
+      boolean expectMajor)
+      throws Exception {
+    String tableName = prefix + "_r" + runs;
+    Map<String, String> options = primaryKeyOptions();
+    options.put("bucket", "1");
+    options.put("self-optimizing.enabled", "true");
+    options.put("num-sorted-run.compaction-trigger", Integer.toString(compactionTrigger));
+    options.put("num-sorted-run.stop-trigger", Integer.toString(stopTrigger));
+    Identifier id = createPrimaryKeyTable(catalog, tableName, options);
+    FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+    // Each commit writes a distinct key to bucket 0 -> one L0 sorted run per commit.
+    for (int i = 0; i < runs; i++) {
+      writeRecords(table, GenericRow.of(i, BinaryString.fromString("v-" + i)));
+    }
+    table = (FileStoreTable) catalog.getTable(id);
+    PaimonHealthEvaluationContext healthContext =
+        PaimonHealthEvaluationContext.capture(table, "db1." + tableName, null);
+    assertEquals("paimon-primary-key-health-v4+paimon-activity-v3", healthContext.formulaVersion());
+
+    PaimonPrimaryKeySnapshotAnalysis analysis =
+        PaimonPrimaryKeySnapshotAnalysis.analyze(table, healthContext);
+    assertEquals(expectedScore, analysis.pendingInput().getRunScore(), tableName);
+    assertEquals(expectedScore, analysis.pendingInput().getPrimaryKeyBaseScore(), tableName);
+    assertEquals(expectedScore, analysis.pendingInput().getHealthScore(), tableName);
+    assertEquals(
+        "paimon-primary-key-health-v4+paimon-activity-v3",
+        analysis.healthDetails().getFormulaVersion());
+
+    // Streaming structure from PaimonPrimaryKeySnapshotWork matches standalone buffered collector.
+    org.apache.amoro.table.health.TableHealthStructure streamingStructure =
+        analysis.healthDetails().getStructure();
+    org.apache.amoro.formats.paimon.optimizing.health.PaimonHealthStructureCollector buffered =
+        new org.apache.amoro.formats.paimon.optimizing.health.PaimonHealthStructureCollector(
+            table, healthContext);
+    Iterator<ManifestEntry> entries =
+        table.newSnapshotReader().withSnapshot(healthContext.snapshot().get()).readFileIterator();
+    while (entries.hasNext()) {
+      ManifestEntry entry = entries.next();
+      if (entry.kind() == FileKind.ADD) {
+        buffered.addFile(
+            entry.partition(),
+            entry.bucket(),
+            entry.file(),
+            entry.file().deleteRowCount().orElse(null));
+      }
+    }
+    org.apache.amoro.table.health.TableHealthStructure bufferedStructure = buffered.finish(true);
+    for (org.apache.amoro.table.health.TableHealthStructure structure :
+        new org.apache.amoro.table.health.TableHealthStructure[] {
+          streamingStructure, bufferedStructure
+        }) {
+      assertEquals("1", structure.getTotalUnits(), tableName);
+      if (expectedSeverity == null) {
+        assertEquals("0", structure.getAffectedUnits(), tableName);
+        assertEquals("0", structure.getSevereUnits(), tableName);
+        assertTrue(structure.getProblems().isEmpty(), tableName);
+      } else {
+        assertEquals("1", structure.getAffectedUnits(), tableName);
+        assertEquals(expectMajor ? "1" : "0", structure.getSevereUnits(), tableName);
+        assertEquals(1, structure.getProblems().size(), tableName);
+        assertEquals("SORTED_RUN", structure.getProblems().get(0).getCode(), tableName);
+        assertEquals(expectedSeverity, structure.getProblems().get(0).getSeverity(), tableName);
+      }
+    }
+
+    // Scheduling action: within minorLeastInterval only MAJOR fires; after interval MINOR fires.
+    long planTime = table.latestSnapshot().get().timeMillis() + 10_000L;
+    OptimizingConfig withinMinorInterval = defaultConfig().setMinorLeastInterval(60_000);
+    PaimonPrimaryKeyOptimizingEvaluation urgentOnly =
+        PaimonPrimaryKeyOptimizingEvaluator.evaluate(
+            table,
+            tableName,
+            healthContext,
+            analysis,
+            withinMinorInterval,
+            planTime,
+            0L,
+            null,
+            planTime);
+    if (expectMajor) {
+      assertTrue(urgentOnly.necessary(), tableName);
+      assertEquals(OptimizingType.MAJOR, urgentOnly.optimizingType(), tableName);
+    } else {
+      assertFalse(urgentOnly.necessary(), tableName);
+    }
+
+    PaimonPrimaryKeyOptimizingEvaluation minorEligible =
+        PaimonPrimaryKeyOptimizingEvaluator.evaluate(
+            table, tableName, healthContext, analysis, defaultConfig(), 0L, 0L, null, planTime);
+    if (runs < compactionTrigger) {
+      assertFalse(minorEligible.necessary(), tableName);
+    } else if (expectMajor) {
+      assertTrue(minorEligible.necessary(), tableName);
+      assertEquals(OptimizingType.MAJOR, minorEligible.optimizingType(), tableName);
+    } else {
+      assertTrue(minorEligible.necessary(), tableName);
+      assertEquals(OptimizingType.MINOR, minorEligible.optimizingType(), tableName);
+    }
+  }
 }

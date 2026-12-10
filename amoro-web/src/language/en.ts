@@ -456,7 +456,7 @@ export default {
   healthMetricActivePartitionCountDescription: 'Partitions containing live files in the evaluated snapshot. This does not imply recent writes.',
   healthMetricMaxSortedRunCountDescription: 'Largest sorted-run count across partition buckets.',
   healthMetricCompactionTriggerDescription: 'Sorted-run count at which a bucket starts contributing compaction pressure to the score.',
-  healthMetricStopTriggerDescription: 'When a bucket exceeds this sorted-run threshold, Paimon may wait for compaction before flushing writes. Health diagnostics warn from this value; severe buckets do not cap the table score.',
+  healthMetricStopTriggerDescription: 'When a bucket exceeds this sorted-run threshold, Paimon may wait for compaction before flushing writes, Amoro schedules MAJOR compaction, and health diagnostics mark the bucket as severe (buckets at this value remain in Needs attention). Severe buckets do not cap the table score.',
   healthMetricNumLevelsDescription: 'Configured number of compaction levels, not the number currently populated.',
   healthMetricSortedRunDistributionDescription: 'Number of buckets in each sorted-run-count range.',
   healthMetricCompactionFileSizeDescription: 'Size boundary used to count primary-key small files. This statistic does not directly affect the total score.',
