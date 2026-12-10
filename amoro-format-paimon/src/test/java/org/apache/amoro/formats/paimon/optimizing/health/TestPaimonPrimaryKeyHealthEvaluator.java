@@ -39,8 +39,9 @@ public class TestPaimonPrimaryKeyHealthEvaluator {
 
   @Test
   public void defaultSortedRunAnchorsMatchSpecification() {
-    int[] sortedRuns = {1, 4, 5, 6, 7, 8, 9, 10, 11};
-    int[] expectedScores = {100, 100, 73, 67, 60, 45, 30, 15, 0};
+    assertEquals("paimon-primary-key-health-v4", PaimonPrimaryKeyHealthEvaluator.FORMULA_VERSION);
+    int[] sortedRuns = {1, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    int[] expectedScores = {100, 100, 75, 70, 65, 60, 45, 30, 15, 0};
 
     for (int index = 0; index < sortedRuns.length; index++) {
       PaimonPrimaryKeyHealthEvaluator evaluator = evaluator(5, 8, 6);
@@ -57,10 +58,60 @@ public class TestPaimonPrimaryKeyHealthEvaluator {
   }
 
   @Test
+  public void customEqualAndMaxValueStopTriggerBoundariesAreConsistentAndOverflowSafe() {
+    // Custom (3, 6): span = 4; stopTrigger - 1 -> 65, stopTrigger -> 60, stopTrigger + 1 -> 45.
+    int[] customRuns = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    int[] customScores = {100, 100, 75, 70, 65, 60, 45, 30, 15, 0};
+    PaimonPrimaryKeyHealthEvaluator custom = evaluator(3, 6, 6);
+    for (int i = 0; i < customRuns.length; i++) {
+      Result result =
+          custom.evaluate(
+              Collections.singletonList(healthyUnit(custom, customRuns[i], 100L)),
+              PaimonActivityHealth.Input.withoutBaseline(0),
+              EvaluationMode.HASH);
+      assertEquals(customScores[i], result.runScore(), "custom(3,6) R=" + customRuns[i]);
+      assertEquals(customScores[i], result.healthScore(), "custom(3,6) R=" + customRuns[i]);
+    }
+
+    // Equal triggers (5, 5): R == stopTrigger remains ATTENTION (60), R == stopTrigger + 1 -> 0.
+    PaimonPrimaryKeyHealthEvaluator equalFive = evaluator(5, 5, 6);
+    assertEquals(100, singleUnitRunScore(equalFive, 4));
+    assertEquals(60, singleUnitRunScore(equalFive, 5));
+    assertEquals(0, singleUnitRunScore(equalFive, 6));
+
+    // Equal minimum triggers (1, 1): R == 1 remains ATTENTION (60), R == 2 -> 0.
+    PaimonPrimaryKeyHealthEvaluator equalOne = evaluator(1, 1, 2);
+    assertEquals(60, singleUnitRunScore(equalOne, 1));
+    assertEquals(0, singleUnitRunScore(equalOne, 2));
+
+    // Overflow safety near Integer.MAX_VALUE (span = (long) stopTrigger - compactionTrigger + 1L).
+    PaimonPrimaryKeyHealthEvaluator wideMax = evaluator(1, Integer.MAX_VALUE, 6);
+    assertEquals(80, singleUnitRunScore(wideMax, 1));
+    assertEquals(60, singleUnitRunScore(wideMax, Integer.MAX_VALUE - 1));
+    assertEquals(60, singleUnitRunScore(wideMax, Integer.MAX_VALUE));
+
+    PaimonPrimaryKeyHealthEvaluator equalMax = evaluator(Integer.MAX_VALUE, Integer.MAX_VALUE, 6);
+    assertEquals(100, singleUnitRunScore(equalMax, Integer.MAX_VALUE - 1));
+    assertEquals(60, singleUnitRunScore(equalMax, Integer.MAX_VALUE));
+
+    PaimonPrimaryKeyHealthEvaluator maxSevere = evaluator(1, Integer.MAX_VALUE - 1, 6);
+    int atStop = singleUnitRunScore(maxSevere, Integer.MAX_VALUE - 1);
+    int aboveStop = singleUnitRunScore(maxSevere, Integer.MAX_VALUE);
+    assertEquals(60, atStop);
+    assertTrue(aboveStop <= atStop && aboveStop >= 0);
+
+    PaimonPrimaryKeyHealthEvaluator equalMaxMinusOne =
+        evaluator(Integer.MAX_VALUE - 1, Integer.MAX_VALUE - 1, 6);
+    assertEquals(100, singleUnitRunScore(equalMaxMinusOne, Integer.MAX_VALUE - 2));
+    assertEquals(60, singleUnitRunScore(equalMaxMinusOne, Integer.MAX_VALUE - 1));
+    assertEquals(0, singleUnitRunScore(equalMaxMinusOne, Integer.MAX_VALUE));
+  }
+
+  @Test
   public void byteWeightedExposureCanDominateUnitMean() {
     PaimonPrimaryKeyHealthEvaluator evaluator = evaluator(5, 8, 6);
     UnitStatistics healthySmall = healthyUnit(evaluator, 1, 100L);
-    UnitStatistics severeLarge = healthyUnit(evaluator, 8, 900L);
+    UnitStatistics severeLarge = healthyUnit(evaluator, 9, 900L);
 
     Result result =
         evaluator.evaluate(
@@ -76,16 +127,16 @@ public class TestPaimonPrimaryKeyHealthEvaluator {
   public void tinySevereBucketDoesNotCapWholeTableScore() {
     PaimonPrimaryKeyHealthEvaluator evaluator = evaluator(5, 8, 6);
     UnitAccumulator severe = evaluator.newUnitAccumulator();
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 9; i++) {
       severe.addFile(1, 10, 0L, 0L);
     }
     Result result =
         evaluator.evaluate(
-            Arrays.asList(severe.snapshot(8), healthyUnit(evaluator, 1, 7992)),
+            Arrays.asList(severe.snapshot(9), healthyUnit(evaluator, 1, 7991)),
             PaimonActivityHealth.Input.withoutBaseline(0),
             EvaluationMode.HASH);
     assertEquals(100, result.runScore());
-    assertEquals(8, result.maxSortedRunCount());
+    assertEquals(9, result.maxSortedRunCount());
   }
 
   @Test
@@ -231,8 +282,8 @@ public class TestPaimonPrimaryKeyHealthEvaluator {
             PaimonActivityHealth.Input.withBaseline(0, 110L, 100L),
             EvaluationMode.HASH);
 
-    assertEquals(60, result.baseScore());
-    assertEquals(60, result.healthScore());
+    assertEquals(65, result.baseScore());
+    assertEquals(65, result.healthScore());
   }
 
   @Test
@@ -251,8 +302,8 @@ public class TestPaimonPrimaryKeyHealthEvaluator {
     assertEquals(hash.runScore(), keyDynamic.runScore());
     assertEquals(hash.materializedDeleteScore(), keyDynamic.materializedDeleteScore());
     assertEquals(hash.baseScore(), keyDynamic.baseScore());
-    assertEquals(60, hash.healthScore());
-    assertEquals(60, keyDynamic.healthScore());
+    assertEquals(65, hash.healthScore());
+    assertEquals(65, keyDynamic.healthScore());
     assertEquals(
         Arrays.asList(
             PaimonPrimaryKeyHealthEvaluator.KEY_DYNAMIC_LOCAL_INDEX_NOT_EVALUATED,
@@ -323,6 +374,16 @@ public class TestPaimonPrimaryKeyHealthEvaluator {
     assertEquals(-1, pendingInput.getMaterializedDeleteScore());
     assertEquals(-1, pendingInput.getPrimaryKeyBaseScore());
     assertEquals(-1, pendingInput.getHealthScore());
+  }
+
+  private static int singleUnitRunScore(
+      PaimonPrimaryKeyHealthEvaluator evaluator, int sortedRunCount) {
+    return evaluator
+        .evaluate(
+            Collections.singletonList(healthyUnit(evaluator, sortedRunCount, 100L)),
+            PaimonActivityHealth.Input.withoutBaseline(0),
+            EvaluationMode.HASH)
+        .runScore();
   }
 
   private static PaimonPrimaryKeyHealthEvaluator evaluator(

@@ -30,7 +30,7 @@ import java.util.TreeSet;
 /** Pure primary-key health formula over fixed-snapshot per-bucket aggregates. */
 public final class PaimonPrimaryKeyHealthEvaluator {
 
-  public static final String FORMULA_VERSION = "paimon-primary-key-health-v3";
+  public static final String FORMULA_VERSION = "paimon-primary-key-health-v4";
   public static final String EMPTY_TABLE = "EMPTY_TABLE";
   public static final String INVALID_SCORING_CONFIG = "INVALID_SCORING_CONFIG";
   public static final String DELETE_METADATA_INCOMPLETE = "DELETE_METADATA_INCOMPLETE";
@@ -152,21 +152,24 @@ public final class PaimonPrimaryKeyHealthEvaluator {
   }
 
   private Pressure pressure(int sortedRunCount) {
+    // Unify sorted-run health tiers with Paimon 1.4.2 compaction and write-stall semantics
+    // (commit ac223f47d916f4c8e9c07fd1745db448e4e7d0d8):
+    // Normal compaction eligibility starts at R >= compactionTrigger; stopTrigger may equal
+    // compactionTrigger; write-stall backpressure (shouldWaitForLatestCompaction) and Amoro MAJOR
+    // require strictly R > stopTrigger, so R == stopTrigger stays non-stalling ATTENTION debt.
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/UniversalCompaction.java#L96-L156
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-api/src/main/java/org/apache/paimon/CoreOptions.java#L2987-L2993
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/MergeTreeCompactManager.java#L108-L117
     if (sortedRunCount < compactionTrigger) {
       return Pressure.ZERO;
     }
-    if (sortedRunCount < stopTrigger) {
-      double progress =
-          clamp01(
-              (double) (sortedRunCount - compactionTrigger + 1)
-                  / Math.max(stopTrigger - compactionTrigger, 1));
+    long span = (long) stopTrigger - compactionTrigger + 1L;
+    if (sortedRunCount <= stopTrigger) {
+      double progress = clamp01((double) ((long) sortedRunCount - compactionTrigger + 1L) / span);
       double normalDebt = 20.0D + 20.0D * progress;
       return new Pressure(normalDebt / 40.0D, 0.0D);
     }
-    double severePressure =
-        clamp01(
-            (double) (sortedRunCount - stopTrigger + 1)
-                / Math.max(stopTrigger - compactionTrigger + 1, 1));
+    double severePressure = clamp01((double) ((long) sortedRunCount - stopTrigger) / span);
     return new Pressure(1.0D, severePressure);
   }
 

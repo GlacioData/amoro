@@ -148,7 +148,10 @@ const tableType = computed(() => (props.baseInfo.tableType || '').toUpperCase())
 const details = computed(() => props.baseInfo.healthDetails)
 const isIcebergCompatible = computed(() => ICEBERG_TABLE_TYPES.has(tableType.value))
 const isPaimon = computed(() => tableType.value === 'PAIMON')
-const isPaimonV3 = computed(() => !!details.value?.formulaVersion?.includes('health-v3'))
+const isPaimonV3OrLater = computed(() => {
+  const match = /(?:^|-)health-v(\d+)(?:\+|$)/.exec(details.value?.formulaVersion || '')
+  return match != null && Number(match[1]) >= 3
+})
 const canOpen = computed(() =>
   isPaimon.value || (props.baseInfo.healthScore != null && props.baseInfo.healthScore >= 0) || details.value != null,
 )
@@ -167,7 +170,7 @@ const cardTitle = computed(() => {
   return t('healthScore')
 })
 const scoreDescription = computed(() =>
-  isIcebergCompatible.value ? t('healthScoreDescription') : t(isPaimonV3.value ? 'paimonHealthScoreDescription' : 'healthComponentProvidedByBackend'),
+  isIcebergCompatible.value ? t('healthScoreDescription') : t(isPaimonV3OrLater.value ? 'paimonHealthScoreDescription' : 'healthComponentProvidedByBackend'),
 )
 
 const legacyIcebergComponents = computed<DisplayComponent[]>(() => [
@@ -237,7 +240,7 @@ function componentLabel(code: string): string {
 }
 
 function componentDescription(code: string): string {
-  if (isPaimon.value && !isPaimonV3.value)
+  if (isPaimon.value && !isPaimonV3OrLater.value)
     return t('healthComponentProvidedByBackend')
   if (isPaimon.value && code === 'MATERIALIZED_DELETE' && !props.baseInfo.hasPrimaryKey)
     return t('appendMaterializedDeleteScoreDescription')
@@ -330,7 +333,7 @@ function showHealthScoreDetail() {
             :color="scoreColor"
             :stroke-width="8"
           />
-          <p v-if="isPaimon && isPaimonV3 && baseInfo.healthScore >= 0" class="score-grade" :style="{ color: scoreColor }">
+          <p v-if="isPaimon && isPaimonV3OrLater && baseInfo.healthScore >= 0" class="score-grade" :style="{ color: scoreColor }">
             {{ scoreGrade }}
           </p>
         </div>

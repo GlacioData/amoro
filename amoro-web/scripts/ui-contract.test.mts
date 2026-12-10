@@ -271,3 +271,30 @@ test('Optimizing and Process tables use adaptive layout, non-shrinking status in
   assert.doesNotMatch(elementPlusLess, /\.el-table__header\s+th\.el-table__cell/)
   assert.match(elementPlusLess, /th\.el-table__cell\s*\{\s*font-weight:\s*600;/)
 })
+
+test('HealthScoreDetails supports Paimon health-v3 and later formulas and aligns stop-trigger copy with strict > stopTrigger', () => {
+  const detailsView = readFileSync(path.join(srcRoot, 'views/tables/components/HealthScoreDetails.vue'), 'utf8')
+  const en = readFileSync(path.join(srcRoot, 'language/en.ts'), 'utf8')
+  const zh = readFileSync(path.join(srcRoot, 'language/zh.ts'), 'utf8')
+
+  const regexMatch = detailsView.match(/const isPaimonV3OrLater = computed\(\(\) => \{\s*const match = (\/[^/]+\/)\.exec\(details\.value\?\.formulaVersion \|\| ''\)\s*return match != null && Number\(match\[1\]\) >= 3\s*\}\)/)
+  assert.ok(regexMatch, 'HealthScoreDetails.vue should parse numeric Paimon health formula version >= 3')
+  const versionRegex = new RegExp(regexMatch[1].slice(1, -1))
+  const isV3OrLater = (formulaVersion: string) => {
+    const m = versionRegex.exec(formulaVersion)
+    return m != null && Number(m[1]) >= 3
+  }
+  assert.equal(isV3OrLater(''), false)
+  assert.equal(isV3OrLater('paimon-unsupported-health-v1'), false)
+  assert.equal(isV3OrLater('paimon-primary-key-health-v2+paimon-activity-v2'), false)
+  assert.equal(isV3OrLater('paimon-append-health-v3+paimon-activity-v3'), true)
+  assert.equal(isV3OrLater('paimon-primary-key-health-v3+paimon-activity-v3'), true)
+  assert.equal(isV3OrLater('paimon-primary-key-health-v4+paimon-activity-v3'), true)
+  assert.equal(isV3OrLater('paimon-primary-key-health-v5+paimon-activity-v3'), true)
+  assert.equal(isV3OrLater('paimon-primary-key-health-v10+paimon-activity-v3'), true)
+
+  assert.doesNotMatch(en, /Health diagnostics warn from this value/)
+  assert.match(en, /healthMetricStopTriggerDescription:.*exceeds this sorted-run threshold.*MAJOR compaction.*Needs attention/)
+  assert.doesNotMatch(zh, /健康诊断从该值开始提前预警/)
+  assert.match(zh, /healthMetricStopTriggerDescription:.*超过此阈值.*MAJOR 合并.*需要关注/)
+})

@@ -456,7 +456,7 @@ export default {
   healthMetricActivePartitionCountDescription: '评估快照中含有效数据文件的分区数，不表示这些分区最近发生过写入。',
   healthMetricMaxSortedRunCountDescription: '所有分区、Bucket 中最大的 Sorted Run 数量。',
   healthMetricCompactionTriggerDescription: '单个 Bucket 达到该 Sorted Run 数时，健康评分开始计入合并压力。',
-  healthMetricStopTriggerDescription: '单个 Bucket 的 Sorted Run 数超过此阈值时，Paimon 写入端可能等待合并；健康诊断从该值开始提前预警，局部严重桶不限制整表分数。',
+  healthMetricStopTriggerDescription: '单个 Bucket 的 Sorted Run 数超过此阈值时，Paimon 写入端可能等待合并，Amoro 触发 MAJOR 合并，健康诊断将该桶标记为严重（等于该阈值时仍为需要关注）；局部严重桶不限制整表分数。',
   healthMetricNumLevelsDescription: 'Paimon 配置的合并层级数量，不是当前实际存在的层数。',
   healthMetricSortedRunDistributionDescription: '按每个 Bucket 的 Sorted Run 数分组，展示各数量区间内的 Bucket 个数。',
   healthMetricCompactionFileSizeDescription: '主键表小文件统计使用的大小边界；该统计不直接影响主键表总分。',

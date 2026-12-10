@@ -127,7 +127,7 @@ public final class PaimonHealthStructureCollector {
     }
     streamedAffected++;
     boolean serious =
-        bucketRuns >= context.stopTrigger()
+        isSeriousPrimaryKeyRuns(bucketRuns)
             || (bucketRows > 0
                 && ((deleteKnown && bucketDeletes >= bucketRows - bucketDeletes)
                     || dvDeletes >= bucketRows - dvDeletes));
@@ -234,7 +234,7 @@ public final class PaimonHealthStructureCollector {
       }
       affected++;
       boolean serious =
-          (primaryKey && unit.runs >= context.stopTrigger())
+          (primaryKey && isSeriousPrimaryKeyRuns(unit.runs))
               || (unit.rows > 0
                   && ((unit.deleteKnown && unit.deletes >= unit.rows - unit.deletes)
                       || unit.dvDeletes >= unit.rows - unit.dvDeletes));
@@ -314,6 +314,16 @@ public final class PaimonHealthStructureCollector {
 
   public int retainedMapUnitCount() {
     return units.size();
+  }
+
+  private boolean isSeriousPrimaryKeyRuns(long sortedRunCount) {
+    // Align SEVERE problem classification with Paimon 1.4.2 write-stall backpressure and Amoro
+    // MAJOR (strictly > stopTrigger), keeping compactionTrigger <= runs <= stopTrigger as
+    // ATTENTION (commit ac223f47d916f4c8e9c07fd1745db448e4e7d0d8):
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/MergeTreeCompactManager.java#L108-L117
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-api/src/main/java/org/apache/paimon/CoreOptions.java#L2987-L2993
+    // https://github.com/apache/paimon/blob/ac223f47d916f4c8e9c07fd1745db448e4e7d0d8/paimon-core/src/main/java/org/apache/paimon/mergetree/compact/UniversalCompaction.java#L96-L156
+    return sortedRunCount > context.stopTrigger();
   }
 
   private boolean mayBeatWorst(boolean serious, long bucketRuns, long bucketFiles) {

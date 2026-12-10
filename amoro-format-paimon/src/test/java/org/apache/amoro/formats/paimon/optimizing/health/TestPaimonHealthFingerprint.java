@@ -398,6 +398,58 @@ class TestPaimonHealthFingerprint {
     }
   }
 
+  @Test
+  void primaryKeyFormulaVersionV4InvalidatesV3AnalysisKeyAndSameInput() throws Exception {
+    try (Catalog catalog =
+        PaimonCatalogFactory.paimonCatalog(
+            Collections.singletonMap("warehouse", warehouse.toUri().toString()),
+            new Configuration())) {
+      catalog.createDatabase("d", false);
+      Identifier id = Identifier.create("d", "pk_v4_key");
+      catalog.createTable(
+          id,
+          Schema.newBuilder()
+              .column("id", DataTypes.INT())
+              .primaryKey("id")
+              .option("bucket", "1")
+              .option("write-only", "true")
+              .build(),
+          false);
+      FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+      write(table, 1);
+
+      FormatTableAnalysis current = analyze(table, null);
+      assertEquals(
+          "paimon-primary-key-health-v4+paimon-activity-v3", current.key().getFormulaVersion());
+      org.apache.amoro.table.health.TableAnalysisKey v3Key =
+          new org.apache.amoro.table.health.TableAnalysisKey(
+              current.key().getTableId(),
+              current.key().getTableFormat(),
+              current.key().getSnapshotId(),
+              current.key().getChangeSnapshotId(),
+              current.key().getSchemaId(),
+              current.key().getScoringConfigFingerprint(),
+              "paimon-primary-key-health-v3+paimon-activity-v3",
+              current.key().getSuccessfulOptimizationBaselineId(),
+              current.key().getSuccessfulOptimizationBaselineTimeMillis());
+      TableHealthDetails d = current.healthDetails();
+      TableHealthDetails v3Details =
+          new TableHealthDetails(
+              "paimon-primary-key-health-v3+paimon-activity-v3",
+              d.getSnapshotId(),
+              d.getChangeSnapshotId(),
+              d.getSchemaId(),
+              d.getScoringConfigFingerprint(),
+              v3Key.encoded(),
+              d.getComponents(),
+              d.getMetrics(),
+              d.getReasonCodes(),
+              d.getStructure());
+      assertNotEquals(v3Key, current.key());
+      assertFalse(new PaimonHealthSupport().sameInput(current.key(), v3Details));
+    }
+  }
+
   private static FormatTableAnalysis analyze(FileStoreTable table, OptimizationContext runtime) {
     PaimonHealthEvaluationContext context =
         PaimonHealthEvaluationContext.capture(table, "t", runtime);

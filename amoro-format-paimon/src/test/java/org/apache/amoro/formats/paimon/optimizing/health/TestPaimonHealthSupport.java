@@ -20,6 +20,7 @@ package org.apache.amoro.formats.paimon.optimizing.health;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
@@ -375,6 +376,160 @@ public class TestPaimonHealthSupport {
       table.fileIO().delete(table.snapshotManager().snapshotPath(1), false);
       PaimonHealthSupport.build(entry, table, "t");
       assertEquals("SNAPSHOT_EXPIRED", entry.getReason());
+    }
+  }
+
+  @Test
+  void formulaUpgradeFromV3ReevaluatesInFlightBeforeAndPreservesReadyHistoricalComparisons()
+      throws Exception {
+    try (org.apache.paimon.catalog.Catalog catalog =
+        org.apache.amoro.formats.paimon.PaimonCatalogFactory.paimonCatalog(
+            Collections.singletonMap("warehouse", warehouse.toUri().toString()),
+            new org.apache.hadoop.conf.Configuration())) {
+      catalog.createDatabase("d", false);
+      org.apache.paimon.catalog.Identifier id =
+          org.apache.paimon.catalog.Identifier.create("d", "pk_upgrade");
+      catalog.createTable(
+          id,
+          org.apache.paimon.schema.Schema.newBuilder()
+              .column("id", org.apache.paimon.types.DataTypes.INT())
+              .primaryKey("id")
+              .option("bucket", "1")
+              .option("write-only", "true")
+              .option("num-sorted-run.compaction-trigger", "5")
+              .option("num-sorted-run.stop-trigger", "8")
+              .build(),
+          false);
+      org.apache.paimon.table.FileStoreTable table =
+          (org.apache.paimon.table.FileStoreTable) catalog.getTable(id);
+      // 8 commits -> snapshot 8 has R=8 == stopTrigger (v3 scored 45, v4 scores 60).
+      // 9th commit -> snapshot 9 has R=9 == stopTrigger + 1 (v4 scores 45).
+      for (int i = 0; i < 9; i++) {
+        org.apache.paimon.table.sink.BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (org.apache.paimon.table.sink.BatchTableWrite write = builder.newWrite();
+            org.apache.paimon.table.sink.BatchTableCommit commit = builder.newCommit()) {
+          write.write(org.apache.paimon.data.GenericRow.of(i));
+          commit.commit(write.prepareCommit());
+        }
+      }
+      org.apache.paimon.Snapshot beforeSnap = table.snapshotManager().snapshot(8);
+      org.apache.paimon.Snapshot afterSnap = table.snapshotManager().snapshot(9);
+      org.apache.amoro.optimizing.FormatTableAnalysis v4Before =
+          PaimonHistoricalHealth.evaluate(table, "d.pk_upgrade", 8);
+      org.apache.amoro.optimizing.FormatTableAnalysis v4After =
+          PaimonHistoricalHealth.evaluate(table, "d.pk_upgrade", 9);
+      assertEquals(60, v4Before.pendingInput().getHealthScore());
+      assertEquals(45, v4After.pendingInput().getHealthScore());
+      assertEquals(
+          "paimon-primary-key-health-v4+paimon-activity-v3",
+          v4Before.healthDetails().getFormulaVersion());
+
+      // Simulate an in-flight PREPARING entry whose before snapshot was captured under v3.
+      TableHealthDetails staleV3Before =
+          new TableHealthDetails(
+              "paimon-primary-key-health-v3+paimon-activity-v3",
+              beforeSnap.id(),
+              null,
+              beforeSnap.schemaId(),
+              "paimon-health-v1:0000000000000000000000000000000000000000000000000000000000000000:0000000000000000000000000000000000000000000000000000000000000000",
+              "stale-v3-key",
+              v4Before.healthDetails().getComponents(),
+              v4Before.healthDetails().getMetrics(),
+              v4Before.healthDetails().getReasonCodes(),
+              v4Before.healthDetails().getStructure());
+      assertFalse(
+          PaimonHealthSupport.reusable(staleV3Before, 45, table, "d.pk_upgrade", beforeSnap));
+
+      Entry inFlight = new Entry();
+      inFlight.setProcessId(200);
+      inFlight.setInputSnapshotId(beforeSnap.id());
+      inFlight.setSchemaId(afterSnap.schemaId());
+      inFlight.setCommitUser(afterSnap.commitUser());
+      inFlight.setCommitIdentifier(afterSnap.commitIdentifier());
+      inFlight.setBefore(staleV3Before);
+      inFlight.setBeforeScore(45);
+      PaimonHealthSupport.build(
+          inFlight,
+          table,
+          "d.pk_upgrade",
+          v4After.healthDetails(),
+          v4After.pendingInput().getHealthScore());
+
+      assertEquals("READY", inFlight.getStatus());
+      assertEquals("OBSERVED_STRUCTURE", inFlight.getReason());
+      assertEquals(60, inFlight.getBeforeScore());
+      assertEquals(45, inFlight.getAfterScore());
+      assertEquals(
+          "paimon-primary-key-health-v4+paimon-activity-v3",
+          inFlight.getBefore().getFormulaVersion());
+      assertEquals(
+          "paimon-primary-key-health-v4+paimon-activity-v3",
+          inFlight.getAfter().getFormulaVersion());
+      assertSame(v4After.healthDetails(), inFlight.getAfter());
+
+      // Also verify the transient race where both entry.before and currentDetails are still v3.
+      TableHealthDetails staleV3After =
+          new TableHealthDetails(
+              "paimon-primary-key-health-v3+paimon-activity-v3",
+              afterSnap.id(),
+              null,
+              afterSnap.schemaId(),
+              "paimon-health-v1:0000000000000000000000000000000000000000000000000000000000000000:0000000000000000000000000000000000000000000000000000000000000000",
+              "stale-v3-after-key",
+              v4After.healthDetails().getComponents(),
+              v4After.healthDetails().getMetrics(),
+              v4After.healthDetails().getReasonCodes(),
+              v4After.healthDetails().getStructure());
+      Entry bothStaleV3 = new Entry();
+      bothStaleV3.setProcessId(201);
+      bothStaleV3.setInputSnapshotId(beforeSnap.id());
+      bothStaleV3.setSchemaId(afterSnap.schemaId());
+      bothStaleV3.setCommitUser(afterSnap.commitUser());
+      bothStaleV3.setCommitIdentifier(afterSnap.commitIdentifier());
+      bothStaleV3.setBefore(staleV3Before);
+      bothStaleV3.setBeforeScore(45);
+      PaimonHealthSupport.build(bothStaleV3, table, "d.pk_upgrade", staleV3After, 30);
+
+      assertEquals("READY", bothStaleV3.getStatus());
+      assertEquals("OBSERVED_STRUCTURE", bothStaleV3.getReason());
+      assertEquals(60, bothStaleV3.getBeforeScore());
+      assertEquals(45, bothStaleV3.getAfterScore());
+      assertEquals(
+          "paimon-primary-key-health-v4+paimon-activity-v3",
+          bothStaleV3.getBefore().getFormulaVersion());
+      assertEquals(
+          "paimon-primary-key-health-v4+paimon-activity-v3",
+          bothStaleV3.getAfter().getFormulaVersion());
+      assertNotSame(staleV3After, bothStaleV3.getAfter());
+
+      // Already-READY persisted v3 comparison state remains readable via comparisonView().
+      PaimonHealthComparisonState persistedV3 = new PaimonHealthComparisonState();
+      Entry readyV3 = new Entry();
+      readyV3.setProcessId(199);
+      readyV3.setOptimizingType("MINOR");
+      readyV3.setStatus("READY");
+      readyV3.setReason("OBSERVED_STRUCTURE");
+      readyV3.setBeforeScore(45);
+      readyV3.setAfterScore(100);
+      readyV3.setBefore(staleV3Before);
+      readyV3.setAfter(staleV3Before);
+      persistedV3.setLatest(readyV3);
+      String serialized = PaimonHealthComparisonState.KEY.serialize(persistedV3);
+      PaimonHealthComparisonState restored =
+          PaimonHealthComparisonState.KEY.deserialize(serialized);
+      org.apache.amoro.table.TableRuntimeStore store =
+          org.mockito.Mockito.mock(org.apache.amoro.table.TableRuntimeStore.class);
+      org.mockito.Mockito.when(store.getState(PaimonHealthComparisonState.KEY))
+          .thenReturn(restored);
+      org.apache.amoro.table.descriptor.TableHealthComparisonView view =
+          new PaimonHealthSupport().comparisonView(store);
+      assertEquals("READY", view.getStatus());
+      assertEquals(45, view.getBeforeScore());
+      assertEquals(100, view.getAfterScore());
+      assertEquals(
+          "paimon-primary-key-health-v3+paimon-activity-v3", view.getBefore().getFormulaVersion());
+      assertEquals(
+          "paimon-primary-key-health-v3+paimon-activity-v3", view.getAfter().getFormulaVersion());
     }
   }
 }
