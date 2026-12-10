@@ -20,8 +20,11 @@ package org.apache.amoro.server.controlplane.commit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import org.apache.amoro.AmoroTable;
 import org.apache.amoro.ServerTableIdentifier;
@@ -34,6 +37,10 @@ import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.VersionPin;
 import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.exception.RuntimeStateConflictException;
+import org.apache.amoro.formats.iceberg.controlplane.MixedCommitPublicationProbe;
+import org.apache.amoro.formats.iceberg.optimizing.UnKeyedTableCommit;
+import org.apache.amoro.optimizing.RewriteFilesOutput;
+import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.server.controlplane.ControlPlaneDerbyFixture;
 import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator.CommitOutcome;
@@ -43,14 +50,21 @@ import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
 import org.apache.amoro.server.controlplane.persistence.VersionPinStore;
 import org.apache.amoro.server.persistence.NestedSqlSession;
 import org.apache.amoro.server.persistence.mapper.TableBlockerMapper;
+import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
 import org.apache.amoro.server.table.blocker.TableBlocker;
+import org.apache.amoro.table.MixedTable;
+import org.apache.iceberg.DataFile;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Collections;
+import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -180,6 +194,42 @@ class TestFencedCommitCoordinator {
                 new org.apache.iceberg.exceptions.ValidationException("Unknown"))));
   }
 
+  @Test
+  void mixedHiveMoveFailureTerminatesWithoutProbing() {
+    RewriteStageTask task = mock(RewriteStageTask.class);
+    when(task.getOutput()).thenReturn(new RewriteFilesOutput(null, null, Collections.emptyMap()));
+    MixedTable mixedTable = mock(MixedTable.class);
+    when(mixedTable.id()).thenReturn(identifier.getIdentifier());
+    UnKeyedTableCommit committer =
+        new UnKeyedTableCommit(41L, mixedTable, Collections.singletonList(task)) {
+          @Override
+          protected List<DataFile> moveFile2HiveIfNeed() {
+            throw new UncheckedIOException(new IOException("HMS unavailable"));
+          }
+        };
+    MixedCommitPublicationProbe classifier = new MixedCommitPublicationProbe();
+    AtomicInteger probes = new AtomicInteger();
+    CommitPublicationProbe probe =
+        new CommitPublicationProbe() {
+          @Override
+          public ProbeOutcome probe(AmoroTable<?> target, CommitReceipt receipt) {
+            probes.incrementAndGet();
+            return ProbeOutcome.INDETERMINATE;
+          }
+
+          @Override
+          public boolean isDefinitelyNotPublished(Exception failure) {
+            return classifier.isDefinitelyNotPublished(failure);
+          }
+        };
+    assertEquals(
+        CommitOutcome.DEFINITELY_NOT_PUBLISHED,
+        coordinator.commit(id(), processId, EPOCH, token(), table, () -> false, committer, probe));
+    assertEquals(0, probes.get());
+    assertTrue(derby.process(processId).getFailMessage().contains("HMS unavailable"));
+    assertFinalized(ProcessStatus.FAILED, EPOCH);
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void publicationAndTerminalProjectionRollBackTogether(boolean detachedDuringPublish) {
@@ -207,16 +257,27 @@ class TestFencedCommitCoordinator {
     assertEquals(CommitReceipt.State.IN_FLIGHT, receipts.loadOrGetReceipt(id()).getState());
     assertEquals(1, pins.loadOrGetActivePins(id()).size());
     assertEquals(1, lanes.loadOrGetActiveLanes(id()).size());
+    AtomicInteger loads = new AtomicInteger();
+    AtomicInteger probes = new AtomicInteger();
     assertEquals(
         detachedDuringPublish ? CommitOutcome.RECONCILED_PUBLISHED : CommitOutcome.COMMITTED,
         coordinator.reconcileInFlightCommit(
             id(),
             processId,
             EPOCH,
-            table,
+            intent -> {
+              loads.incrementAndGet();
+              return table;
+            },
             (target, receipt) -> {
-              return detachedDuringPublish ? ProbeOutcome.PUBLISHED : ProbeOutcome.INDETERMINATE;
-            }));
+              probes.incrementAndGet();
+              return ProbeOutcome.PUBLISHED;
+            },
+            () -> false,
+            null,
+            null));
+    assertEquals(detachedDuringPublish ? 1 : 0, loads.get());
+    assertEquals(detachedDuringPublish ? 1 : 0, probes.get());
     assertFinalized(ProcessStatus.SUCCESS, EPOCH);
   }
 
@@ -271,10 +332,12 @@ class TestFencedCommitCoordinator {
   @ValueSource(booleans = {false, true})
   void probesBeforeApplyingTheExactInFlightDeadline(boolean published) {
     long startedAt = 1_000L;
-    long deadline = startedAt + FencedCommitCoordinator.IN_FLIGHT_RECONCILE_TIMEOUT_MILLIS;
+    long timeout = 50L;
+    long deadline = startedAt + timeout;
     AtomicLong now = new AtomicLong(deadline - 1L);
     AtomicInteger probes = new AtomicInteger();
-    FencedCommitCoordinator bounded = new FencedCommitCoordinator(receipts, pins, lanes, now::get);
+    FencedCommitCoordinator bounded =
+        new FencedCommitCoordinator(receipts, pins, lanes, now::get, timeout);
     receipts.markInFlight(id(), processId, EPOCH, token(), startedAt, EPOCH);
     CommitPublicationProbe probe =
         (target, receipt) -> {
@@ -305,7 +368,7 @@ class TestFencedCommitCoordinator {
     assertFinalized(published ? ProcessStatus.SUCCESS : ProcessStatus.FAILED, EPOCH);
     if (!published) {
       assertEquals(
-          "In-flight commit reconciliation timed out after 900000 ms without observed publication",
+          "In-flight commit reconciliation timed out after 50 ms without observed publication",
           derby.process(processId).getFailMessage());
     }
   }
@@ -357,6 +420,71 @@ class TestFencedCommitCoordinator {
               return ProbeOutcome.PUBLISHED;
             }));
     assertFinalized(ProcessStatus.SUCCESS, EPOCH + 1);
+  }
+
+  @Test
+  void shardHandoffDuringRecoveryPreparationFencesOutTheOldReplay() {
+    receipts.markInFlight(id(), processId, EPOCH, token(), System.currentTimeMillis(), EPOCH);
+    AtomicInteger nativeAttempts = new AtomicInteger();
+    assertThrows(
+        RuntimeStateConflictException.class,
+        () ->
+            coordinator.reconcileInFlightCommit(
+                id(),
+                processId,
+                EPOCH,
+                receipt -> table,
+                CommitPublicationProbe.unsupported(),
+                () -> false,
+                (target, receipt) -> {
+                  assertEquals(token(), receipt.getCommitToken());
+                  derby.write(
+                      TableRuntimeMapper.class,
+                      mapper -> mapper.updateShardEpochIfMatch(id(), EPOCH, EPOCH + 1));
+                  return Optional.of(nativeAttempts::incrementAndGet);
+                },
+                null));
+    assertEquals(0, nativeAttempts.get());
+    assertEquals(CommitReceipt.State.IN_FLIGHT, receipts.loadOrGetReceipt(id()).getState());
+    assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
+    assertEquals(
+        CommitOutcome.RECONCILED_PUBLISHED,
+        coordinator.reconcileInFlightCommit(
+            id(), processId, EPOCH + 1, table, (target, receipt) -> ProbeOutcome.PUBLISHED));
+    assertFinalized(ProcessStatus.SUCCESS, EPOCH + 1);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void durableCancellationResolvesOnlyAfterCheckingPublication(boolean published) {
+    receipts.markInFlight(id(), processId, EPOCH, token(), System.currentTimeMillis(), EPOCH);
+    long version = derby.process(processId).getStateVersion();
+    derby.write(
+        TableProcessMapper.class,
+        mapper ->
+            assertEquals(
+                1,
+                mapper.updateProcessIfVersion(
+                    id(),
+                    processId,
+                    "",
+                    ProcessStatus.CANCELED,
+                    "committing",
+                    0,
+                    System.currentTimeMillis(),
+                    "User canceled",
+                    Collections.emptyMap(),
+                    Collections.emptyMap(),
+                    version)));
+    assertEquals(
+        published ? CommitOutcome.RECONCILED_PUBLISHED : CommitOutcome.RECONCILED_NOT_PUBLISHED,
+        coordinator.reconcileInFlightCommit(
+            id(),
+            processId,
+            EPOCH,
+            table,
+            (target, receipt) -> published ? ProbeOutcome.PUBLISHED : ProbeOutcome.INDETERMINATE));
+    assertFinalized(published ? ProcessStatus.SUCCESS : ProcessStatus.CLOSED, EPOCH);
   }
 
   @Test
@@ -451,7 +579,7 @@ class TestFencedCommitCoordinator {
           CommitOutcome.RECONCILE_REQUIRED,
           coordinator.sealOnDrain(id(), processId, EPOCH, token()));
       assertEquals(
-          CommitOutcome.INDETERMINATE_RETRY,
+          CommitOutcome.CONCURRENT_PUBLISH_RETRY,
           coordinator.reconcileInFlightCommit(
               id(),
               processId,
@@ -467,6 +595,92 @@ class TestFencedCommitCoordinator {
       release.countDown();
       executor.shutdownNow();
     }
+  }
+
+  @Test
+  void contentionBeforeMarkInFlightLeavesTheReceiptEmptyUntilTheOwnerPublishes() throws Exception {
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    CountDownLatch admitted = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    AtomicInteger writes = new AtomicInteger();
+    try {
+      Future<CommitOutcome> owner =
+          executor.submit(
+              () ->
+                  coordinator.commit(
+                      id(),
+                      processId,
+                      EPOCH,
+                      token(),
+                      table,
+                      () -> {
+                        admitted.countDown();
+                        try {
+                          assertTrue(release.await(10, TimeUnit.SECONDS));
+                        } catch (InterruptedException failure) {
+                          Thread.currentThread().interrupt();
+                          throw new AssertionError(failure);
+                        }
+                        return false;
+                      },
+                      writes::incrementAndGet,
+                      CommitPublicationProbe.unsupported()));
+      assertTrue(admitted.await(10, TimeUnit.SECONDS));
+      assertEquals(CommitReceipt.State.EMPTY, receipts.loadOrGetReceipt(id()).getState());
+      assertEquals(
+          CommitOutcome.CONCURRENT_PUBLISH_RETRY,
+          coordinator.commit(
+              id(),
+              processId,
+              EPOCH,
+              token(),
+              table,
+              () -> false,
+              writes::incrementAndGet,
+              CommitPublicationProbe.unsupported()));
+      assertEquals(0, writes.get());
+      release.countDown();
+      assertEquals(CommitOutcome.COMMITTED, owner.get(10, TimeUnit.SECONDS));
+      assertEquals(1, writes.get());
+      assertFinalized(ProcessStatus.SUCCESS, EPOCH);
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void fatalErrorsFromCommitAndProbeLeaveInFlightForTheNextOwner(boolean failInProbe) {
+    OutOfMemoryError fatal = new OutOfMemoryError("fault injection");
+    assertSame(
+        fatal,
+        assertThrows(
+            OutOfMemoryError.class,
+            () ->
+                coordinator.commit(
+                    id(),
+                    processId,
+                    EPOCH,
+                    token(),
+                    table,
+                    () -> false,
+                    () -> {
+                      if (failInProbe) {
+                        throw new IllegalStateException("publication uncertain");
+                      }
+                      throw fatal;
+                    },
+                    (target, receipt) -> {
+                      throw fatal;
+                    })));
+    assertEquals(CommitReceipt.State.IN_FLIGHT, receipts.loadOrGetReceipt(id()).getState());
+    assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
+    assertEquals(
+        CommitOutcome.RECONCILED_PUBLISHED,
+        coordinator.reconcileInFlightCommit(
+            id(), processId, EPOCH, table, (target, receipt) -> ProbeOutcome.PUBLISHED));
+    assertFinalized(ProcessStatus.SUCCESS, EPOCH);
   }
 
   private void assertFinalized(ProcessStatus status, long epoch) {

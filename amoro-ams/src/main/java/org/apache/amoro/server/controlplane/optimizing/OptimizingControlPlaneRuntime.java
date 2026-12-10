@@ -78,12 +78,10 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
   private final VersionPinStore pins = new VersionPinStore();
   private final CommitReceiptStore receipts = new CommitReceiptStore();
   private final ActionLaneStore lanes = new ActionLaneStore();
-  private final FencedCommitCoordinator commits =
-      new FencedCommitCoordinator(receipts, pins, lanes);
+  private final FencedCommitCoordinator commits;
   private final ManagedReadyProcessRing ready = new ManagedReadyProcessRing();
   private final OwnerReconciler owners = new OwnerReconciler(receipts, System::currentTimeMillis);
-  private final ManagedProcessFinalizer finalizer =
-      new ManagedProcessFinalizer(commits, receipts, pins, lanes);
+  private final ManagedProcessFinalizer finalizer;
   private final PlanningAdmissionCoordinator planning;
   private final OptimizingRecoveryCoordinator recovery;
   private final TaskTimeoutReaper timeouts;
@@ -118,6 +116,13 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
       Function<DefaultTableRuntime, OptimizingOwnership> ownership) {
     this.ownership = ownership;
     this.timeouts = timeouts;
+    this.commits =
+        new FencedCommitCoordinator(
+            receipts,
+            pins,
+            lanes,
+            config.get(AmoroManagementConf.OPTIMIZING_COMMIT_RECONCILE_TIMEOUT).toMillis());
+    this.finalizer = new ManagedProcessFinalizer(commits, receipts, pins, lanes);
     this.maxPayloadBytes =
         config.get(AmoroManagementConf.SELF_OPTIMIZING_MAX_PAYLOAD_UNCOMPRESSED_BYTES);
     OptimizingPayloadCodec.configureDefaultMaxUncompressedBytes(maxPayloadBytes);

@@ -140,63 +140,70 @@ public class KeyedTableCommit extends UnKeyedTableCommit implements TableOptimiz
       return;
     }
 
-    // Rebuild toSequenceOfPartitions from only success tasks to avoid consuming
-    // change files that belong to failed tasks
-    rebuildToSequenceOfPartitions(successTasks);
-
-    // In the scene of moving files to hive, the files will be renamed
-    List<DataFile> hiveNewDataFiles = moveFile2HiveIfNeed();
-
     Set<DataFile> addedDataFiles = Sets.newHashSet();
     Set<DataFile> removedDataFiles = Sets.newHashSet();
     Set<DeleteFile> addedDeleteFiles = Sets.newHashSet();
     Set<DeleteFile> removedDeleteFiles = Sets.newHashSet();
+    try {
+      // Rebuild toSequenceOfPartitions from only success tasks to avoid consuming
+      // change files that belong to failed tasks
+      rebuildToSequenceOfPartitions(successTasks);
 
-    StructLikeMap<Long> partitionOptimizedSequence =
-        MixedTableUtil.readOptimizedSequence(table.asKeyedTable());
+      // In the scene of moving files to hive, the files will be renamed
+      List<DataFile> hiveNewDataFiles = moveFile2HiveIfNeed();
 
-    for (RewriteStageTask task : successTasks) {
-      RewriteFilesInput input = task.getInput();
-      if (input == null) {
-        continue;
+      StructLikeMap<Long> partitionOptimizedSequence =
+          MixedTableUtil.readOptimizedSequence(table.asKeyedTable());
+
+      for (RewriteStageTask task : successTasks) {
+        RewriteFilesInput input = task.getInput();
+        if (input == null) {
+          continue;
+        }
+        StructLike partition = partition(input);
+
+        // Check if the partition version has expired
+        if (fileInPartitionNeedSkip(
+            partition, partitionOptimizedSequence, fromSequenceOfPartitions)) {
+          toSequenceOfPartitions.remove(partition);
+          continue;
+        }
+
+        // Only base data file need to remove
+        if (input.rewrittenDataFiles() != null) {
+          Arrays.stream(input.rewrittenDataFiles())
+              .map(s -> (PrimaryKeyedFile) s)
+              .filter(s -> s.type() == DataFileType.BASE_FILE)
+              .forEach(removedDataFiles::add);
+        }
+
+        // Only position delete need to remove
+        if (input.rewrittenDeleteFiles() != null) {
+          Arrays.stream(input.rewrittenDeleteFiles())
+              .filter(ContentFiles::isDeleteFile)
+              .map(ContentFiles::asDeleteFile)
+              .forEach(removedDeleteFiles::add);
+        }
+
+        RewriteFilesOutput output = task.getOutput();
+        if (CollectionUtils.isNotEmpty(hiveNewDataFiles)) {
+          addedDataFiles.addAll(hiveNewDataFiles);
+        } else if (output.getDataFiles() != null) {
+          Collections.addAll(addedDataFiles, output.getDataFiles());
+        }
+
+        if (output.getDeleteFiles() != null) {
+          Collections.addAll(addedDeleteFiles, output.getDeleteFiles());
+        }
       }
-      StructLike partition = partition(input);
-
-      // Check if the partition version has expired
-      if (fileInPartitionNeedSkip(
-          partition, partitionOptimizedSequence, fromSequenceOfPartitions)) {
-        toSequenceOfPartitions.remove(partition);
-        continue;
+    } catch (Exception e) {
+      if (e instanceof OptimizingCommitException
+          && ((OptimizingCommitException) e).isDefinitelyNotPublished()) {
+        throw (OptimizingCommitException) e;
       }
-
-      // Only base data file need to remove
-      if (input.rewrittenDataFiles() != null) {
-        Arrays.stream(input.rewrittenDataFiles())
-            .map(s -> (PrimaryKeyedFile) s)
-            .filter(s -> s.type() == DataFileType.BASE_FILE)
-            .forEach(removedDataFiles::add);
-      }
-
-      // Only position delete need to remove
-      if (input.rewrittenDeleteFiles() != null) {
-        Arrays.stream(input.rewrittenDeleteFiles())
-            .filter(ContentFiles::isDeleteFile)
-            .map(ContentFiles::asDeleteFile)
-            .forEach(removedDeleteFiles::add);
-      }
-
-      RewriteFilesOutput output = task.getOutput();
-      if (CollectionUtils.isNotEmpty(hiveNewDataFiles)) {
-        addedDataFiles.addAll(hiveNewDataFiles);
-      } else if (output.getDataFiles() != null) {
-        Collections.addAll(addedDataFiles, output.getDataFiles());
-      }
-
-      if (output.getDeleteFiles() != null) {
-        Collections.addAll(addedDeleteFiles, output.getDeleteFiles());
-      }
+      throw OptimizingCommitException.beforePublication(
+          "Failed before Keyed table commit publication", e);
     }
-
     try {
       executeCommit(addedDataFiles, removedDataFiles, addedDeleteFiles, removedDeleteFiles);
       LOG.info(

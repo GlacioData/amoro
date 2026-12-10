@@ -34,7 +34,9 @@ import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.TableActionEvaluation;
 import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
+import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -285,39 +287,56 @@ public final class LanceFormatLifecyclePlugin implements FormatLifecyclePlugin {
     return Optional.of(
         () -> {
           try {
-            LanceCompactionTask task = (LanceCompactionTask) context.getSuccessTasks().get(0);
-            LanceCompactionOutput output = task.getOutput();
-            String token = context.getCommitToken();
-            UUID txId = (token == null || token.trim().isEmpty()) ? null : transactionId(token);
-            switch (context.getDescriptor().getActionClass()) {
-              case REWRITE_DATA:
-                table.publish(
-                    output.getBaseVersion(),
-                    LanceTable.toPaths(output.getOutputFragmentPaths()),
-                    null,
-                    txId);
-                break;
-              case BUILD_INDEX:
-                table.publish(
-                    output.getBaseVersion(),
-                    table.manifest().fragments(),
-                    output.getIndexPath() == null ? null : Paths.get(output.getIndexPath()),
-                    txId);
-                break;
-              case EXPIRE_VERSIONS:
-                table.expireBefore(Long.MAX_VALUE, txId);
-                break;
-              case RECLAIM_STORAGE:
-                table.reclaimUnreferencedFragments(txId);
-                break;
-              default:
-                throw new IllegalArgumentException(
-                    "Unsupported Lance action: " + context.getDescriptor().getActionName());
-            }
+            prepareCommit(context, table).publish();
+          } catch (LanceTable.ManifestPreparationException rejected) {
+            throw beforePublication(rejected);
           } catch (IOException e) {
             throw new UncheckedIOException(e);
           }
         });
+  }
+
+  private static LanceCommit prepareCommit(ActionCommitContext context, LanceTable table)
+      throws OptimizingCommitException {
+    try {
+      LanceCompactionTask task = (LanceCompactionTask) context.getSuccessTasks().get(0);
+      LanceCompactionOutput output = task.getOutput();
+      String token = context.getCommitToken();
+      UUID txId = (token == null || token.trim().isEmpty()) ? null : transactionId(token);
+      switch (context.getDescriptor().getActionClass()) {
+        case REWRITE_DATA:
+          List<Path> fragments = LanceTable.toPaths(output.getOutputFragmentPaths());
+          return () -> table.publishForOptimizing(output.getBaseVersion(), fragments, null, txId);
+        case BUILD_INDEX:
+          Path index = output.getIndexPath() == null ? null : Paths.get(output.getIndexPath());
+          return () ->
+              table.publishForOptimizing(
+                  output.getBaseVersion(), table.manifest().fragments(), index, txId);
+        case EXPIRE_VERSIONS:
+          return () -> table.expireBefore(Long.MAX_VALUE, txId);
+        case RECLAIM_STORAGE:
+          return () -> table.reclaimUnreferencedFragments(txId);
+        default:
+          throw new IllegalArgumentException(
+              "Unsupported Lance action: " + context.getDescriptor().getActionName());
+      }
+    } catch (IllegalStateException | IllegalArgumentException rejected) {
+      throw beforePublication(rejected);
+    }
+  }
+
+  private static OptimizingCommitException beforePublication(RuntimeException rejected) {
+    if (ExceptionUtils.indexOfType(rejected, IOException.class) >= 0
+        || ExceptionUtils.indexOfType(rejected, UncheckedIOException.class) >= 0) {
+      throw rejected;
+    }
+    return OptimizingCommitException.beforePublication(
+        "Lance rejected commit before publication", rejected);
+  }
+
+  @FunctionalInterface
+  private interface LanceCommit {
+    void publish() throws IOException;
   }
 
   @Override

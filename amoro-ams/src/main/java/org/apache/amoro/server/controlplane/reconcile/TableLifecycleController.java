@@ -310,6 +310,8 @@ public final class TableLifecycleController implements Controller {
         | TableTransitions.RetryCommitProbe
         | OwnershipUnknown failure) {
       return failure(failure);
+    } catch (Error failure) {
+      return failure(failure);
     } catch (RuntimeException failure) {
       withdrawPendingPlanning();
       throw failure;
@@ -383,6 +385,9 @@ public final class TableLifecycleController implements Controller {
   }
 
   private Either<ControlFailure, ReconcileResult> failure(Throwable failure) {
+    if (failure instanceof VirtualMachineError || failure instanceof ThreadDeath) {
+      throw (Error) failure;
+    }
     withdrawPendingPlanning();
     if (failure instanceof TerminalState) {
       terminated = true;
@@ -406,11 +411,15 @@ public final class TableLifecycleController implements Controller {
           ControlFailure.recoverable("state-conflict", "Reload control state", failure));
     }
     if (failure instanceof TableTransitions.RetryCommitProbe) {
+      LifecycleCheckpoint current = checkpoint;
+      if (current != null
+          && current.phase.isCommitPhase()
+          && !current.discardsCommit()
+          && TableTransitions.discardRequested(this, current.processId)) {
+        return Either.right(ReconcileResult.of(TransitionResult.UNCOMPLETED));
+      }
       return Either.left(
           ControlFailure.recoverable("commit-uncertain", "Publication is still uncertain"));
-    }
-    if (failure instanceof Error) {
-      throw (Error) failure;
     }
     return Either.left(
         ControlFailure.recoverable("reconcile-step", "Retry lifecycle transition", failure));

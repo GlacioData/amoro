@@ -419,6 +419,14 @@ public class AmoroManagementConf {
           .defaultValue(10)
           .withDescription("The number of threads that self-optimizing uses to submit results.");
 
+  public static final ConfigOption<Duration> OPTIMIZING_COMMIT_RECONCILE_TIMEOUT =
+      ConfigOptions.key("self-optimizing.commit-reconcile-timeout")
+          .durationType()
+          .defaultValue(Duration.ofMinutes(15))
+          .withDescription(
+              "Time allowed to reconcile an in-flight optimizing commit before failing it "
+                  + "when publication has not been observed.");
+
   /** @deprecated Use {@link #OPTIMIZING_RUNTIME_DATA_KEEP_TIME} instead. */
   @Deprecated
   public static final ConfigOption<Integer> OPTIMIZING_RUNTIME_DATA_KEEP_DAYS =

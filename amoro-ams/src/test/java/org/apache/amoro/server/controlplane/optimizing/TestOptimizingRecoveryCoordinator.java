@@ -62,6 +62,7 @@ import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.sql.SQLTransientException;
@@ -425,6 +426,33 @@ class TestOptimizingRecoveryCoordinator {
     assertEquals(ProcessStatus.SUCCESS, fixture.derby.process(fixture.pid).getStatus());
     assertEquals(0, owner(fixture));
     assertFalse(receipts.loadOrGetReceipt(tableId).isBound());
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = CommitOutcome.class,
+      names = {"CONCURRENT_PUBLISH_RETRY", "RETRY_NORMAL_COMMIT"})
+  void retryOutcomesKeepTheEmptyReceiptAndActiveProcess(CommitOutcome outcome) {
+    OptimizingDerbyFixture fixture = new OptimizingDerbyFixture(0);
+    seedLegacyOwner(fixture, OptimizingStatus.COMMITTING);
+    CommitReceipt receipt =
+        CommitReceipt.empty(fixture.pid, EPOCH, CommitReceipt.defaultCommitToken(fixture.pid), NOW);
+    receipts.bindEmpty(fixture.id.getId(), receipt, EPOCH);
+    AtomicBoolean settled = new AtomicBoolean();
+    assertEquals(
+        outcome,
+        finalizer.settleOutcome(
+            fixture.envelope,
+            fixture.pid,
+            EPOCH,
+            outcome,
+            ProcessStatus.FAILED,
+            () -> settled.set(true)));
+    receipts.evictCache(fixture.id.getId());
+    assertEquals(receipt, receipts.loadOrGetReceipt(fixture.id.getId()));
+    assertEquals(ProcessStatus.RUNNING, fixture.derby.process(fixture.pid).getStatus());
+    assertEquals(fixture.pid, owner(fixture));
+    assertFalse(settled.get());
   }
 
   @Test

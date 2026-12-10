@@ -185,21 +185,38 @@ public final class LanceTable implements AmoroTable<LanceTable> {
   public synchronized Manifest publish(
       long baseVersion, List<Path> fragments, Path indexPath, UUID transactionId)
       throws IOException {
-    if (current != null && current.version() != baseVersion) {
-      throw new IllegalStateException(
-          "Stale manifest base version " + baseVersion + ", current is " + current.version());
+    try {
+      return publishForOptimizing(baseVersion, fragments, indexPath, transactionId);
+    } catch (ManifestPreparationException rejected) {
+      throw (RuntimeException) rejected.getCause();
     }
+  }
+
+  synchronized Manifest publishForOptimizing(
+      long baseVersion, List<Path> fragments, Path indexPath, UUID transactionId)
+      throws IOException {
     long version = baseVersion + 1L;
-    Path manifestFile = directory.resolve(MANIFEST_PREFIX + version).toAbsolutePath().normalize();
-    List<Path> normalizedFragments = resolveInputPaths(fragments);
-    Path normalizedIndex = resolveInputPath(indexPath);
+    Path manifestFile;
+    List<Path> normalizedFragments;
+    Path normalizedIndex;
     List<String> contents = new ArrayList<>();
-    contents.add(transactionId == null ? "-" : transactionId.toString());
-    for (Path fragment : normalizedFragments) {
-      contents.add(encodeManifestPath(fragment));
-    }
-    if (normalizedIndex != null) {
-      contents.add(INDEX_LINE_PREFIX + encodeManifestPath(normalizedIndex));
+    try {
+      if (current != null && current.version() != baseVersion) {
+        throw new IllegalStateException(
+            "Stale manifest base version " + baseVersion + ", current is " + current.version());
+      }
+      manifestFile = directory.resolve(MANIFEST_PREFIX + version).toAbsolutePath().normalize();
+      normalizedFragments = resolveInputPaths(fragments);
+      normalizedIndex = resolveInputPath(indexPath);
+      contents.add(transactionId == null ? "-" : transactionId.toString());
+      for (Path fragment : normalizedFragments) {
+        contents.add(encodeManifestPath(fragment));
+      }
+      if (normalizedIndex != null) {
+        contents.add(INDEX_LINE_PREFIX + encodeManifestPath(normalizedIndex));
+      }
+    } catch (IllegalStateException | IllegalArgumentException rejected) {
+      throw new ManifestPreparationException(rejected);
     }
     writeAtomically(manifestFile, contents);
     if (transactionId != null) {
@@ -210,6 +227,13 @@ public final class LanceTable implements AmoroTable<LanceTable> {
     current = new Manifest(version, normalizedFragments, normalizedIndex, manifestFile);
     history.put(version, current);
     return current;
+  }
+
+  /** Carries validation failures from before the first manifest write. */
+  static final class ManifestPreparationException extends IllegalStateException {
+    private ManifestPreparationException(RuntimeException cause) {
+      super(cause.getMessage(), cause);
+    }
   }
 
   /** Checks persisted manifest files and durable commit receipts for {@code transactionId}. */

@@ -1158,5 +1158,5 @@ class TestControlPlaneChaosTlaRegression {
     }
   }
 
-  private static final class InjectedCrash extends Error {}
+  private static final class InjectedCrash extends VirtualMachineError {}
 }

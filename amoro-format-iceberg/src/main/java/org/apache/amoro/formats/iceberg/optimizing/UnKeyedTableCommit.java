@@ -128,34 +128,42 @@ public class UnKeyedTableCommit implements TableOptimizingCommitter {
     long startTime = System.currentTimeMillis();
     LOG.info("Starting to commit table {} with {} tasks.", table.id(), tasks.size());
 
-    Set<ContentFile<?>> excludedDeleteFiles = getExcludedDeleteFiles(successTasks);
-    List<DataFile> hiveNewDataFiles = moveFile2HiveIfNeed();
-    // collect files
     Set<DataFile> addedDataFiles = Sets.newHashSet();
     Set<DataFile> removedDataFiles = Sets.newHashSet();
     Set<DeleteFile> addedDeleteFiles = Sets.newHashSet();
     Set<DeleteFile> removedDeleteFiles = Sets.newHashSet();
-    successTasks.forEach(
-        task -> {
-          if (CollectionUtils.isNotEmpty(hiveNewDataFiles)) {
-            addedDataFiles.addAll(hiveNewDataFiles);
-          } else if (task.getOutput().getDataFiles() != null) {
-            addedDataFiles.addAll(Arrays.asList(task.getOutput().getDataFiles()));
-          }
-          if (task.getOutput().getDeleteFiles() != null) {
-            addedDeleteFiles.addAll(Arrays.asList(task.getOutput().getDeleteFiles()));
-          }
-          if (task.getInput().rewrittenDataFiles() != null) {
-            removedDataFiles.addAll(Arrays.asList(task.getInput().rewrittenDataFiles()));
-          }
-          if (task.getInput().rewrittenDeleteFiles() != null) {
-            removedDeleteFiles.addAll(
-                Arrays.stream(task.getInput().rewrittenDeleteFiles())
-                    .filter(deleteFile -> needRemove(excludedDeleteFiles, deleteFile))
-                    .map(ContentFiles::asDeleteFile)
-                    .collect(Collectors.toSet()));
-          }
-        });
+    try {
+      Set<ContentFile<?>> excludedDeleteFiles = getExcludedDeleteFiles(successTasks);
+      List<DataFile> hiveNewDataFiles = moveFile2HiveIfNeed();
+      successTasks.forEach(
+          task -> {
+            if (CollectionUtils.isNotEmpty(hiveNewDataFiles)) {
+              addedDataFiles.addAll(hiveNewDataFiles);
+            } else if (task.getOutput().getDataFiles() != null) {
+              addedDataFiles.addAll(Arrays.asList(task.getOutput().getDataFiles()));
+            }
+            if (task.getOutput().getDeleteFiles() != null) {
+              addedDeleteFiles.addAll(Arrays.asList(task.getOutput().getDeleteFiles()));
+            }
+            if (task.getInput().rewrittenDataFiles() != null) {
+              removedDataFiles.addAll(Arrays.asList(task.getInput().rewrittenDataFiles()));
+            }
+            if (task.getInput().rewrittenDeleteFiles() != null) {
+              removedDeleteFiles.addAll(
+                  Arrays.stream(task.getInput().rewrittenDeleteFiles())
+                      .filter(deleteFile -> needRemove(excludedDeleteFiles, deleteFile))
+                      .map(ContentFiles::asDeleteFile)
+                      .collect(Collectors.toSet()));
+            }
+          });
+    } catch (Exception e) {
+      if (e instanceof OptimizingCommitException
+          && ((OptimizingCommitException) e).isDefinitelyNotPublished()) {
+        throw (OptimizingCommitException) e;
+      }
+      throw OptimizingCommitException.beforePublication(
+          "Failed before Iceberg commit publication", e);
+    }
     try {
       Transaction transaction = table.asUnkeyedTable().newTransaction();
       if (removedDeleteFiles.isEmpty() && !addedDeleteFiles.isEmpty()) {

@@ -19,6 +19,8 @@
 package org.apache.amoro.formats.iceberg.optimizing;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.doAnswer;
@@ -30,6 +32,7 @@ import static org.mockito.Mockito.verify;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.data.DefaultKeyedFile;
 import org.apache.amoro.exception.OptimizingCommitException;
+import org.apache.amoro.formats.iceberg.controlplane.MixedCommitPublicationProbe;
 import org.apache.amoro.mixed.CatalogLoader;
 import org.apache.amoro.mixed.MixedFormatCatalog;
 import org.apache.amoro.optimizing.RewriteFilesInput;
@@ -52,15 +55,20 @@ import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Transaction;
+import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
+import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
@@ -80,6 +88,22 @@ class TestMixedHiveCommitRecoverySafety {
           Types.NestedField.required(2, "name", Types.StringType.get()));
 
   @Test
+  void classifiesUnwrappedIcebergFailuresAndPreservesExplicitMixedDecisions() {
+    MixedCommitPublicationProbe probe = new MixedCommitPublicationProbe();
+    CommitFailedException rejected = new CommitFailedException("Snapshot rejected");
+    assertTrue(probe.isDefinitelyNotPublished(rejected));
+    assertTrue(probe.isDefinitelyNotPublished(new ValidationException("Conflicting files")));
+    assertTrue(
+        probe.isDefinitelyNotPublished(
+            OptimizingCommitException.beforePublication(
+                "Failed to move files", new IOException())));
+    assertFalse(
+        probe.isDefinitelyNotPublished(
+            new OptimizingCommitException(
+                "Failed to clean up after the base overwrite", rejected)));
+  }
+
+  @Test
   void unkeyedCommitStateUnknownLeavesMovedHiveFilesIntact(@TempDir Path tempDir) throws Exception {
     MixedFormatCatalog catalog = createMixedHadoopCatalog(tempDir, "unkeyed_csu_wh");
     UnkeyedTable realTable =
@@ -94,6 +118,20 @@ class TestMixedHiveCommitRecoverySafety {
     Path hiveMovedPath = tempDir.resolve("hive/moved-1.parquet");
     DataFile hiveMovedFile = writeDummyFile(hiveMovedPath);
     RewriteStageTask task = buildUnkeyedMoveTask(realTable, seedFile, hiveMovedFile);
+
+    UncheckedIOException hiveFailure =
+        new UncheckedIOException(new IOException("Hive unavailable"));
+    UnKeyedTableCommit prepareFailure =
+        new UnKeyedTableCommit(fromSnapshotId, realTable, Collections.singletonList(task)) {
+          @Override
+          protected List<DataFile> moveFile2HiveIfNeed() {
+            throw hiveFailure;
+          }
+        };
+    OptimizingCommitException rejected =
+        assertThrows(OptimizingCommitException.class, prepareFailure::commit);
+    assertSame(hiveFailure, rejected.getCause());
+    assertTrue(new MixedCommitPublicationProbe().isDefinitelyNotPublished(rejected));
 
     CommitStateUnknownException direct = new CommitStateUnknownException(new RuntimeException("d"));
     RuntimeException wrappedCause =
@@ -214,6 +252,25 @@ class TestMixedHiveCommitRecoverySafety {
     DataFile unknownHiveFile = writeDummyFile(unknownHivePath);
     RewriteStageTask unknownTask = buildKeyedMoveTask(realKeyed, changeFile, unknownHiveFile);
 
+    UncheckedIOException hiveFailure =
+        new UncheckedIOException(new IOException("Hive unavailable"));
+    KeyedTableCommit prepareFailure =
+        new KeyedTableCommit(
+            realKeyed,
+            Collections.singletonList(unknownTask),
+            null,
+            Collections.singletonMap("", 0L),
+            Collections.singletonMap("", 1L)) {
+          @Override
+          protected List<DataFile> moveFile2HiveIfNeed() {
+            throw hiveFailure;
+          }
+        };
+    OptimizingCommitException rejected =
+        assertThrows(OptimizingCommitException.class, prepareFailure::commit);
+    assertSame(hiveFailure, rejected.getCause());
+    assertTrue(new MixedCommitPublicationProbe().isDefinitelyNotPublished(rejected));
+
     KeyedTable keyedSpy = spy(realKeyed);
     BaseTable baseSpy = spy(realKeyed.baseTable());
     doReturn(keyedSpy).when(keyedSpy).asKeyedTable();
@@ -291,6 +348,46 @@ class TestMixedHiveCommitRecoverySafety {
     assertFalse(
         Files.exists(staleOrphanPath),
         "Uncommitted extra Hive file should be deleted on definite non-unknown failure");
+
+    KeyedTable cleanupTable = spy(catalog.loadTable(tableId).asKeyedTable());
+    BaseTable cleanupBase = spy(cleanupTable.baseTable());
+    doReturn(cleanupTable).when(cleanupTable).asKeyedTable();
+    doReturn(cleanupBase).when(cleanupTable).baseTable();
+    long previousSnapshot = cleanupBase.currentSnapshot().snapshotId();
+    CommitFailedException cleanupFailure =
+        new CommitFailedException("delete-file cleanup rejected");
+    doThrow(cleanupFailure).when(cleanupBase).newRewrite();
+    DataFile replacement = writeDummyFile(tempDir.resolve("hive/keyed-cleanup.parquet"));
+    DeleteFile obsoleteDelete =
+        FileMetadata.deleteFileBuilder(PartitionSpec.unpartitioned())
+            .ofPositionDeletes()
+            .withPath(tempDir.resolve("obsolete-delete.parquet").toString())
+            .withFileSizeInBytes(4L)
+            .withRecordCount(1L)
+            .build();
+    RewriteStageTask cleanupTask = buildKeyedMoveTask(cleanupTable, changeFile, replacement);
+    cleanupTask.setInput(
+        new RewriteFilesInput(
+            new DataFile[] {changeFile},
+            new DataFile[0],
+            new ContentFile<?>[0],
+            new ContentFile<?>[] {obsoleteDelete},
+            cleanupTable));
+    KeyedTableCommit cleanupCommitter =
+        new TestableKeyedTableCommit(
+            cleanupTable,
+            Collections.singletonList(cleanupTask),
+            null,
+            Collections.singletonMap("", 0L),
+            Collections.singletonMap("", 1L),
+            replacement);
+    OptimizingCommitException uncertain =
+        assertThrows(OptimizingCommitException.class, cleanupCommitter::commit);
+    assertSame(cleanupFailure, uncertain.getCause());
+    assertFalse(uncertain.isDefinitelyNotPublished());
+    assertFalse(new MixedCommitPublicationProbe().isDefinitelyNotPublished(uncertain));
+    cleanupBase.refresh();
+    assertNotEquals(previousSnapshot, cleanupBase.currentSnapshot().snapshotId());
   }
 
   private static MixedFormatCatalog createMixedHadoopCatalog(Path tempDir, String name) {

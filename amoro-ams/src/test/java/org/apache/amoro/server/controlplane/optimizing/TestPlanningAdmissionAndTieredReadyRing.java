@@ -22,23 +22,29 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import org.apache.amoro.api.OptimizingTask;
+import org.apache.amoro.config.Configurations;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TaskProperties;
+import org.apache.amoro.server.AmoroManagementConf;
+import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
 import org.apache.amoro.server.controlplane.envelope.ControlPhase;
 import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
 import org.apache.amoro.server.optimizing.sorter.QuotaOccupySorter;
 import org.apache.amoro.server.optimizing.sorter.SorterFactory;
+import org.apache.amoro.server.process.ProcessFactoryRouter;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.utils.SerializationUtil;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.concurrent.CountDownLatch;
@@ -48,6 +54,26 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 class TestPlanningAdmissionAndTieredReadyRing {
+  @Test
+  void runtimeValidatesTheConfiguredCommitReconciliationTimeout() {
+    Configurations config = new Configurations();
+    config.set(AmoroManagementConf.OPTIMIZING_COMMIT_RECONCILE_TIMEOUT, Duration.ZERO);
+    IllegalArgumentException rejected =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> {
+              try (OptimizingControlPlaneRuntime ignored =
+                  new OptimizingControlPlaneRuntime(
+                      config,
+                      new ProcessFactoryRouter(Collections.emptyList()),
+                      unused -> true,
+                      new TaskTimeoutReaper(1000, 1000))) {
+                // Release the runtime if it erroneously accepts the configuration.
+              }
+            });
+    assertTrue(rejected.getMessage().contains("self-optimizing.commit-reconcile-timeout"));
+  }
+
   @Test
   void skippedProcessFactoriesDoNotResurrectTheirOptimizingPlugins() {
     try (OptimizingControlPlaneRuntime controlPlane =

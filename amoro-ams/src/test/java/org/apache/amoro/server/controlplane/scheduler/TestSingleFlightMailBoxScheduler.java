@@ -20,6 +20,7 @@ package org.apache.amoro.server.controlplane.scheduler;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -55,12 +56,99 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 class TestSingleFlightMailBoxScheduler {
   private static final Either<ControlFailure, ReconcileResult> IDLE =
       Either.right(ReconcileResult.of(TransitionResult.COMPLETED));
   private static final Either<ControlFailure, ReconcileResult> TRANSIENT =
       Either.left(ControlFailure.recoverable("TRANSIENT", "Retry reconcile"));
+
+  @Test
+  void isolatesPluginErrorsAndKeepsServingOtherTablesOnTheSameWorker() {
+    AtomicLong now = new AtomicLong();
+    AtomicInteger faults = new AtomicInteger();
+    AtomicReference<Thread> worker = new AtomicReference<>();
+    BlockingQueue<Long> invoked = new LinkedBlockingQueue<>();
+    try (SingleFlightMailBoxScheduler scheduler =
+        new SingleFlightMailBoxScheduler(
+            1,
+            envelope -> {
+              Thread previous = worker.getAndSet(Thread.currentThread());
+              if (previous != null) {
+                assertSame(previous, Thread.currentThread());
+              }
+              invoked.add(envelope.getTableId());
+              if (envelope.getTableId() == 1) {
+                if (faults.incrementAndGet() % 2 == 0) {
+                  throw new AssertionError("plugin invariant");
+                }
+                throw new NoSuchMethodError("plugin ABI");
+              }
+              return IDLE;
+            },
+            now::get,
+            new long[] {1L})) {
+      assertTrue(scheduler.registerAndWake(table(1)));
+      for (int attempt = 1; attempt <= 5; attempt++) {
+        flush(scheduler, invoked, 2L + attempt);
+        assertEquals(attempt, scheduler.totalTransientFailures());
+        assertEquals(1, scheduler.liveWorkerCount());
+        now.addAndGet(TimeUnit.SECONDS.toNanos(1));
+        scheduler.signalTimeAdvanced();
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void fatalWorkerErrorEscapesAndWorkerIsReplacedOnlyWhileOpen(boolean closeBeforeFailure) {
+    OutOfMemoryError fatal = new OutOfMemoryError("fault injection");
+    AtomicReference<Throwable> uncaught = new AtomicReference<>();
+    AtomicReference<Thread> original = new AtomicReference<>();
+    AtomicReference<Thread> replacement = new AtomicReference<>();
+    AtomicReference<SingleFlightMailBoxScheduler> owner = new AtomicReference<>();
+    CountDownLatch exited = new CountDownLatch(1);
+    CountDownLatch healthy = new CountDownLatch(1);
+    try (SingleFlightMailBoxScheduler scheduler =
+        new SingleFlightMailBoxScheduler(
+            1,
+            envelope -> {
+              if (envelope.getTableId() == 1) {
+                original.set(Thread.currentThread());
+                original
+                    .get()
+                    .setUncaughtExceptionHandler(
+                        (worker, failure) -> {
+                          uncaught.set(failure);
+                          exited.countDown();
+                        });
+                if (closeBeforeFailure) {
+                  owner.get().close();
+                }
+                throw fatal;
+              }
+              replacement.set(Thread.currentThread());
+              healthy.countDown();
+              return IDLE;
+            })) {
+      owner.set(scheduler);
+      assertTrue(scheduler.registerAndWake(table(1)));
+      await(exited);
+      assertSame(fatal, uncaught.get());
+      assertEquals(0, scheduler.totalTransientFailures());
+      if (closeBeforeFailure) {
+        assertFalse(scheduler.registerAndWake(table(2)));
+        assertEquals(0, scheduler.liveWorkerCount());
+      } else {
+        assertTrue(scheduler.registerAndWake(table(2)));
+        await(healthy);
+        assertFalse(original.get() == replacement.get());
+        assertEquals(1, scheduler.liveWorkerCount());
+      }
+    }
+    assertEquals(0, owner.get().liveWorkerCount());
+  }
 
   @Test
   void serializesSixteenConcurrentWakeupProducersAndReconcilesAfterLastWakeup() throws Exception {

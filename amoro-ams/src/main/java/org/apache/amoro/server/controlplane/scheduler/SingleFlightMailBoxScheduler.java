@@ -65,6 +65,8 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
   private final RetryBackoff backoff;
   private final LongUnaryOperator randomBelow;
   private final Thread[] workers;
+  private final ThreadFactory workerFactory =
+      new ThreadFactoryBuilder().setDaemon(true).setNameFormat("ams-mailbox-%d").build();
 
   private final ReentrantLock heapLock = new ReentrantLock();
   private final Condition headChanged = heapLock.newCondition();
@@ -76,6 +78,7 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
   private boolean closed;
 
   private volatile int envelopeCount;
+  private final AtomicInteger liveWorkers = new AtomicInteger();
   private final AtomicInteger activeWorkers = new AtomicInteger();
   private final AtomicLong totalReconciles = new AtomicLong();
   private final AtomicLong totalDirtyWakeups = new AtomicLong();
@@ -114,14 +117,20 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
     this.backoff = backoff;
     this.randomBelow = randomBelow;
     this.workers = new Thread[workerCount];
-    ThreadFactory factory =
-        new ThreadFactoryBuilder().setDaemon(true).setNameFormat("ams-mailbox-%d").build();
-    for (int i = 0; i < workers.length; i++) {
-      workers[i] = factory.newThread(this::runWorker);
+    heapLock.lock();
+    try {
+      for (int i = 0; i < workers.length; i++) {
+        startWorker(i);
+      }
+    } finally {
+      heapLock.unlock();
     }
-    for (Thread worker : workers) {
-      worker.start();
-    }
+  }
+
+  private void startWorker(int slot) {
+    Thread worker = workerFactory.newThread(() -> runWorker(slot));
+    workers[slot] = worker;
+    worker.start();
   }
 
   /**
@@ -386,17 +395,35 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
     return head == null ? Long.MAX_VALUE : head.getNextDesiredNanos() - now;
   }
 
-  private void runWorker() {
-    while (true) {
-      try {
-        TableControlEnvelope envelope = takeDue();
-        if (envelope == null) {
-          return;
+  private void runWorker(int slot) {
+    liveWorkers.incrementAndGet();
+    try {
+      while (true) {
+        try {
+          TableControlEnvelope envelope = takeDue();
+          if (envelope == null) {
+            return;
+          }
+          reconcile(envelope);
+        } catch (InterruptedException e) {
+          // Close signals the condition. A controller's interrupt must not shrink the worker pool.
+          LOG.debug("Mailbox worker interrupted", e);
         }
-        reconcile(envelope);
-      } catch (InterruptedException e) {
-        // Close signals the condition. A controller's interrupt must not shrink the worker pool.
-        LOG.debug("Mailbox worker interrupted", e);
+      }
+    } catch (RuntimeException | Error failure) {
+      LOG.error(
+          "Mailbox worker {} terminated abnormally", Thread.currentThread().getName(), failure);
+      throw failure;
+    } finally {
+      heapLock.lock();
+      try {
+        liveWorkers.decrementAndGet();
+        if (!closed) {
+          LOG.error("Replacing terminated mailbox worker {}", Thread.currentThread().getName());
+          startWorker(slot);
+        }
+      } finally {
+        heapLock.unlock();
       }
     }
   }
@@ -461,7 +488,10 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
       } finally {
         heapLock.unlock();
       }
-    } catch (RuntimeException failure) {
+    } catch (VirtualMachineError | ThreadDeath fatal) {
+      honorDirty = true;
+      throw fatal;
+    } catch (RuntimeException | Error failure) {
       int attempt = recordTransientFailure(envelope);
       delay = retryDelay(attempt);
       LOG.warn(
@@ -519,12 +549,17 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
 
   public boolean isCurrentWorkerThread() {
     Thread current = Thread.currentThread();
-    for (Thread worker : workers) {
-      if (worker == current) {
-        return true;
+    heapLock.lock();
+    try {
+      for (Thread worker : workers) {
+        if (worker == current) {
+          return true;
+        }
       }
+      return false;
+    } finally {
+      heapLock.unlock();
     }
-    return false;
   }
 
   public int envelopeCount() {
@@ -542,6 +577,10 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
 
   public int activeWorkerCount() {
     return activeWorkers.get();
+  }
+
+  public int liveWorkerCount() {
+    return liveWorkers.get();
   }
 
   public long totalReconcileCount() {

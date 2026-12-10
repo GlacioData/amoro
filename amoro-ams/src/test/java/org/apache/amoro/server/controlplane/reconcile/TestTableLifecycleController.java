@@ -26,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -51,6 +52,7 @@ import org.apache.amoro.controlplane.spi.ActionEvalContext;
 import org.apache.amoro.controlplane.spi.ActionPlanContext;
 import org.apache.amoro.controlplane.spi.ActionUrgency;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.controlplane.spi.CommitPublicationProbe;
 import org.apache.amoro.controlplane.spi.CommitPublicationProbe.ProbeOutcome;
 import org.apache.amoro.controlplane.spi.CommitReceipt;
 import org.apache.amoro.controlplane.spi.ExecutionMode;
@@ -65,8 +67,10 @@ import org.apache.amoro.exception.PersistenceException;
 import org.apache.amoro.optimizing.FormatTableAnalysis;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.RewriteFilesInput;
+import org.apache.amoro.optimizing.RewriteFilesOutput;
 import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
+import org.apache.amoro.optimizing.TableOptimizingCommitter.CommitMode;
 import org.apache.amoro.optimizing.TaskProperties;
 import org.apache.amoro.process.ExecuteEngine;
 import org.apache.amoro.process.ProcessStatus;
@@ -74,6 +78,7 @@ import org.apache.amoro.process.ProcessStatusInfo;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.server.controlplane.ControlPlaneDerbyFixture;
 import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator;
+import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator.CommitOutcome;
 import org.apache.amoro.server.controlplane.commit.FencedTableTransaction;
 import org.apache.amoro.server.controlplane.dispatch.ReadyProcessRing;
 import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
@@ -117,6 +122,7 @@ import org.apache.amoro.table.health.TableAnalysisKey;
 import org.apache.amoro.table.health.TableHealthComponent;
 import org.apache.amoro.table.health.TableHealthDetails;
 import org.apache.amoro.table.health.TableHealthStructure;
+import org.apache.amoro.utils.SerializationUtil;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.ibatis.executor.statement.StatementHandler;
 import org.apache.ibatis.mapping.MappedStatement;
@@ -127,6 +133,7 @@ import org.apache.ibatis.plugin.Signature;
 import org.apache.ibatis.session.SqlSession;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DeleteFile;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -150,6 +157,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -159,6 +171,7 @@ import java.util.function.BooleanSupplier;
 
 class TestTableLifecycleController {
   private static final long EPOCH = 11;
+  private static final long RECONCILE_TIMEOUT_MILLIS = TimeUnit.SECONDS.toMillis(30);
   private static final AtomicLong IDS = new AtomicLong(17_000);
   private static final TableVersionStamp VERSION = TableVersionStamp.singleDomain(41, 100);
   private static final ActionDescriptor ACTION =
@@ -169,6 +182,8 @@ class TestTableLifecycleController {
   private final VersionPinStore pins = new VersionPinStore();
   private final ActionLaneStore lanes = new ActionLaneStore();
   private final CommitReceiptStore receipts = new CommitReceiptStore();
+  private final FencedCommitCoordinator commits =
+      new FencedCommitCoordinator(receipts, pins, lanes, RECONCILE_TIMEOUT_MILLIS);
   private final ReadyProcessRing ring = new ReadyProcessRing();
   private final BoundedAsyncStagePools pools = new BoundedAsyncStagePools(1, 1, 1, 32, 1, 16);
   private final AsyncExternalActionTracker external =
@@ -180,13 +195,14 @@ class TestTableLifecycleController {
   private final AtomicLong localEpoch = new AtomicLong(EPOCH);
   private final AtomicInteger nativeCommits = new AtomicInteger();
 
-  private final AtomicReference<RuntimeException> tableLoadFailure = new AtomicReference<>();
+  private final AtomicReference<Throwable> tableLoadFailure = new AtomicReference<>();
   private final AtomicReference<Throwable> lastFailure = new AtomicReference<>();
 
   private ServerTableIdentifier id;
   private TableControlEnvelope envelope;
   private TableTransitions transitions;
   private TableLifecycleController controller;
+  private TableRuntime runtime;
   private SingleFlightMailBoxScheduler scheduler;
   private FormatLifecyclePlugin plugin;
   private long processId;
@@ -198,7 +214,7 @@ class TestTableLifecycleController {
     AtomicLong nextProcessId = new AtomicLong(processId);
     id = derby.createTable("lifecycle-" + processId, EPOCH);
     AmoroTable<?> target = derby.table(id);
-    TableRuntime runtime = mock(TableRuntime.class);
+    runtime = mock(TableRuntime.class);
     when(runtime.getTableIdentifier()).thenReturn(id);
     when(runtime.getFormat()).thenReturn(TableFormat.ICEBERG);
     envelope = new TableControlEnvelope(id.getId(), (byte) 1);
@@ -237,6 +253,7 @@ class TestTableLifecycleController {
             pins,
             lanes,
             receipts,
+            commits,
             ring,
             external,
             pools,
@@ -266,9 +283,12 @@ class TestTableLifecycleController {
             runtime,
             plugin,
             () -> {
-              RuntimeException failure = tableLoadFailure.get();
-              if (failure != null) {
-                throw failure;
+              Throwable failure = tableLoadFailure.get();
+              if (failure instanceof Error) {
+                throw (Error) failure;
+              }
+              if (failure instanceof RuntimeException) {
+                throw (RuntimeException) failure;
               }
               return target;
             },
@@ -591,15 +611,18 @@ class TestTableLifecycleController {
             Optional.of(
                 () -> {
                   nativeCommits.incrementAndGet();
-                  throw new IllegalStateException("commit response lost");
+                  throw new NoSuchMethodError("commit response lost");
                 }));
     when(plugin.publicationProbe(TableFormat.ICEBERG))
         .thenReturn(
             (target, receipt) -> {
               assertFalse(NestedSqlSession.hasActiveSession());
-              return probes.incrementAndGet() == 1
-                  ? ProbeOutcome.INDETERMINATE
-                  : ProbeOutcome.PUBLISHED;
+              assertEquals(CommitReceipt.State.IN_FLIGHT, receipt.getState());
+              assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
+              if (probes.incrementAndGet() == 1) {
+                throw new AssertionError("probe plugin failed");
+              }
+              return ProbeOutcome.PUBLISHED;
             });
     start();
     await(() -> ring.readyTaskCount() == 1);
@@ -614,6 +637,7 @@ class TestTableLifecycleController {
     assertEquals(1, controller.commitProbeResolutions());
     assertEquals(2, probes.get());
     assertEquals(1, nativeCommits.get());
+    assertEquals(1, scheduler.liveWorkerCount());
     assertEquals(ProcessStatus.SUCCESS, derby.process(processId).getStatus());
     assertReleased();
   }
@@ -688,8 +712,7 @@ class TestTableLifecycleController {
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void expiredInFlightCommitSettlesEvenIfTableCannotBeLoaded(boolean unloadable) throws Exception {
-    seedInFlight(
-        System.currentTimeMillis() - FencedCommitCoordinator.IN_FLIGHT_RECONCILE_TIMEOUT_MILLIS);
+    seedInFlight(System.currentTimeMillis() - RECONCILE_TIMEOUT_MILLIS);
     if (unloadable) {
       tableLoadFailure.set(new IllegalStateException("catalog unavailable"));
     }
@@ -712,6 +735,273 @@ class TestTableLifecycleController {
             .startsWith("In-flight commit reconciliation timed out after "));
     assertEquals(0, nativeCommits.get());
     assertReleased();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void nonFatalPreparationErrorFailsImmediatelyWithoutCreatingAnInFlightReceipt(boolean tableLoad)
+      throws Exception {
+    if (tableLoad) {
+      tableLoadFailure.set(new NoSuchMethodError("table loader ABI"));
+    } else {
+      when(plugin.createCommitter(any())).thenThrow(new AssertionError("committer invariant"));
+    }
+    seedCommitPreparation(true);
+    assertTrue(scheduler.registerAndWake(envelope));
+    await(
+        () ->
+            derby.process(processId).getStatus() == ProcessStatus.FAILED
+                && envelope.getPhase() == ControlPhase.IDLE);
+    assertTrue(
+        derby
+            .process(processId)
+            .getFailMessage()
+            .contains(tableLoad ? "table loader ABI" : "committer invariant"));
+    assertFalse(visited.contains(ControlPhase.RECONCILING_COMMIT));
+    assertEquals(0, nativeCommits.get());
+    assertEquals(0, scheduler.totalTransientFailures());
+    assertReleased();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void cancelRechecksPublicationBeforeReleasingTheTable(boolean published) throws Exception {
+    seedInFlight(System.currentTimeMillis());
+    AtomicBoolean observed = new AtomicBoolean();
+    when(plugin.publicationProbe(TableFormat.ICEBERG))
+        .thenReturn(
+            (target, receipt) ->
+                observed.get() ? ProbeOutcome.PUBLISHED : ProbeOutcome.INDETERMINATE);
+    assertTrue(scheduler.registerAndWake(envelope));
+    await(() -> envelope.getConsecutiveFailures() > 0);
+    assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
+    observed.set(published);
+    assertTrue(controller.requestCancel(id.getId(), processId));
+    await(() -> envelope.getPhase() == ControlPhase.IDLE);
+    assertEquals(
+        published ? ProcessStatus.SUCCESS : ProcessStatus.CLOSED,
+        derby.process(processId).getStatus());
+    if (!published) {
+      assertEquals(
+          "In-flight commit reconciliation canceled before publication was observed",
+          derby.process(processId).getFailMessage());
+    }
+    assertReleased();
+  }
+
+  @Test
+  void retirementLeavesUnknownPublicationInFlight() throws Exception {
+    seedInFlight(System.currentTimeMillis());
+    AtomicBoolean published = new AtomicBoolean();
+    AtomicInteger probes = new AtomicInteger();
+    when(plugin.publicationProbe(TableFormat.ICEBERG))
+        .thenReturn(
+            (target, receipt) -> {
+              probes.incrementAndGet();
+              return published.get() ? ProbeOutcome.PUBLISHED : ProbeOutcome.INDETERMINATE;
+            });
+    controller.retire();
+    assertTrue(scheduler.registerAndWake(envelope));
+    await(() -> envelope.getConsecutiveFailures() > 0);
+    assertTrue(probes.get() >= 1);
+    assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
+    assertEquals(CommitReceipt.State.IN_FLIGHT, receipts.loadOrGetReceipt(id.getId()).getState());
+    published.set(true);
+    assertTrue(scheduler.wakeUp(envelope, 0));
+    await(() -> envelope.getPhase() == ControlPhase.IDLE);
+    assertEquals(ProcessStatus.SUCCESS, derby.process(processId).getStatus());
+    assertReleased();
+  }
+
+  @Test
+  void anEmptyReceiptInReconciliationReturnsToNormalCommit() throws Exception {
+    seedCommitPreparation(true);
+    long version = savedState().getStateVersion();
+    derby.write(
+        TableRuntimeMapper.class,
+        mapper ->
+            mapper.setStateValueIfVersion(
+                id.getId(),
+                TableTransitions.STATE_KEY,
+                version,
+                commitCheckpoint(ControlPhase.RECONCILING_COMMIT).encode()));
+    assertTrue(scheduler.registerAndWake(envelope));
+    await(
+        () ->
+            envelope.getPhase() == ControlPhase.IDLE
+                && derby.process(processId).getStatus() == ProcessStatus.SUCCESS);
+    assertTrue(visited.contains(ControlPhase.COMMITTING));
+    assertEquals(1, nativeCommits.get());
+    assertReleased();
+  }
+
+  @Test
+  void mailboxContentionKeepsAnEmptyReceiptInCommitting() throws Exception {
+    seedCommitPreparation(true);
+    CountDownLatch entered = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    IllegalStateException lookupFailure = new IllegalStateException("Concurrent lookup failed");
+    AmoroTable<?> other = mock(AmoroTable.class);
+    when(other.id())
+        .thenAnswer(
+            invocation -> {
+              entered.countDown();
+              assertTrue(release.await(10, TimeUnit.SECONDS));
+              throw lookupFailure;
+            });
+    ExecutorService otherPublisher = Executors.newSingleThreadExecutor();
+    try {
+      Future<CommitOutcome> running =
+          otherPublisher.submit(
+              () ->
+                  commits.commit(
+                      id.getId(),
+                      processId,
+                      EPOCH,
+                      CommitReceipt.defaultCommitToken(processId),
+                      other,
+                      () -> false,
+                      () -> {
+                        throw new AssertionError("Lookup must fail before publication");
+                      },
+                      CommitPublicationProbe.unsupported()));
+      assertTrue(entered.await(10, TimeUnit.SECONDS));
+      assertTrue(scheduler.registerAndWake(envelope));
+      await(() -> envelope.getConsecutiveFailures() > 0);
+      assertEquals(ControlPhase.COMMITTING, envelope.getPhase());
+      assertEquals(CommitReceipt.State.EMPTY, receipts.loadOrGetReceipt(id.getId()).getState());
+
+      release.countDown();
+      assertSame(
+          lookupFailure,
+          assertThrows(ExecutionException.class, () -> running.get(10, TimeUnit.SECONDS))
+              .getCause());
+      assertTrue(scheduler.wakeUp(envelope, 0));
+      await(
+          () ->
+              envelope.getPhase() == ControlPhase.IDLE
+                  && derby.process(processId).getStatus() == ProcessStatus.SUCCESS);
+      assertFalse(visited.contains(ControlPhase.RECONCILING_COMMIT));
+      assertEquals(1, nativeCommits.get());
+      assertReleased();
+    } finally {
+      release.countDown();
+      otherPublisher.shutdownNow();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "append-full",
+        "pk-major",
+        "published",
+        "pk-full",
+        "iceberg",
+        "missing-task",
+        "wrong-token"
+      })
+  void restartProbesBeforeReplayingOnlyIntactPaimonWork(String scenario) throws Exception {
+    boolean paimon = !"iceberg".equals(scenario);
+    boolean published = "published".equals(scenario);
+    boolean replayed = "append-full".equals(scenario) || "pk-major".equals(scenario);
+    String nativeToken = "persisted-commit-user-and-identifier";
+    TableFormat format = paimon ? TableFormat.PAIMON : TableFormat.ICEBERG;
+    when(runtime.getFormat()).thenReturn(format);
+    when(plugin.supportsRecoveryCommitReplay()).thenReturn(paimon);
+    when(plugin.supportsReplanOnRecovery(any(), eq(OptimizingType.FULL)))
+        .thenReturn("pk-full".equals(scenario));
+    when(plugin.recoveryCommitToken(any()))
+        .thenReturn(
+            Optional.of("wrong-token".equals(scenario) ? "unrelated-identity" : nativeToken));
+    seedCommitPreparation(true);
+    LifecycleCheckpoint checkpoint = commitCheckpoint(ControlPhase.COMMITTING);
+    checkpoint.optimizingType =
+        "append-full".equals(scenario) || "pk-full".equals(scenario)
+            ? OptimizingType.FULL
+            : OptimizingType.MAJOR;
+    long version = savedState().getStateVersion();
+    derby.write(
+        TableRuntimeMapper.class,
+        mapper ->
+            mapper.setStateValueIfVersion(
+                id.getId(), TableTransitions.STATE_KEY, version, checkpoint.encode()));
+    receipts.bindRecoveryIdentity(
+        id.getId(),
+        CommitReceipt.empty(processId, EPOCH, nativeToken, System.currentTimeMillis()),
+        EPOCH);
+    receipts.markInFlight(
+        id.getId(), processId, EPOCH, nativeToken, System.currentTimeMillis(), EPOCH);
+    if (!"missing-task".equals(scenario)) {
+      persistSuccessfulTask();
+    }
+    List<String> calls = new CopyOnWriteArrayList<>();
+    when(plugin.publicationProbe(format))
+        .thenReturn(
+            (target, receipt) -> {
+              assertEquals(nativeToken, receipt.getCommitToken());
+              calls.add("probe");
+              return published ? ProbeOutcome.PUBLISHED : ProbeOutcome.INDETERMINATE;
+            });
+    TableOptimizingCommitter committer = mock(TableOptimizingCommitter.class);
+    doAnswer(
+            invocation -> {
+              assertEquals(Collections.singletonList("probe"), calls);
+              calls.add("replay");
+              return null;
+            })
+        .when(committer)
+        .commit(CommitMode.RECOVERY_REPLAY);
+    when(plugin.createCommitter(any()))
+        .thenAnswer(
+            invocation -> {
+              org.apache.amoro.controlplane.spi.ActionCommitContext context =
+                  invocation.getArgument(0);
+              assertEquals(nativeToken, context.getCommitToken());
+              assertEquals(EPOCH, context.getShardEpoch());
+              assertEquals(1, context.getSuccessTasks().size());
+              return Optional.of(committer);
+            });
+
+    assertTrue(scheduler.registerAndWake(envelope));
+    if (published || replayed) {
+      await(
+          () ->
+              envelope.getPhase() == ControlPhase.IDLE
+                  && derby.process(processId).getStatus() == ProcessStatus.SUCCESS);
+      assertEquals(
+          replayed ? Arrays.asList("probe", "replay") : Collections.singletonList("probe"), calls);
+    } else {
+      await(() -> envelope.getConsecutiveFailures() > 0);
+      assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
+      assertTrue(controller.requestCancel(id.getId(), processId));
+      await(() -> envelope.getPhase() == ControlPhase.IDLE);
+      assertEquals(ProcessStatus.CLOSED, derby.process(processId).getStatus());
+    }
+    if (replayed) {
+      verify(committer).commit(CommitMode.RECOVERY_REPLAY);
+    } else {
+      verify(plugin, never()).createCommitter(any());
+    }
+    verify(committer, never()).commit();
+    assertReleased();
+  }
+
+  private void persistSuccessfulTask() {
+    RewriteFilesInput input =
+        new RewriteFilesInput(
+            new DataFile[0], new DataFile[0], new ContentFile<?>[0], new ContentFile<?>[0], null);
+    RewriteStageTask descriptor = new RewriteStageTask(id.getId(), "", input, new HashMap<>());
+    RewriteFilesOutput output =
+        new RewriteFilesOutput(new DataFile[0], new DeleteFile[0], Collections.emptyMap());
+    descriptor.setOutputBytes(SerializationUtil.simpleSerialize(output).array());
+    TaskRuntime<RewriteStageTask> task =
+        new TaskRuntime<>(new OptimizingTaskId(processId, 1), descriptor);
+    task.setStatus(TaskRuntime.Status.SUCCESS);
+    derby.write(
+        OptimizingProcessMapper.class,
+        mapper -> mapper.insertTaskRuntimes(Collections.singletonList(task)));
+    TaskFilesPersistence.persistTaskInputs(processId, Collections.singletonList(task));
   }
 
   @ParameterizedTest
@@ -863,10 +1153,7 @@ class TestTableLifecycleController {
   private void seedCommitPreparation(boolean hasProcessState) {
     long tableId = id.getId();
     seedActiveProcess();
-    LifecycleCheckpoint saved =
-        LifecycleCheckpoint.initial(envelope)
-            .recovered(
-                ControlPhase.COMMITTING, processId, ACTION, VERSION, ExecutionMode.OPTIMIZER_TASKS);
+    LifecycleCheckpoint saved = commitCheckpoint(ControlPhase.COMMITTING);
     derby.write(
         TableRuntimeMapper.class,
         mapper -> mapper.saveState(tableId, TableTransitions.STATE_KEY, saved.encode()));
@@ -876,6 +1163,11 @@ class TestTableLifecycleController {
           OptimizingProcessMapper.class,
           mapper -> mapper.insertInternalProcessState(tableId, processId, 41, -1, null, null));
     }
+  }
+
+  private LifecycleCheckpoint commitCheckpoint(ControlPhase phase) {
+    return LifecycleCheckpoint.initial(envelope)
+        .recovered(phase, processId, ACTION, VERSION, ExecutionMode.OPTIMIZER_TASKS);
   }
 
   private void seedInFlight(long updatedAt) {

@@ -452,19 +452,22 @@ public final class ManagedOptimizingProcess extends PersistentBase {
   }
 
   public boolean requestCancel(boolean permitPartialCommit) {
-    if (cancelRequested && (permitPartialCommit || discardOnCancel)) {
+    if (cancelRequested && discardOnCancel) {
       return !detached;
     }
     return Boolean.TRUE.equals(
         mutate(
             session -> {
-              if (!cancelRequested || (!permitPartialCommit && !discardOnCancel)) {
-                TableTransitions.writeManagedCancellation(
-                    session, this, permitPartialCommit && canCommitCanceled());
+              boolean commitPartial =
+                  permitPartialCommit
+                      && getPhase() == ControlPhase.EXECUTING
+                      && canCommitCanceled();
+              if (!cancelRequested || (!commitPartial && !discardOnCancel)) {
+                TableTransitions.writeManagedCancellation(session, this, commitPartial);
                 afterCommit(
                     () -> {
                       cancelRequested = true;
-                      discardOnCancel |= !permitPartialCommit;
+                      discardOnCancel |= !commitPartial;
                     });
               }
               return true;

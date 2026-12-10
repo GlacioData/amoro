@@ -45,6 +45,7 @@ import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.controlplane.spi.TaskRecoveryCodec;
 import org.apache.amoro.controlplane.spi.TaskRecoveryCodecProvider;
 import org.apache.amoro.controlplane.spi.VersionPin;
+import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.optimizing.CommonTaskMetricsSummary;
 import org.apache.amoro.optimizing.OptimizingExecutor;
 import org.apache.amoro.optimizing.TaskMetricsSummary;
@@ -62,6 +63,7 @@ import java.io.InvalidClassException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.ObjectStreamClass;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -448,6 +450,58 @@ class TestLanceFormatLifecyclePlugin {
 
     Files.delete(publishedManifest);
     assertEquals(CommitPublicationProbe.ProbeOutcome.INDETERMINATE, probe.probe(table, inFlight));
+  }
+
+  @Test
+  void classifiesStaleBaseAndKeepsPostManifestIoFailureUncertain() throws Exception {
+    String token = "manifest-published-without-receipt";
+    ActionDescriptor descriptor = evaluate(TableActionClass.REWRITE_DATA);
+    TableActionPlan plan =
+        plugin.plan(
+            ActionPlanContext.builder(runtime, descriptor)
+                .table(table)
+                .processId(23L)
+                .expectedPinnedVersion(table.version())
+                .build());
+    LanceCompactionTask task = (LanceCompactionTask) plan.getTasks().get(0);
+    LanceCompactionExecutorFactory factory = new LanceCompactionExecutorFactory();
+    factory.initialize(Collections.emptyMap());
+    task.setOutputBytes(
+        SerializationUtil.simpleSerialize(factory.createExecutor(task.getInput()).execute())
+            .array());
+    ActionCommitContext context =
+        ActionCommitContext.builder(table, descriptor)
+            .processId(23L)
+            .shardEpoch(1L)
+            .targetVersionId(table.manifest().version())
+            .commitToken(token)
+            .successTasks(plan.getTasks())
+            .build();
+    CommitPublicationProbe probe = plugin.publicationProbe(table.format());
+
+    Files.createFile(directory.resolve(".commits"));
+    UncheckedIOException unavailable =
+        assertThrows(UncheckedIOException.class, plugin.createCommitter(context).get()::commit);
+    assertFalse(probe.isDefinitelyNotPublished(unavailable));
+    LanceTable reopened = LanceTable.open(table.id(), directory);
+    assertEquals(2L, reopened.manifest().version());
+    CommitReceipt receipt = CommitReceipt.empty(23L, 1L, token, 1L).markInFlight(token, 2L);
+    assertEquals(CommitPublicationProbe.ProbeOutcome.PUBLISHED, probe.probe(reopened, receipt));
+
+    ActionCommitContext staleContext =
+        ActionCommitContext.builder(reopened, descriptor)
+            .processId(24L)
+            .shardEpoch(1L)
+            .targetVersionId(1L)
+            .commitToken("stale-rewrite")
+            .successTasks(plan.getTasks())
+            .build();
+    OptimizingCommitException stale =
+        assertThrows(
+            OptimizingCommitException.class, plugin.createCommitter(staleContext).get()::commit);
+    assertTrue(stale.getCause() instanceof IllegalStateException);
+    assertTrue(probe.isDefinitelyNotPublished(stale));
+    assertEquals(2L, reopened.manifest().version());
   }
 
   private ActionDescriptor evaluate(TableActionClass actionClass) {

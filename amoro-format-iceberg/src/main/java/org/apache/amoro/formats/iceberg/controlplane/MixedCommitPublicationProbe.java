@@ -22,6 +22,7 @@ import org.apache.amoro.AmoroTable;
 import org.apache.amoro.controlplane.spi.CommitPublicationProbe;
 import org.apache.amoro.controlplane.spi.CommitReceipt;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
+import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.formats.iceberg.spi.MixedHiveExtensionLoader;
 import org.apache.amoro.table.KeyedTable;
 import org.apache.amoro.table.MixedTable;
@@ -59,6 +60,14 @@ public final class MixedCommitPublicationProbe implements CommitPublicationProbe
   @Override
   public ProbeOutcome probe(AmoroTable<?> table, CommitReceipt receipt) {
     return inspect(table, receipt, null, false).getOutcome();
+  }
+
+  @Override
+  public boolean isDefinitelyNotPublished(Exception failure) {
+    if (failure instanceof OptimizingCommitException) {
+      return ((OptimizingCommitException) failure).isDefinitelyNotPublished();
+    }
+    return IcebergCommitPublicationProbe.definitelyNotPublished(failure);
   }
 
   /**

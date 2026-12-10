@@ -79,6 +79,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
 
 import java.nio.ByteBuffer;
@@ -278,9 +279,11 @@ public class TestPaimonTableCommit {
     assertEquals(rowsBefore, rowsAfter, "Compaction must preserve row content");
   }
 
-  @Test
-  @DisplayName("Replay with same commit user and identifier is filtered without duplicating data")
-  void testReplaySameCommitIdentifierIsIdempotent(@TempDir Path warehouse) throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  @DisplayName("Recovery publishes exactly one snapshot whether a prior attempt published or not")
+  void testReplaySameCommitIdentifierIsIdempotent(
+      boolean previouslyPublished, @TempDir Path warehouse) throws Exception {
     Catalog catalog = fsCatalog(warehouse);
     createTinyAppendTable(catalog, "t_retry", 5);
     Identifier id = Identifier.create("db1", "t_retry");
@@ -291,17 +294,11 @@ public class TestPaimonTableCommit {
 
     String commitUser = "user-retry";
     long commitIdentifier = commitIdentifier(tasks);
-    PaimonTableCommit committer =
-        new PaimonTableCommit(
-            (AppendOnlyFileStoreTable) catalog.getTable(id), tasks, commitUser, commitIdentifier);
-    committer.commit();
-
-    AppendOnlyFileStoreTable afterFirstCommit = (AppendOnlyFileStoreTable) catalog.getTable(id);
-    long snapshotAfterFirstCommit = afterFirstCommit.snapshotManager().latestSnapshot().id();
-    assertSingleCompactSnapshot(
-        afterFirstCommit, tasks.get(0).getInput().getTargetSnapshotId(), commitIdentifier);
-    List<String> rowsAfterFirstCommit = readRowStrings(afterFirstCommit);
-    assertEquals(rowsBefore, rowsAfterFirstCommit, "First commit must preserve row content");
+    if (previouslyPublished) {
+      new PaimonTableCommit(
+              (AppendOnlyFileStoreTable) catalog.getTable(id), tasks, commitUser, commitIdentifier)
+          .commit();
+    }
 
     PaimonTableCommit replay =
         new PaimonTableCommit(
@@ -309,10 +306,8 @@ public class TestPaimonTableCommit {
     replay.commit(CommitMode.RECOVERY_REPLAY);
 
     AppendOnlyFileStoreTable afterReplay = (AppendOnlyFileStoreTable) catalog.getTable(id);
-    assertEquals(
-        snapshotAfterFirstCommit,
-        afterReplay.snapshotManager().latestSnapshot().id(),
-        "Replay with the same commit identifier must not create a new snapshot");
+    assertSingleCompactSnapshot(
+        afterReplay, tasks.get(0).getInput().getTargetSnapshotId(), commitIdentifier);
     assertEquals(rowsBefore, readRowStrings(afterReplay), "Replay must preserve row content");
   }
 

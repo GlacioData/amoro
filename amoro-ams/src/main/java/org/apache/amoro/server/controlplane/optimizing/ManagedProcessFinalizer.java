@@ -81,7 +81,9 @@ public final class ManagedProcessFinalizer extends PersistentBase {
       ProcessStatus status,
       Runnable afterCommit) {
     if (outcome == CommitOutcome.INDETERMINATE_RETRY
-        || outcome == CommitOutcome.RECONCILE_REQUIRED) {
+        || outcome == CommitOutcome.RECONCILE_REQUIRED
+        || outcome == CommitOutcome.CONCURRENT_PUBLISH_RETRY
+        || outcome == CommitOutcome.RETRY_NORMAL_COMMIT) {
       return outcome;
     }
     CommitOutcome settled =

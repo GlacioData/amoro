@@ -154,6 +154,10 @@ final class LifecycleCheckpoint {
     return nextCheckpoint;
   }
 
+  boolean discardsCommit() {
+    return cancelRequested && !commitOnCancel;
+  }
+
   LifecycleCheckpoint evaluating(TableControlEnvelope envelope) {
     long nextBase = envelope.getObservedVersionId();
     long nextChange = envelope.getObservedChangeVersionId();
