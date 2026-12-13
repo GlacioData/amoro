@@ -1,0 +1,1145 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one
+  or more contributor license agreements.  See the NOTICE file
+  distributed with this work for additional information
+  regarding copyright ownership.  The ASF licenses this file
+  to you under the Apache License, Version 2.0 (the
+  "License"); you may not use this file except in compliance
+  with the License.  You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing,
+  software distributed under the License is distributed on an
+  "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+  KIND, either express or implied.  See the License for the
+  specific language governing permissions and limitations
+  under the License.
+-->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spec 010 · 统一生命周期控制面与多湖 SPI 实现架构</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    :root {
+      --background: #0b1020;
+      --card: #121a2f;
+      --card-border: #1f2b48;
+      --border: #2a3a5e;
+      --foreground: #e6edf7;
+      --muted-foreground: #94a3b8;
+      --code-foreground: #7dd3fc;
+      --primary: #38bdf8;
+      --primary-foreground: #082f49;
+      --success: #34d399;
+      --warning: #fbbf24;
+      --error: #f87171;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --background: #f8fafc;
+        --card: #ffffff;
+        --card-border: #e2e8f0;
+        --border: #cbd5e1;
+        --foreground: #0f172a;
+        --muted-foreground: #475569;
+        --code-foreground: #0369a1;
+        --primary: #0284c7;
+        --primary-foreground: #ffffff;
+        --success: #059669;
+        --warning: #d97706;
+        --error: #dc2626;
+      }
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+    .tab-btn[aria-selected="true"] {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .tab-btn[aria-selected="false"] {
+      background: var(--card);
+      color: var(--muted-foreground);
+      border-color: var(--border);
+    }
+    .tab-btn[aria-selected="false"]:hover {
+      color: var(--foreground);
+      border-color: var(--primary);
+    }
+    .svg-node {
+      cursor: pointer;
+      transition: opacity 0.15s ease, filter 0.15s ease;
+    }
+    .svg-node:hover {
+      filter: brightness(1.08);
+    }
+    .svg-node.active rect.node-frame {
+      stroke-width: 2.8;
+    }
+    .scenario-btn[aria-pressed="true"] {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .scenario-btn[aria-pressed="false"] {
+      background: var(--card);
+      color: var(--foreground);
+      border-color: var(--border);
+    }
+    .badge-reuse {
+      background: color-mix(in srgb, var(--success) 16%, transparent);
+      color: var(--success);
+      border: 1px solid color-mix(in srgb, var(--success) 45%, transparent);
+    }
+    .badge-extend {
+      background: color-mix(in srgb, var(--primary) 16%, transparent);
+      color: var(--primary);
+      border: 1px solid color-mix(in srgb, var(--primary) 45%, transparent);
+    }
+    .badge-new {
+      background: color-mix(in srgb, var(--warning) 16%, transparent);
+      color: var(--warning);
+      border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+    }
+    .badge-del {
+      background: color-mix(in srgb, var(--error) 16%, transparent);
+      color: var(--error);
+      border: 1px solid color-mix(in srgb, var(--error) 45%, transparent);
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 py-5 space-y-5 min-w-0">
+
+    <!-- Header -->
+    <header class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div class="space-y-1 min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold badge-extend">
+              Spec 010 · feat/ams-unified-lifecycle-scheduling
+            </span>
+            <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium badge-reuse">
+              浅层收口 · 零历史包袱 · 三通道统一状态机
+            </span>
+          </div>
+          <h1 class="text-lg sm:text-xl font-bold tracking-tight text-[var(--foreground)]">
+            Apache Amoro 多湖统一生命周期控制面与 SPI 架构蓝图
+          </h1>
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)]">
+            以 <code class="font-mono text-[var(--code-foreground)]">FormatLifecyclePlugin</code> 为唯一调度编排主 SPI，将 <code class="font-mono text-[var(--code-foreground)]">TableMaintainer</code> 融入本地维护通道，在单表严格串行状态机下统一驱动本地 AMS / 远程异步 / Optimizer 三通道。点击图中任意模块可查看详细职责与边界。
+          </p>
+        </div>
+        <div class="flex flex-wrap gap-2 text-xs">
+          <span class="px-2 py-1 rounded-md badge-reuse font-medium">复用不变</span>
+          <span class="px-2 py-1 rounded-md badge-extend font-medium">复用 + 最小扩展</span>
+          <span class="px-2 py-1 rounded-md badge-new font-medium">新增装配 / 适配</span>
+          <span class="px-2 py-1 rounded-md badge-del font-medium">彻底删除旧壳</span>
+        </div>
+      </div>
+
+      <!-- Navigation Tabs -->
+      <nav class="flex gap-2 overflow-x-auto whitespace-nowrap pt-1 border-t border-[var(--card-border)]" role="tablist">
+        <button class="tab-btn px-3.5 py-2 rounded-lg border text-xs sm:text-sm font-medium transition" role="tab" aria-selected="true" data-tab="overview">
+          1. 总体架构与三通道全景
+        </button>
+        <button class="tab-btn px-3.5 py-2 rounded-lg border text-xs sm:text-sm font-medium transition" role="tab" aria-selected="false" data-tab="spi">
+          2. 多湖 SPI 接口关系图
+        </button>
+        <button class="tab-btn px-3.5 py-2 rounded-lg border text-xs sm:text-sm font-medium transition" role="tab" aria-selected="false" data-tab="statemachine">
+          3. 单表串行状态机与恢复边界
+        </button>
+        <button class="tab-btn px-3.5 py-2 rounded-lg border text-xs sm:text-sm font-medium transition" role="tab" aria-selected="false" data-tab="matrix">
+          4. 格式 × 动作 × 隔离矩阵
+        </button>
+      </nav>
+    </header>
+
+    <!-- ==================== TAB 1: OVERVIEW ==================== -->
+    <section id="panel-overview" class="tab-panel space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 sm:p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 px-1">
+          <h2 class="text-sm sm:text-base font-semibold">分层架构全景（点击任意节点查看 Spec 约束与源码锚点）</h2>
+          <span class="text-xs text-[var(--muted-foreground)]">依赖铁律：amoro-ams → amoro-common ← amoro-format-*（ASM 守门 0 违例）</span>
+        </div>
+
+        <div class="w-full overflow-x-auto">
+          <svg id="svg-overview" viewBox="0 0 1160 830" class="w-full min-w-[940px] h-auto block select-none" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <pattern id="bg-grid" width="32" height="32" patternUnits="userSpaceOnUse">
+                <path d="M 32 0 L 0 0 0 32" fill="none" stroke="var(--border)" stroke-opacity="0.35" stroke-width="0.6" />
+              </pattern>
+              <marker id="arr-primary" markerWidth="10" markerHeight="7" refX="8" refY="3.5" orient="auto">
+                <polygon points="0 0, 9 3.5, 0 7" fill="var(--primary)" />
+              </marker>
+              <marker id="arr-muted" markerWidth="10" markerHeight="7" refX="8" refY="3.5" orient="auto">
+                <polygon points="0 0, 9 3.5, 0 7" fill="var(--muted-foreground)" />
+              </marker>
+              <marker id="arr-success" markerWidth="10" markerHeight="7" refX="8" refY="3.5" orient="auto">
+                <polygon points="0 0, 9 3.5, 0 7" fill="var(--success)" />
+              </marker>
+              <marker id="arr-warn" markerWidth="10" markerHeight="7" refX="8" refY="3.5" orient="auto">
+                <polygon points="0 0, 9 3.5, 0 7" fill="var(--warning)" />
+              </marker>
+            </defs>
+
+            <!-- Background -->
+            <rect x="0" y="0" width="1160" height="830" rx="10" fill="var(--background)" />
+            <rect x="0" y="0" width="1160" height="830" rx="10" fill="url(#bg-grid)" />
+
+            <!-- ===== ARROWS (drawn first so boxes cleanly mask them) ===== -->
+            <!-- Config -> Control Plane -->
+            <path d="M 190 110 L 190 154" stroke="var(--warning)" stroke-width="2" fill="none" marker-end="url(#arr-warn)" />
+            <!-- External Compat <-> Control Plane -->
+            <path d="M 590 110 L 590 154" stroke="var(--primary)" stroke-width="2" fill="none" marker-end="url(#arr-primary)" />
+            <path d="M 630 154 L 630 112" stroke="var(--primary)" stroke-width="1.8" stroke-dasharray="5,3" fill="none" marker-end="url(#arr-primary)" />
+            <!-- Auxiliary -> Control Plane wakeUp -->
+            <path d="M 1002 110 L 1002 154" stroke="var(--muted-foreground)" stroke-width="1.6" stroke-dasharray="4,3" fill="none" marker-end="url(#arr-muted)" />
+
+            <!-- Inside Control Plane horizontal arrows -->
+            <path d="M 284 228 L 316 228" stroke="var(--primary)" stroke-width="2" fill="none" marker-end="url(#arr-primary)" />
+            <path d="M 574 228 L 606 228" stroke="var(--primary)" stroke-width="2" fill="none" marker-end="url(#arr-primary)" />
+            <path d="M 860 228 L 892 228" stroke="var(--primary)" stroke-width="2" fill="none" marker-end="url(#arr-primary)" />
+
+            <!-- Control Plane -> 3 Execution Channels fan-out -->
+            <path d="M 996 286 L 996 314 L 196 314 L 196 348" stroke="var(--success)" stroke-width="2.2" fill="none" marker-end="url(#arr-success)" />
+            <path d="M 996 314 L 580 314 L 580 348" stroke="var(--warning)" stroke-width="2.2" fill="none" marker-end="url(#arr-warn)" />
+            <path d="M 996 286 L 996 348" stroke="var(--primary)" stroke-width="2.2" fill="none" marker-end="url(#arr-primary)" />
+
+            <!-- 3 Channels -> Persistence -->
+            <path d="M 196 502 L 196 544" stroke="var(--muted-foreground)" stroke-width="1.8" fill="none" marker-end="url(#arr-muted)" />
+            <path d="M 580 502 L 580 544" stroke="var(--muted-foreground)" stroke-width="1.8" fill="none" marker-end="url(#arr-muted)" />
+            <path d="M 964 502 L 964 544" stroke="var(--muted-foreground)" stroke-width="1.8" fill="none" marker-end="url(#arr-muted)" />
+
+            <!-- Plugins -> SPI dashed line upward arrows -->
+            <path d="M 157 696 L 157 664" stroke="var(--success)" stroke-width="1.8" stroke-dasharray="4,3" fill="none" marker-end="url(#arr-success)" />
+            <path d="M 451 696 L 451 664" stroke="var(--success)" stroke-width="1.8" stroke-dasharray="4,3" fill="none" marker-end="url(#arr-success)" />
+            <path d="M 736 696 L 736 664" stroke="var(--primary)" stroke-width="1.8" stroke-dasharray="4,3" fill="none" marker-end="url(#arr-primary)" />
+
+            <!-- ===== LAYER 1: UNIFIED CONFIG & EXTERNAL COMPAT (y=18..112) ===== -->
+            <g class="svg-node" data-node="config">
+              <rect x="20" y="22" width="340" height="88" rx="8" fill="var(--card)" />
+              <rect class="node-frame" x="20" y="22" width="340" height="88" rx="8" fill="var(--warning)" fill-opacity="0.08" stroke="var(--warning)" stroke-width="1.6" />
+              <text x="36" y="46" fill="var(--warning)" font-size="12" font-weight="700">统一插件配置 · 新增</text>
+              <text x="36" y="68" fill="var(--foreground)" font-size="13" font-weight="600">FormatLifecyclePluginManager</text>
+              <text x="36" y="90" fill="var(--muted-foreground)" font-size="12">单一配置替代旧工厂YAML · 残旧文件告警/快败</text>
+            </g>
+
+            <g class="svg-node" data-node="compat">
+              <rect x="382" y="22" width="460" height="88" rx="8" fill="var(--card)" />
+              <rect class="node-frame" x="382" y="22" width="460" height="88" rx="8" fill="var(--primary)" fill-opacity="0.08" stroke="var(--primary)" stroke-width="1.6" />
+              <text x="398" y="46" fill="var(--primary)" font-size="12" font-weight="700">对外最薄兼容面 · 零破坏</text>
+              <text x="398" y="68" fill="var(--foreground)" font-size="13" font-weight="600">Thrift 执行器 · Dashboard REST · 5条件自优化指标</text>
+              <text x="398" y="90" fill="var(--muted-foreground)" font-size="12">/optimizing-processes 隔离 · /processes 全量 · /cancel 三通道</text>
+            </g>
+
+            <g class="svg-node" data-node="aux">
+              <rect x="864" y="22" width="276" height="88" rx="8" fill="var(--card)" />
+              <rect class="node-frame" x="864" y="22" width="276" height="88" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.6" stroke-dasharray="5,3" />
+              <text x="880" y="46" fill="var(--muted-foreground)" font-size="12" font-weight="700">非业务辅助周期服务 · 保留</text>
+              <text x="880" y="68" fill="var(--foreground)" font-size="13" font-weight="600">Refresh / Blocker / 历史 GC</text>
+              <text x="880" y="90" fill="var(--muted-foreground)" font-size="12">仅唤醒与清理 · 严禁触发业务动作</text>
+            </g>
+
+            <!-- ===== LAYER 2: UNIFIED CONTROL PLANE (y=154..288) ===== -->
+            <rect x="20" y="154" width="1120" height="134" rx="10" fill="var(--card)" stroke="var(--primary)" stroke-width="1.8" />
+            <text x="38" y="176" fill="var(--primary)" font-size="13" font-weight="700">
+              统一生命周期控制面（单表严格串行核心 · 1 表任意时刻至多 1 个活跃执行槽位 · 浅层收口不动内核双版本模型）
+            </text>
+
+            <g class="svg-node" data-node="mailbox">
+              <rect x="38" y="190" width="246" height="82" rx="7" fill="var(--background)" />
+              <rect class="node-frame" x="38" y="190" width="246" height="82" rx="7" fill="var(--success)" fill-opacity="0.08" stroke="var(--success)" stroke-width="1.5" />
+              <text x="52" y="213" fill="var(--foreground)" font-size="13" font-weight="700">SingleFlightMailBox</text>
+              <text x="52" y="235" fill="var(--muted-foreground)" font-size="12">单飞合并唤醒 · 严禁慢 I/O 回退</text>
+              <text x="52" y="256" fill="var(--success)" font-size="12" font-weight="600">复用不变 · 100k 表热路径 &lt;10ms</text>
+            </g>
+
+            <g class="svg-node" data-node="controller">
+              <rect x="318" y="190" width="256" height="82" rx="7" fill="var(--background)" />
+              <rect class="node-frame" x="318" y="190" width="256" height="82" rx="7" fill="var(--primary)" fill-opacity="0.08" stroke="var(--primary)" stroke-width="1.5" />
+              <text x="332" y="213" fill="var(--foreground)" font-size="13" font-weight="700">TableLifecycleController</text>
+              <text x="332" y="235" fill="var(--muted-foreground)" font-size="12">全部受管表独立挂载 · 不绑优化组</text>
+              <text x="332" y="256" fill="var(--primary)" font-size="12" font-weight="600">单一执行槽位 · 仅执行期占槽</text>
+            </g>
+
+            <g class="svg-node" data-node="arbiter">
+              <rect x="608" y="190" width="252" height="82" rx="7" fill="var(--background)" />
+              <rect class="node-frame" x="608" y="190" width="252" height="82" rx="7" fill="var(--primary)" fill-opacity="0.08" stroke="var(--primary)" stroke-width="1.5" />
+              <text x="622" y="213" fill="var(--foreground)" font-size="13" font-weight="700">ActionArbiter 公平仲裁</text>
+              <text x="622" y="235" fill="var(--muted-foreground)" font-size="12">三层资格解耦 · 稳定身份防饥饿</text>
+              <text x="622" y="256" fill="var(--primary)" font-size="12" font-weight="600">Blocker + VersionPin 动作级保护</text>
+            </g>
+
+            <g class="svg-node" data-node="transitions">
+              <rect x="894" y="190" width="228" height="82" rx="7" fill="var(--background)" />
+              <rect class="node-frame" x="894" y="190" width="228" height="82" rx="7" fill="var(--primary)" fill-opacity="0.08" stroke="var(--primary)" stroke-width="1.5" />
+              <text x="908" y="213" fill="var(--foreground)" font-size="13" font-weight="700">TableTransitions 状态机</text>
+              <text x="908" y="235" fill="var(--muted-foreground)" font-size="12">全量动作切流 · 三通道统一调度</text>
+              <text x="908" y="256" fill="var(--primary)" font-size="12" font-weight="600">8 维零污染投影 · 升级恢复矩阵</text>
+            </g>
+
+            <!-- Fan-out label -->
+            <rect x="442" y="302" width="276" height="24" rx="12" fill="var(--card)" stroke="var(--border)" stroke-width="1" />
+            <text x="580" y="318" fill="var(--foreground)" font-size="12" font-weight="600" text-anchor="middle">统一状态机按 ExecutionMode 分流三通道</text>
+
+            <!-- ===== LAYER 3: THREE EXECUTION CHANNELS (y=348..502) ===== -->
+            <!-- Channel 1: Local AMS -->
+            <g class="svg-node" data-node="ch-local">
+              <rect x="20" y="350" width="352" height="152" rx="9" fill="var(--card)" />
+              <rect class="node-frame" x="20" y="350" width="352" height="152" rx="9" fill="var(--success)" fill-opacity="0.08" stroke="var(--success)" stroke-width="1.8" />
+              <text x="36" y="375" fill="var(--success)" font-size="12" font-weight="700">通道 1 · LOCAL_AMS_MAINTENANCE（本地 AMS 执行）</text>
+              <text x="36" y="399" fill="var(--foreground)" font-size="13" font-weight="600">有界本地维护异步池 + TableMaintainerRegistry</text>
+              <text x="36" y="423" fill="var(--muted-foreground)" font-size="12">• 原生调用 TableMaintainer（透传活跃 VersionPin）</text>
+              <text x="36" y="445" fill="var(--muted-foreground)" font-size="12">• 兼容轻量本地动作（Hive 同步 / Paimon 元数据同步）</text>
+              <text x="36" y="467" fill="var(--muted-foreground)" font-size="12">• 队列饱和延期背压 · 活旧主迁移排空 / 安全窗口</text>
+              <text x="36" y="489" fill="var(--success)" font-size="12" font-weight="600">不依赖 Optimizer Group 与在线核心</text>
+            </g>
+
+            <!-- Channel 2: Remote Async -->
+            <g class="svg-node" data-node="ch-remote">
+              <rect x="404" y="350" width="352" height="152" rx="9" fill="var(--card)" />
+              <rect class="node-frame" x="404" y="350" width="352" height="152" rx="9" fill="var(--warning)" fill-opacity="0.08" stroke="var(--warning)" stroke-width="1.8" />
+              <text x="420" y="375" fill="var(--warning)" font-size="12" font-weight="700">通道 2 · EXTERNAL_ASYNC_ENGINE（远程异步提交）</text>
+              <text x="420" y="399" fill="var(--foreground)" font-size="13" font-weight="600">ExecuteEngineManager + AsyncExternalActionTracker</text>
+              <text x="420" y="423" fill="var(--muted-foreground)" font-size="12">• 提交前落盘稳定提交意图键 · 支持幂等 / 反查恢复</text>
+              <text x="420" y="445" fill="var(--muted-foreground)" font-size="12">• 未知态保守锁槽并告警 · CANCELING 持续追踪至终态</text>
+              <text x="420" y="467" fill="var(--muted-foreground)" font-size="12">• 有界重试 + qid 归档 · 分片迁出脱离追踪不误杀作业</text>
+              <text x="420" y="489" fill="var(--warning)" font-size="12" font-weight="600">承载 Paimon 远程 Spark 过期 / 清孤儿</text>
+            </g>
+
+            <!-- Channel 3: Optimizer Tasks -->
+            <g class="svg-node" data-node="ch-optimizer">
+              <rect x="788" y="350" width="352" height="152" rx="9" fill="var(--card)" />
+              <rect class="node-frame" x="788" y="350" width="352" height="152" rx="9" fill="var(--primary)" fill-opacity="0.08" stroke="var(--primary)" stroke-width="1.8" />
+              <text x="804" y="375" fill="var(--primary)" font-size="12" font-weight="700">通道 3 · OPTIMIZER_TASKS（分布式优化执行器）</text>
+              <text x="804" y="399" fill="var(--foreground)" font-size="13" font-weight="600">ReadyProcessRing + FencedCommitCoordinator</text>
+              <text x="804" y="423" fill="var(--muted-foreground)" font-size="12">• 仅此通道要求有效优化组、在线核心与能力标签</text>
+              <text x="804" y="445" fill="var(--muted-foreground)" font-size="12">• 能力亲和路由（CPU_GENERAL / GPU_VECTOR）</text>
+              <text x="804" y="467" fill="var(--muted-foreground)" font-size="12">• 缺核等待让位不占槽 · 保留取消部分提交与探针恢复</text>
+              <text x="804" y="489" fill="var(--primary)" font-size="12" font-weight="600">承载数据重写 / Lance 向量索引构建</text>
+            </g>
+
+            <!-- ===== LAYER 4: FENCED PERSISTENCE (y=544..640) ===== -->
+            <g class="svg-node" data-node="persistence">
+              <rect x="20" y="544" width="1120" height="96" rx="9" fill="var(--card)" />
+              <rect class="node-frame" x="20" y="544" width="1120" height="96" rx="9" fill="var(--card)" stroke="var(--border)" stroke-width="1.6" />
+              <text x="38" y="567" fill="var(--foreground)" font-size="13" font-weight="700">
+                统一锁序分片世代围栏持久化层（FencedTableTransaction · Derby / MySQL / PostgreSQL 增量兼容）
+              </text>
+
+              <rect x="38" y="580" width="206" height="46" rx="6" fill="var(--background)" stroke="var(--border)" stroke-width="1.2" />
+              <text x="141" y="600" fill="var(--foreground)" font-size="12" font-weight="600" text-anchor="middle">table_runtime / lifecycle</text>
+              <text x="141" y="618" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">shard_epoch + state_version</text>
+
+              <rect x="258" y="580" width="212" height="46" rx="6" fill="var(--background)" stroke="var(--border)" stroke-width="1.2" />
+              <text x="364" y="600" fill="var(--foreground)" font-size="12" font-weight="600" text-anchor="middle">table_process (三通道统一)</text>
+              <text x="364" y="618" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">action_class + 意图键 + NULL 规范</text>
+
+              <rect x="484" y="580" width="206" height="46" rx="6" fill="var(--background)" stroke="var(--border)" stroke-width="1.2" />
+              <text x="587" y="600" fill="var(--foreground)" font-size="12" font-weight="600" text-anchor="middle">ActionLane / VersionPin</text>
+              <text x="587" y="618" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">过程所有权隔离 · 多域 Pin</text>
+
+              <rect x="704" y="580" width="198" height="46" rx="6" fill="var(--background)" stroke="var(--border)" stroke-width="1.2" />
+              <text x="803" y="600" fill="var(--foreground)" font-size="12" font-weight="600" text-anchor="middle">CommitReceiptStore</text>
+              <text x="803" y="618" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">IN_FLIGHT 存证与探针</text>
+
+              <rect x="916" y="580" width="206" height="46" rx="6" fill="var(--background)" stroke="var(--border)" stroke-width="1.2" />
+              <text x="1019" y="600" fill="var(--foreground)" font-size="12" font-weight="600" text-anchor="middle">cleanup_state / metadata</text>
+              <text x="1019" y="618" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">清理时间戳/同步全纳围栏</text>
+            </g>
+
+            <!-- ASM Guard Barrier Line -->
+            <line x1="20" y1="664" x2="1140" y2="664" stroke="var(--error)" stroke-width="1.8" stroke-dasharray="8,5" />
+            <rect x="330" y="652" width="500" height="24" rx="12" fill="var(--card)" stroke="var(--error)" stroke-width="1.3" />
+            <text x="580" y="668" fill="var(--error)" font-size="12" font-weight="700" text-anchor="middle">
+              ASM 架构守门红线（amoro-ams 0 格式字节码依赖 · 冻结 P2 20类白名单 0 新增）
+            </text>
+
+            <!-- ===== LAYER 5: MULTI-LAKE FORMAT PLUGINS + REMOVED (y=694..812) ===== -->
+            <g class="svg-node" data-node="fmt-iceberg">
+              <rect x="20" y="696" width="274" height="114" rx="8" fill="var(--card)" />
+              <rect class="node-frame" x="20" y="696" width="274" height="114" rx="8" fill="var(--success)" fill-opacity="0.06" stroke="var(--success)" stroke-width="1.5" />
+              <text x="34" y="720" fill="var(--success)" font-size="12" font-weight="700">amoro-format-iceberg / mixed-hive</text>
+              <text x="34" y="742" fill="var(--foreground)" font-size="13" font-weight="600">IcebergFormatLifecyclePlugin</text>
+              <text x="34" y="764" fill="var(--muted-foreground)" font-size="12">• 优化 → 通道 3（直连去壳）</text>
+              <text x="34" y="784" fill="var(--muted-foreground)" font-size="12">• 5 维护 → TableMaintainer（通道 1）</text>
+              <text x="34" y="802" fill="var(--muted-foreground)" font-size="12">• Hive 同步 → MixedHiveExtension</text>
+            </g>
+
+            <g class="svg-node" data-node="fmt-paimon">
+              <rect x="314" y="696" width="274" height="114" rx="8" fill="var(--card)" />
+              <rect class="node-frame" x="314" y="696" width="274" height="114" rx="8" fill="var(--success)" fill-opacity="0.06" stroke="var(--success)" stroke-width="1.5" />
+              <text x="328" y="720" fill="var(--success)" font-size="12" font-weight="700">amoro-format-paimon</text>
+              <text x="328" y="742" fill="var(--foreground)" font-size="13" font-weight="600">PaimonFormatLifecyclePlugin</text>
+              <text x="328" y="764" fill="var(--muted-foreground)" font-size="12">• 优化 → 通道 3（保留 FULL 恢复）</text>
+              <text x="328" y="784" fill="var(--muted-foreground)" font-size="12">• 过期/清孤儿 → 远程 Spark（通道 2）</text>
+              <text x="328" y="802" fill="var(--muted-foreground)" font-size="12">• 元数据同步 → 轻量本地（通道 1）</text>
+            </g>
+
+            <g class="svg-node" data-node="fmt-lance">
+              <rect x="608" y="696" width="256" height="114" rx="8" fill="var(--card)" />
+              <rect class="node-frame" x="608" y="696" width="256" height="114" rx="8" fill="var(--primary)" fill-opacity="0.06" stroke="var(--primary)" stroke-width="1.5" />
+              <text x="622" y="720" fill="var(--primary)" font-size="12" font-weight="700">amoro-format-lance（接口预留）</text>
+              <text x="622" y="742" fill="var(--foreground)" font-size="13" font-weight="600">LanceFormatLifecyclePlugin</text>
+              <text x="622" y="764" fill="var(--muted-foreground)" font-size="12">• 重写 / GPU索引 → 通道 3</text>
+              <text x="622" y="784" fill="var(--muted-foreground)" font-size="12">• 版本裁剪 / 回收 → 预留通道 1 接口</text>
+              <text x="622" y="802" fill="var(--muted-foreground)" font-size="12">• 测试级运行态纳管（不写原生存储）</text>
+            </g>
+
+            <g class="svg-node" data-node="deleted">
+              <rect x="884" y="696" width="256" height="114" rx="8" fill="var(--card)" />
+              <rect class="node-frame" x="884" y="696" width="256" height="114" rx="8" fill="var(--error)" fill-opacity="0.07" stroke="var(--error)" stroke-width="1.5" stroke-dasharray="5,3" />
+              <text x="898" y="720" fill="var(--error)" font-size="12" font-weight="700">彻底删除旧壳 · 0 历史包袱</text>
+              <text x="898" y="742" fill="var(--foreground)" font-size="13" font-weight="600">ProcessFactory / Bridge 清零</text>
+              <text x="898" y="764" fill="var(--muted-foreground)" font-size="12">× process-factories.yaml</text>
+              <text x="898" y="784" fill="var(--muted-foreground)" font-size="12">× ProcessService 独立周期调度</text>
+              <text x="898" y="802" fill="var(--muted-foreground)" font-size="12">× ActionCoordinator / 失效服务注册</text>
+            </g>
+          </svg>
+        </div>
+      </div>
+
+      <!-- Interactive Detail Drawer Card -->
+      <div id="overview-detail" class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span id="detail-badge" class="px-2 py-0.5 rounded text-xs font-semibold badge-extend">核心控制面</span>
+            <h3 id="detail-title" class="text-sm sm:text-base font-bold text-[var(--foreground)]">
+              点击上方架构图中任意组件查看 Spec 010 设计边界
+            </h3>
+          </div>
+          <span id="detail-fr" class="text-xs font-mono text-[var(--muted-foreground)]">FR-001 ~ FR-012</span>
+        </div>
+        <p id="detail-desc" class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+          本轮架构的核心信条：<strong>生命周期控制面</strong>拥有唯一的单表准入与槽位所有权，<strong>格式生命周期插件</strong>决定业务动作能力，<strong>三类执行通道</strong>决定资源与交付方式，<strong>动作分类</strong>决定对外投影与统计隔离——四项职责完全正交解耦。
+        </p>
+        <ul id="detail-bullets" class="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1 text-xs text-[var(--foreground)]">
+          <li class="bg-[var(--background)] border border-[var(--card-border)] rounded-lg px-3 py-2">• <strong>浅层收口守恒</strong>：保留双版本快照、七态优化集合与 P2 20 类白名单不动</li>
+          <li class="bg-[var(--background)] border border-[var(--card-border)] rounded-lg px-3 py-2">• <strong>彻底去壳清零</strong>：删除 ProcessFactory / LegacyProcessFactoryBridge / 旧维护周期调度</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: SPI INTERFACES ==================== -->
+    <section id="panel-spi" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 sm:p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 px-1">
+          <h2 class="text-sm sm:text-base font-semibold">多湖核心 SPI 接口关系图（尽力复用现有接口 + 最小扩展 + 彻底去壳）</h2>
+          <span class="text-xs text-[var(--muted-foreground)]">实线箭头：调用/依赖 · 虚线三角：实现 SPI · 红色虚框：本轮删除</span>
+        </div>
+
+        <div class="w-full overflow-x-auto">
+          <svg viewBox="0 0 1160 830" class="w-full min-w-[960px] h-auto block select-none" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="uml-dep" markerWidth="10" markerHeight="7" refX="8" refY="3.5" orient="auto">
+                <polygon points="0 0, 9 3.5, 0 7" fill="var(--primary)" />
+              </marker>
+              <marker id="uml-impl" markerWidth="12" markerHeight="10" refX="10" refY="5" orient="auto">
+                <polygon points="0 0, 11 5, 0 10" fill="var(--card)" stroke="var(--success)" stroke-width="1.5" />
+              </marker>
+              <marker id="uml-gray" markerWidth="10" markerHeight="7" refX="8" refY="3.5" orient="auto">
+                <polygon points="0 0, 9 3.5, 0 7" fill="var(--muted-foreground)" />
+              </marker>
+            </defs>
+
+            <rect x="0" y="0" width="1160" height="830" rx="10" fill="var(--background)" />
+
+            <!-- ===== REGION BANDS ===== -->
+            <!-- AMS Region -->
+            <rect x="18" y="16" width="1124" height="114" rx="10" fill="var(--card)" fill-opacity="0.6" stroke="var(--border)" stroke-width="1.3" />
+            <text x="34" y="37" fill="var(--muted-foreground)" font-size="12" font-weight="700">amoro-ams（调度与控制面消费侧 · 仅依赖 amoro-common 公共 SPI）</text>
+
+            <!-- Common SPI Region -->
+            <rect x="18" y="160" width="1124" height="376" rx="10" fill="var(--primary)" fill-opacity="0.04" stroke="var(--primary)" stroke-width="1.6" />
+            <text x="34" y="182" fill="var(--primary)" font-size="13" font-weight="700">amoro-common（统一多湖 SPI 契约层 · 依赖倒置枢纽）</text>
+
+            <!-- Format Impl Region -->
+            <rect x="18" y="572" width="1124" height="240" rx="10" fill="var(--success)" fill-opacity="0.04" stroke="var(--success)" stroke-width="1.5" />
+            <text x="34" y="594" fill="var(--success)" font-size="13" font-weight="700">amoro-format-*（多湖插件实现侧 · 通过 ServiceLoader 发现，彻底移除 ProcessFactory 桥接旧壳）</text>
+
+            <!-- ===== ARROWS (drawn behind nodes) ===== -->
+            <!-- AMS -> Common SPI -->
+            <path d="M 155 114 L 155 196" stroke="var(--primary)" stroke-width="1.8" fill="none" marker-end="url(#uml-dep)" />
+            <path d="M 445 114 L 445 196" stroke="var(--primary)" stroke-width="1.8" fill="none" marker-end="url(#uml-dep)" />
+            <path d="M 405 114 L 245 196" stroke="var(--primary)" stroke-width="1.6" fill="none" marker-end="url(#uml-dep)" />
+            <path d="M 738 114 L 780 196" stroke="var(--primary)" stroke-width="1.8" fill="none" marker-end="url(#uml-dep)" />
+            <path d="M 1012 114 L 1038 196" stroke="var(--primary)" stroke-width="1.8" fill="none" marker-end="url(#uml-dep)" />
+
+            <!-- Common internal associations -->
+            <path d="M 352 268 L 382 268" stroke="var(--muted-foreground)" stroke-width="1.6" fill="none" marker-end="url(#uml-gray)" />
+            <path d="M 656 268 L 686 268" stroke="var(--muted-foreground)" stroke-width="1.6" fill="none" marker-end="url(#uml-gray)" />
+            <path d="M 918 268 L 944 268" stroke="var(--muted-foreground)" stroke-width="1.6" fill="none" marker-end="url(#uml-gray)" />
+            <!-- FormatLifecyclePlugin -> Probe / Conflict / TableRuntime -->
+            <path d="M 155 344 L 155 384" stroke="var(--muted-foreground)" stroke-width="1.5" fill="none" marker-end="url(#uml-gray)" />
+            <path d="M 275 344 L 620 384" stroke="var(--muted-foreground)" stroke-width="1.5" fill="none" marker-end="url(#uml-gray)" />
+            <!-- TableMaintainerProvider -> Context -->
+            <path d="M 800 344 L 940 384" stroke="var(--muted-foreground)" stroke-width="1.5" fill="none" marker-end="url(#uml-gray)" />
+
+            <!-- Format Implementations -> Common SPI (implements dashed arrows) -->
+            <!-- Iceberg -> FormatLifecyclePlugin & TableMaintainerProvider & Codec -->
+            <path d="M 120 608 L 120 554 L 90 554 L 90 348" stroke="var(--success)" stroke-width="1.8" stroke-dasharray="5,3" fill="none" marker-end="url(#uml-impl)" />
+            <path d="M 210 608 L 210 558 L 760 558 L 760 348" stroke="var(--success)" stroke-width="1.6" stroke-dasharray="5,3" fill="none" marker-end="url(#uml-impl)" />
+            <path d="M 165 608 L 385 520" stroke="var(--success)" stroke-width="1.4" stroke-dasharray="4,3" fill="none" marker-end="url(#uml-impl)" />
+            <!-- Paimon -> FormatLifecyclePlugin & Codec -->
+            <path d="M 420 608 L 420 550 L 185 550 L 185 348" stroke="var(--success)" stroke-width="1.8" stroke-dasharray="5,3" fill="none" marker-end="url(#uml-impl)" />
+            <path d="M 465 608 L 430 520" stroke="var(--success)" stroke-width="1.4" stroke-dasharray="4,3" fill="none" marker-end="url(#uml-impl)" />
+            <!-- Lance -> FormatLifecyclePlugin & Codec & Reserved Maintainer -->
+            <path d="M 710 608 L 710 546 L 235 546 L 235 348" stroke="var(--primary)" stroke-width="1.8" stroke-dasharray="5,3" fill="none" marker-end="url(#uml-impl)" />
+            <path d="M 760 608 L 835 348" stroke="var(--primary)" stroke-width="1.4" stroke-dasharray="3,4" fill="none" marker-end="url(#uml-impl)" />
+
+            <!-- ===== TIER 1: AMS CONSUMERS (y=48..114) ===== -->
+            <rect x="34" y="48" width="242" height="66" rx="7" fill="var(--card)" stroke="var(--warning)" stroke-width="1.5" />
+            <text x="48" y="72" fill="var(--foreground)" font-size="13" font-weight="700">FormatLifecyclePluginManager</text>
+            <text x="48" y="94" fill="var(--muted-foreground)" font-size="12">统一配置加载 · 生命周期治理</text>
+
+            <rect x="302" y="48" width="286" height="66" rx="7" fill="var(--card)" stroke="var(--primary)" stroke-width="1.5" />
+            <text x="316" y="72" fill="var(--foreground)" font-size="13" font-weight="700">ControlPlaneRuntime / Transitions</text>
+            <text x="316" y="94" fill="var(--muted-foreground)" font-size="12">单表串行调度 · ActionArbiter · 恢复</text>
+
+            <rect x="614" y="48" width="248" height="66" rx="7" fill="var(--card)" stroke="var(--success)" stroke-width="1.5" />
+            <text x="628" y="72" fill="var(--foreground)" font-size="13" font-weight="700">TableMaintainerRegistry</text>
+            <text x="628" y="94" fill="var(--muted-foreground)" font-size="12">本地有界维护池 + Context 装配</text>
+
+            <rect x="888" y="48" width="236" height="66" rx="7" fill="var(--card)" stroke="var(--warning)" stroke-width="1.5" />
+            <text x="902" y="72" fill="var(--foreground)" font-size="13" font-weight="700">ExecuteEngineManager</text>
+            <text x="902" y="94" fill="var(--muted-foreground)" font-size="12">独立提取（脱离 ProcessService）</text>
+
+            <!-- ===== TIER 2 ROW 1: CORE SPI INTERFACES (y=198..344) ===== -->
+            <!-- FormatLifecyclePlugin -->
+            <rect x="34" y="198" width="318" height="146" rx="8" fill="var(--card)" stroke="var(--primary)" stroke-width="2" />
+            <rect x="34" y="198" width="318" height="30" rx="8" fill="var(--primary)" fill-opacity="0.16" />
+            <text x="48" y="218" fill="var(--primary)" font-size="13" font-weight="700">&lt;&lt;SPI&gt;&gt; FormatLifecyclePlugin [主扩展]</text>
+            <text x="48" y="246" fill="var(--foreground)" font-size="12">+ supportedFormats() / supportedActionNames()</text>
+            <text x="48" y="266" fill="var(--foreground)" font-size="12">+ evaluateAll(ctx) / plan(ctx) / createCommitter()</text>
+            <text x="48" y="286" fill="var(--foreground)" font-size="12">+ publicationProbe() / recoverExternalAction()</text>
+            <text x="48" y="306" fill="var(--primary)" font-size="12" font-weight="600">+ requiredStates() / isOptimizingEnabled() [扩展]</text>
+            <text x="48" y="328" fill="var(--error)" font-size="12">- 移除 bindProcessFactory(ProcessFactory)</text>
+
+            <!-- TableActionPlan & ExecutionMode -->
+            <rect x="384" y="198" width="272" height="146" rx="8" fill="var(--card)" stroke="var(--primary)" stroke-width="1.7" />
+            <rect x="384" y="198" width="272" height="30" rx="8" fill="var(--primary)" fill-opacity="0.14" />
+            <text x="398" y="218" fill="var(--primary)" font-size="13" font-weight="700">TableActionPlan &amp; ExecutionMode</text>
+            <text x="398" y="246" fill="var(--foreground)" font-size="12">enum ExecutionMode [最小扩展]:</text>
+            <text x="410" y="268" fill="var(--success)" font-size="12" font-weight="600">• LOCAL_AMS_MAINTENANCE [新增]</text>
+            <text x="410" y="288" fill="var(--warning)" font-size="12" font-weight="600">• EXTERNAL_ASYNC_ENGINE [复用]</text>
+            <text x="410" y="308" fill="var(--primary)" font-size="12" font-weight="600">• OPTIMIZER_TASKS [复用]</text>
+            <text x="398" y="330" fill="var(--muted-foreground)" font-size="12">+ LocalMaintenanceSpec / ExternalJobSpec</text>
+
+            <!-- TableMaintainerProvider & TableMaintainer -->
+            <rect x="688" y="198" width="230" height="146" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.8" />
+            <rect x="688" y="198" width="230" height="30" rx="8" fill="var(--success)" fill-opacity="0.16" />
+            <text x="702" y="218" fill="var(--success)" font-size="13" font-weight="700">&lt;&lt;SPI&gt;&gt; TableMaintainer [可选]</text>
+            <text x="702" y="246" fill="var(--foreground)" font-size="12">Provider: supportedFormats()</text>
+            <text x="702" y="266" fill="var(--foreground)" font-size="12">Provider: create(table, ctx)</text>
+            <text x="702" y="286" fill="var(--primary)" font-size="12" font-weight="600">+ supportedActions() [扩展]</text>
+            <text x="702" y="306" fill="var(--muted-foreground)" font-size="12">expireSnapshots / cleanOrphans</text>
+            <text x="702" y="328" fill="var(--muted-foreground)" font-size="12">expireData / autoCreateTags / ...</text>
+
+            <!-- ExecuteEngine -->
+            <rect x="946" y="198" width="178" height="146" rx="8" fill="var(--card)" stroke="var(--warning)" stroke-width="1.6" />
+            <rect x="946" y="198" width="178" height="30" rx="8" fill="var(--warning)" fill-opacity="0.15" />
+            <text x="958" y="218" fill="var(--warning)" font-size="13" font-weight="700">&lt;&lt;SPI&gt;&gt; ExecuteEngine</text>
+            <text x="958" y="246" fill="var(--foreground)" font-size="12">+ submitTableProcess()</text>
+            <text x="958" y="266" fill="var(--foreground)" font-size="12">+ getStatus() / cancel()</text>
+            <text x="958" y="286" fill="var(--foreground)" font-size="12">+ buildRetrySummary()</text>
+            <text x="958" y="308" fill="var(--primary)" font-size="12" font-weight="600">+ findByIntentKey() [扩展]</text>
+            <text x="958" y="328" fill="var(--muted-foreground)" font-size="12">支撑未知提交反查</text>
+
+            <!-- ===== TIER 2 ROW 2: ORTHOGONAL REUSED SPIs (y=386..518) ===== -->
+            <rect x="34" y="386" width="246" height="130" rx="8" fill="var(--card)" stroke="var(--primary)" stroke-width="1.5" />
+            <text x="48" y="410" fill="var(--primary)" font-size="12" font-weight="700">TableRuntime &amp; Factory [去壳]</text>
+            <text x="48" y="434" fill="var(--foreground)" font-size="12">• 保留 StateKey / TableConfig</text>
+            <text x="48" y="456" fill="var(--foreground)" font-size="12">• 从 FormatLifecyclePlugin 汇聚</text>
+            <text x="48" y="476" fill="var(--foreground)" font-size="12">  requiredStates() 防状态误删</text>
+            <text x="48" y="498" fill="var(--error)" font-size="12">- 移除 supportedCoordinators()</text>
+
+            <rect x="304" y="386" width="234" height="130" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.5" />
+            <text x="318" y="410" fill="var(--success)" font-size="12" font-weight="700">TaskRecoveryCodecProvider [复用]</text>
+            <text x="318" y="434" fill="var(--foreground)" font-size="12">• CWE-502 反序列化白名单</text>
+            <text x="318" y="456" fill="var(--foreground)" font-size="12">• 任务输入/输出/摘要编解码</text>
+            <text x="318" y="478" fill="var(--muted-foreground)" font-size="12">Iceberg / MixedHive / Paimon</text>
+            <text x="318" y="498" fill="var(--muted-foreground)" font-size="12">/ Lance 均已接入，保持不变</text>
+
+            <rect x="562" y="386" width="256" height="130" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.5" />
+            <text x="576" y="410" fill="var(--success)" font-size="12" font-weight="700">Probe / Conflict / ActionClass [复用]</text>
+            <text x="576" y="434" fill="var(--foreground)" font-size="12">• CommitPublicationProbe</text>
+            <text x="576" y="456" fill="var(--foreground)" font-size="12">• TableActionClass（5 大类掩码）</text>
+            <text x="576" y="478" fill="var(--foreground)" font-size="12">• ActionDescriptor（稳定身份）</text>
+            <text x="576" y="498" fill="var(--muted-foreground)" font-size="12">• ActionUrgency + 防饥饿年龄</text>
+
+            <rect x="842" y="386" width="282" height="130" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.5" />
+            <text x="856" y="410" fill="var(--success)" font-size="12" font-weight="700">TableMaintainerContext [复用]</text>
+            <text x="856" y="434" fill="var(--foreground)" font-size="12">+ getTableConfiguration()</text>
+            <text x="856" y="456" fill="var(--foreground)" font-size="12">+ getMetrics() / getOptimizingInfo()</text>
+            <text x="856" y="478" fill="var(--success)" font-size="12" font-weight="600">+ getPinnedVersionIds(domain)</text>
+            <text x="856" y="498" fill="var(--muted-foreground)" font-size="12">直接对接生产 VersionPinStore</text>
+
+            <!-- ===== TIER 3: FORMAT IMPLEMENTATIONS + DELETED LEGACY (y=608..796) ===== -->
+            <rect x="34" y="608" width="268" height="186" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.6" />
+            <text x="48" y="632" fill="var(--success)" font-size="12" font-weight="700">Iceberg &amp; Mixed-Format</text>
+            <text x="48" y="654" fill="var(--foreground)" font-size="13" font-weight="700">IcebergFormatLifecyclePlugin</text>
+            <text x="48" y="678" fill="var(--muted-foreground)" font-size="12">• 彻底去除 IcebergProcessFactory</text>
+            <text x="48" y="698" fill="var(--muted-foreground)" font-size="12">• 直连 UnKeyed/Keyed Planner &amp; Commit</text>
+            <text x="48" y="718" fill="var(--muted-foreground)" font-size="12">• 5 项维护直走 IcebergTableMaintainer</text>
+            <text x="48" y="738" fill="var(--muted-foreground)" font-size="12">  （精确避开 base/change 域 Pin）</text>
+            <text x="48" y="758" fill="var(--muted-foreground)" font-size="12">• Hive 同步走 MixedHiveExtension</text>
+            <text x="48" y="780" fill="var(--success)" font-size="12" font-weight="600">通道：LOCAL_AMS + OPTIMIZER</text>
+
+            <rect x="322" y="608" width="268" height="186" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.6" />
+            <text x="336" y="632" fill="var(--success)" font-size="12" font-weight="700">Apache Paimon</text>
+            <text x="336" y="654" fill="var(--foreground)" font-size="13" font-weight="700">PaimonFormatLifecyclePlugin</text>
+            <text x="336" y="678" fill="var(--muted-foreground)" font-size="12">• 合并并去除 paimon + paimon-maintain</text>
+            <text x="336" y="698" fill="var(--muted-foreground)" font-size="12">• 直连优化 Planner/Commit + FULL 恢复</text>
+            <text x="336" y="718" fill="var(--muted-foreground)" font-size="12">• sync-table-meta → 通道 1 轻量本地</text>
+            <text x="336" y="738" fill="var(--muted-foreground)" font-size="12">• 过期/清孤儿 → 通道 2 远程 Spark</text>
+            <text x="336" y="758" fill="var(--muted-foreground)" font-size="12">  （保留静态表阈值、保留期覆盖）</text>
+            <text x="336" y="780" fill="var(--warning)" font-size="12" font-weight="600">通道：LOCAL + REMOTE + OPTIMIZER</text>
+
+            <rect x="610" y="608" width="256" height="186" rx="8" fill="var(--card)" stroke="var(--primary)" stroke-width="1.6" />
+            <text x="624" y="632" fill="var(--primary)" font-size="12" font-weight="700">Apache Lance（接口预留）</text>
+            <text x="624" y="654" fill="var(--foreground)" font-size="13" font-weight="700">LanceFormatLifecyclePlugin</text>
+            <text x="624" y="678" fill="var(--muted-foreground)" font-size="12">• REWRITE_DATA → CPU_GENERAL</text>
+            <text x="624" y="698" fill="var(--muted-foreground)" font-size="12">• BUILD_INDEX → GPU_VECTOR</text>
+            <text x="624" y="718" fill="var(--muted-foreground)" font-size="12">• PRUNE/RECLAIM → 预留通道 1</text>
+            <text x="624" y="738" fill="var(--muted-foreground)" font-size="12">  TableMaintainer 扩展接口</text>
+            <text x="624" y="758" fill="var(--muted-foreground)" font-size="12">• 测试级 TableRuntimeSupport 验收</text>
+            <text x="624" y="780" fill="var(--primary)" font-size="12" font-weight="600">不实现具体生产存储 / 维护引擎</text>
+
+            <rect x="886" y="608" width="238" height="186" rx="8" fill="var(--card)" stroke="var(--error)" stroke-width="1.6" stroke-dasharray="6,4" />
+            <text x="900" y="632" fill="var(--error)" font-size="12" font-weight="700">彻底清除清单（零残留）</text>
+            <text x="900" y="656" fill="var(--foreground)" font-size="12">× ProcessFactory（含3实现）</text>
+            <text x="900" y="678" fill="var(--foreground)" font-size="12">× LegacyProcessFactoryBridge</text>
+            <text x="900" y="700" fill="var(--foreground)" font-size="12">× ProcessService 独立周期调度</text>
+            <text x="900" y="722" fill="var(--foreground)" font-size="12">× ActionCoordinator / Scheduler</text>
+            <text x="900" y="744" fill="var(--foreground)" font-size="12">× TableProcessFactoryManager</text>
+            <text x="900" y="766" fill="var(--foreground)" font-size="12">× SupportsProcessPlugins</text>
+            <text x="900" y="786" fill="var(--error)" font-size="12">× 重复/失效 META-INF/services</text>
+          </svg>
+        </div>
+      </div>
+
+      <!-- SPI Design Principles Summary -->
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-1.5">
+          <div class="font-bold text-[var(--success)]">为什么不另造顶层 SPI？</div>
+          <p class="text-[var(--muted-foreground)] leading-relaxed">
+            既有的 <code class="font-mono text-[var(--code-foreground)]">FormatLifecyclePlugin</code>、<code class="font-mono text-[var(--code-foreground)]">TableMaintainer</code>、<code class="font-mono text-[var(--code-foreground)]">ExecuteEngine</code>、<code class="font-mono text-[var(--code-foreground)]">TaskRecoveryCodecProvider</code> 职责天然正交，只需最小扩展（增加本地通道枚举、意图键反查、状态键汇聚）即可闭合全部缺口。
+          </p>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-1.5">
+          <div class="font-bold text-[var(--primary)]">正交保留的 P2 / 既有 SPI</div>
+          <p class="text-[var(--muted-foreground)] leading-relaxed">
+            <code class="font-mono text-[var(--code-foreground)]">FormatCatalogFactory</code>、<code class="font-mono text-[var(--code-foreground)]">TableRuntimeSupport</code>、<code class="font-mono text-[var(--code-foreground)]">TableHealthSupport</code>、<code class="font-mono text-[var(--code-foreground)]">FormatTableDescriptor</code>、<code class="font-mono text-[var(--code-foreground)]">TableTagOperations</code> 全部复用不动，P2 目录与控制台白名单留待下一阶段。
+          </p>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-1.5">
+          <div class="font-bold text-[var(--warning)]">单实例生命周期治理</div>
+          <p class="text-[var(--muted-foreground)] leading-relaxed">
+            由 <code class="font-mono text-[var(--code-foreground)]">FormatLifecyclePluginManager</code> 唯一负责插件发现 → 配置校验 → 启用插件初始化 → <code class="font-mono text-[var(--code-foreground)]">open(props)</code> → 注入 <code class="font-mono text-[var(--code-foreground)]">ExecuteEngine</code> → 停机 <code class="font-mono text-[var(--code-foreground)]">close()</code>，消除启动双次发现与未启用插件副作用。
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: STATE MACHINE & RECOVERY ==================== -->
+    <section id="panel-statemachine" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 sm:p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 px-1">
+          <h2 class="text-sm sm:text-base font-semibold">单表严格串行状态机与 4 类关键边界场景</h2>
+          <span class="text-xs text-[var(--muted-foreground)]">仅实际执行期占单表槽位 · 等待资源与终结退避自动让位</span>
+        </div>
+
+        <div class="w-full overflow-x-auto">
+          <svg viewBox="0 0 1160 540" class="w-full min-w-[940px] h-auto block select-none" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="sm-pri" markerWidth="10" markerHeight="7" refX="8" refY="3.5" orient="auto">
+                <polygon points="0 0, 9 3.5, 0 7" fill="var(--primary)" />
+              </marker>
+              <marker id="sm-ok" markerWidth="10" markerHeight="7" refX="8" refY="3.5" orient="auto">
+                <polygon points="0 0, 9 3.5, 0 7" fill="var(--success)" />
+              </marker>
+              <marker id="sm-warn" markerWidth="10" markerHeight="7" refX="8" refY="3.5" orient="auto">
+                <polygon points="0 0, 9 3.5, 0 7" fill="var(--warning)" />
+              </marker>
+              <marker id="sm-err" markerWidth="10" markerHeight="7" refX="8" refY="3.5" orient="auto">
+                <polygon points="0 0, 9 3.5, 0 7" fill="var(--error)" />
+              </marker>
+            </defs>
+
+            <rect x="0" y="0" width="1160" height="540" rx="10" fill="var(--background)" />
+
+            <!-- Slot-Free Zone vs Slot-Held Zone -->
+            <rect x="20" y="20" width="386" height="316" rx="10" fill="var(--success)" fill-opacity="0.04" stroke="var(--success)" stroke-width="1.4" stroke-dasharray="6,4" />
+            <text x="36" y="42" fill="var(--success)" font-size="12" font-weight="700">未占槽区（等待资源 / 退避期不占槽，其他动作可参与仲裁）</text>
+
+            <rect x="426" y="20" width="714" height="316" rx="10" fill="var(--primary)" fill-opacity="0.05" stroke="var(--primary)" stroke-width="1.6" />
+            <text x="442" y="42" fill="var(--primary)" font-size="12" font-weight="700">单表执行占槽区（全表硬互斥：任意时刻至多 1 个活跃动作，不可被插件放宽）</text>
+
+            <!-- Arrows -->
+            <!-- IDLE -> EVALUATING -->
+            <path d="M 152 114 L 222 114" stroke="var(--primary)" stroke-width="2" fill="none" marker-end="url(#sm-pri)" />
+            <!-- EVALUATING -> IDLE (yield / backoff / no due) -->
+            <path d="M 304 152 L 304 202 L 96 202 L 96 154" stroke="var(--success)" stroke-width="1.8" stroke-dasharray="4,3" fill="none" marker-end="url(#sm-ok)" />
+            <!-- EVALUATING -> PLANNING -->
+            <path d="M 386 114 L 444 114" stroke="var(--primary)" stroke-width="2.2" fill="none" marker-end="url(#sm-pri)" />
+            <!-- PLANNING -> 3 EXECUTING lanes -->
+            <path d="M 604 114 L 642 114 L 642 94 L 672 94" stroke="var(--success)" stroke-width="2" fill="none" marker-end="url(#sm-ok)" />
+            <path d="M 604 114 L 642 114 L 642 174 L 672 174" stroke="var(--warning)" stroke-width="2" fill="none" marker-end="url(#sm-warn)" />
+            <path d="M 604 114 L 642 114 L 642 258 L 672 258" stroke="var(--primary)" stroke-width="2" fill="none" marker-end="url(#sm-pri)" />
+            <!-- EXECUTING Local / Remote -> Terminal release -->
+            <path d="M 902 94 L 946 94" stroke="var(--success)" stroke-width="1.8" fill="none" marker-end="url(#sm-ok)" />
+            <path d="M 902 174 L 946 174" stroke="var(--warning)" stroke-width="1.8" fill="none" marker-end="url(#sm-warn)" />
+            <!-- EXECUTING Optimizer -> COMMITTING/PROBE -->
+            <path d="M 902 258 L 946 258" stroke="var(--primary)" stroke-width="1.8" fill="none" marker-end="url(#sm-pri)" />
+
+            <!-- Release slot loop back to IDLE (re-arbitrate immediately) -->
+            <path d="M 1034 300 L 1034 374 L 96 374 L 96 156" stroke="var(--primary)" stroke-width="2" fill="none" marker-end="url(#sm-pri)" />
+
+            <!-- Cancel / Drain arrow -->
+            <path d="M 786 300 L 786 416 L 620 416" stroke="var(--error)" stroke-width="1.8" stroke-dasharray="5,3" fill="none" marker-end="url(#sm-err)" />
+            <path d="M 442 416 L 96 416 L 96 156" stroke="var(--error)" stroke-width="1.6" stroke-dasharray="5,3" fill="none" marker-end="url(#sm-err)" />
+
+            <!-- Nodes: Slot-Free -->
+            <rect x="38" y="76" width="114" height="76" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.8" />
+            <text x="95" y="108" fill="var(--foreground)" font-size="14" font-weight="700" text-anchor="middle">IDLE</text>
+            <text x="95" y="130" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">槽位空闲</text>
+
+            <rect x="224" y="64" width="162" height="90" rx="8" fill="var(--card)" stroke="var(--primary)" stroke-width="1.8" />
+            <text x="305" y="88" fill="var(--foreground)" font-size="13" font-weight="700" text-anchor="middle">EVALUATING</text>
+            <text x="305" y="109" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">三层资格 + 防饥饿</text>
+            <text x="305" y="129" fill="var(--primary)" font-size="12" text-anchor="middle">按稳定动作身份仲裁</text>
+            <text x="305" y="147" fill="var(--success)" font-size="12" text-anchor="middle">最早超期优先准入</text>
+
+            <rect x="118" y="218" width="268" height="98" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.3" />
+            <text x="132" y="242" fill="var(--foreground)" font-size="12" font-weight="700">让位不占槽规则（Q4 已锁定）</text>
+            <text x="132" y="264" fill="var(--muted-foreground)" font-size="12">• 优化缺核 / 缺 GPU → 让位给维护</text>
+            <text x="132" y="284" fill="var(--muted-foreground)" font-size="12">• 动作终结退避期 → 不锁槽位</text>
+            <text x="132" y="304" fill="var(--muted-foreground)" font-size="12">• 首次到期年龄跨表版本持续保留</text>
+
+            <!-- Nodes: Slot-Held -->
+            <rect x="446" y="72" width="158" height="84" rx="8" fill="var(--card)" stroke="var(--primary)" stroke-width="1.8" />
+            <text x="525" y="98" fill="var(--foreground)" font-size="13" font-weight="700" text-anchor="middle">PLANNING</text>
+            <text x="525" y="119" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">锁定单表执行槽位</text>
+            <text x="525" y="139" fill="var(--primary)" font-size="12" text-anchor="middle">落盘意图键 / Pin</text>
+
+            <!-- Executing 3 channels -->
+            <rect x="674" y="58" width="228" height="72" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.7" />
+            <text x="688" y="82" fill="var(--success)" font-size="12" font-weight="700">EXECUTING · 本地通道</text>
+            <text x="688" y="102" fill="var(--foreground)" font-size="12">有界池调用 TableMaintainer</text>
+            <text x="688" y="120" fill="var(--muted-foreground)" font-size="12">或轻量本地元数据同步</text>
+
+            <rect x="674" y="140" width="228" height="72" rx="8" fill="var(--card)" stroke="var(--warning)" stroke-width="1.7" />
+            <text x="688" y="164" fill="var(--warning)" font-size="12" font-weight="700">EXECUTING · 远程通道</text>
+            <text x="688" y="184" fill="var(--foreground)" font-size="12">Spark 异步提交 + 意图键</text>
+            <text x="688" y="202" fill="var(--muted-foreground)" font-size="12">轮询追踪 / 未知态保守锁槽</text>
+
+            <rect x="674" y="222" width="228" height="78" rx="8" fill="var(--card)" stroke="var(--primary)" stroke-width="1.7" />
+            <text x="688" y="246" fill="var(--primary)" font-size="12" font-weight="700">EXECUTING · 分布式通道</text>
+            <text x="688" y="266" fill="var(--foreground)" font-size="12">ReadyRing 按能力标签派发</text>
+            <text x="688" y="286" fill="var(--muted-foreground)" font-size="12">Optimizer 执行子任务</text>
+
+            <!-- Right column: Settlement & Commit -->
+            <rect x="948" y="58" width="174" height="72" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.5" />
+            <text x="1035" y="84" fill="var(--foreground)" font-size="12" font-weight="700" text-anchor="middle">本地终态落盘</text>
+            <text x="1035" y="105" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">围栏写 summary/时间</text>
+            <text x="1035" y="122" fill="var(--success)" font-size="12" text-anchor="middle">释放槽位</text>
+
+            <rect x="948" y="140" width="174" height="72" rx="8" fill="var(--card)" stroke="var(--warning)" stroke-width="1.5" />
+            <text x="1035" y="166" fill="var(--foreground)" font-size="12" font-weight="700" text-anchor="middle">远端终态确认</text>
+            <text x="1035" y="187" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">终结/重试预算耗尽</text>
+            <text x="1035" y="204" fill="var(--warning)" font-size="12" text-anchor="middle">确认停止才释放槽位</text>
+
+            <rect x="948" y="222" width="174" height="78" rx="8" fill="var(--card)" stroke="var(--primary)" stroke-width="1.5" />
+            <text x="1035" y="248" fill="var(--foreground)" font-size="12" font-weight="700" text-anchor="middle">COMMITTING /</text>
+            <text x="1035" y="267" fill="var(--foreground)" font-size="12" font-weight="700" text-anchor="middle">RECONCILING</text>
+            <text x="1035" y="288" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">受栅栏提交 + 探针</text>
+
+            <!-- DRAINING / CANCELING box -->
+            <rect x="444" y="392" width="320" height="58" rx="8" fill="var(--card)" stroke="var(--error)" stroke-width="1.6" />
+            <text x="604" y="416" fill="var(--error)" font-size="13" font-weight="700" text-anchor="middle">DRAINING / CANCELING（确认终态门禁）</text>
+            <text x="604" y="438" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">本地排空 · 远端 CANCELING 追踪至停止 · 优化部分提交</text>
+
+            <!-- Loop label -->
+            <rect x="424" y="356" width="360" height="24" rx="12" fill="var(--card)" stroke="var(--primary)" stroke-width="1.1" />
+            <text x="604" y="372" fill="var(--primary)" font-size="12" font-weight="600" text-anchor="middle">终结释放单表槽位 → 立刻唤醒邮箱重新仲裁</text>
+
+            <!-- Bottom footer strip inside SVG -->
+            <rect x="20" y="468" width="1120" height="54" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.2" />
+            <text x="38" y="492" fill="var(--foreground)" font-size="12" font-weight="700">投影隔离原则：</text>
+            <text x="136" y="492" fill="var(--muted-foreground)" font-size="12">维护动作推进上述阶段时，仅更新控制面 phase 与通用过程表；绝不覆盖对外七态优化状态、优化 Pending 摘要、优化历史或配额。</text>
+            <text x="38" y="512" fill="var(--foreground)" font-size="12" font-weight="700">分片围栏原则：</text>
+            <text x="136" y="512" fill="var(--muted-foreground)" font-size="12">全通道写库（含 table_process、cleanup_state、table_metadata、VersionPin、CommitReceipt）均校验 shard_epoch，失权旧主 0 写入生效。</text>
+          </svg>
+        </div>
+      </div>
+
+      <!-- Interactive Boundary Scenario Switcher -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="text-sm font-bold">交互式边界演练（已通过 `/speckit-clarify` 锁定的 4 大高危场景）</h3>
+          <div class="flex flex-wrap gap-2">
+            <button class="scenario-btn px-3 py-1.5 rounded-lg border text-xs font-medium" aria-pressed="true" data-scenario="remote-unknown">Q1 · 远程提交未知 &amp; CANCELING</button>
+            <button class="scenario-btn px-3 py-1.5 rounded-lg border text-xs font-medium" aria-pressed="false" data-scenario="live-old-owner">Q2 · 活旧主本地维护迁出</button>
+            <button class="scenario-btn px-3 py-1.5 rounded-lg border text-xs font-medium" aria-pressed="false" data-scenario="eligibility">Q3 · 三层资格解耦</button>
+            <button class="scenario-btn px-3 py-1.5 rounded-lg border text-xs font-medium" aria-pressed="false" data-scenario="starvation">Q4 · 持续写入防饥饿</button>
+          </div>
+        </div>
+        <div id="scenario-box" class="bg-[var(--background)] border border-[var(--card-border)] rounded-lg p-4 space-y-2 text-xs sm:text-sm"></div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: MATRICES ==================== -->
+    <section id="panel-matrix" class="tab-panel hidden space-y-4">
+      <!-- Matrix 1: Format x Action x Channel -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+        <h2 class="text-sm sm:text-base font-bold">1. 多湖格式 × 动作 × 执行通道 × 资格与保护矩阵</h2>
+        <div class="w-full overflow-x-auto">
+          <table class="w-full text-left border-collapse text-xs min-w-[780px]">
+            <thead>
+              <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                <th class="py-2.5 px-3 font-semibold">湖格式</th>
+                <th class="py-2.5 px-3 font-semibold">动作集合</th>
+                <th class="py-2.5 px-3 font-semibold">执行通道</th>
+                <th class="py-2.5 px-3 font-semibold">业务资格与资源前提</th>
+                <th class="py-2.5 px-3 font-semibold">VersionPin / Blocker 保护</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-[var(--card-border)]">
+              <tr>
+                <td class="py-2.5 px-3 font-semibold">Iceberg / Mixed</td>
+                <td class="py-2.5 px-3">数据重写（Minor/Major/Full）</td>
+                <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded badge-extend font-mono">OPTIMIZER_TASKS</span></td>
+                <td class="py-2.5 px-3">自优化开启 + 有效优化组 + 在线核</td>
+                <td class="py-2.5 px-3">写 Pin + 遵循 OPTIMIZE Blocker</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 px-3 font-semibold">Iceberg / Mixed</td>
+                <td class="py-2.5 px-3">快照过期 / 孤儿清理 / 悬挂删除 / 数据过期 / 自动 Tag</td>
+                <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded badge-reuse font-mono">LOCAL_AMS_MAINTENANCE</span></td>
+                <td class="py-2.5 px-3">独立表级开关（不依赖优化开关与优化组）</td>
+                <td class="py-2.5 px-3">本地 TableMaintainer 细粒度避开 base/change 域 Pin</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 px-3 font-semibold">Mixed-Hive</td>
+                <td class="py-2.5 px-3">Hive 表提交同步（sync-hive-tables）</td>
+                <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded badge-reuse font-mono">LOCAL_AMS_MAINTENANCE</span></td>
+                <td class="py-2.5 px-3">轻量本地动作（MixedHiveExtension，不依赖优化组）</td>
+                <td class="py-2.5 px-3">不被 OPTIMIZE Blocker 误拦；写入受分片围栏</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 px-3 font-semibold">Paimon</td>
+                <td class="py-2.5 px-3">数据重写（含 FULL 恢复重规划）</td>
+                <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded badge-extend font-mono">OPTIMIZER_TASKS</span></td>
+                <td class="py-2.5 px-3">write-only &amp;&amp; 自优化开启 + 优化组/核</td>
+                <td class="py-2.5 px-3">原生 CommitToken + 探针 + OPTIMIZE Blocker</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 px-3 font-semibold">Paimon</td>
+                <td class="py-2.5 px-3">外部元数据同步（sync-table-meta）</td>
+                <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded badge-reuse font-mono">LOCAL_AMS_MAINTENANCE</span></td>
+                <td class="py-2.5 px-3">独立开关/initial-delay/并发限流（不依赖优化开关）</td>
+                <td class="py-2.5 px-3">不被 OPTIMIZE Blocker 误拦；table_metadata 写受围栏</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 px-3 font-semibold">Paimon</td>
+                <td class="py-2.5 px-3">快照过期 / 孤儿清理（远程 Spark）</td>
+                <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded badge-new font-mono">EXTERNAL_ASYNC_ENGINE</span></td>
+                <td class="py-2.5 px-3">沿用既有格式资格（不依赖优化组在线核）</td>
+                <td class="py-2.5 px-3">无细粒度 Pin 排除 → 遇活跃 Pin 保守延期；提交意图键保护</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 px-3 font-semibold">Lance（契约）</td>
+                <td class="py-2.5 px-3">REWRITE_DATA / BUILD_INDEX</td>
+                <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded badge-extend font-mono">OPTIMIZER_TASKS</span></td>
+                <td class="py-2.5 px-3">CPU_GENERAL / GPU_VECTOR 能力亲和路由</td>
+                <td class="py-2.5 px-3">Transaction UUID 探针 + 写/索引严格互斥</td>
+              </tr>
+              <tr>
+                <td class="py-2.5 px-3 font-semibold">Lance（预留）</td>
+                <td class="py-2.5 px-3">PRUNE_VERSIONS / RECLAIM_STORAGE</td>
+                <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded badge-reuse font-mono">LOCAL_AMS_MAINTENANCE</span></td>
+                <td class="py-2.5 px-3">本轮仅预留本地表维护器通道扩展接口（不写原生实现）</td>
+                <td class="py-2.5 px-3">遵循统一 VersionPin 与单表串行契约</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Matrix 2: 8-Dimension Isolation -->
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+        <h2 class="text-sm sm:text-base font-bold">2. 优化动作 vs 维护动作 · 8 维全链路零污染隔离矩阵（FR-008）</h2>
+        <div class="w-full overflow-x-auto">
+          <table class="w-full text-left border-collapse text-xs min-w-[680px]">
+            <thead>
+              <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                <th class="py-2 px-3 font-semibold">数据面 / 视图</th>
+                <th class="py-2 px-3 font-semibold">优化动作（REWRITE_DATA / BUILD_INDEX）</th>
+                <th class="py-2 px-3 font-semibold">维护动作（EXPIRE / RECLAIM / SYNC）</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-[var(--card-border)]">
+              <tr><td class="py-2 px-3 font-medium">控制面内部 phase 与单表槽位</td><td class="py-2 px-3">正常推进并独占单表执行槽位</td><td class="py-2 px-3">正常推进并独占单表执行槽位</td></tr>
+              <tr><td class="py-2 px-3 font-medium">对外七态优化状态及更新时间</td><td class="py-2 px-3 text-[var(--primary)]">正常投影更新</td><td class="py-2 px-3 text-[var(--success)] font-medium">严禁覆写，保留表真实优化状态</td></tr>
+              <tr><td class="py-2 px-3 font-medium">待优化 Pending 摘要</td><td class="py-2 px-3 text-[var(--primary)]">正常更新 / 完成后清理</td><td class="py-2 px-3 text-[var(--success)] font-medium">不得覆盖或清空</td></tr>
+              <tr><td class="py-2 px-3 font-medium">优化完成时间与快照进度</td><td class="py-2 px-3 text-[var(--primary)]">正常写入</td><td class="py-2 px-3 text-[var(--success)] font-medium">禁止写入（维护写各自独立时间戳）</td></tr>
+              <tr><td class="py-2 px-3 font-medium">表优化历史与分页总数</td><td class="py-2 px-3 text-[var(--primary)]">包含</td><td class="py-2 px-3 text-[var(--success)] font-medium">按 action_class 严格排除</td></tr>
+              <tr><td class="py-2 px-3 font-medium">通用表过程历史（/processes）</td><td class="py-2 px-3">完整可见</td><td class="py-2 px-3">完整可见且支持统一取消路由</td></tr>
+              <tr><td class="py-2 px-3 font-medium">优化配额统计报表</td><td class="py-2 px-3 text-[var(--primary)]">计入</td><td class="py-2 px-3 text-[var(--success)] font-medium">按 action_class 排除（含分布式通道维护）</td></tr>
+              <tr><td class="py-2 px-3 font-medium">执行通道有界资源与背压</td><td class="py-2 px-3">受优化组核心/内存预算约束</td><td class="py-2 px-3">受独立有界维护池/远程引擎限流约束</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Scope Guard Footer -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-1.5">
+          <div class="font-bold text-[var(--success)]">本轮已锁定（In-Scope）</div>
+          <p class="text-[var(--muted-foreground)]">统一生命周期控制面全量切流、单表严格串行与防饥饿、三通道状态机、表维护器原生融入、废弃旧配置切统一插件配置、彻底删除 ProcessFactory/Bridge/旧周期调度、对外最薄兼容与 ASM 守门 0 违例。</p>
+        </div>
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-1.5">
+          <div class="font-bold text-[var(--muted-foreground)]">明确推后（Out-of-Scope）</div>
+          <p class="text-[var(--muted-foreground)]">内核双版本快照与七态集合数据模型重写；Catalog 矩阵 / CommonUnifiedCatalog / Dashboard Descriptor / REST Catalog / InternalTable 20 类 P2 白名单迁出与 amoro-ams/pom.xml 编译依赖移除；Lance 原生底层存储与生产维护实现。</p>
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    // Tab switching
+    const tabBtns = document.querySelectorAll('.tab-btn');
+    const panels = document.querySelectorAll('.tab-panel');
+    tabBtns.forEach(btn => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.tab;
+        tabBtns.forEach(b => b.setAttribute('aria-selected', String(b === btn)));
+        panels.forEach(p => p.classList.toggle('hidden', p.id !== `panel-${target}`));
+      });
+    });
+
+    // Overview node inspector
+    const nodeDetails = {
+      config: {
+        badge: '新增装配', badgeClass: 'badge-new', fr: 'FR-005 / FR-007',
+        title: 'FormatLifecyclePluginManager & 统一插件配置',
+        desc: '取代历史分散的 process-factories.yaml，每个湖格式在单一配置单元内集中管理优化与维护开关、周期、通道选项与专属属性，彻底解决“同格式拆两份配置”和“纯插件无 open() 生命周期”的断层。',
+        bullets: [
+          '单实例治理：发现 → 校验 → 启用插件初始化 → open(props) → 注入 ExecuteEngine → 停机 close()',
+          '废弃保护：仅存旧配置而缺新配置时启动快败并给迁移指引；共存时打告警且只加载新配置'
+        ]
+      },
+      compat: {
+        badge: '最薄兼容', badgeClass: 'badge-extend', fr: 'FR-008 / FR-011',
+        title: '对外协议与运维可观测性最薄兼容面',
+        desc: '内部调度与旧 SPI 彻底换血零包袱，但外部计算侧执行器、控制台与监控告警零破坏升级。',
+        bullets: [
+          'Thrift OptimizingService 与既有 REST 响应结构 100% 兼容；取消路由扩展覆盖三通道',
+          'SelfOptimizingTableMetrics 改为五条件联合判定：加载 ∧ 声明优化 ∧ 插件开 ∧ 表开 ∧ 格式合格'
+        ]
+      },
+      aux: {
+        badge: '保留辅助', badgeClass: 'badge-reuse', fr: 'FR-001',
+        title: '非业务动作辅助周期服务（豁免保留）',
+        desc: 'TableRuntimeRefreshExecutor、BlockerExpiringExecutor、ProcessDataExpiringExecutor 仅承担元数据刷新、租约清理与历史记录 GC，不具备触发或执行任何表生命周期业务动作的权限。',
+        bullets: [
+          '元数据刷新检测到新版本时仅唤醒统一控制面单飞邮箱',
+          'ProcessDataExpiringExecutor 移除对旧 ActionCoordinatorScheduler 常量的依赖'
+        ]
+      },
+      mailbox: {
+        badge: '复用不变', badgeClass: 'badge-reuse', fr: 'FR-010 / SC-006',
+        title: 'SingleFlightMailBoxScheduler（单飞调度邮箱）',
+        desc: '同表所有并发唤醒事件合并串行投递，严禁任何本地慢维护或远程 HTTP 轮询占用或回退到邮箱工作线程，守住千表混合负载下热表调和 <10ms P99 基线。',
+        bullets: [
+          '全部本地维护与远程轮询 I/O 卸载至独立有界异步执行池',
+          '有界队列饱和时执行确定性延期背压，容量释放后安全重唤醒'
+        ]
+      },
+      controller: {
+        badge: '复用 + 扩展', badgeClass: 'badge-extend', fr: 'FR-001 / FR-002',
+        title: 'TableLifecycleController（单表严格串行控制器）',
+        desc: '所有受管表均独立挂载至统一生命周期控制面，不再以自优化开启、绑定优化组或存在在线核心为前提；单表维持唯一活跃执行槽位。',
+        bullets: [
+          '仅进入实际执行期（规划准入 → 执行 → 提交/恢复/排空）才占用单表执行槽位',
+          '等待 Optimizer 核心/GPU 或动作终结后的退避期不占槽，允许其他满足条件动作参与仲裁'
+        ]
+      },
+      arbiter: {
+        badge: '复用 + 扩展', badgeClass: 'badge-extend', fr: 'FR-002 / FR-004',
+        title: 'ActionArbiter（三层解耦 + 防饥饿 + 保护矩阵）',
+        desc: '将生命周期纳管、单动作业务资格与通道资源条件彻底解耦，并按具体动作稳定身份跨版本保留首次到期时间，防止高频写入表永久饿死维护动作。',
+        bullets: [
+          '达到防饥饿阈值后，在当前动作释放槽位的下一次可用仲裁窗口按最早到期顺序优先放行',
+          'OPTIMIZE Blocker 不误拦无关维护；具备细粒度排除的本地维护器避开 Pin，远端无排除能力维护遇 Pin 保守延期'
+        ]
+      },
+      transitions: {
+        badge: '复用 + 扩展', badgeClass: 'badge-extend', fr: 'FR-001 / FR-008 / FR-009',
+        title: 'TableTransitions（统一状态机 + 8 维零污染隔离）',
+        desc: '取消生产跳过非优化动作的挡板，原生按三通道编排全部生命周期动作；在保留七态优化集合本身的前提下，严格按动作分类隔离投影、优化历史与配额。',
+        bullets: [
+          '优化恢复路径严格只接管优化类动作，不把维护动作按 OptimizingType 解析',
+          '兼容升级存量多条并发历史外部维护记录与三库 external_process_identifier 空值差异'
+        ]
+      },
+      'ch-local': {
+        badge: '通道 1 · 新增', badgeClass: 'badge-reuse', fr: 'FR-003 / FR-004 / FR-009',
+        title: '本地管理服务执行通道（LOCAL_AMS_MAINTENANCE）',
+        desc: '将 TableMaintainer 契约（经 TableMaintainerProvider + 带 VersionPinStore 的 TableMaintainerContext）原生融入有界本地异步池，同时支持格式自有轻量本地动作（如 Hive / Paimon 元数据同步）。',
+        bullets: [
+          '正常迁移/停机先做有界排空；原进程确认死亡或租约失效且安全窗口期满后直接收敛释放槽位',
+          '活旧主异常失权时新主等待退出确认或租约安全窗口期满，且 cleanup_state 与 table_metadata 写入均纳分片围栏'
+        ]
+      },
+      'ch-remote': {
+        badge: '通道 2 · 强化', badgeClass: 'badge-new', fr: 'FR-003 / FR-009',
+        title: '远程异步引擎提交通道（EXTERNAL_ASYNC_ENGINE）',
+        desc: '保留并强化 Paimon 远程 Spark 快照过期/清孤儿等重型外部作业能力，补齐提交未知窗口与远程取消确认的安全闭环。',
+        bullets: [
+          '提交前落盘稳定提交意图键；支持幂等/反查的引擎自动恢复，无法证明远端停止时保留槽位并告警',
+          '远程取消返回 CANCELING 须持续追踪至远端确认终态；保留有界重试、原始参数与 qid 历史归档'
+        ]
+      },
+      'ch-optimizer': {
+        badge: '通道 3 · 复用', badgeClass: 'badge-extend', fr: 'FR-003 / FR-011',
+        title: '分布式优化执行器通道（OPTIMIZER_TASKS）',
+        desc: '完整复用 009 的规划准入、有界内存预算、双层就绪派发环（CPU_GENERAL / GPU_VECTOR 能力亲和路由）与受栅栏提交协调器。',
+        bullets: [
+          '唯一依赖有效优化组、在线核心与匹配硬件能力标签的通道，缺资源时让位不锁死维护',
+          '取消时保留既有允许部分提交语义，崩溃恢复沿用提交存证与只读探针'
+        ]
+      },
+      persistence: {
+        badge: '全链路围栏', badgeClass: 'badge-reuse', fr: 'FR-009 / FR-011',
+        title: '统一锁序分片世代围栏持久化层',
+        desc: 'Derby / MySQL / PostgreSQL 增量兼容演进，所有三通道状态写库均在统一锁序 shard_epoch 校验下执行，杜绝脑裂覆写。',
+        bullets: [
+          'table_process 统一记录三通道过程（带 action_class 与提交意图键），规范化三库 NULL 差异',
+          'ActionLane / VersionPin / CommitReceipt 严格按过程所有权隔离，防止越权清理或覆盖'
+        ]
+      },
+      'fmt-iceberg': {
+        badge: '直连去壳', badgeClass: 'badge-reuse', fr: 'FR-004 / FR-006',
+        title: 'Iceberg & Mixed-Format 原生插件',
+        desc: '彻底删除 IcebergProcessFactory 与桥接层，由 IcebergFormatLifecyclePlugin 直接编排：优化走通道 3，5 类标准维护直调 IcebergTableMaintainer（通道 1），Mixed-Hive 同步经 MixedHiveExtension 走通道 1。',
+        bullets: [
+          '完整保留 6 项既有维护动作的表级开关、独立完成时间戳与 base/change 分域 VersionPin 排除',
+          'Mixed 不适用子动作（悬挂删除 / 自动 Tag）按契约安全跳过'
+        ]
+      },
+      'fmt-paimon': {
+        badge: '直连去壳', badgeClass: 'badge-reuse', fr: 'FR-004 / FR-006',
+        title: 'Apache Paimon 原生插件',
+        desc: '彻底合并并删除 paimon 与 paimon-maintain 两个旧 ProcessFactory，在单一统一插件配置下直连三通道：优化走通道 3，元数据同步走通道 1 轻量本地，快照过期与孤儿清理走通道 2 远程 Spark。',
+        bullets: [
+          '完整保留 sync-table-meta 的 initial-delay/并发限流、过期保留期覆盖与清孤儿静态表阈值',
+          '同步清理工作区残留的失效 Paimon META-INF/services 文件'
+        ]
+      },
+      'fmt-lance': {
+        badge: '接口预留', badgeClass: 'badge-extend', fr: 'FR-004 / FR-012 / SC-004',
+        title: 'Apache Lance 契约插件（Q5 锁定：预留接口）',
+        desc: '基于现有独立 Lance 契约模块与测试级 TableRuntimeSupport 接入真实管理服务统一控制面，验证纯生命周期插件的配置初始化、五条件自优化指标、分布式重写/GPU 索引路由，并为版本裁剪与存储回收预留本地表维护器通道接口。',
+        bullets: [
+          '不实现具体生产级 Lance 原生存储读写与具体本地维护逻辑',
+          '严守 P2 白名单不动红线，保持 ASM 架构守门 0 违例'
+        ]
+      },
+      deleted: {
+        badge: '零包袱清零', badgeClass: 'badge-del', fr: 'FR-005 / FR-006 / FR-007',
+        title: '彻底删除的历史双轨与死/坏 SPI 清单',
+        desc: '一刀切卸掉内部历史包袱：不再保留 ProcessFactory、LegacyProcessFactoryBridge、ProcessService 独立周期调度、ActionCoordinator 与 process-factories.yaml（仅豁免启动期废弃文件名告警检测）。',
+        bullets: [
+          '同步清理 TableRuntimeFactory / TableRuntime 旧流程接口及 SupportsProcessPlugins 死接口',
+          '清理 amoro-ams 重复的 ExecuteEngine 注册与失效服务注册文件，独立提取 ExecuteEngineManager'
+        ]
+      }
+    };
+
+    const svgNodes = document.querySelectorAll('.svg-node');
+    svgNodes.forEach(node => {
+      node.addEventListener('click', () => {
+        const key = node.dataset.node;
+        const info = nodeDetails[key];
+        if (!info) return;
+        svgNodes.forEach(n => n.classList.remove('active'));
+        node.classList.add('active');
+        const badgeEl = document.getElementById('detail-badge');
+        badgeEl.textContent = info.badge;
+        badgeEl.className = `px-2 py-0.5 rounded text-xs font-semibold ${info.badgeClass}`;
+        document.getElementById('detail-title').textContent = info.title;
+        document.getElementById('detail-fr').textContent = info.fr;
+        document.getElementById('detail-desc').textContent = info.desc;
+        document.getElementById('detail-bullets').innerHTML = info.bullets
+          .map(b => `<li class="bg-[var(--background)] border border-[var(--card-border)] rounded-lg px-3 py-2">• ${b}</li>`)
+          .join('');
+      });
+    });
+
+    // Scenario switcher on Tab 3
+    const scenarios = {
+      'remote-unknown': {
+        title: 'Q1（B-03）· 远程提交“结果未知窗口”与 CANCELING 取消追踪',
+        steps: [
+          '1. 提交前先持久化稳定提交意图键（Commit/Submit Intent Key）并占用单表槽位。',
+          '2. 若提交请求已发出、远端可能已启动作业但尚未落盘外部作业 ID 即发生崩溃或分片失权：接管节点调用引擎幂等提交或按意图键反查恢复追踪。',
+          '3. 若目标引擎不支持反查且无法证明远端未运行/已停止（含旧版无意图键历史记录）：持续保留单表槽位保护并触发明确告警，严禁盲目重提或提前释放槽位。',
+          '4. 远程取消若远端仅返回 CANCELING：控制面必须继续异步追踪，直到远端确认终态（CANCELED/FAILED/SUCCESS）后才释放单表槽位。'
+        ]
+      },
+      'live-old-owner': {
+        title: 'Q2（B-04）· 本地维护遇到“进程死亡”vs“活旧主分片迁出”',
+        steps: [
+          '1. 确认原进程死亡，或旧主租约已失效且租约安全窗口已期满：新主直接将本地在途过程收敛为失败终态并释放槽位。',
+          '2. 正常分片迁移或服务优雅停机：旧主对正在执行的本地表维护器先执行有界排空后再移交所有权。',
+          '3. 异常失权/脑裂且旧主进程仍可能存活、安全窗口尚未期满：新主等待旧主退出确认或租约安全窗口期满后才释放槽位，防止两节点在存储层并发执行删除与重写。',
+          '4. 全链路围栏：旧主的 table_process、cleanup_state 与 table_metadata 迟到写入全部受 shard_epoch 围栏 100% 拦截。'
+        ]
+      },
+      'eligibility': {
+        title: 'Q3（B-01）· 生命周期纳管 × 动作资格 × 通道资源 三层独立解耦',
+        steps: [
+          '1. 第一层（生命周期纳管）：全部受管表独立挂载到统一控制面，不再要求开启自优化、绑定优化组或存在在线执行器。',
+          '2. 第二层（动作业务资格）：Iceberg 6 项维护与 Paimon sync-table-meta 独立按表级/插件配置判定；Paimon 远程 Spark 过期/清孤儿保留既有 write-only && self-optimizing.enabled 格式资格。',
+          '3. 第三层（通道资源前提）：仅分布式 OPTIMIZER_TASKS 通道依赖优化组、在线核心与能力标签（如 GPU_VECTOR）；零核或无优化组绝不阻断满足业务资格的本地与远程维护。'
+        ]
+      },
+      'starvation': {
+        title: 'Q4（B-02）· 仅执行期占槽 + 稳定动作身份跨版本防饥饿',
+        steps: [
+          '1. 等待资源（零核 / 缺 GPU）或动作终结后的退避期不占单表执行槽位，立即让位给其他可执行动作参与仲裁。',
+          '2. 每个具体维护动作按稳定动作身份（如 expire-snapshots vs expire-data vs auto-create-tags，不混用粗粒度大类）跨表版本保留首次到期时间戳。',
+          '3. 即使持续写入使表每轮重写完立刻再次满足重写条件，当某维护动作等待达到防饥饿阈值时，在当前动作释放槽位后的下一次可用仲裁窗口按最早到期顺序优先获得准入。'
+        ]
+      }
+    };
+
+    const scenarioBtns = document.querySelectorAll('.scenario-btn');
+    const scenarioBox = document.getElementById('scenario-box');
+    function renderScenario(key) {
+      const s = scenarios[key];
+      scenarioBox.innerHTML = `
+        <div class="font-bold text-[var(--foreground)]">${s.title}</div>
+        <ul class="space-y-1.5 text-[var(--muted-foreground)] leading-relaxed">
+          ${s.steps.map(st => `<li>${st}</li>`).join('')}
+        </ul>
+      `;
+    }
+    scenarioBtns.forEach(btn => {
+      btn.addEventListener('click', () => {
+        scenarioBtns.forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+        renderScenario(btn.dataset.scenario);
+      });
+    });
+    renderScenario('remote-unknown');
+  </script>
+</body>
+</html>
