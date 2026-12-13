@@ -190,7 +190,9 @@ CREATE TABLE `table_process`
     `action_class`                   VARCHAR(32) DEFAULT NULL,
     PRIMARY KEY (`process_id`),
     KEY `idx_table_status` (`table_id`, `status`),
-    KEY  `table_index` (`table_id`, `create_time`)
+    KEY  `table_index` (`table_id`, `create_time`),
+    KEY `idx_table_process_id` (`table_id`, `process_id`),
+    KEY `idx_table_action_class_process` (`table_id`, `action_class`, `process_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT 'History of optimizing after each commit';
 
 CREATE TABLE `optimizing_process_state`

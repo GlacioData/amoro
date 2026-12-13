@@ -44,7 +44,22 @@ public interface TableProcessMapper {
 
   String EXPIRATION_TERMINAL_GUARD =
       " AND (status IN ('SUCCESS', 'CLOSED', 'CANCELED', 'KILLED')"
-          + " OR (status = 'FAILED' AND retry_number &gt;= #{maxRetryTime})) ";
+          + " OR (status = 'FAILED' AND (process_stage = '"
+          + TableProcessMeta.FAILED_TERMINAL_STAGE
+          + "' OR retry_number &gt;= #{maxRetryTime}))) ";
+
+  // Keep the legacy aliases in sync with ProcessChannelResolver. Derby 10.14 has no REPLACE.
+  String OPTIMIZING_ACTION_FILTER =
+      " AND (action_class IN ('REWRITE_DATA', 'BUILD_INDEX')"
+          + " OR (action_class IS NULL AND UPPER(process_type) IN ("
+          + "'MINOR', 'MAJOR', 'FULL', 'REWRITE', 'REWRITE_DATA', 'REWRITE-DATA',"
+          + " 'BUILD_INDEX', 'BUILD-INDEX')))";
+
+  String PAGE_LIMIT =
+      "<choose>"
+          + "<when test=\"_databaseId == 'derby'\">FETCH FIRST #{limit} ROWS ONLY</when>"
+          + "<otherwise>LIMIT #{limit}</otherwise>"
+          + "</choose>";
 
   String WITHOUT_OPTIMIZING_DATA =
       " AND NOT EXISTS (SELECT 1 FROM optimizing_process_state s"
@@ -63,10 +78,8 @@ public interface TableProcessMapper {
           + WITHOUT_OPTIMIZING_DATA
           + "</if>"
           + "ORDER BY process_id ASC "
-          + "<choose>"
-          + "<when test=\"_databaseId == 'derby'\">FETCH FIRST #{limit} ROWS ONLY</when>"
-          + "<otherwise>LIMIT #{limit}</otherwise>"
-          + "</choose></script>")
+          + PAGE_LIMIT
+          + "</script>")
   List<Long> selectExpiredTerminalIds(
       @Param("tableId") long tableId,
       @Param("maxProcessId") long maxProcessId,
@@ -121,7 +134,7 @@ public interface TableProcessMapper {
       "INSERT INTO table_process "
           + "(process_id, table_id, external_process_identifier, status, process_type, process_stage, execution_engine, retry_number, "
           + "create_time, process_parameters, summary, state_version, action_class) "
-          + "VALUES (#{processId}, #{tableId}, #{externalProcessIdentifier}, #{status}, #{processType}, #{processStage}, "
+          + "VALUES (#{processId}, #{tableId}, #{externalProcessIdentifier, jdbcType=VARCHAR}, #{status}, #{processType}, #{processStage}, "
           + "#{executionEngine}, #{retryNumber}, "
           + "#{createTime, typeHandler=org.apache.amoro.server.persistence.converter.Long2TsConverter}, "
           + "#{processParameters, typeHandler=org.apache.amoro.server.persistence.converter.Map2StringConverter}, "
@@ -141,7 +154,7 @@ public interface TableProcessMapper {
       @Param("actionClass") String actionClass);
 
   String UPDATE_PROCESS =
-      "UPDATE table_process SET external_process_identifier = #{externalProcessIdentifier},"
+      "UPDATE table_process SET external_process_identifier = #{externalProcessIdentifier, jdbcType=VARCHAR}, "
           + "status = #{status}, "
           + "process_stage = #{processStage}, "
           + "retry_number = #{retryNumber}, "
@@ -202,7 +215,9 @@ public interface TableProcessMapper {
   @Select(
       "SELECT process_id, process_type, finish_time, state_version, action_class FROM table_process WHERE process_id = "
           + "(SELECT MAX(process_id) FROM table_process WHERE table_id = #{tableId} "
-          + "AND status = 'SUCCESS' AND process_type IN ('MINOR', 'MAJOR', 'FULL'))")
+          + "AND status = 'SUCCESS'"
+          + OPTIMIZING_ACTION_FILTER
+          + ")")
   @ResultMap("tableProcessMap")
   TableProcessMeta latestSuccessfulOptimizingProcess(@Param("tableId") long tableId);
 
@@ -280,6 +295,37 @@ public interface TableProcessMapper {
       @Param("processType") String processType,
       @Param("status") ProcessStatus optimizingStatus);
 
+  String PROCESS_META_COLUMNS =
+      "process_id, table_id, external_process_identifier, status, process_type, process_stage, "
+          + "execution_engine, retry_number, create_time, finish_time, process_parameters, summary, "
+          + "state_version, action_class";
+
+  String OPTIMIZING_HISTORY =
+      " FROM table_process WHERE table_id = #{tableId}"
+          + OPTIMIZING_ACTION_FILTER
+          + "<if test='processType != null'> AND process_type = #{processType}</if>"
+          + "<if test='status != null'> AND status = #{status}</if>"
+          + " ORDER BY process_id DESC";
+
+  @Select(
+      "<script>SELECT "
+          + PROCESS_META_COLUMNS
+          + ", fail_message"
+          + OPTIMIZING_HISTORY
+          + "</script>")
+  @ResultMap("tableProcessMap")
+  List<TableProcessMeta> listOptimizingProcessMeta(
+      @Param("tableId") long tableId,
+      @Param("processType") String processType,
+      @Param("status") ProcessStatus optimizingStatus);
+
+  @Select("<script>SELECT " + PROCESS_META_COLUMNS + OPTIMIZING_HISTORY + "</script>")
+  @ResultMap("tableProcessMap")
+  List<TableProcessMeta> listOptimizingProcessMetaWithoutFailMessage(
+      @Param("tableId") long tableId,
+      @Param("processType") String processType,
+      @Param("status") ProcessStatus optimizingStatus);
+
   @Select(
       "SELECT max(process_id) FROM table_process "
           + "WHERE table_id in (#{tables::number[]}) "
@@ -289,12 +335,33 @@ public interface TableProcessMapper {
 
   @Select(
       "SELECT max(process_id) FROM table_process "
-          + "WHERE table_id in (#{tables::number[]}) "
-          + "AND (action_class IN ('REWRITE_DATA', 'BUILD_INDEX') "
-          + "OR (action_class IS NULL AND process_type IN ('MINOR', 'MAJOR', 'FULL'))) "
-          + "GROUP BY table_id")
+          + "WHERE table_id in (#{tables::number[]})"
+          + OPTIMIZING_ACTION_FILTER
+          + " GROUP BY table_id")
   @Lang(InListExtendedLanguageDriver.class)
   List<Long> selectTableMaxOptimizingProcessIds(@Param("tables") Collection<Long> tables);
+
+  /** Resume strictly after the last (table ID, process ID) pair, even within a single table. */
+  @Select(
+      "<script>SELECT "
+          + PROCESS_META_COLUMNS
+          + ", fail_message FROM table_process WHERE "
+          + "<choose><when test='tableIds != null and !tableIds.isEmpty()'>"
+          + "table_id IN "
+          + "<foreach collection='tableIds' item='id' open='(' separator=',' close=')'>#{id}</foreach>"
+          + "</when><otherwise>1 = 0</otherwise></choose>"
+          + " AND status IN ('PENDING', 'SUBMITTED', 'RUNNING', 'CANCELING', 'UNKNOWN')"
+          + " AND (table_id &gt; #{afterTableId}"
+          + " OR (table_id = #{afterTableId} AND process_id &gt; #{afterProcessId}))"
+          + " ORDER BY table_id ASC, process_id ASC "
+          + PAGE_LIMIT
+          + "</script>")
+  @ResultMap("tableProcessMap")
+  List<TableProcessMeta> selectNonTerminalProcesses(
+      @Param("tableIds") Collection<Long> tableIds,
+      @Param("afterTableId") long afterTableId,
+      @Param("afterProcessId") long afterProcessId,
+      @Param("limit") int limit);
 
   @Select(
       "SELECT process_id, table_id, external_process_identifier, status, process_type, process_stage, execution_engine, retry_number, "

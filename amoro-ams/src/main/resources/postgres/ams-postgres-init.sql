@@ -262,6 +262,16 @@ CREATE TABLE table_process (
 
 CREATE INDEX table_process_table_idx ON table_process (table_id, create_time);
 CREATE INDEX idx_table_status ON table_process (table_id, status);
+CREATE INDEX IF NOT EXISTS idx_table_process_id_desc
+    ON table_process (table_id, process_id DESC);
+CREATE INDEX IF NOT EXISTS idx_table_optimizing_history
+    ON table_process (table_id, process_id DESC)
+    WHERE action_class IN ('REWRITE_DATA', 'BUILD_INDEX')
+       OR (action_class IS NULL
+           AND UPPER(process_type) IN (
+               'MINOR', 'MAJOR', 'FULL', 'REWRITE',
+               'REWRITE_DATA', 'REWRITE-DATA',
+               'BUILD_INDEX', 'BUILD-INDEX'));
 
 COMMENT ON TABLE  table_process IS 'History of optimizing after each commit';
 COMMENT ON COLUMN table_process.process_id                  IS 'table process id';

@@ -32,7 +32,7 @@ public enum ProcessEvent {
   COMPLETE_FAILED(10, "COMPLETE_FAILED"),
   /** Retry the process after a failure. */
   RETRY_REQUESTED(10, "RETRY_REQUESTED"),
-  /** Scheduler/user requested a graceful cancellation. */
+  /** Graceful cancellation was requested or acknowledged by the engine. */
   CANCEL_REQUESTED(100, "CANCEL_REQUESTED"),
   /** Scheduler/user requested a force kill. */
   KILL_REQUESTED(100, "KILL_REQUESTED");
@@ -67,5 +67,26 @@ public enum ProcessEvent {
    */
   public int getPriority() {
     return priority;
+  }
+
+  /** A cancellation request can be pending while the engine still reports its actual outcome. */
+  public boolean acceptsTarget(ProcessStatus target) {
+    switch (this) {
+      case SUBMIT_REQUESTED:
+        // A synchronous engine may already have completed by the time submit returns.
+        return target != null;
+      case COMPLETE_SUCCESS:
+        return target == ProcessStatus.SUCCESS;
+      case COMPLETE_FAILED:
+        return target == ProcessStatus.FAILED;
+      case RETRY_REQUESTED:
+        return target == ProcessStatus.PENDING;
+      case CANCEL_REQUESTED:
+        return target == ProcessStatus.CANCELING || target == ProcessStatus.CANCELED;
+      case KILL_REQUESTED:
+        return target == ProcessStatus.KILLED;
+      default:
+        return false;
+    }
   }
 }

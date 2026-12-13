@@ -28,6 +28,7 @@ import org.apache.amoro.controlplane.TransitionResult;
 import org.apache.amoro.controlplane.spi.ExecutionMode;
 import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
 import org.apache.amoro.exception.RuntimeStateConflictException;
+import org.apache.amoro.server.controlplane.commit.FencedTableTransaction;
 import org.apache.amoro.server.controlplane.envelope.ControlPhase;
 import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
 import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcess;
@@ -61,6 +62,7 @@ public final class TableLifecycleController implements Controller {
   private final TableTransitions transitions;
   private final LongSupplier localShardEpoch;
   private Supplier<OptimizingOwnership> tableOwnership;
+  private volatile OptimizingOwnership lastOwnership = OptimizingOwnership.UNKNOWN;
   private final long shardEpoch;
   private final Predicate<TableControlEnvelope> wakeUp;
   private final AtomicBoolean invoking = new AtomicBoolean();
@@ -224,9 +226,7 @@ public final class TableLifecycleController implements Controller {
   }
 
   public Either<ControlFailure, ReconcileResult> reconcile() {
-    if (envelope.isDetached()
-        || envelope.getShardEpoch() != shardEpoch
-        || localShardEpoch.getAsLong() != shardEpoch) {
+    if (!hasLocalEpoch()) {
       terminated = true;
       withdrawPendingPlanning();
       settleAllEvaluationRequests();
@@ -234,7 +234,7 @@ public final class TableLifecycleController implements Controller {
     }
     OptimizingOwnership ownership;
     try {
-      ownership = tableOwnership.get();
+      ownership = checkOwnership();
     } catch (RuntimeException failure) {
       withdrawPendingPlanning();
       throw failure;
@@ -326,7 +326,7 @@ public final class TableLifecycleController implements Controller {
    */
   public long recoverAtStartup() {
     requireShardOwnership();
-    if (tableOwnership.get() == OptimizingOwnership.UNKNOWN) {
+    if (checkOwnership() == OptimizingOwnership.UNKNOWN) {
       return TimeUnit.SECONDS.toNanos(1);
     }
     if (!invoking.compareAndSet(false, true)) {
@@ -400,7 +400,7 @@ public final class TableLifecycleController implements Controller {
     }
     if (failure instanceof RuntimeStateConflictException) {
       requireShardOwnership();
-      if (tableOwnership.get() == OptimizingOwnership.NOT_OWNED) {
+      if (checkOwnership() == OptimizingOwnership.NOT_OWNED) {
         terminated = true;
         settleAllEvaluationRequests();
         throw TerminalState.INSTANCE;
@@ -430,8 +430,7 @@ public final class TableLifecycleController implements Controller {
     if (tableId != envelope.getTableId()
         || processId <= 0
         || envelope.getActiveProcessId() != processId
-        || envelope.isDetached()
-        || localShardEpoch.getAsLong() != shardEpoch) {
+        || !hasLocalEpoch()) {
       return false;
     }
     cancelProcessId.accumulateAndGet(processId, Math::max);
@@ -449,20 +448,54 @@ public final class TableLifecycleController implements Controller {
   }
 
   boolean isTableOwned() {
-    return tableOwnership.get() == OptimizingOwnership.OWNED;
+    return checkOwnership() == OptimizingOwnership.OWNED;
+  }
+
+  /** The task completion path already holds the runtime row and cannot read the bucket. */
+  public boolean isLocallyOwned() {
+    return lastOwnership == OptimizingOwnership.OWNED && hasLocalEpoch();
+  }
+
+  private boolean hasLocalEpoch() {
+    return !envelope.isDetached()
+        && envelope.getShardEpoch() == shardEpoch
+        && localShardEpoch.getAsLong() == shardEpoch;
+  }
+
+  private OptimizingOwnership checkOwnership() {
+    if (FencedTableTransaction.hasRuntimeLock()) {
+      throw new IllegalStateException(
+          "Bucket ownership must be checked before locking the runtime");
+    }
+    try {
+      OptimizingOwnership ownership = tableOwnership.get();
+      lastOwnership = ownership;
+      return ownership;
+    } catch (RuntimeException failure) {
+      lastOwnership = OptimizingOwnership.UNKNOWN;
+      throw failure;
+    }
+  }
+
+  /** Planning uses the same predicate before publication and again inside its transaction. */
+  boolean checkPlanningOwnership() {
+    if (FencedTableTransaction.hasRuntimeLock()) {
+      requireShardOwnership();
+    } else {
+      requireOwnership();
+    }
+    return true;
   }
 
   void requireShardOwnership() {
-    if (envelope.isDetached()
-        || envelope.getShardEpoch() != shardEpoch
-        || localShardEpoch.getAsLong() != shardEpoch) {
+    if (!hasLocalEpoch()) {
       throw TerminalState.INSTANCE;
     }
   }
 
   void requireOwnership() {
     requireShardOwnership();
-    OptimizingOwnership ownership = tableOwnership.get();
+    OptimizingOwnership ownership = checkOwnership();
     if (ownership == OptimizingOwnership.UNKNOWN) {
       throw OwnershipUnknown.INSTANCE;
     }

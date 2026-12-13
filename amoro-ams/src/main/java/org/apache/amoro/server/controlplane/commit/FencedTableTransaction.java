@@ -28,9 +28,59 @@ import org.apache.amoro.table.TableIdentifier;
 import javax.annotation.Nullable;
 
 import java.util.function.Function;
+import java.util.function.Supplier;
 
-/** Serializes state changes with shard handoff and, when needed, blocker acquisition. */
+/**
+ * Locks the optional identifier before the runtime row. Check bucket ownership before entering:
+ * shard handoff locks the bucket first. Callbacks may check local ownership and mutate child rows,
+ * but must defer JVM runtime locks to after-commit projections.
+ */
 public final class FencedTableTransaction extends PersistentBase {
+  private static final NestedSqlSession.TransactionLocal<RuntimeFence> FENCE =
+      new NestedSqlSession.TransactionLocal<>();
+  private static final ThreadLocal<PublicationGuard> PUBLICATION_GUARD = new ThreadLocal<>();
+
+  // The synchronous commit coordinator opens independent transactions around native I/O.
+  // Check before each one, including retries of an already known publication outcome.
+  public static <T> T withPublicationGuard(
+      long tableId, long shardEpoch, Runnable checkOwnership, Supplier<T> publication) {
+    PublicationGuard previous = PUBLICATION_GUARD.get();
+    PUBLICATION_GUARD.set(
+        (id, epoch) -> {
+          if (id == tableId && epoch == shardEpoch) {
+            checkOwnership.run();
+          }
+        });
+    try {
+      return publication.get();
+    } finally {
+      if (previous == null) {
+        PUBLICATION_GUARD.remove();
+      } else {
+        PUBLICATION_GUARD.set(previous);
+      }
+    }
+  }
+
+  private interface PublicationGuard {
+    void check(long tableId, long shardEpoch);
+  }
+
+  public static boolean hasRuntimeLock() {
+    return FENCE.get() != null;
+  }
+
+  /** Rejects writes through a different session, table or runtime incarnation. */
+  public static void requireFence(NestedSqlSession session, long tableId, long shardEpoch) {
+    RuntimeFence fence = FENCE.get();
+    if (fence == null
+        || fence.session != session
+        || fence.tableId != tableId
+        || fence.epoch != shardEpoch) {
+      throw new RuntimeStateConflictException(tableId, "table_runtime");
+    }
+  }
+
   public <T> T execute(long tableId, long shardEpoch, Function<NestedSqlSession, T> action) {
     return execute(tableId, shardEpoch, null, action);
   }
@@ -40,30 +90,50 @@ public final class FencedTableTransaction extends PersistentBase {
       long shardEpoch,
       @Nullable TableIdentifier identifier,
       Function<NestedSqlSession, T> action) {
+    PublicationGuard guard = PUBLICATION_GUARD.get();
+    if (guard != null && !NestedSqlSession.hasActiveSession()) {
+      guard.check(tableId, shardEpoch);
+    }
     try (NestedSqlSession session = beginSession()) {
       try {
+        if (hasRuntimeLock()) {
+          requireFence(session, tableId, shardEpoch);
+          if (identifier != null) {
+            throw new IllegalStateException("Cannot lock an identifier after the runtime row");
+          }
+          T result = action.apply(session);
+          session.commit();
+          return result;
+        }
         if (identifier != null) {
           getMapper(session, TableMetaMapper.class)
               .lockTableIdentifier(
                   identifier.getCatalog(), identifier.getDatabase(), identifier.getTableName());
         }
         TableRuntimeMapper mapper = getMapper(session, TableRuntimeMapper.class);
-        mapper.lockRuntimeRow(tableId);
-        Long actualEpoch = mapper.selectShardEpoch(tableId);
-        if (actualEpoch == null || actualEpoch != shardEpoch) {
+        if (mapper.lockTableRuntimeAtEpoch(tableId, shardEpoch) != 1) {
           throw new RuntimeStateConflictException(tableId, "table_runtime");
         }
+        FENCE.set(new RuntimeFence(session, tableId, shardEpoch));
         T result = action.apply(session);
         session.commit();
         return result;
       } catch (RuntimeException | Error failure) {
-        try {
-          session.rollback();
-        } catch (RuntimeException | Error rollbackFailure) {
-          failure.addSuppressed(rollbackFailure);
-        }
+        rollbackAfterFailure(session, failure);
         throw failure;
       }
+    }
+  }
+
+  private static final class RuntimeFence {
+    private final NestedSqlSession session;
+    private final long tableId;
+    private final long epoch;
+
+    private RuntimeFence(NestedSqlSession session, long tableId, long epoch) {
+      this.session = session;
+      this.tableId = tableId;
+      this.epoch = epoch;
     }
   }
 }

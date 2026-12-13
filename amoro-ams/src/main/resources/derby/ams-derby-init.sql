@@ -152,7 +152,7 @@ CREATE UNIQUE INDEX uniq_table_state_key ON table_runtime_state (table_id, state
 CREATE TABLE table_process (
     process_id       BIGINT NOT NULL PRIMARY KEY,
     table_id         BIGINT NOT NULL,
-    external_process_identifier         VARCHAR(256) NOT NULL,
+    external_process_identifier         VARCHAR(256) DEFAULT NULL,
     status           VARCHAR(64) NOT NULL,
     process_type     VARCHAR(64) NOT NULL,
     process_stage    VARCHAR(64) NOT NULL,
@@ -168,6 +168,8 @@ CREATE TABLE table_process (
 );
 CREATE INDEX table_process_table_idx ON table_process (table_id, create_time);
 CREATE INDEX idx_table_status ON table_process (table_id, status);
+CREATE INDEX idx_table_process_id_desc ON table_process (table_id, process_id);
+CREATE INDEX idx_table_action_class_process ON table_process (table_id, action_class, process_id);
 
 CREATE TABLE optimizing_process_state (
     process_id                BIGINT NOT NULL PRIMARY KEY,

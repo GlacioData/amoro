@@ -133,6 +133,9 @@ public class LocalExecutionEngine implements ExecuteEngine {
 
   @Override
   public ProcessStatus tryCancelTableProcess(TableProcess tableProcess, String processIdentifier) {
+    if (processIdentifier == null || processIdentifier.isEmpty()) {
+      return ProcessStatus.UNKNOWN;
+    }
     ProcessHolder p = this.processes.get(processIdentifier);
     if (p == null) {
       return ProcessStatus.UNKNOWN;

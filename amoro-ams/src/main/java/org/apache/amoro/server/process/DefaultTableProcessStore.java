@@ -23,6 +23,7 @@ import org.apache.amoro.TableRuntime;
 import org.apache.amoro.exception.AmoroRuntimeException;
 import org.apache.amoro.exception.PersistenceException;
 import org.apache.amoro.exception.RuntimeStateConflictException;
+import org.apache.amoro.process.ExternalProcessIds;
 import org.apache.amoro.process.ProcessEvent;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.TableProcessStore;
@@ -39,8 +40,10 @@ import java.util.Map;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 
-/** Default table runtime store implementation. */
+/** Versioned table process store with transaction-local projections. */
 public class DefaultTableProcessStore extends PersistentBase implements TableProcessStore {
+  public static final String FAILED_TERMINAL_STAGE = TableProcessMeta.FAILED_TERMINAL_STAGE;
+
   private static final Logger LOG = LoggerFactory.getLogger(DefaultTableProcessStore.class);
   private final Lock tableProcessLock = new ReentrantLock();
   private final TableProcessMeta meta;
@@ -155,7 +158,13 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
    */
   @Override
   public String getProcessStage() {
-    return meta.getProcessStage();
+    // Read the stage only after a concurrent snapshot publication has finished.
+    tableProcessLock.lock();
+    try {
+      return currentMeta().getProcessStage();
+    } finally {
+      tableProcessLock.unlock();
+    }
   }
 
   /**
@@ -274,6 +283,7 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
     meta.setFinishTime(committed.getFinishTime());
     meta.setProcessParameters(committed.getProcessParameters());
     meta.setSummary(committed.getSummary());
+    meta.setProcessStage(committed.getProcessStage());
     meta.setStatus(committed.getStatus());
     meta.setStateVersion(committed.getStateVersion());
   }
@@ -291,12 +301,15 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
   /**
    * Check whether the given status is terminal.
    *
+   * @param base snapshot supplying the stage and retry count
    * @param s process status
    * @return true if terminal
    */
-  protected boolean isTerminal(ProcessStatus s) {
+  private boolean isTerminal(TableProcessMeta base, ProcessStatus s) {
     return s == ProcessStatus.SUCCESS
-        || (s == ProcessStatus.FAILED && getRetryNumber() >= maxRetryTime)
+        || (s == ProcessStatus.FAILED
+            && (FAILED_TERMINAL_STAGE.equals(base.getProcessStage())
+                || base.getRetryNumber() >= maxRetryTime))
         || s == ProcessStatus.KILLED
         || s == ProcessStatus.CLOSED
         || s == ProcessStatus.CANCELED;
@@ -305,46 +318,36 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
   /**
    * Validate whether a transition is allowed under state machine rules.
    *
+   * @param base snapshot whose version will fence the write
    * @param processEvent process event
    * @param newStatus target status
    * @return true if valid transition
    */
   protected boolean validTransition(
-      org.apache.amoro.process.ProcessEvent processEvent, ProcessStatus newStatus) {
+      TableProcessMeta base, ProcessEvent processEvent, ProcessStatus newStatus) {
+    ProcessStatus current = base.getStatus();
+    if (!processEvent.acceptsTarget(newStatus) || isTerminal(base, current)) {
+      return false;
+    }
+    boolean canceling = current == ProcessStatus.CANCELING;
+    if (!canceling && (terminalRequested || highestPriority.get() > processEvent.getPriority())) {
+      return false;
+    }
+    boolean active =
+        current == ProcessStatus.PENDING
+            || current == ProcessStatus.SUBMITTED
+            || current == ProcessStatus.RUNNING;
     switch (processEvent) {
       case SUBMIT_REQUESTED:
-        return !terminalRequested
-            && (getStatus() == ProcessStatus.UNKNOWN
-                || getStatus() == ProcessStatus.PENDING
-                || getStatus() == ProcessStatus.SUBMITTED
-                || getStatus() == ProcessStatus.RUNNING);
+        return active || current == ProcessStatus.UNKNOWN;
       case COMPLETE_SUCCESS:
-        return !terminalRequested
-            && ((getStatus() == ProcessStatus.SUBMITTED
-                    || getStatus() == ProcessStatus.RUNNING
-                    || getStatus() == ProcessStatus.PENDING)
-                && newStatus == ProcessStatus.SUCCESS);
       case COMPLETE_FAILED:
-        return !terminalRequested
-            && ((getStatus() == ProcessStatus.SUBMITTED
-                    || getStatus() == ProcessStatus.RUNNING
-                    || getStatus() == ProcessStatus.PENDING)
-                && newStatus == ProcessStatus.FAILED);
+        return active || canceling;
       case CANCEL_REQUESTED:
-        return (getStatus() == ProcessStatus.UNKNOWN
-                || getStatus() == ProcessStatus.SUBMITTED
-                || getStatus() == ProcessStatus.RUNNING
-                || getStatus() == ProcessStatus.PENDING)
-            && newStatus == ProcessStatus.CANCELED;
       case KILL_REQUESTED:
-        return (getStatus() == ProcessStatus.UNKNOWN
-                || getStatus() == ProcessStatus.SUBMITTED
-                || getStatus() == ProcessStatus.RUNNING
-                || getStatus() == ProcessStatus.PENDING)
-            && newStatus == ProcessStatus.KILLED;
+        return active || canceling || current == ProcessStatus.UNKNOWN;
       case RETRY_REQUESTED:
-        return !terminalRequested
-            && (getStatus() == ProcessStatus.FAILED && newStatus == ProcessStatus.PENDING);
+        return current == ProcessStatus.FAILED;
       default:
         return false;
     }
@@ -361,6 +364,7 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
    * @param summary summary map
    * @return true if transition succeeds
    */
+  @Override
   public boolean tryTransitState(
       ProcessStatus newStatus,
       ProcessEvent processEvent,
@@ -370,72 +374,44 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
       Map<String, String> summary) {
     transitionLock.lock();
     try {
-      ProcessStatus currentStatus = getStatus();
-      if (isTerminal(currentStatus)) {
-        LOG.warn(
-            "Failed to transit status for processEvent: {} with initial status: {}, process: {} have been marked as terminal status: {}.",
-            processEvent.getName(),
-            getStatus(),
+      TableProcessMeta base = copyCurrentMetaLocked();
+      if (!validTransition(base, processEvent, newStatus)) {
+        LOG.debug(
+            "Rejected {} for process {} from {} to {}",
+            processEvent,
             getProcessId(),
-            getStatus());
-        return false;
-      }
-
-      if (highestPriority.get() >= ProcessEvent.KILL_REQUESTED.getPriority()
-          && !(processEvent == org.apache.amoro.process.ProcessEvent.CANCEL_REQUESTED
-              || processEvent == org.apache.amoro.process.ProcessEvent.KILL_REQUESTED)) {
-        LOG.warn(
-            "Failed to transit status for processEvent: {} with initial status: {}, process: {} have been marked as higher priority event.",
-            processEvent.getName(),
-            getStatus(),
-            getProcessId());
-        return false;
-      }
-
-      if (!validTransition(processEvent, newStatus)) {
-        LOG.error(
-            "Un support status transition for process: {} processEvent: {} with initial status: {} and target status: {}.",
-            getProcessId(),
-            processEvent.getName(),
-            getStatus(),
+            base.getStatus(),
             newStatus);
         return false;
       }
 
       switch (processEvent) {
         case SUBMIT_REQUESTED:
-          if (isTerminal(newStatus)) {
-            // Process completed before we could record SUBMITTED status.
-            // Save summary now — COMPLETE_SUCCESS will be rejected by validTransition.
-            begin()
-                .updateTableProcessStatus(newStatus)
-                .updateExternalProcessIdentifier(externalProcessIdentifier)
-                .updateSummary(summary)
-                .commit();
-          } else {
-            updateExternalProcessIdentifier(newStatus, externalProcessIdentifier);
+          TableProcessOperation submit = begin(base).updateTableProcessStatus(newStatus);
+          // An empty status notification must not erase the identifier of a running attempt.
+          String identifier = ExternalProcessIds.normalize(externalProcessIdentifier);
+          if (identifier != null) {
+            submit.updateExternalProcessIdentifier(identifier);
           }
+          if (isTerminal(base, newStatus)) {
+            submit.updateSummary(summary);
+          }
+          submit.commit();
           break;
         case COMPLETE_SUCCESS:
-          updateTableProcessStatus(newStatus, "", summary);
-          break;
         case COMPLETE_FAILED:
-          updateTableProcessStatus(newStatus, reason, summary);
-          break;
         case CANCEL_REQUESTED:
-          updateTableProcessStatus(newStatus, reason, summary);
-          break;
         case KILL_REQUESTED:
-          updateTableProcessStatus(newStatus, reason, summary);
+          updateTableProcessStatus(base, newStatus, reason, summary);
           break;
         case RETRY_REQUESTED:
-          updateTableProcessRetryTimes(getRetryNumber() + 1, summary);
+          updateTableProcessRetryTimes(base, summary);
           break;
         default:
           return false;
       }
       int priority = processEvent.getPriority();
-      if (priority >= ProcessEvent.KILL_REQUESTED.getPriority()) {
+      if (priority >= ProcessEvent.KILL_REQUESTED.getPriority() && isTerminal(base, newStatus)) {
         // The transaction-local status guards subsequent nested transitions. Publish the shared
         // latch only after persistence succeeds, so a rollback cannot poison future transitions.
         NestedSqlSession.registerAfterCommit(
@@ -450,114 +426,71 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
     return true;
   }
 
-  /**
-   * Update status with message and summary, then persist.
-   *
-   * @param status new status
-   * @param message fail or info message
-   * @param summary summary map
-   */
-  private void updateTableProcessStatus(ProcessStatus status, String message) {
-    updateTableProcessStatus(status, message, null);
-  }
-
-  /**
-   * Update status with message and summary, and persist them in one transaction.
-   *
-   * @param status new status
-   * @param message fail or info message
-   * @param summary terminal summary, or null when the transition does not update summary
-   */
   private void updateTableProcessStatus(
-      ProcessStatus status, String message, Map<String, String> summary) {
-    switch (status) {
-      case SUBMITTED:
-      case RUNNING:
-      case CANCELING:
-        begin().updateTableProcessStatus(status).commit();
-        break;
-      case SUCCESS:
-        begin()
-            .updateTableProcessStatus(status)
-            .updateFinishTime(System.currentTimeMillis())
-            .updateSummary(summary)
-            .commit();
-        break;
-      case CANCELED:
-      case CLOSED:
-      case KILLED:
-        begin()
-            .updateTableProcessStatus(status)
-            .updateFinishTime(System.currentTimeMillis())
-            .updateSummary(summary)
-            .commit();
-        break;
-      case FAILED:
-        begin()
-            .updateTableProcessStatus(status)
-            .updateTableProcessFailMessage(message)
-            .updateFinishTime(System.currentTimeMillis())
-            .updateSummary(summary)
-            .commit();
-        break;
-      default:
-        throw new IllegalArgumentException(
-            String.format(
-                "Unsupported process status: %s for process: %s.", status, getProcessId()));
+      TableProcessMeta base, ProcessStatus status, String message, Map<String, String> summary) {
+    ProcessOperation operation = begin(base).updateTableProcessStatus(status);
+    if (status == ProcessStatus.CANCELING) {
+      operation.updateProcessStage("canceling");
+    } else {
+      if (base.getStatus() == ProcessStatus.CANCELING) {
+        // A remote failure after cancellation cannot create another attempt, even after restart.
+        operation.updateProcessStage(
+            status == ProcessStatus.FAILED ? FAILED_TERMINAL_STAGE : "finished");
+        if (status == ProcessStatus.SUCCESS) {
+          operation.updateTableProcessFailMessage("");
+        }
+      }
+      operation.updateFinishTime(System.currentTimeMillis()).updateSummary(summary);
     }
+    if (status == ProcessStatus.FAILED || (status != ProcessStatus.SUCCESS && message != null)) {
+      operation.updateTableProcessFailMessage(message);
+    }
+    operation.commit();
   }
 
-  /**
-   * Update retry times and reset pending fields.
-   *
-   * @param retryTimes new retry times
-   */
-  private void updateTableProcessRetryTimes(int retryTimes, Map<String, String> summary) {
-    begin()
+  private void updateTableProcessRetryTimes(TableProcessMeta base, Map<String, String> summary) {
+    begin(base)
         .updateTableProcessStatus(ProcessStatus.PENDING)
-        .updateRetryNumber(retryTimes)
-        .updateExternalProcessIdentifier("")
+        .updateRetryNumber(base.getRetryNumber() + 1)
+        .updateExternalProcessIdentifier(null)
         .updateSummary(summary)
         .commit();
   }
 
-  /**
-   * Update external process identifier along with status.
-   *
-   * @param status new status
-   * @param externalProcessIdentifier identifier from engine
-   */
-  private void updateExternalProcessIdentifier(
-      ProcessStatus status, String externalProcessIdentifier) {
-    begin()
-        .updateTableProcessStatus(status)
-        .updateExternalProcessIdentifier(externalProcessIdentifier)
-        .commit();
+  /** AMS callers can persist the stage and status with the same state-version check. */
+  public interface ProcessOperation extends TableProcessOperation {
+    ProcessOperation updateProcessStage(String stage);
+
+    @Override
+    ProcessOperation updateTableProcessStatus(ProcessStatus status);
   }
 
-  /**
-   * Begin a batch update operation on process meta.
-   *
-   * @return operation builder
-   */
   @Override
-  public TableProcessOperation begin() {
-    return new TableProcessOperationImpl();
+  public ProcessOperation begin() {
+    return begin(copyCurrentMetaLocked());
   }
 
-  private class TableProcessOperationImpl implements TableProcessOperation {
+  private TableProcessMeta copyCurrentMetaLocked() {
+    tableProcessLock.lock();
+    try {
+      return currentMeta().copy();
+    } finally {
+      tableProcessLock.unlock();
+    }
+  }
+
+  private ProcessOperation begin(TableProcessMeta baseSnapshot) {
+    return new TableProcessOperationImpl(baseSnapshot);
+  }
+
+  private class TableProcessOperationImpl implements ProcessOperation {
 
     private final TableProcessMeta oldMeta;
     private final List<Runnable> operations = Lists.newArrayList();
     private boolean metaOperation = false;
 
-    public TableProcessOperationImpl() {
-      tableProcessLock.lock();
-      try {
-        this.oldMeta = currentMeta().copy();
-      } finally {
-        tableProcessLock.unlock();
-      }
+    private TableProcessOperationImpl(TableProcessMeta baseSnapshot) {
+      this.oldMeta = baseSnapshot;
     }
 
     /**
@@ -583,11 +516,21 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
      * @return this operation
      */
     @Override
-    public TableProcessOperation updateTableProcessStatus(ProcessStatus status) {
+    public ProcessOperation updateTableProcessStatus(ProcessStatus status) {
       operations.add(
           () -> {
             oldMeta.setStatus(status);
           });
+      metaOperation = true;
+      return this;
+    }
+
+    @Override
+    public ProcessOperation updateProcessStage(String stage) {
+      if (StringUtils.isBlank(stage)) {
+        throw new IllegalArgumentException("Process stage must not be blank");
+      }
+      operations.add(() -> oldMeta.setProcessStage(stage));
       metaOperation = true;
       return this;
     }

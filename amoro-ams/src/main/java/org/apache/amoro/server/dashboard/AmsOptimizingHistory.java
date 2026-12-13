@@ -81,8 +81,9 @@ class AmsOptimizingHistory extends PersistentBase {
               TableProcessMapper.class,
               mapper ->
                   includeError
-                      ? mapper.listProcessMeta(identifier.getId(), type, status)
-                      : mapper.listProcessMetaWithoutFailMessage(identifier.getId(), type, status));
+                      ? mapper.listOptimizingProcessMeta(identifier.getId(), type, status)
+                      : mapper.listOptimizingProcessMetaWithoutFailMessage(
+                          identifier.getId(), type, status));
       PageInfo<TableProcessMeta> pageInfo = new PageInfo<>(processMetaList);
       total = (int) pageInfo.getTotal();
       LOG.info(

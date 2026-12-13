@@ -64,6 +64,7 @@ import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.function.IntSupplier;
 import java.util.function.LongPredicate;
 import java.util.function.Supplier;
@@ -847,6 +848,15 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
     managedProcessId = processId;
   }
 
+  /**
+   * Updates a runtime-owned state in the caller's fenced transaction. The updater must only
+   * transform the supplied value. The committed projection is published after the row unlocks.
+   */
+  public <T> void writeManagedState(
+      NestedSqlSession session, StateKey<T> key, Function<T, T> updater) {
+    ((DefaultTableRuntimeStore) store()).writeManagedState(session, key, updater);
+  }
+
   /** Persists the legacy history projection while the controller holds the runtime row fence. */
   public void persistManagedCompletion(
       NestedSqlSession session,
@@ -877,41 +887,24 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
     } else {
       recordCompletion(optimizing, type, planTime, targetSnapshot, targetChangeSnapshot, success);
     }
-    writeManagedState(
-        session, mapper, runtimeStore, state, OPTIMIZING_STATE_KEY.serialize(optimizing));
+    runtimeStore.persistManagedState(
+        session, mapper, state, OPTIMIZING_STATE_KEY.serialize(optimizing));
     TableRuntimeState pending = mapper.getCurrentState(tableId, pendingInputKey.getKey());
     if (pending != null) {
       String empty = pendingInputKey.serialize(pendingInputKey.getDefaultValue());
       if (!Objects.equals(pending.getStateValue(), empty)) {
-        writeManagedState(session, mapper, runtimeStore, pending, empty);
+        runtimeStore.persistManagedState(session, mapper, pending, empty);
       }
     }
     TableRuntimeState owner = mapper.getCurrentState(tableId, PROCESS_ID_KEY.getKey());
     if (owner != null && Long.toString(processId).equals(owner.getStateValue())) {
-      writeManagedState(session, mapper, runtimeStore, owner, "0");
+      runtimeStore.persistManagedState(session, mapper, owner, "0");
     }
     NestedSqlSession.registerAfterCommit(
         () -> {
           invalidateCurrentAnalysisKey();
           optimizingMetrics.processComplete(type, success, planTime);
         });
-  }
-
-  private static void writeManagedState(
-      NestedSqlSession session,
-      TableRuntimeMapper mapper,
-      DefaultTableRuntimeStore store,
-      TableRuntimeState state,
-      String value) {
-    long tableId = state.getTableId();
-    String key = state.getStateKey();
-    long version = state.getStateVersion();
-    if (mapper.setStateValueIfVersion(tableId, key, version, value) != 1) {
-      throw new org.apache.amoro.exception.RuntimeStateConflictException(tableId, key);
-    }
-    state.setStateValue(value);
-    state.setStateVersion(version + 1);
-    session.afterCommitProjection(() -> store.publishCommittedState(state));
   }
 
   public long shardEpoch() {
@@ -1096,7 +1089,14 @@ public class DefaultTableRuntime extends AbstractTableRuntime implements Optimiz
                             })
                         .updateGroup(g -> newGroupName);
                 if (snapshotsChanged) {
-                  operation.updateState(OPTIMIZING_STATE_KEY, ignored -> snapshots);
+                  // A managed completion may have advanced history since the snapshot probe.
+                  operation.updateState(
+                      OPTIMIZING_STATE_KEY,
+                      latest -> {
+                        latest.setCurrentSnapshotId(snapshots.getCurrentSnapshotId());
+                        latest.setCurrentChangeSnapshotId(snapshots.getCurrentChangeSnapshotId());
+                        return latest;
+                      });
                 }
                 operation.commit();
               }

@@ -91,22 +91,27 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
   private final TableTransitions transitions;
   private final SingleFlightMailBoxScheduler mailbox;
   private final Function<DefaultTableRuntime, OptimizingOwnership> ownership;
+  private final Predicate<DefaultTableRuntime> localOwnership;
   private volatile Function<String, ExecuteEngine> engines = name -> null;
   private boolean closed;
   private OptimizingGroupCoordinator unassignedGroup;
   private final Set<OptimizingGroupCoordinator> retiringGroups = ConcurrentHashMap.newKeySet();
 
+  /** For standalone coordinators with an in-memory ownership predicate that performs no I/O. */
   public OptimizingControlPlaneRuntime(
       Configurations config,
       ProcessFactoryRouter router,
-      Predicate<DefaultTableRuntime> ownsTable,
+      Predicate<DefaultTableRuntime> localOwnership,
       TaskTimeoutReaper timeouts) {
     this(
         config,
         router,
         timeouts,
         runtime ->
-            ownsTable.test(runtime) ? OptimizingOwnership.OWNED : OptimizingOwnership.NOT_OWNED);
+            localOwnership.test(runtime)
+                ? OptimizingOwnership.OWNED
+                : OptimizingOwnership.NOT_OWNED,
+        localOwnership);
   }
 
   public OptimizingControlPlaneRuntime(
@@ -114,7 +119,18 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
       ProcessFactoryRouter router,
       TaskTimeoutReaper timeouts,
       Function<DefaultTableRuntime, OptimizingOwnership> ownership) {
+    this(config, router, timeouts, ownership, runtime -> true);
+  }
+
+  /** The local predicate runs under the runtime row lock and must perform no I/O. */
+  public OptimizingControlPlaneRuntime(
+      Configurations config,
+      ProcessFactoryRouter router,
+      TaskTimeoutReaper timeouts,
+      Function<DefaultTableRuntime, OptimizingOwnership> ownership,
+      Predicate<DefaultTableRuntime> localOwnership) {
     this.ownership = ownership;
+    this.localOwnership = localOwnership;
     this.timeouts = timeouts;
     this.commits =
         new FencedCommitCoordinator(
@@ -494,7 +510,14 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
 
   private ManagedOptimizingProcess.CommitReadiness commitReadiness(
       DefaultTableRuntime runtime, OptimizingGroupCoordinator group, FormatLifecyclePlugin plugin) {
-    if (ownership.apply(runtime) != OptimizingOwnership.OWNED) {
+    // Task completion holds the runtime row. The mailbox verifies database ownership before
+    // publication. Never call the database-backed ownership function from this callback.
+    Registration registration = tables.get(runtime.getTableIdentifier().getId());
+    if (registration == null
+        || registration.runtime != runtime
+        || registration.group != group
+        || !registration.controller.isLocallyOwned()
+        || !localOwnership.test(runtime)) {
       return ManagedOptimizingProcess.CommitReadiness.DEFER;
     }
     if (!Objects.equals(group.groupName(), runtime.getGroupName())) {

@@ -67,6 +67,9 @@ import org.apache.amoro.server.controlplane.optimizing.PlanningAdmissionCoordina
 import org.apache.amoro.server.controlplane.persistence.ActionLaneEntry;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
 import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
+import org.apache.amoro.server.controlplane.persistence.ProcessChannelResolver;
+import org.apache.amoro.server.controlplane.persistence.ProcessChannelResolver.Outcome;
+import org.apache.amoro.server.controlplane.persistence.ProcessRecoveryEvidence;
 import org.apache.amoro.server.controlplane.persistence.VersionPinStore;
 import org.apache.amoro.server.controlplane.reconcile.TableLifecycleController.OwnershipUnknown;
 import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker;
@@ -121,6 +124,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /** Seven-state lifecycle. Each durable transition publishes its envelope only after commit. */
@@ -353,13 +357,30 @@ public final class TableTransitions extends PersistentBase {
     return TableVersionStamp.of(versions, TableVersionStamp.UNKNOWN_ORDER, null);
   }
 
+  private <T> T executeOwned(TableLifecycleController table, Function<NestedSqlSession, T> action) {
+    return executeOwned(table, null, action);
+  }
+
+  private <T> T executeOwned(
+      TableLifecycleController table,
+      TableIdentifier identifier,
+      Function<NestedSqlSession, T> action) {
+    table.requireOwnership();
+    return transaction.execute(
+        table.envelope.getTableId(),
+        table.shardEpoch(),
+        identifier,
+        session -> {
+          table.requireShardOwnership();
+          return action.apply(session);
+        });
+  }
+
   boolean cancelUnmanagedProcess(TableLifecycleController table, long pid) {
     long id = table.envelope.getTableId();
-    return transaction.execute(
-        id,
-        table.shardEpoch(),
+    return executeOwned(
+        table,
         session -> {
-          table.requireOwnership();
           TableRuntimeMapper mapper = getMapper(session, TableRuntimeMapper.class);
           TableRuntimeState saved = mapper.getCurrentState(id, STATE_KEY);
           LifecycleCheckpoint current =
@@ -478,11 +499,9 @@ public final class TableTransitions extends PersistentBase {
           if (table.group != null && !table.optimizingAllowed.getAsBoolean()) {
             if (((DefaultTableRuntime) table.runtime).getOptimizingStatus()
                 != OptimizingStatus.IDLE) {
-              transaction.execute(
-                  table.envelope.getTableId(),
-                  table.shardEpoch(),
+              executeOwned(
+                  table,
                   session -> {
-                    table.requireOwnership();
                     projectManagedIdle(
                         session,
                         table.envelope.getTableId(),
@@ -612,12 +631,10 @@ public final class TableTransitions extends PersistentBase {
             : ReconcileResult.after(TransitionResult.COMPLETED, delay);
       }
       ReconcileResult result =
-          transaction.execute(
-              id,
-              table.shardEpoch(),
+          executeOwned(
+              table,
               target.id(),
               session -> {
-                table.requireOwnership();
                 if (table.group != null && !table.optimizingAllowed.getAsBoolean()) {
                   write(table, session, current.idle(false));
                   NestedSqlSession.registerAfterCommit(
@@ -738,11 +755,9 @@ public final class TableTransitions extends PersistentBase {
   private ReconcileResult parkPending(TableLifecycleController table) {
     LifecycleCheckpoint current = table.checkpoint;
     table.group.withdrawPending(table.envelope);
-    transaction.execute(
-        table.envelope.getTableId(),
-        table.shardEpoch(),
+    executeOwned(
+        table,
         session -> {
-          table.requireOwnership();
           releasePin(table, current);
           write(table, session, current.unpinnedPending());
           return null;
@@ -755,11 +770,7 @@ public final class TableTransitions extends PersistentBase {
       PlanningAdmissionCoordinator.PlannedWork work = preparePlan(table);
       if (work != null) {
         AmoroTable<?> target = table.table.get();
-        transaction.execute(
-            table.envelope.getTableId(),
-            table.shardEpoch(),
-            target.id(),
-            session -> work.publish(session, () -> true));
+        executeOwned(table, target.id(), session -> work.publish(session, () -> true));
       }
       return NEXT;
     }
@@ -784,10 +795,7 @@ public final class TableTransitions extends PersistentBase {
                 !table.retiring
                     && !table.cancelRequested(table.checkpoint.processId)
                     && table.optimizingAllowed.getAsBoolean(),
-            () -> {
-              table.requireOwnership();
-              return true;
-            },
+            table::checkPlanningOwnership,
             () -> {
               DefaultTableRuntime runtime = (DefaultTableRuntime) table.runtime;
               runtime.setLastPlanTime(System.currentTimeMillis());
@@ -905,7 +913,7 @@ public final class TableTransitions extends PersistentBase {
         retained,
         target.id(),
         (session, fence) -> {
-          table.requireOwnership();
+          table.requireShardOwnership();
           if (table.envelope.getConfigVersion() != planningConfigVersion
               || (planningConfig != null
                   && !planningConfig.equals(
@@ -1057,11 +1065,9 @@ public final class TableTransitions extends PersistentBase {
       current.analysis = null;
       table.group.releaseAnalysis(table.envelope);
     }
-    transaction.execute(
-        table.envelope.getTableId(),
-        table.shardEpoch(),
+    executeOwned(
+        table,
         session -> {
-          table.requireOwnership();
           releasePin(table, current);
           LifecycleCheckpoint next =
               retry
@@ -1149,11 +1155,9 @@ public final class TableTransitions extends PersistentBase {
         && receipt.getState() == CommitReceipt.State.EMPTY
         && receipt.getShardEpoch() < epoch
         && receipt.getProcessId() == table.checkpoint.processId) {
-      return transaction.execute(
-          tableId,
-          epoch,
+      return executeOwned(
+          table,
           session -> {
-            table.requireOwnership();
             receipts.evictCache(tableId);
             receipts.adoptEmpty(tableId, receipt.getProcessId(), epoch, System.currentTimeMillis());
             return receipts.loadOrGetReceipt(tableId);
@@ -1238,11 +1242,9 @@ public final class TableTransitions extends PersistentBase {
     long id = table.envelope.getTableId();
     long epoch = table.shardEpoch();
     CommitReceipt intent = CommitReceipt.empty(processId, epoch, token, System.currentTimeMillis());
-    transaction.execute(
-        id,
-        epoch,
+    executeOwned(
+        table,
         session -> {
-          table.requireOwnership();
           receipts.evictCache(id);
           receipts.bindRecoveryIdentity(id, intent, epoch);
           return null;
@@ -1313,6 +1315,21 @@ public final class TableTransitions extends PersistentBase {
         commitContext(target, current, table.shardEpoch(), token, state, tasks));
   }
 
+  private static CommitOutcome withCommitOwnership(
+      TableLifecycleController table, Supplier<CommitOutcome> publication) {
+    return FencedTableTransaction.withPublicationGuard(
+        table.envelope.getTableId(),
+        table.shardEpoch(),
+        () -> {
+          table.requireShardOwnership();
+          if (!table.isTableOwned()) {
+            // TerminalState would discard the coordinator's known publication before retry.
+            throw RetryCommitProbe.INSTANCE;
+          }
+        },
+        publication);
+  }
+
   private ReconcileResult commit(TableLifecycleController table) {
     LifecycleCheckpoint current = table.checkpoint;
     long id = table.envelope.getTableId();
@@ -1377,17 +1394,23 @@ public final class TableTransitions extends PersistentBase {
                 && (process.getStatus() == ProcessStatus.CANCELED
                     || process.getStatus() == ProcessStatus.CANCELING);
         outcome =
-            commits.reconcileInFlightCommit(
-                id,
-                current.processId,
-                epoch,
-                intent ->
-                    loadProbeTable(
-                        table, intent, () -> databaseCanceled || cancelRequested.getAsBoolean()),
-                probe,
-                cancelRequested,
-                (target, intent) -> loadRecoveryCommitter(table, current, process, target, intent),
-                finishProbe);
+            withCommitOwnership(
+                table,
+                () ->
+                    commits.reconcileInFlightCommit(
+                        id,
+                        current.processId,
+                        epoch,
+                        intent ->
+                            loadProbeTable(
+                                table,
+                                intent,
+                                () -> databaseCanceled || cancelRequested.getAsBoolean()),
+                        probe,
+                        cancelRequested,
+                        (target, intent) ->
+                            loadRecoveryCommitter(table, current, process, target, intent),
+                        finishProbe));
       } else {
         if (!current.requiresCommit && current.action != null && !current.recoveryReplay) {
           return finish(table, current.commitStatus, null);
@@ -1471,29 +1494,32 @@ public final class TableTransitions extends PersistentBase {
           advance(table, current.at(ControlPhase.DRAINING));
           return NEXT;
         }
-        table.requireOwnership();
         outcome =
-            commits.commit(
-                id,
-                current.processId,
-                epoch,
-                commitToken,
-                target,
-                () -> {
-                  table.requireOwnership();
-                  if (table.retiring) {
-                    return true;
-                  }
-                  ManagedOptimizingProcess active =
-                      table.group == null ? null : table.group.process(current.processId);
-                  return active != null
-                      ? active.isCancelRequested() && !active.canCommitCanceled()
-                      : !current.commitOnCancel
-                          && (current.cancelRequested || table.cancelRequested(current.processId));
-                },
-                () -> committer.get().commit(mode),
-                probe,
-                finishPublication);
+            withCommitOwnership(
+                table,
+                () ->
+                    commits.commit(
+                        id,
+                        current.processId,
+                        epoch,
+                        commitToken,
+                        target,
+                        () -> {
+                          table.requireShardOwnership();
+                          if (table.retiring) {
+                            return true;
+                          }
+                          ManagedOptimizingProcess active =
+                              table.group == null ? null : table.group.process(current.processId);
+                          return active != null
+                              ? active.isCancelRequested() && !active.canCommitCanceled()
+                              : !current.commitOnCancel
+                                  && (current.cancelRequested
+                                      || table.cancelRequested(current.processId));
+                        },
+                        () -> committer.get().commit(mode),
+                        probe,
+                        finishPublication));
       }
       outcomeCommitted = true;
     } finally {
@@ -1586,11 +1612,9 @@ public final class TableTransitions extends PersistentBase {
       boolean reconcileCommit;
       try {
         reconcileCommit =
-            transaction.execute(
-                id,
-                table.shardEpoch(),
+            executeOwned(
+                table,
                 session -> {
-                  table.requireOwnership();
                   receipts.evictCache(id);
                   CommitReceipt receipt = receipts.loadOrGetReceipt(id);
                   String token =
@@ -1667,9 +1691,8 @@ public final class TableTransitions extends PersistentBase {
     AtomicReference<String> outcomeRef = new AtomicReference<>("persistence_failed");
     AtomicReference<Boolean> succeededRef = new AtomicReference<>(false);
     try {
-      transaction.execute(
-          table.envelope.getTableId(),
-          table.shardEpoch(),
+      executeOwned(
+          table,
           session -> {
             ProcessStatus terminal = finish(table, session, status, reason);
             outcomeRef.set(terminal.name());
@@ -1699,7 +1722,7 @@ public final class TableTransitions extends PersistentBase {
       NestedSqlSession session,
       ProcessStatus status,
       String reason) {
-    table.requireOwnership();
+    table.requireShardOwnership();
     long id = table.envelope.getTableId();
     long epoch = table.shardEpoch();
     LifecycleCheckpoint current = commitCheckpointWithCancellation(table, session, id);
@@ -1845,6 +1868,9 @@ public final class TableTransitions extends PersistentBase {
           entry.getTableId(),
           entry.getShardEpoch(),
           session -> {
+            if (!ready.containsProcess(entry.getProcessId(), entry.getShardEpoch())) {
+              return false;
+            }
             int rows =
                 getMapper(session, OptimizingProcessMapper.class)
                     .scheduleTaskIfPlanned(
@@ -1939,8 +1965,20 @@ public final class TableTransitions extends PersistentBase {
   }
 
   private void recoverExternal(TableLifecycleController table, TableProcessMeta meta) {
-    // Recover by durable process ID and parameters. Resubmission requires the plugin's idempotent
-    // engine contract.
+    ProcessChannelResolver.Resolution resolution =
+        ProcessChannelResolver.resolve(
+            meta, table.runtime.getFormat(), ProcessRecoveryEvidence.none());
+    if (resolution.getOutcome() != Outcome.TRACK_EXTERNAL
+        && resolution.getOutcome() != Outcome.TRACK_CANCELING) {
+      LOG.warn(
+          "Holding external action lane for table {} process {} (engine {}, status {}, recovery {})",
+          meta.getTableId(),
+          meta.getProcessId(),
+          meta.getExecutionEngine(),
+          meta.getStatus(),
+          resolution.getOutcome());
+      return;
+    }
     TableProcessStore store =
         newExternalStore(table, meta, Action.register(meta.getProcessType()), 0);
     TableProcess process =
@@ -1951,12 +1989,7 @@ public final class TableTransitions extends PersistentBase {
                 () ->
                     new IllegalStateException(
                         "External action cannot be recovered: " + meta.getProcessId()));
-    trackExternal(
-        table,
-        process,
-        store,
-        meta.getExecutionEngine(),
-        !meta.getExternalProcessIdentifier().isEmpty());
+    trackExternal(table, process, store, meta.getExecutionEngine(), true);
   }
 
   private void startExternal(TableLifecycleController table, TableProcess process, int retries) {
@@ -2003,10 +2036,11 @@ public final class TableTransitions extends PersistentBase {
           String reason,
           Map<String, String> parameters,
           Map<String, String> summary) {
-        table.requireOwnership();
-        return transaction.execute(
-            meta.getTableId(),
-            table.shardEpoch(),
+        if (meta.getTableId() != table.envelope.getTableId()) {
+          throw new RuntimeStateConflictException(table.envelope.getTableId(), "table_process");
+        }
+        return executeOwned(
+            table,
             session ->
                 super.tryTransitState(status, event, identifier, reason, parameters, summary));
       }
@@ -2035,11 +2069,15 @@ public final class TableTransitions extends PersistentBase {
 
   public static boolean requestPlanningCancellation(TableControlEnvelope envelope, long processId) {
     long tableId = envelope.getTableId();
+    long epoch = envelope.getShardEpoch();
     return new FencedTableTransaction()
         .execute(
             tableId,
-            envelope.getShardEpoch(),
+            epoch,
             session -> {
+              if (envelope.isDetached() || envelope.getShardEpoch() != epoch) {
+                return false;
+              }
               TableRuntimeMapper mapper = getMapper(session, TableRuntimeMapper.class);
               TableRuntimeState state = mapper.getCurrentState(tableId, STATE_KEY);
               if (state == null) {
@@ -2334,11 +2372,9 @@ public final class TableTransitions extends PersistentBase {
   }
 
   private void advance(TableLifecycleController table, LifecycleCheckpoint next) {
-    transaction.execute(
-        table.envelope.getTableId(),
-        table.shardEpoch(),
+    executeOwned(
+        table,
         session -> {
-          table.requireOwnership();
           write(table, session, next);
           return null;
         });
@@ -2346,11 +2382,9 @@ public final class TableTransitions extends PersistentBase {
 
   private void advanceToCommitReconciliation(TableLifecycleController table) {
     long tableId = table.envelope.getTableId();
-    transaction.execute(
-        tableId,
-        table.shardEpoch(),
+    executeOwned(
+        table,
         session -> {
-          table.requireOwnership();
           LifecycleCheckpoint current = commitCheckpointWithCancellation(table, session, tableId);
           write(table, session, current.version, current.at(ControlPhase.RECONCILING_COMMIT));
           return null;

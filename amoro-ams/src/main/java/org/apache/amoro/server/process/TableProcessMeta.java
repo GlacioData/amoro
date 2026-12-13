@@ -19,23 +19,29 @@
 package org.apache.amoro.server.process;
 
 import org.apache.amoro.controlplane.spi.TableActionClass;
+import org.apache.amoro.process.ExternalProcessIds;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.process.TableProcessStore;
+import org.apache.amoro.server.controlplane.persistence.ProcessChannelResolver;
 import org.apache.amoro.utils.SnowflakeIdGenerator;
 
+import javax.annotation.Nullable;
+
 import java.util.HashMap;
-import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 
 public class TableProcessMeta {
+
+  public static final String FAILED_TERMINAL_STAGE = "failed_terminal";
 
   private long processId;
   private long tableId;
   private volatile String externalProcessIdentifier;
   private volatile ProcessStatus status;
   private String processType;
-  private String processStage;
+  private volatile String processStage;
   private String executionEngine;
   private volatile int retryNumber;
   private volatile long stateVersion;
@@ -147,11 +153,18 @@ public class TableProcessMeta {
     this.summary = summary;
   }
 
+  @Nullable
   public String getExternalProcessIdentifier() {
     return externalProcessIdentifier;
   }
 
-  public void setExternalProcessIdentifier(String externalProcessIdentifier) {
+  /** Preserve the raw value for legacy stores while treating blank IDs as absent on recovery. */
+  @Nullable
+  public String normalizedExternalProcessIdentifier() {
+    return ExternalProcessIds.normalize(externalProcessIdentifier);
+  }
+
+  public void setExternalProcessIdentifier(@Nullable String externalProcessIdentifier) {
     this.externalProcessIdentifier = externalProcessIdentifier;
   }
 
@@ -187,41 +200,23 @@ public class TableProcessMeta {
     this.actionClass = actionClass;
   }
 
-  /** Resolves the action class of a row written before action classes were persisted. */
+  public Optional<TableActionClass> resolveActionClassOptional() {
+    return ProcessChannelResolver.resolveActionClass(actionClass, processType);
+  }
+
+  /** For callers requiring a known action. Recovery must handle unresolved rows explicitly. */
   public TableActionClass resolveActionClass() {
-    String storedClass = actionClass;
-    if (storedClass != null) {
-      return TableActionClass.valueOf(storedClass);
-    }
-    if (processType == null) {
-      return TableActionClass.SYNC_METADATA;
-    }
-    String type = processType.toUpperCase(Locale.ROOT).replace('-', '_');
-    switch (type) {
-      case "MINOR":
-      case "MAJOR":
-      case "FULL":
-      case "REWRITE":
-        return TableActionClass.REWRITE_DATA;
-      case "EXPIRE_SNAPSHOTS":
-      case "EXPIRE_DATA":
-      case "AUTO_CREATE_TAGS":
-        return TableActionClass.EXPIRE_VERSIONS;
-      case "CLEAN_ORPHAN_FILES":
-      case "CLEAN_ORPHANS":
-      case "CLEAN_DANGLING_DELETE_FILES":
-        return TableActionClass.RECLAIM_STORAGE;
-      case "SYNC_HIVE_METADATA":
-      case "SYNC_HIVE_TABLES":
-      case "SYNC_TABLE_META":
-        return TableActionClass.SYNC_METADATA;
-      default:
-        try {
-          return TableActionClass.valueOf(type);
-        } catch (IllegalArgumentException ignored) {
-          return TableActionClass.SYNC_METADATA;
-        }
-    }
+    return resolveActionClassOptional()
+        .orElseThrow(
+            () ->
+                new IllegalArgumentException(
+                    "Unresolved action for process "
+                        + processId
+                        + " (action_class="
+                        + actionClass
+                        + ", process_type="
+                        + processType
+                        + ")"));
   }
 
   public TableProcessMeta copy() {

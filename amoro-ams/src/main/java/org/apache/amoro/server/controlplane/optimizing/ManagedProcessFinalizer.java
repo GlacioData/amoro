@@ -19,6 +19,7 @@
 package org.apache.amoro.server.controlplane.optimizing;
 
 import org.apache.amoro.controlplane.spi.CommitReceipt;
+import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.exception.RuntimeStateConflictException;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.process.ProcessStatus;
@@ -66,7 +67,10 @@ public final class ManagedProcessFinalizer extends PersistentBase {
     String reason = "Table dropped";
     for (TableProcessMeta process :
         processes.selectActiveProcesses(Collections.singletonList(tableId))) {
-      if (process.resolveActionClass().isOptimizingLane()) {
+      if (process
+          .resolveActionClassOptional()
+          .map(TableActionClass::isOptimizingLane)
+          .orElse(false)) {
         tasks.cancelUnfinishedTasksFenced(tableId, process.getProcessId(), now, reason);
         OwnerReconciler.updateProcess(session, process, ProcessStatus.CLOSED, now, reason);
       }

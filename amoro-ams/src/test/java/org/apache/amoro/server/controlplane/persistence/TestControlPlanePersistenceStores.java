@@ -24,14 +24,30 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import org.apache.amoro.ServerTableIdentifier;
+import org.apache.amoro.TableFormat;
+import org.apache.amoro.TableRuntime;
+import org.apache.amoro.controlplane.TerminalState;
 import org.apache.amoro.controlplane.spi.ActionUrgency;
 import org.apache.amoro.controlplane.spi.CommitReceipt;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.VersionPin;
 import org.apache.amoro.exception.PersistenceException;
 import org.apache.amoro.exception.RuntimeStateConflictException;
+import org.apache.amoro.maintainer.ExternalTableMetadataSnapshot;
+import org.apache.amoro.process.ProcessEvent;
 import org.apache.amoro.process.ProcessStatus;
+import org.apache.amoro.server.controlplane.commit.FencedTableTransaction;
+import org.apache.amoro.server.controlplane.dispatch.ReadyProcessRing;
+import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
+import org.apache.amoro.server.controlplane.reconcile.TableLifecycleController;
+import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
+import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker;
+import org.apache.amoro.server.controlplane.scheduler.BoundedAsyncStagePools;
 import org.apache.amoro.server.persistence.BucketShardEpochMeta;
 import org.apache.amoro.server.persistence.NestedSqlSession;
 import org.apache.amoro.server.persistence.PersistentBase;
@@ -39,10 +55,16 @@ import org.apache.amoro.server.persistence.SqlSessionFactoryProvider;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
 import org.apache.amoro.server.persistence.mapper.BucketShardEpochMapper;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
+import org.apache.amoro.server.persistence.mapper.TableMetaMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
+import org.apache.amoro.server.process.DefaultTableProcessStore;
 import org.apache.amoro.server.process.TableProcessMeta;
+import org.apache.amoro.server.table.DefaultTableRuntime;
+import org.apache.amoro.server.table.DefaultTableRuntimeStore;
 import org.apache.amoro.server.table.DerbyPersistence;
+import org.apache.amoro.server.table.ExternalTableMetadataSyncerImpl;
+import org.apache.amoro.table.StateKey;
 import org.apache.ibatis.datasource.unpooled.UnpooledDataSource;
 import org.apache.ibatis.executor.Executor;
 import org.apache.ibatis.io.Resources;
@@ -61,6 +83,8 @@ import org.apache.ibatis.session.TransactionIsolationLevel;
 import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.Reader;
 import java.io.StringReader;
@@ -78,6 +102,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -771,34 +796,508 @@ class TestControlPlanePersistenceStores {
   }
 
   @Test
-  void actionLaneCachePublishesOnlyCommittedStateAndInvalidatesAfterCasConflict() {
-    long tableId = 20_060;
-    ActionLaneStore lanes = new ActionLaneStore();
-    ActionLaneEntry rewrite = lane(1, TableActionClass.REWRITE_DATA);
-    ActionLaneEntry index = lane(2, TableActionClass.BUILD_INDEX);
-    lanes.registerLane(tableId, rewrite);
+  void cancellationChecksBucketBeforeLockingThenRejectsLocalEpochLossUnderTheLock() {
+    long id = 20_085;
+    insertRuntime(id, "own");
+    AtomicInteger bucketChecks = new AtomicInteger();
+    try (BoundedAsyncStagePools pools = new BoundedAsyncStagePools(1, 1, 1, 1, 1, 1);
+        AsyncExternalActionTracker external = new AsyncExternalActionTracker(pools)) {
+      TableTransitions transitions =
+          new TableTransitions(
+              new VersionPinStore(),
+              new ActionLaneStore(),
+              new CommitReceiptStore(),
+              new ReadyProcessRing(),
+              external,
+              pools,
+              name -> null,
+              1L);
+      TableLifecycleController controller =
+          new TableLifecycleController(
+              new TableControlEnvelope(id, (byte) 1),
+              mock(TableRuntime.class),
+              mock(FormatLifecyclePlugin.class),
+              () -> null,
+              () -> FencedTableTransaction.hasRuntimeLock() ? 1L : 0L,
+              () -> {
+                assertFalse(NestedSqlSession.hasActiveSession());
+                bucketChecks.incrementAndGet();
+                return true;
+              },
+              () -> false,
+              ignored -> {},
+              transitions);
+      assertThrows(TerminalState.class, () -> controller.cancelUnmanagedProcess(1));
+      assertEquals(1, bucketChecks.get());
+      assertFalse(FencedTableTransaction.hasRuntimeLock());
+    }
+  }
+
+  @Test
+  void stateOnlyWritesRejectStaleAndMissingRuntimesBeforeCallingTheUpdater() {
+    long id = 20_080;
+    StateKey<Long> key = StateKey.stateKey("counter").longType().defaultValue(0L);
+    DefaultTableRuntimeStore store = runtimeStore(id, key);
+    AtomicInteger updates = new AtomicInteger();
+    Function<Long, Long> updater = value -> value + updates.incrementAndGet();
+    new VersionedTableControlStore().advanceShardEpochCas(id, 0, 1, () -> {});
+    assertThrows(
+        RuntimeStateConflictException.class,
+        () -> store.begin().updateState(key, updater).commit());
+    database.write(TableRuntimeMapper.class, mapper -> mapper.deleteRuntime(id));
+    assertThrows(
+        RuntimeStateConflictException.class,
+        () -> store.begin().updateState(key.withOptimisticConcurrency(), updater).commit());
+    assertThrows(
+        RuntimeStateConflictException.class,
+        () -> store.begin().updateGroup(group -> "other").commit());
+    assertEquals(0, updates.get());
+    assertEquals(0L, store.getState(key).longValue());
+  }
+
+  @Test
+  void managedWriteReleasesRowBeforeTakingJvmLockAndCannotRegressANewerProjection()
+      throws Exception {
+    long id = 20_081;
+    StateKey<Long> key = StateKey.stateKey("counter").longType().defaultValue(0L);
+    DefaultTableRuntimeStore store = runtimeStore(id, key);
+    DefaultTableRuntime runtime = new DefaultTableRuntime(store, () -> null);
+    CountDownLatch committed = new CountDownLatch(1);
+    ExecutorService worker = Executors.newSingleThreadExecutor();
+    try {
+      FutureTask<Void> write =
+          new FutureTask<>(
+              () ->
+                  new FencedTableTransaction()
+                      .execute(
+                          id,
+                          0,
+                          session -> {
+                            runtime.writeManagedState(session, key, value -> value + 1);
+                            assertEquals(0L, store.getState(key).longValue());
+                            session.afterCommit(committed::countDown);
+                            return null;
+                          }));
+      store.synchronizedInvoke(
+          () -> {
+            worker.execute(write);
+            try {
+              assertTrue(committed.await(10, TimeUnit.SECONDS));
+              assertEquals(0L, store.getState(key).longValue());
+            } catch (InterruptedException interrupted) {
+              Thread.currentThread().interrupt();
+              throw new AssertionError(interrupted);
+            }
+            store.begin().updateState(key, value -> value + 1).commit();
+          });
+      write.get(10, TimeUnit.SECONDS);
+      assertEquals(2L, store.getState(key).longValue());
+      assertEquals(
+          "2",
+          database.read(
+              TableRuntimeMapper.class,
+              mapper -> mapper.getState(id, key.getKey()).getStateValue()));
+    } finally {
+      worker.shutdownNow();
+    }
+  }
+
+  @Test
+  void managedCasRequiresTheMatchingFenceAndRollsBackOnConflict() {
+    long id = 20_082;
+    StateKey<Long> key =
+        StateKey.stateKey("counter").longType().defaultValue(0L).withOptimisticConcurrency();
+    DefaultTableRuntimeStore store = runtimeStore(id, key);
+    DefaultTableRuntime runtime = new DefaultTableRuntime(store, () -> null);
+    FencedTableTransaction transaction = new FencedTableTransaction();
+    insertRuntime(id + 1, "alt");
+    assertThrows(
+        RuntimeStateConflictException.class,
+        () ->
+            transaction.execute(
+                id + 1,
+                0,
+                session -> {
+                  runtime.writeManagedState(session, key, value -> 99L);
+                  return null;
+                }));
+    assertThrows(
+        RuntimeStateConflictException.class,
+        () ->
+            transaction.execute(
+                id,
+                0,
+                session -> {
+                  runtime.writeManagedState(session, key, value -> 1L);
+                  runtime.writeManagedState(
+                      session,
+                      key,
+                      value -> {
+                        database.write(
+                            TableRuntimeMapper.class,
+                            mapper -> mapper.setStateValue(id, key.getKey(), "7"));
+                        return value + 1;
+                      });
+                  return null;
+                }));
+    assertEquals(0L, store.getState(key).longValue());
+    transaction.execute(
+        id,
+        0,
+        session -> {
+          runtime.writeManagedState(session, key, value -> value + 1);
+          runtime.writeManagedState(session, key, value -> value + 1);
+          assertEquals(0L, store.getState(key).longValue());
+          return null;
+        });
+    assertEquals(2L, store.getState(key).longValue());
+  }
+
+  private DefaultTableRuntimeStore runtimeStore(long id, StateKey<?> key) {
+    return new DefaultTableRuntimeStore(
+        ServerTableIdentifier.of(id, "catalog", "db", "table", TableFormat.ICEBERG),
+        insertRuntime(id, "rt"),
+        Collections.singletonList(key),
+        Collections.emptyList());
+  }
+
+  @Test
+  void fencedMetadataSyncRejectsAnotherTableAndStaleEpochAndJoinsOuterRollback() {
+    ServerTableIdentifier id =
+        ServerTableIdentifier.of("catalog", "db", "fenced", TableFormat.ICEBERG);
+    database.write(TableMetaMapper.class, mapper -> mapper.insertTable(id));
+    long tableId = id.getId();
+    insertRuntime(tableId, "sync");
+    insertRuntime(20_084, "sync");
+    ExternalTableMetadataSyncerImpl syncer = new ExternalTableMetadataSyncerImpl();
+    ExternalTableMetadataSnapshot first =
+        ExternalTableMetadataSnapshot.builder(id)
+            .tableLocation("lake/table")
+            .snapshotId("1")
+            .build();
+    ExternalTableMetadataSnapshot second =
+        ExternalTableMetadataSnapshot.builder(id)
+            .tableLocation("lake/table")
+            .snapshotId("2")
+            .build();
+    assertThrows(IllegalArgumentException.class, () -> syncer.syncFenced(20_084, 0, first));
+    assertThrows(RuntimeStateConflictException.class, () -> syncer.syncFenced(tableId, 1, first));
+    assertNull(database.read(TableMetaMapper.class, mapper -> mapper.selectTableMetaById(tableId)));
+    syncer.syncFenced(tableId, 0, first);
     assertThrows(
         PersistenceException.class,
         () ->
             database.transaction(
                 () -> {
-                  lanes.registerLane(tableId, index);
-                  assertEquals(2, lanes.loadOrGetActiveLanes(tableId).size());
+                  syncer.syncFenced(tableId, 0, second);
                   throw new PersistenceException("rollback");
                 }));
-    assertEquals(Collections.singletonList(rewrite), lanes.loadOrGetActiveLanes(tableId));
-    assertEquals(1, new ActionLaneStore().loadOrGetActiveLanes(tableId).size());
+    assertEquals(
+        "1",
+        database.read(
+            TableMetaMapper.class, mapper -> mapper.selectTableMetaById(tableId).getSnapshotId()));
+    syncer.syncFenced(tableId, 0, second);
+    assertEquals(
+        "2",
+        database.read(
+            TableMetaMapper.class, mapper -> mapper.selectTableMetaById(tableId).getSnapshotId()));
+  }
+
+  @Test
+  void submissionNormalizesIdentifiersWithoutLosingAnExistingAttempt() {
+    long pid = 31_021;
+    TableProcessMeta meta = insertProcess(pid, ProcessStatus.PENDING);
+    DefaultTableProcessStore store = new DefaultTableProcessStore(pid, null, meta, null, 1);
+    assertTrue(
+        store.tryTransitState(
+            ProcessStatus.SUBMITTED, ProcessEvent.SUBMIT_REQUESTED, "  job-2  ", null, null, null));
+    assertTrue(
+        store.tryTransitState(
+            ProcessStatus.RUNNING, ProcessEvent.SUBMIT_REQUESTED, "", null, null, null));
+    assertEquals("job-2", store.getExternalProcessIdentifier());
+    assertEquals(
+        "job-2",
+        database.read(
+            TableProcessMapper.class,
+            mapper -> mapper.getProcessMeta(pid).getExternalProcessIdentifier()));
+  }
+
+  @Test
+  void retryClearsTheExternalIdInTheVersionedMapperCall() {
+    TableProcessMeta meta =
+        TableProcessMeta.of(31_001, 21_001, "sync", "engine", Collections.emptyMap());
+    meta.setStatus(ProcessStatus.FAILED);
+    meta.setExternalProcessIdentifier("job-1");
+    meta.setStateVersion(7);
+    Map<String, String> summary = Collections.singletonMap("qids", "job-1");
+    SqlSession sql = mock(SqlSession.class);
+    TableProcessMapper mapper = mock(TableProcessMapper.class);
+    when(sql.getMapper(TableProcessMapper.class)).thenReturn(mapper);
+    when(mapper.updateProcessIfVersion(
+            meta.getTableId(),
+            meta.getProcessId(),
+            null,
+            ProcessStatus.PENDING,
+            meta.getProcessStage(),
+            1,
+            0,
+            "",
+            Collections.emptyMap(),
+            summary,
+            7))
+        .thenReturn(1);
+    DefaultTableProcessStore store =
+        new DefaultTableProcessStore(meta.getProcessId(), null, meta, null, 1) {
+          @Override
+          protected NestedSqlSession beginSession() {
+            return NestedSqlSession.openSession(() -> sql);
+          }
+        };
+    assertTrue(
+        store.tryTransitState(
+            ProcessStatus.PENDING, ProcessEvent.RETRY_REQUESTED, "job-1", null, null, summary));
+    assertNull(store.getExternalProcessIdentifier());
+    assertEquals(1, store.getRetryNumber());
+    assertEquals(8, meta.getStateVersion());
+    assertEquals(summary, store.getSummary());
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "UNKNOWN,COMPLETE_SUCCESS,SUCCESS",
+    "PENDING,COMPLETE_FAILED,FAILED",
+    "SUBMITTED,CANCEL_REQUESTED,CANCELED",
+    "RUNNING,KILL_REQUESTED,KILLED"
+  })
+  void cancelingAllowsOnlyRemoteSettlement(
+      ProcessStatus start, ProcessEvent event, ProcessStatus end) {
+    long pid = 31_010 + start.ordinal();
+    TableProcessMeta meta = insertProcess(pid, start);
+    DefaultTableProcessStore store = new DefaultTableProcessStore(pid, null, meta, null, 3);
+    assertTrue(transit(store, ProcessEvent.CANCEL_REQUESTED, ProcessStatus.CANCELING));
+    assertEquals("canceling", store.getProcessStage());
+    assertEquals("reason", store.getFailMessage());
+    assertFalse(transit(store, ProcessEvent.RETRY_REQUESTED, ProcessStatus.PENDING));
+    assertFalse(transit(store, ProcessEvent.SUBMIT_REQUESTED, ProcessStatus.RUNNING));
+    assertTrue(transit(store, event, end));
+    TableProcessMeta persisted =
+        database.read(TableProcessMapper.class, mapper -> mapper.getProcessMeta(pid));
+    assertEquals(end, persisted.getStatus());
+    assertEquals(2, persisted.getStateVersion());
+    assertEquals(end == ProcessStatus.SUCCESS ? "" : "reason", persisted.getFailMessage());
+    assertEquals(
+        end == ProcessStatus.FAILED ? "failed_terminal" : "finished", persisted.getProcessStage());
+    assertEquals(persisted.getProcessStage(), store.getProcessStage());
+    assertFalse(
+        transit(
+            new DefaultTableProcessStore(pid, null, persisted, null, 3),
+            ProcessEvent.RETRY_REQUESTED,
+            ProcessStatus.PENDING));
+  }
+
+  @Test
+  void terminalStageAndStatusShareOneCasAndRollbackTogether() {
+    long pid = 31_020;
+    TableProcessMeta meta = insertProcess(pid, ProcessStatus.RUNNING);
+    DefaultTableProcessStore store = new DefaultTableProcessStore(pid, null, meta, null, 3);
+    assertThrows(IllegalArgumentException.class, () -> store.begin().updateProcessStage(null));
+    assertThrows(IllegalArgumentException.class, () -> store.begin().updateProcessStage("  "));
+    Runnable fail =
+        () ->
+            store
+                .begin()
+                .updateProcessStage(DefaultTableProcessStore.FAILED_TERMINAL_STAGE)
+                .updateTableProcessStatus(ProcessStatus.FAILED)
+                .commit();
+    assertThrows(
+        PersistenceException.class,
+        () ->
+            database.transaction(
+                () -> {
+                  fail.run();
+                  assertEquals(ProcessStatus.FAILED, store.getStatus());
+                  assertEquals("failed_terminal", store.getProcessStage());
+                  assertEquals("running", meta.getProcessStage());
+                  assertFalse(transit(store, ProcessEvent.RETRY_REQUESTED, ProcessStatus.PENDING));
+                  throw new PersistenceException("rollback");
+                }));
+    assertEquals("running", store.getProcessStage());
+    assertEquals(ProcessStatus.RUNNING, store.getStatus());
+    DefaultTableProcessStore.ProcessOperation stale = store.begin().updateProcessStage("prepared");
+    fail.run();
+    assertThrows(RuntimeStateConflictException.class, stale::commit);
+    assertEquals(1, meta.getStateVersion());
+    assertEquals("failed_terminal", store.getProcessStage());
+    assertFalse(transit(store, ProcessEvent.RETRY_REQUESTED, ProcessStatus.PENDING));
+  }
+
+  private TableProcessMeta insertProcess(long pid, ProcessStatus status) {
+    database.write(
+        TableProcessMapper.class,
+        mapper ->
+            mapper.insertProcess(
+                21_002,
+                pid,
+                "job",
+                status,
+                "sync",
+                "running",
+                "engine",
+                0,
+                10,
+                Collections.emptyMap(),
+                Collections.emptyMap()));
+    return database.read(TableProcessMapper.class, mapper -> mapper.getProcessMeta(pid));
+  }
+
+  private static boolean transit(
+      DefaultTableProcessStore store, ProcessEvent event, ProcessStatus status) {
+    return store.tryTransitState(status, event, "job", "reason", null, null);
+  }
+
+  @Test
+  void registrationRefreshesAStaleOwnerOnItsFirstAttempt() {
+    long id = 20_090;
+    ActionLaneStore cached = new ActionLaneStore();
+    cached.registerLane(id, lane(1, TableActionClass.REWRITE_DATA));
+    new ActionLaneStore().removeLane(id, 1);
+    ActionLaneEntry next = lane(2, TableActionClass.BUILD_INDEX);
+    cached.registerLane(id, next);
+    assertSingleLane(next, cached.loadOrGetActiveLanes(id));
+    assertSingleLane(next, new ActionLaneStore().loadOrGetActiveLanes(id));
+  }
+
+  @Test
+  void replacementRefreshesAStaleEmptyCacheOnItsFirstAttempt() {
+    long id = 20_091;
+    ActionLaneStore cached = new ActionLaneStore();
+    assertTrue(cached.loadOrGetActiveLanes(id).isEmpty());
+    new ActionLaneStore().registerLane(id, lane(1, TableActionClass.REWRITE_DATA));
+    ActionLaneEntry next = lane(2, TableActionClass.BUILD_INDEX);
+    cached.replaceLaneProcessId(id, 1, next, null);
+    assertSingleLane(next, cached.loadOrGetActiveLanes(id));
+    assertSingleLane(next, new ActionLaneStore().loadOrGetActiveLanes(id));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"20092,true", "20093,false"})
+  void rejectedLaneMutationEvictsTheCachedOwner(long id, boolean replace) {
+    insertRuntime(id, "lane");
+    ActionLaneStore cached = new ActionLaneStore();
+    ActionLaneEntry owner = lane(1, TableActionClass.REWRITE_DATA);
+    ActionLaneEntry other = lane(2, TableActionClass.BUILD_INDEX);
+    cached.registerLane(id, owner, 0L);
+    assertThrows(
+        RuntimeStateConflictException.class,
+        () -> {
+          if (replace) {
+            cached.replaceLaneProcessId(id, 2, other, 0L);
+          } else {
+            cached.registerLane(id, other, 0L);
+          }
+        });
+    ActionLaneStore writer = new ActionLaneStore();
+    assertSingleLane(owner, writer.loadOrGetActiveLanes(id));
+    writer.replaceLaneProcessId(id, 1, other, 0L);
+    assertSingleLane(other, cached.loadOrGetActiveLanes(id));
+  }
+
+  @Test
+  void actionLaneCachePublishesOnlyCommittedStateAndInvalidatesAfterCasConflict() {
+    long tableId = 20_060;
+    insertRuntime(tableId, "lane");
+    ActionLaneStore lanes = new ActionLaneStore();
+    ActionLaneEntry rewrite = lane(1, TableActionClass.REWRITE_DATA);
+    ActionLaneEntry index = lane(2, TableActionClass.BUILD_INDEX);
+    lanes.registerLane(tableId, rewrite);
+    assertThrows(RuntimeStateConflictException.class, () -> lanes.registerLane(tableId, index));
+    assertThrows(RuntimeStateConflictException.class, () -> lanes.registerLane(tableId, index, 0L));
+    assertThrows(
+        RuntimeStateConflictException.class,
+        () -> lanes.replaceLaneProcessId(tableId, 2, index, 0L));
+    assertThrows(
+        RuntimeStateConflictException.class,
+        () -> lanes.replaceLaneProcessId(tableId, 1, index, 1L));
+    assertSingleLane(rewrite, new ActionLaneStore().loadOrGetActiveLanes(tableId));
+    assertThrows(
+        PersistenceException.class,
+        () ->
+            new FencedTableTransaction()
+                .execute(
+                    tableId,
+                    0,
+                    session -> {
+                      lanes.replaceLaneProcessId(tableId, 1, index, 0L);
+                      assertSingleLane(index, lanes.loadOrGetActiveLanes(tableId));
+                      throw new PersistenceException("rollback");
+                    }));
+    assertSingleLane(rewrite, lanes.loadOrGetActiveLanes(tableId));
+    assertSingleLane(rewrite, new ActionLaneStore().loadOrGetActiveLanes(tableId));
 
     ActionLaneStore other = new ActionLaneStore();
-    other.registerLane(tableId, index);
+    new FencedTableTransaction()
+        .execute(
+            tableId,
+            0,
+            session -> {
+              other.replaceLaneProcessId(tableId, 1, index, 0L);
+              assertSingleLane(index, other.loadOrGetActiveLanes(tableId));
+              assertSingleLane(rewrite, lanes.loadOrGetActiveLanes(tableId));
+              return null;
+            });
     assertThrows(RuntimeStateConflictException.class, () -> lanes.removeLane(tableId, 1));
-    assertEquals(2, lanes.loadOrGetActiveLanes(tableId).size());
+    assertSingleLane(index, lanes.loadOrGetActiveLanes(tableId));
     lanes.removeLane(tableId, 1);
     lanes.evictCache(tableId);
-    List<ActionLaneEntry> active = lanes.loadOrGetActiveLanes(tableId);
-    assertEquals(1, active.size());
-    assertEquals(TableActionClass.BUILD_INDEX, active.get(0).getActionClass());
-    assertEquals("test-engine", active.get(0).getExecutionEngine());
+    assertSingleLane(index, lanes.loadOrGetActiveLanes(tableId));
+    lanes.removeLane(tableId, 2);
+    assertThrows(
+        RuntimeStateConflictException.class,
+        () -> lanes.replaceLaneProcessId(tableId, 2, rewrite, 0L));
+    assertTrue(new ActionLaneStore().loadOrGetActiveLanes(tableId).isEmpty());
+  }
+
+  @Test
+  void sameOwnerReplacesEveryFieldAndLegacyMultipleOwnersCannotBeSwapped() throws Exception {
+    long tableId = 20_061;
+    ActionLaneStore lanes = new ActionLaneStore();
+    ActionLaneEntry original = lane(1, TableActionClass.REWRITE_DATA);
+    ActionLaneEntry updated =
+        new ActionLaneEntry(
+            1,
+            TableActionClass.BUILD_INDEX,
+            "build",
+            ActionUrgency.INDEX,
+            "spark",
+            "partition",
+            123);
+    lanes.registerLane(tableId, original);
+    lanes.registerLane(tableId, updated);
+    lanes.registerLane(tableId, updated);
+    assertSingleLane(updated, new ActionLaneStore().loadOrGetActiveLanes(tableId));
+
+    long legacy = 20_062;
+    ActionLaneEntry second = lane(2, TableActionClass.BUILD_INDEX);
+    seed(
+        legacy,
+        ActionLaneStore.STATE_KEY,
+        VersionedRuntimeStateStore.JSON.writeValueAsString(Arrays.asList(original, second)));
+    assertThrows(RuntimeStateConflictException.class, () -> lanes.registerLane(legacy, updated));
+    assertThrows(
+        RuntimeStateConflictException.class,
+        () -> lanes.replaceLaneProcessId(legacy, 1, second, null));
+  }
+
+  private static void assertSingleLane(ActionLaneEntry expected, List<ActionLaneEntry> lanes) {
+    assertEquals(1, lanes.size());
+    ActionLaneEntry actual = lanes.get(0);
+    assertEquals(expected.getProcessId(), actual.getProcessId());
+    assertEquals(expected.getActionClass(), actual.getActionClass());
+    assertEquals(expected.getActionName(), actual.getActionName());
+    assertEquals(expected.getUrgency(), actual.getUrgency());
+    assertEquals(expected.getExecutionEngine(), actual.getExecutionEngine());
+    assertEquals(expected.getScopeKey(), actual.getScopeKey());
+    assertEquals(expected.getCreatedAt(), actual.getCreatedAt());
   }
 
   private static ActionLaneEntry lane(long processId, TableActionClass actionClass) {
