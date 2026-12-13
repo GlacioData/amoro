@@ -74,7 +74,9 @@ erDiagram
 | 7 | `localStartedAtMs` | `long` | `0` | 本地维护真实开始执行时间（**C-02 / R-14**，结合安全窗口与最大 I/O 边界校验） |
 | 8 | `localLeaseObservedExpiryMs` | `long` | `0` | 启动/续约时观测到的旧主 HA 租约截止时间证据（DB HA / ZK HA 统一抽象） |
 | 9 | `localGracefulReleased` | `boolean` | `false` | 旧主在两阶段迁移排空或优雅停机确认工作线程**真实退出**后于原 epoch 写入 `true`（**C-01**） |
-| 10 | `legacyRecoveryBarrierActive` | `boolean` | `false` | 存在未终结历史并发外部过程时为 `true`（**C-12 / C-13 / R-14**：仅存布尔屏障标记，具体遗留 PID 列表每次从 `table_process` 分页重建，彻底消除 checkpoint JSON 平方级重写与无界增长！） |
+| 10 | `legacyRecoveryBarrierActive` | `boolean` | `false` | 存在未终结历史并发外部过程时为 `true`（**C-12 / C-13 / R-14**：仅存布尔屏障标记，具体遗留 PID 列表每次从 `table_process` 按 `(table_id, process_id)` 游标分页重建，彻底消除 checkpoint JSON 平方级重写与无界增长！） |
+
+> **复用既有受约束字段（F23）**：单活跃 owner 路径下，`LifecycleCheckpoint.cancelRequested`（`boolean`，默认 `false`，继承自 `009`）用于持久化单表当前活跃动作的取消意图（与对应过程行围栏同步）；在 `legacyRecoveryBarrierActive == true` 的多遗留并发 PID 屏障下，各遗留过程通过各自 `table_process` 行的持久化取消状态（`status = CANCELING` + `table_process.state_version` CAS）独立记录取消意图，确保仅取消 PID A 时 PID B 在 AMS 重启后仍继续正常运行。
 
 > **三类资源预算门禁（R-14）**：
 > 1. **常驻堆内存**：`TableControlEnvelope` 维持 `≤ 384 B/表`（仅新增 1 字节 `activeExecutionMode`），并在 `PR7` 独立度量含 `TableLifecycleController` + `LifecycleCheckpoint` 的完整常驻堆开销；
@@ -84,9 +86,22 @@ erDiagram
 ### 2.3 `ActionLaneEntry`（严格对齐既有 7 字段持久化结构，`ActionLaneEntry.java:40–58`）
 
 保留既有 7 字段不可变结构：`(processId, actionClass, actionName, urgency, executionEngine, scopeKey, createdAt)`，并在 `ActionLaneStore` 持久层边界补齐硬不变式：
-- **单表唯一所有权硬约束（C-06 / FR-002）**：`ActionLaneStore.acquire(session, tableId, entry)` 若发现已存在不同 `processId` 的活跃条目，直接抛冲突拒绝（绝不依赖内存仲裁单点防守）；
+- **单表唯一所有权硬约束（C-06 / FR-002）**：`ActionLaneStore.registerLane(tableId, entry, expectedShardEpoch)`（含单参重载）若发现已存在不同 `processId` 的活跃条目，直接抛 `RuntimeStateConflictException` 拒绝（同 `processId` 允许幂等更新，绝不依赖内存仲裁单点防守）；
 - **规划 ID 替换原子迁移**：规划发布由临时 PID 切换为最终 PID 时，在同一 `FencedTableTransaction` 内原子迁移 `ActionLaneEntry`、`VersionPin`、`LifecycleCheckpoint` 与 `table_process`；
 - **执行通道标记**：`executionEngine` 在 `OPTIMIZER_TASKS` 下为 `"AMORO"`，在 `LOCAL_AMS_MAINTENANCE` 下为 `"LOCAL_AMS"`，在 `EXTERNAL_ASYNC_ENGINE` 下为具体外部引擎名（如 `"sl-spark-http"`），确保无 checkpoint 恢复时（`TableTransitions.java:317–323`）可 100% 精确识别三通道（C-15）。
+
+### 2.4 `table_process` 过程记录受约束持久化字段规范（F10 / F13 / F16 / F17 / F26）
+
+| 字段 | 类型 / 约束 | 语义与不变式 |
+| :--- | :--- | :--- |
+| `table_process.external_process_identifier` | `@Nullable VARCHAR`（Derby `DEFAULT NULL`） | 经 `ExternalProcessIds.normalize(...)` 归一化（空串/空白转为 `null`）；重试清空时写 `NULL` 而非空串 `""` |
+| `table_process.status` | `PENDING / SUBMITTED / RUNNING / CANCELING / UNKNOWN / SUCCESS / FAILED / KILLED / CLOSED / CANCELED` | 非终态恢复扫描覆盖全部 5 态：`PENDING` / `SUBMITTED` / `RUNNING` / `CANCELING` / `UNKNOWN` |
+| `table_process.process_stage` | `VARCHAR NOT NULL`（严格保持三库既有 `NOT NULL` 约束，取值含 `prepared`、`running`、`canceling`、`finished`、`failed_terminal` 等，禁止写 `NULL`） | `failed_terminal` 表示永久失败终结（即使 `retry_number < maxRetryCount` 亦视为终态，内存 `isTerminal()`、启动恢复与 GC 口径 100% 一致） |
+| `table_process.retry_number` | `INT >= 0`（初始 `0`） | 区分创建下一次尝试 `canCreateNextAttempt (retryNumber < maxRetryCount)` 与派发当前 `PREPARED` 尝试 `canDispatchPreparedAttempt (retryNumber <= maxRetryCount)`，保障 `maxRetryCount == 0` 首发成功与最后一次重试可派发 |
+| `table_process.state_version` | `BIGINT >= 0`（单调 CAS 版本） | 每次过程状态迁移、重试轮换、取消意图写入与终态结算均在围栏事务内校验 `state_version` 防止并发覆盖 |
+| `table_process.process_parameters` | 不可变 JSON `Map<String, String>` | **010 唯一权威冻结载荷**：首次 `PREPARED` 围栏事务固化业务参数（如已转义 `hql`、`older_than`、`clean-orphans-trigger-time`）及完成水位回写指令（`cleanupTimestampField`、`cleanupTimestampOverrideMillis`），跨重试、跨重启及禁用插件纯追踪代理均直接从此字段读取，严禁按当前配置重算；仅对 `009` 存量历史记录按只读兼容规则回退读取 `summary["clean-orphans-trigger-time"]`（F17） |
+| `table_process.summary` | JSON `Map<String, String>` | 仅当当前尝试 `external_process_identifier` 非空时追加归档至 `summary["qids"]`；保留过程执行摘要 |
+| `table_process.action_class` / `table_process.process_type` / `table_process.execution_engine` | 便携分类与通道标识 | Java `ProcessChannelResolver` 与三库 SQL 严格同口径；未知历史类型在解析器输出对象表达为 `UNRESOLVED`（不扩张业务枚举 `TableActionClass`） |
 
 ---
 
@@ -105,7 +120,7 @@ erDiagram
 | `EXECUTING` | `LOCAL_AMS_MAINTENANCE` | **是** | N/A | **严禁变更** | 中断本地线程并等待 `finally` 真实退出，收敛后放槽 |
 | `EXECUTING` | `EXTERNAL_ASYNC_ENGINE` | **是** | N/A | **严禁变更** | 若 `PREPARED`（未发）直转 `CANCELED`；若 `DISPATCHING` 转 `UNKNOWN_SUBMIT_HOLD`；若 `TRACKING` 调 `tryCancelTableProcess` → `CANCELING` 持续轮询至远端终态 |
 | `COMMITTING` / `RECONCILING_COMMIT` | `OPTIMIZER_TASKS` | **是** | `COMMITTING (400)` | **严禁变更** | 沿用 `FencedCommitCoordinator` 探针与栅栏收敛 |
-| `DRAINING` | 排空 / 安全窗口等待 | **是** | 沿用既有优化排空投影 | **严禁变更** | 排空或安全窗口满足后落终态并放槽 |
+| `DRAINING` | 排空 / 安全窗口等待 | **是** | 沿用既有优化排空投影 | **严禁变更** | 严格按 §4.1 安全释放公式 `verifiedWorkerExit ∨ verifiedProcessDeath ∨ (ownerLiveness == EXPIRED ∧ safetyWindowElapsed ∧ boundedStorageIOProven)` 满足后方落终态并放槽（未满足安全停止证据前持续持槽告警，F08） |
 
 ### 3.2 单表公平仲裁与两阶段资源预留流（C-05 / C-06 / C-07 / C-08 / R-12 闭合版）
 
@@ -170,14 +185,15 @@ Step 4 [规划与发布（ActionArbiter.publishOwnedPlan）]:
 
 | `remoteSubmitState` / DB `status` | 规范化 `externalId` | 引擎能力 / 探针 / 远端事件 | 控制面动作 | 槽位策略 |
 | :--- | :---: | :--- | :--- | :---: |
-| `PREPARED` / `PENDING`（**尚未发送**） | `null` | 池预留拒绝 / 收到取消 / 校验失败 | 未发往远端：取消直转 `CANCELED`；预留拒绝释放并退避；参数错误转 `FAILED(failed_terminal)` | 安全释放 |
-| `DISPATCHING` / `PENDING`（**发送窗口**） | `null` | `RemoteSubmitRejectedBeforeDispatchException` | 确定未发送：在围栏事务内校验 `retryAllowed = !cancelRequested && actionEnabled && !tableDropping && retryNumber < maxRetryCount`（无需归档 `qid`）；若 `cancelRequested` 则直转 `CANCELED`；允许重试则 `retryNumber+1` 转 `PREPARED`；否则标 `FAILED(failed_terminal)` | 终结/耗尽后释放 |
+| `PREPARED` / `PENDING`（**尚未发送**） | `null` | 池预留拒绝 / 收到取消 / 前置校验失败 | 未发往远端：取消直转 `CANCELED`；预留拒绝释放并退避；参数错误转 `FAILED(failed_terminal)` | 终结或退避释放 |
+| `PREPARED` / `PENDING`（**派发准入**） | `null` | `canDispatchPreparedAttempt == true`（`!cancelRequested && actionEnabled && !tableDropping && retryNumber <= maxRetryCount`） | 围栏校验通过（保障 `maxRetryCount == 0` 首次提交及最后一次已创建重试均可派发），推进至 `DISPATCHING` 发起远端提交（F10） | **继续持槽** |
+| `DISPATCHING` / `PENDING`（**发送窗口**） | `null` | `RemoteSubmitRejectedBeforeDispatchException` | 确定未发送：在围栏事务内校验 `canCreateNextAttempt = !cancelRequested && actionEnabled && !tableDropping && retryNumber < maxRetryCount`（无需归档 `qid`）；若 `cancelRequested` 则直转 `CANCELED`；允许重试则 `retryNumber+1` 转 `PREPARED`；否则标 `FAILED(failed_terminal)` | 终结/耗尽后释放 |
 | `DISPATCHING` / `PENDING` | `null` | 网络超时/崩溃 + `probeSubmitIntent` 返回 `FOUND(extId)` | 围栏写 `externalId`、`SUBMITTED`；若 `cancelRequested` 则持久化标识并继续取消追踪，否则转 `TRACKING` | 继续持槽 |
-| `DISPATCHING` / `PENDING` | `null` | 网络超时/崩溃 + `DEFINITELY_NOT_SUBMITTED` | 确认未提交：校验 `retryAllowed`；若 `cancelRequested` 直转 `CANCELED`；否则原子重试或标 `FAILED(failed_terminal)` | 终结后释放 |
-| `DISPATCHING` / `PENDING` | `null` | `IDEMPOTENT_SUBMIT` 且 `retryAllowed`（严禁 `cancelRequested` 时重提！） | 使用**原尝试 `submitIntentKey`** 安全幂等重提 | 继续持槽 |
+| `DISPATCHING` / `PENDING` | `null` | 网络超时/崩溃 + `DEFINITELY_NOT_SUBMITTED` | 确认未提交：校验 `canCreateNextAttempt`；若 `cancelRequested` 直转 `CANCELED`；否则原子重试或标 `FAILED(failed_terminal)` | 终结后释放 |
+| `DISPATCHING` / `PENDING` | `null` | `IDEMPOTENT_SUBMIT` 且 `canDispatchPreparedAttempt`（严禁 `cancelRequested` 时重提！） | 使用**原尝试 `submitIntentKey`** 安全幂等重提 | 继续持槽 |
 | `DISPATCHING` / `PENDING` | `null` | `NONE`（如 `HttpRemoteSparkStandAloneSubmit`）或探针返回 `UNKNOWN` | 进入 **`UNKNOWN_SUBMIT_HOLD`**，递增 `ams_lifecycle_remote_unknown_processes` 告警，严禁盲目重提 | **保守持槽** |
 | `TRACKING` / `SUBMITTED` / `RUNNING` | 非空 | 远端 `SUCCESS` | 单一围栏事务原子写 `SUCCESS` + 冻结水位回写 `TableCleanupState` + 释 Lane | 释放槽位 |
-| `TRACKING` / `SUBMITTED` / `RUNNING` | 非空 | 远端 `FAILED` | 单一围栏事务内重读校验 `retryAllowed = !cancelRequested && actionEnabled && !tableDropping && retryNumber < maxRetryCount`：**若 `cancelRequested` 登记真实终态并严禁新建尝试**；否则仅当 `externalId` 非空时归档 `qid` 至 `summary["qids"]`、`retryNumber+1`、轮换 `submitIntentKey`、清 `externalId` 转 `PREPARED`（不满足重试条件则标 `FAILED(failed_terminal)` 释槽，B-05） | 终结/耗尽后释放 |
+| `TRACKING` / `SUBMITTED` / `RUNNING` | 非空 | 远端 `FAILED` | 单一围栏事务内重读校验 `canCreateNextAttempt = !cancelRequested && actionEnabled && !tableDropping && retryNumber < maxRetryCount`：**若 `cancelRequested` 登记真实终态并严禁新建尝试**；否则仅当 `externalId` 非空时归档 `qid` 至 `summary["qids"]`、`retryNumber+1`、轮换 `submitIntentKey`、清 `externalId = NULL` 转 `PREPARED`（不满足重试条件则标 `FAILED(failed_terminal)` 释槽，B-05 / F10） | 终结/耗尽后释放 |
 | `TRACKING` / `SUBMITTED` / `RUNNING` | 非空 | 收到取消 -> `tryCancelTableProcess` 返回 `CANCELING` | 围栏置 `status = CANCELING`、`remoteSubmitState = CANCELING`，**持续轮询 `getStatusInfo`** 直至远端返回 `KILLED`/`CANCELED`/`SUCCESS`/`FAILED` | **终态后释放** |
 | `TRACKING` / `CANCELING` | 非空 | 连续 `UNKNOWN` 超宽限期 | 转保守持槽保护 + 告警（缺远端终态证据绝不强行 `FAILED` 放槽） | **保守持槽** |
 
@@ -187,7 +203,7 @@ Step 4 [规划与发布（ActionArbiter.publishOwnedPlan）]:
 
 ### 5.1 统一恢复合并规则与 `ProcessChannelResolver` 规范口径
 
-每次启动挂载或分片接管，**无条件**批量分页加载 `selectNonTerminalProcesses(tableIds)`（`PENDING`/`SUBMITTED`/`RUNNING`/`CANCELING`），并与 `table_lifecycle`、`ActionLane`、`VersionPin`、`CommitReceipt` 合并：
+每次启动挂载或分片接管，**无条件**按 `(table_id, process_id)` 游标与显式批量上限分页拉取 `selectNonTerminalProcesses(tableIds, afterTableId, afterProcessId, limit)`（覆盖全部 5 个非终态：`PENDING`/`SUBMITTED`/`RUNNING`/`CANCELING`/`UNKNOWN`），并与 `table_lifecycle`、`ActionLane`、`VersionPin`、`CommitReceipt` 合并（`ProcessChannelResolver` 接收独立的不可变 `ProcessRecoveryEvidence` 输入，先判定匹配当前 PID/当前尝试的新版发送阶段证据 `PREPARED`/`DISPATCHING`，再回退至无证据旧版保守保护规则）：
 1. **外部标识归一化**：`ExternalProcessIds.normalize(raw)` 统一把 `null`/空串/空白转为 `null`。
 2. **统一动作分类（Java 与三库 SQL 同口径，兼容 Derby 10.14 无 `REPLACE()`，B-08）**：
    - `REWRITE_DATA`：`action_class = 'REWRITE_DATA'` 或 `action_class IS NULL && UPPER(process_type) IN ('MINOR','MAJOR','FULL','REWRITE','REWRITE_DATA','REWRITE-DATA')`
@@ -195,16 +211,17 @@ Step 4 [规划与发布（ActionArbiter.publishOwnedPlan）]:
    - `EXPIRE_VERSIONS`：`action_class = 'EXPIRE_VERSIONS'` 或 `action_class IS NULL && UPPER(process_type) IN ('EXPIRE_SNAPSHOTS','EXPIRE-SNAPSHOTS','EXPIRE_DATA','EXPIRE-DATA','AUTO_CREATE_TAGS','AUTO-CREATE-TAGS','PRUNE_VERSIONS','PRUNE-VERSIONS')`
    - `RECLAIM_STORAGE`：`action_class = 'RECLAIM_STORAGE'` 或 `action_class IS NULL && UPPER(process_type) IN ('CLEAN_ORPHAN_FILES','CLEAN-ORPHAN-FILES','CLEAN_ORPHANS','CLEAN-ORPHANS','CLEAN_DANGLING_DELETE_FILES','CLEAN-DANGLING-DELETE-FILES','RECLAIM_STORAGE','RECLAIM-STORAGE')`
    - `SYNC_METADATA`：`action_class = 'SYNC_METADATA'` 或 `action_class IS NULL && UPPER(process_type) IN ('SYNC_HIVE_METADATA','SYNC-HIVE-METADATA','SYNC_HIVE_TABLES','SYNC-HIVE-TABLES','SYNC_TABLE_META','SYNC-TABLE-META')`
-   - 其余无法识别类型 -> 返回显式 **`UNRESOLVED`**（保守持槽并告警，严禁静默映射 `SYNC_METADATA`！）。
-3. **旧版执行通道独立判定表（`ProcessChannelResolver`，B-06）**：
+   - 其余无法识别类型 -> 在解析器返回结果对象上标记显式 **`UNRESOLVED`**（不扩张业务枚举 `TableActionClass`，保守持槽并告警，严禁静默映射 `SYNC_METADATA`！）。
+3. **旧版与新版执行通道独立判定表（`ProcessChannelResolver`，B-06 / F10 / F13）**：
 
-   | 持久化证据 (`execution_engine` / `externalId` / 发送阶段证据) | 解析通道与恢复策略 |
+   | 持久化证据 (`execution_engine` / `externalId` / 匹配当前 PID 的发送阶段证据) | 解析通道与恢复策略 |
    | :--- | :--- |
    | `execution_engine = 'AMORO'` | `OPTIMIZER_TASKS`：交分布式优化或对应分布式动作恢复 |
    | `execution_engine IN ('local', 'LOCAL_AMS')` | `LOCAL_AMS_MAINTENANCE`：旧版 `LocalExecutionEngine`（`"local"`）UUID 仅关联旧 JVM 内存，按 §4.1 可验证退出/重启/安全窗口证据收敛终结，绝不送入远程追踪或 `OptimizingType.valueOf` |
    | 已知外部引擎（如 `'sl-spark-http'`）且规范化 `externalId != null` | `EXTERNAL_ASYNC_ENGINE`：直接接管异步轮询追踪（或继续 `CANCELING` 追踪） |
-   | 已知外部引擎、缺失 `externalId` 且**无新版持久化 `PREPARED` 发送阶段证据**（含历史无 `submitIntentKey` 记录） | `EXTERNAL_ASYNC_ENGINE` -> **`UNKNOWN_SUBMIT_HOLD`** 保守持槽并告警，严禁仅凭旧版空串 `""` 误判为未发送或进入新建提交路径 |
-   | 已知外部引擎、缺失 `externalId` 且存在新版持久化 `remoteSubmitState = PREPARED` 证据 | `EXTERNAL_ASYNC_ENGINE` -> 按 `retryAllowed` 决定取消终结或进入提交 |
+   | 已知外部引擎、缺失 `externalId` 且存在匹配当前 PID/尝试的新版 `remoteSubmitState = PREPARED` 证据 | `EXTERNAL_ASYNC_ENGINE` -> 按 `canDispatchPreparedAttempt` 决定取消终结或进入提交 |
+   | 已知外部引擎、缺失 `externalId` 且存在匹配当前 PID/尝试的新版 `remoteSubmitState = DISPATCHING` 证据 | `EXTERNAL_ASYNC_ENGINE` -> 按 §4.2 `DISPATCHING` 矩阵执行 `probeSubmitIntent` / 幂等恢复（禁止在 `cancelRequested` 时重提），无法证明则进 `UNKNOWN_SUBMIT_HOLD` |
+   | 已知外部引擎、缺失 `externalId` 且**无匹配当前 PID 的新版发送阶段证据**（含历史无 `submitIntentKey` 记录） | `EXTERNAL_ASYNC_ENGINE` -> **`UNKNOWN_SUBMIT_HOLD`** 保守持槽并告警，严禁仅凭旧版空串 `""` 误判为未发送或进入新建提交路径 |
    | `execution_engine` 为空/缺失 | 仅在历史动作与表格式能唯一确定通道时推导，否则返回显式 **`UNRESOLVED`** 保守保护并告警 |
 
 4. **并行遗留恢复屏障（C-13）**：若表上同时存在多条历史非终态外部过程（即使 `table_lifecycle` 为 `IDLE` 或缺失），置 `legacyRecoveryBarrierActive = true` 阻塞全部新动作提交，同时按 PID 并行轮询所有具备有效 `externalId` 的过程（支持独立每 PID 取消），直至全部历史过程终结后自动解除屏障；未决分布式 `CommitReceipt` 保持最高恢复优先级。

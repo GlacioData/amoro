@@ -46,7 +46,7 @@
     public PinExclusionCapability getPinCapability();  // never null; default NONE
   }
   ```
-  - **规划一致性契约**：`FormatLifecyclePlugin.plan(ActionPlanContext)` 必须遵守本次准入对应的 `ExecutionRequirement`；若表状态漂移导致所需通道或引擎发生变化，必须返回 `TableActionPlan.replanRequired(...)` 释放当前准入并重回仲裁。
+  - **规划传递与一致性契约（F03）**：`ActionPlanContext` 携带本次已准入的 `@Nullable ExecutionRequirement`（`TableActionEvaluation.confirmDemand()` 同步透传原 `ExecutionRequirement`，保留旧 `necessary(...)` 兼容重载以防中间 PR 断编译）；`FormatLifecyclePlugin.plan(ActionPlanContext)` 必须遵守本次准入对应的 `ExecutionRequirement`；若表状态漂移导致所需通道、引擎、能力或 Pin 能力发生变化，必须复用既有 `TableActionPlan.replanRequired(...)` 释放当前预留、Lane 与 Pin 并重回仲裁。
 
 ### 1.2 `LocalMaintenanceSpec` 与受限本地执行上下文（R-02 / R-09 / C-16）
 ```java
@@ -106,6 +106,7 @@ public interface LocalActionExecutionContext {
 ### 1.3 `FormatLifecyclePlugin` 与 `TableRuntimeFactory` 契约演进
 - **`FormatLifecyclePlugin`**（`org.apache.amoro.controlplane.spi.FormatLifecyclePlugin`）：
   - `S010-PR1` 新增向后兼容默认方法：
+    - `default void validateProperties(Map<String, String> properties) {}`（无副作用预校验契约，供 `FormatLifecyclePluginManager` 在调用任何插件 `open()` 前执行全量格式专属 YAML 校验，避免 AMS 硬编码格式规则，F20）
     - `default boolean isOptimizingEnabled(TableFormat format)`（默认 `supportedActionClasses(format).stream().anyMatch(TableActionClass::isOptimizingLane)`）
     - `default List<StateKey<?>> requiredStates(TableFormat format)`（默认空列表，**仅用于真正新增的插件私有持久化状态**，严禁重复声明 `PaimonRuntimeSupport` 已声明的 `PaimonTableCreationTime.KEY`，R-08）
     - `default Optional<Duration> initialDelay(TableFormat format, String actionName)`（默认 `Optional.empty()`：**区分未配置 `START_DELAY + interval` 与显式 `0s` `START_DELAY + 0s`**，对齐 `ActionCoordinatorScheduler.java:84–89`，R-04！）
@@ -137,14 +138,15 @@ public interface LocalActionExecutionContext {
     - `default String submitTableProcess(TableProcess tableProcess, @Nullable String submitIntentKey)` -> 委托 `submitTableProcess(tableProcess)`
     - `default SubmitProbeResult probeSubmitIntent(String submitIntentKey) { return SubmitProbeResult.unknown(); }`
   - 新增 **`RemoteSubmitRejectedBeforeDispatchException extends RuntimeException`**：仅在请求确定尚未发出前校验/构造失败时抛出。`HttpRemoteSparkStandAloneSubmit` 在传输前执行完整参数与 SQL 合法性验证（R-03），其 `submitRecoveryCapability()` 返回 `NONE`。
-- **`ExternalTableMetadataSyncer`**（精确路径：**`amoro-common/src/main/java/org/apache/amoro/maintainer/ExternalTableMetadataSyncer.java`**，修正 R-02）：
-  - 新增默认方法：
+- **`ExternalTableMetadataSyncer`**（精确路径：**`amoro-common/src/main/java/org/apache/amoro/maintainer/ExternalTableMetadataSyncer.java`**，修正 R-02 / F06）：
+  - 新增带可信目标表 ID 的默认方法：
     ```java
-    default void syncFenced(long expectedShardEpoch, ExternalTableMetadataSnapshot snapshot) {
+    default void syncFenced(
+        long expectedTableId, long expectedShardEpoch, ExternalTableMetadataSnapshot snapshot) {
       throw new UnsupportedOperationException("Fenced metadata sync is required");
     }
     ```
-  - 绝不降级调用无围栏 `sync()`！`ExternalTableMetadataSyncerImpl` 从上下文校验 `snapshot.getTableIdentifier().getId() == contextTableId`，在同一 `NestedSqlSession` 内执行 `lockTableRuntimeAtEpoch` → `updateTableMeta` / `insertTableMeta`；缺失注册 provider 时显式抛异常（R-02）。
+  - 绝不降级调用无围栏 `sync()`！`ExternalTableMetadataSyncerImpl` 强校验 `snapshot.getTableIdentifier().getId() == expectedTableId`（由 AMS 受限上下文绑定真实 `tableId` 传入，绝不仅信任 snapshot 自身字段），在同一 `NestedSqlSession` 内执行 `lockTableRuntimeAtEpoch(expectedTableId, expectedShardEpoch)` → `updateTableMeta` / `insertTableMeta`；`ServiceLoader` 缺失或发现重复 provider 时显式抛异常（R-02 / F06）。
 
 ---
 
@@ -228,7 +230,7 @@ lifecycle-plugins:
 | **Mixed-Hive `sync-hive-tables`** | `LOCAL_AMS_MAINTENANCE` (`LocalActionTask`) / `NONE` | **仅 `MIXED_HIVE` 适用**；插件开关 → interval；**若显式启用但 `MixedHiveExtension` 缺失须显式报错**（禁用静默 `ifPresent`） | 调用 `MixedHiveExtension.syncHiveMetadataIdempotently`（HMS 幂等同步；AMS DB 围栏仅保护过程状态，不承诺锁 HMS） |
 | **Paimon `sync-table-meta`** | `LOCAL_AMS_MAINTENANCE` (`LocalActionTask`) / `NONE` | **不依赖优化资格**；插件开关 → 启动延迟 `START_DELAY(10s) + (initialDelay == empty ? interval : initialDelay)` → interval → 触发/执行并发限流 `trigger-parallelism` | 顺序执行：best-effort `syncCreationTime`（`updateFormatStateFenced`，**epoch 冲突必须传播不吞掉**）→ 刷新 snapshot → `syncExternalTableMetadata`（围栏写 `table_metadata`） |
 | **Paimon `expire-snapshots`** | `EXTERNAL_ASYNC_ENGINE` / `NONE` | `PaimonOptimizingEligibility`（`write-only && self-optimizing.enabled`）→ `effectiveInterval`（`snapshot.time-retained > 1h` 时覆盖，否则用配置 `interval`）→ `now - lastSnapshotsExpiringTime >= effectiveInterval` → `snapshotCount > max(10, snapshot.num-retained.max)` | **规划发布时严格校验并转义 SQL/options，冻结 `hql` 与 `older_than`**（重试不重算！）；成功时与过程终态同围栏事务写 `lastSnapshotsExpiringTime` |
-| **Paimon `clean-orphans`** | `EXTERNAL_ASYNC_ENGINE` 或 静态表 `LOCAL_AMS_MAINTENANCE` / `NONE` | `PaimonOptimizingEligibility` → interval → 读 `lastCommitTime`（不可读抛异常退避）→ 若 `now - lastCommitTime >= staticTableThreshold`：**返回 `LOCAL_AMS_MAINTENANCE` 静态表水位推进任务**（冻结判定时刻写 `lastOrphanFilesCleanTime`）→ 否则若 `lastCommitTime <= lastExecuteTime` 跳过 → 否则返回 `EXTERNAL_ASYNC_ENGINE` | **规划发布时转义 db/table 并冻结 `clean-orphans-trigger-time` 于 `summary`**；远程成功时在同围栏事务内用冻结触发时刻回写 `lastOrphanFilesCleanTime` |
+| **Paimon `clean-orphans`** | `EXTERNAL_ASYNC_ENGINE` 或 静态表 `LOCAL_AMS_MAINTENANCE` / `NONE` | `PaimonOptimizingEligibility` → interval → 读 `lastCommitTime`（不可读抛异常退避）→ 若 `now - lastCommitTime >= staticTableThreshold`：**返回 `LOCAL_AMS_MAINTENANCE` 静态表水位推进任务**（冻结判定时刻写 `lastOrphanFilesCleanTime`）→ 否则若 `lastCommitTime <= lastExecuteTime` 跳过 → 否则返回 `EXTERNAL_ASYNC_ENGINE` | **规划发布时转义 db/table 并冻结 `clean-orphans-trigger-time` 与完成水位指令于不可变 `table_process.process_parameters`**（`009` 遗留记录只读兼容回退读取 `summary`）；远程成功时（含重启/禁用插件）在同围栏事务内用冻结触发时刻回写 `lastOrphanFilesCleanTime`（F17） |
 
 ### 2.4 新增 AMS 服务配置项（`AmoroManagementConf`）
 | ConfigOption Key | 类型 | 默认值 | 说明 |
@@ -257,13 +259,13 @@ lifecycle-plugins:
                 'BUILD_INDEX', 'BUILD-INDEX')))
    ```
    - 仅修改 `AmsOptimizingHistory` 调用 `listOptimizingProcessMeta*`（**零修改冻结 P2 类 `MixedAndIcebergTableDescriptor`**，C-18）。
-2. **`selectNonTerminalProcesses(Collection<Long> tableIds)`**：覆盖 `status IN ('PENDING', 'SUBMITTED', 'RUNNING', 'CANCELING')`，按 `(table_id ASC, process_id ASC)` 排序。
+2. **`selectNonTerminalProcesses(Collection<Long> tableIds, long afterTableId, long afterProcessId, int limit)`**：覆盖全部 5 个非终态 `status IN ('PENDING', 'SUBMITTED', 'RUNNING', 'CANCELING', 'UNKNOWN')`，按 `(table_id ASC, process_id ASC)` 游标分页排序（支持单表海量遗留 PID 跨页续读，F13）；同步为 `latestSuccessfulOptimizingProcess` 补齐统一优化分类谓词（F18）。
 3. **`selectExpiredTerminalIds` / `deleteExpiredTerminalProcesses`（C-11 ④）**：
    `(status IN ('SUCCESS', 'CLOSED', 'CANCELED', 'KILLED') OR (status = 'FAILED' AND (process_stage = 'failed_terminal' OR retry_number >= #{maxRetryTime})))`。
-4. **`DefaultTableProcessStore.validTransition()`、`ProcessEvent` 与重试取消守卫（C-09 / B-05）**：
+4. **`DefaultTableProcessStore.validTransition()`、`ProcessEvent` 与重试取消守卫（C-09 / B-05 / F10 / F16）**：
    - 允许 `CANCEL_REQUESTED` 目标为 `CANCELING` 或 `CANCELED`；
-   - `CANCELING` 态放行远端终态事件（`SUCCESS`/`FAILED`/`KILLED`/`CANCELED`），解除 `highestPriority` 对 `CANCELING -> terminal` 的阻拦；
-   - 所有创建新尝试与 `PREPARED -> DISPATCHING` 的事务统一校验 `retryAllowed = !cancelRequested && actionEnabled && !tableDropping && retryNumber < maxRetryCount`（仅当 `currentExternalId != null` 时归档 `qid`）。
+   - `CANCELING` 态放行远端终态事件（`SUCCESS`/`FAILED`/`KILLED`/`CANCELED`），解除 `highestPriority` 与 `terminalRequested` 锁存对 `CANCELING -> terminal` 的阻拦，同步 `applyMetaLocked()` 的 `processStage`、`isTerminal()` 对 `failed_terminal` 的判定以及重试清空外部 ID 为 `NULL`（非空串）；
+   - 区分**创建下一次尝试** `canCreateNextAttempt = !cancelRequested && actionEnabled && !tableDropping && retryNumber < maxRetryCount` 与**派发已创建的 `PREPARED` 尝试** `canDispatchPreparedAttempt = !cancelRequested && actionEnabled && !tableDropping && retryNumber <= maxRetryCount`（仅当 `currentExternalId != null` 时归档 `qid`）。
 
 ### 3.2 三类互斥锁序与状态键所有权表（C-04 / R-08）
 - **锁序铁律**：
@@ -314,18 +316,20 @@ lifecycle-plugins:
 - `FormatLifecyclePlugin.java`（`PR5` 删 `bindProcessFactory`）
 - `OptimizingRecoveryCoordinator.java`（`L25,420–427` 移除 `LegacyProcessFactoryBridge` 分支）、`OptimizingControlPlaneRuntime.java`（`L130–149` 移除 `ServiceLoader<ProcessFactory>` 兜底）
 - `DefaultTableProcessStore.java`（`L76`）& `ProcessDataExpiringExecutor.java`（`L95–97`）
-- `MixedHiveExtension.java`（`L93–103`）、`MixedHiveExtensionLoader.java`（`L86–101`，提供强校验 `require()` 供显式启用时使用）、`MixedHiveExtensionImpl.java`（`L200–224` 移除 `HiveCommitSyncProcess` 创建/恢复）
-- Javadoc 残留清理：`TableOptimizingCommitter.java:24`、`TableOptimizingPlanner.java:25–26`、`PaimonTableCommit.java:113`
+- `MixedHiveExtension.java`（`L93–103`）、`MixedHiveExtensionLoader.java`（复用既有 `L59–65` `require()` 供显式启用时使用，`PR5` 移除 `L86–94` `triggerHiveCommitSync`/`recoverHiveCommitSync` 并保留 `L100` 幂等同步入口）、`MixedHiveExtensionImpl.java`（`L200–224` 移除 `HiveCommitSyncProcess` 创建/恢复）
+- Javadoc 与旧流程名残留清理：`AmoroPlugin.java:22`、`TableOptimizingCommitter.java:24`、`TableOptimizingPlanner.java:25–26`、`PaimonTableCommit.java:113`、`IcebergTableMaintainer.java:1270`
 
 ### 5.4 必须清除的 SPI 与已跟踪配置资源
 - **`S010-PR1` 首步清理**：
   - `amoro-ams/src/main/resources/META-INF/services/org.apache.amoro.process.ExecuteEngine`（去重，仅保留 `amoro-common` 注册）
-  - 工作区未跟踪损坏文件：`amoro-format-paimon/src/main/resources/META-INF/services/org.apache.amoro.maintainer.TableMaintainerProvider`、`amoro-format-paimon/src/main/resources/META-INF/services/org.apache.amoro.table.format.TableFormatPlugin`
-- **`S010-PR4`/`PR5` 清理**：
+  - 工作区未跟踪损坏文件（在主工作区直接清理并独立验证）：`amoro-format-paimon/src/main/resources/META-INF/services/org.apache.amoro.maintainer.TableMaintainerProvider`、`amoro-format-paimon/src/main/resources/META-INF/services/org.apache.amoro.table.format.TableFormatPlugin`
+- **`S010-PR4` 清理（消除 PR4 中间发行包双 YAML 并存窗口，F25-C）**：
+  - `dist/src/main/amoro-bin/conf/plugins/process-factories.yaml`（与新增 `lifecycle-plugins.yaml` 同步替换）
+- **`S010-PR5` 清理**：
   - `amoro-format-iceberg/src/main/resources/META-INF/services/org.apache.amoro.process.ProcessFactory`
   - `amoro-format-paimon/src/main/resources/META-INF/services/org.apache.amoro.process.ProcessFactory`
-  - `dist/src/main/amoro-bin/conf/plugins/process-factories.yaml`
   - **`prev-conf/plugins/process-factories.yaml`**（仓库已跟踪的第二份旧配置，C-21！）
+  - 文档旧配置指引同步更新：`docs/admin-guides/deployment.md`、`docs/formats/paimon.md`、`docs/user-guides/metrics.md`、`docs/user-guides/using-tables.md`
   - *保留合法 SPI*：`amoro-format-paimon` 中的 `FormatLifecyclePlugin`、`TaskRecoveryCodecProvider`、`FormatCatalogFactory`、`FormatTableDescriptor` 全部完整保留（R-06）。
 
 ---
