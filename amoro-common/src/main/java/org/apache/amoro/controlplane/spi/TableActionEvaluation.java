@@ -46,6 +46,7 @@ public final class TableActionEvaluation {
   private final long nextCheckDelayMillis;
   private final boolean retryable;
   @Nullable private final FormatTableAnalysis reusableAnalysis;
+  @Nullable private final ExecutionRequirement executionRequirement;
   private final int pendingFileCount;
   private final long pendingFileSize;
 
@@ -56,7 +57,8 @@ public final class TableActionEvaluation {
       @Nullable ActionDescriptor descriptor,
       long nextCheckDelayMillis,
       boolean retryable,
-      @Nullable FormatTableAnalysis reusableAnalysis) {
+      @Nullable FormatTableAnalysis reusableAnalysis,
+      @Nullable ExecutionRequirement executionRequirement) {
     this(
         necessary,
         observedVersion,
@@ -65,6 +67,7 @@ public final class TableActionEvaluation {
         nextCheckDelayMillis,
         retryable,
         reusableAnalysis,
+        executionRequirement,
         -1,
         0);
   }
@@ -77,6 +80,7 @@ public final class TableActionEvaluation {
       long nextCheckDelayMillis,
       boolean retryable,
       @Nullable FormatTableAnalysis reusableAnalysis,
+      @Nullable ExecutionRequirement executionRequirement,
       int pendingFileCount,
       long pendingFileSize) {
     this.pendingFileCount = pendingFileCount;
@@ -96,11 +100,23 @@ public final class TableActionEvaluation {
         Preconditions.checkArgument(
             !pinVersion.isEmpty(), "Optimizing lane evaluation requires a non-empty pinVersion");
       }
+      if (executionRequirement != null
+          && executionRequirement.getMode() == ExecutionMode.OPTIMIZER_TASKS) {
+        Preconditions.checkArgument(
+            Objects.equals(
+                descriptor.getRequiredCapability(), executionRequirement.getRequiredCapability()),
+            "OPTIMIZER_TASKS ExecutionRequirement capability %s must match ActionDescriptor capability %s",
+            executionRequirement.getRequiredCapability(),
+            descriptor.getRequiredCapability());
+      }
     } else {
       Preconditions.checkArgument(
           descriptor == null, "Unnecessary evaluation must not carry an ActionDescriptor");
       Preconditions.checkArgument(
           pinVersion.isEmpty(), "Unnecessary evaluation must not carry a pinVersion");
+      Preconditions.checkArgument(
+          executionRequirement == null,
+          "Unnecessary evaluation must not carry an ExecutionRequirement");
       if (retryable) {
         Preconditions.checkArgument(
             nextCheckDelayMillis > 0L,
@@ -113,6 +129,7 @@ public final class TableActionEvaluation {
     this.nextCheckDelayMillis = nextCheckDelayMillis;
     this.retryable = retryable;
     this.reusableAnalysis = reusableAnalysis;
+    this.executionRequirement = executionRequirement;
   }
 
   /** Returns an evaluation indicating no action is needed at the observed table version. */
@@ -144,7 +161,8 @@ public final class TableActionEvaluation {
         null,
         nextCheckDelayMillis,
         false,
-        reusableAnalysis);
+        reusableAnalysis,
+        null);
   }
 
   /** Returns a necessary evaluation pinning {@code pinVersion} for the described action. */
@@ -166,7 +184,56 @@ public final class TableActionEvaluation {
       @Nullable FormatTableAnalysis reusableAnalysis) {
     Objects.requireNonNull(descriptor, "descriptor must not be null");
     return new TableActionEvaluation(
-        true, observedVersion, pinVersion, descriptor, 0L, false, reusableAnalysis);
+        true,
+        observedVersion,
+        pinVersion,
+        descriptor,
+        0L,
+        false,
+        reusableAnalysis,
+        defaultExecutionRequirement(descriptor));
+  }
+
+  /**
+   * Returns a necessary evaluation pinning {@code pinVersion} and declaring the explicit {@link
+   * ExecutionRequirement} needed by arbitration before planning.
+   */
+  public static TableActionEvaluation necessaryWithRequirement(
+      ActionDescriptor descriptor,
+      TableVersionStamp observedVersion,
+      TableVersionStamp pinVersion,
+      ExecutionRequirement executionRequirement) {
+    return necessary(descriptor, observedVersion, pinVersion, null, executionRequirement);
+  }
+
+  /**
+   * Returns a necessary evaluation carrying reusable {@link FormatTableAnalysis} facts and an
+   * explicit {@link ExecutionRequirement} into arbitration and {@code PLANNING}.
+   */
+  public static TableActionEvaluation necessary(
+      ActionDescriptor descriptor,
+      TableVersionStamp observedVersion,
+      TableVersionStamp pinVersion,
+      @Nullable FormatTableAnalysis reusableAnalysis,
+      ExecutionRequirement executionRequirement) {
+    Objects.requireNonNull(descriptor, "descriptor must not be null");
+    Objects.requireNonNull(executionRequirement, "executionRequirement must not be null");
+    return new TableActionEvaluation(
+        true,
+        observedVersion,
+        pinVersion,
+        descriptor,
+        0L,
+        false,
+        reusableAnalysis,
+        executionRequirement);
+  }
+
+  @Nullable
+  private static ExecutionRequirement defaultExecutionRequirement(ActionDescriptor descriptor) {
+    return descriptor.getActionClass().isOptimizingLane()
+        ? ExecutionRequirement.optimizerTasks(descriptor.getRequiredCapability())
+        : null;
   }
 
   /**
@@ -193,25 +260,41 @@ public final class TableActionEvaluation {
         null,
         nextCheckDelayMillis,
         true,
-        reusableAnalysis);
+        reusableAnalysis,
+        null);
   }
 
   /** Resolves a version-triggered candidate using the format's actual optimizing input. */
   public TableActionEvaluation confirmDemand(PendingInputResult result, long evaluateTimeMillis) {
+    Objects.requireNonNull(result, "result must not be null");
     FormatTableAnalysis analysis = result.tableAnalysis().orElse(null);
     if (result.optimizingNecessary()) {
+      Preconditions.checkArgument(
+          necessary && descriptor != null,
+          "Cannot confirm optimizing demand on a non-necessary evaluation");
       FormatPendingInput input = result.optimizingPendingInput();
       if (input == null) {
-        return necessary(descriptor, observedVersion, pinVersion, analysis);
+        return new TableActionEvaluation(
+            true,
+            observedVersion,
+            pinVersion,
+            descriptor,
+            0L,
+            false,
+            analysis,
+            executionRequirement,
+            -1,
+            0L);
       }
       return new TableActionEvaluation(
           true,
           observedVersion,
           pinVersion,
           descriptor,
-          0,
+          0L,
           false,
           analysis,
+          executionRequirement,
           input.getTotalFileCount(),
           input.getTotalFileSize());
     }
@@ -268,6 +351,11 @@ public final class TableActionEvaluation {
     return reusableAnalysis;
   }
 
+  @Nullable
+  public ExecutionRequirement getExecutionRequirement() {
+    return executionRequirement;
+  }
+
   @Override
   public boolean equals(Object o) {
     if (this == o) {
@@ -285,7 +373,8 @@ public final class TableActionEvaluation {
         && Objects.equals(descriptor, that.descriptor)
         && pendingFileCount == that.pendingFileCount
         && pendingFileSize == that.pendingFileSize
-        && Objects.equals(reusableAnalysis, that.reusableAnalysis);
+        && Objects.equals(reusableAnalysis, that.reusableAnalysis)
+        && Objects.equals(executionRequirement, that.executionRequirement);
   }
 
   @Override
@@ -298,6 +387,7 @@ public final class TableActionEvaluation {
         nextCheckDelayMillis,
         retryable,
         reusableAnalysis,
+        executionRequirement,
         pendingFileCount,
         pendingFileSize);
   }
@@ -313,6 +403,8 @@ public final class TableActionEvaluation {
         + pinVersion
         + ", descriptor="
         + descriptor
+        + ", executionRequirement="
+        + executionRequirement
         + ", nextCheckDelayMillis="
         + nextCheckDelayMillis
         + ", retryable="

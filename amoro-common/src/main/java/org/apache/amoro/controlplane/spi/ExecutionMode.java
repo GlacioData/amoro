@@ -18,11 +18,20 @@
 
 package org.apache.amoro.controlplane.spi;
 
+import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.annotation.JsonFormat;
+
 /** Execution strategy for a planned table lifecycle action. */
+@JsonFormat(shape = JsonFormat.Shape.STRING)
 public enum ExecutionMode {
   /** Fan-out of 1..N staged tasks via the Amoro task ring with optional centralized AMS commit. */
   OPTIMIZER_TASKS,
 
-  /** Non-blocking delegation to an external or local asynchronous {@code TableProcess} engine. */
-  EXTERNAL_ASYNC_ENGINE
+  /** Non-blocking delegation to an asynchronous external {@code TableProcess} execution engine. */
+  EXTERNAL_ASYNC_ENGINE,
+
+  /**
+   * Controlled local execution inside AMS's bounded maintenance pool via {@code TableMaintainer} or
+   * a lightweight {@link LocalActionTask}.
+   */
+  LOCAL_AMS_MAINTENANCE
 }

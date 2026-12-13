@@ -19,8 +19,11 @@
 package org.apache.amoro.maintainer;
 
 import org.apache.amoro.config.TableConfiguration;
+import org.apache.amoro.controlplane.spi.VersionPin;
 
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -82,5 +85,54 @@ public interface TableMaintainerContext {
    */
   default Set<Long> getPinnedVersionIds(String versionDomain) {
     return getPinnedVersionIds();
+  }
+
+  /**
+   * Returns active immutable {@link VersionPin} views across all version domains held by in-flight
+   * control-plane actions that maintenance expiration must retain.
+   *
+   * <p>Each returned {@link VersionPin} preserves {@code processId}, {@code actionClass}, {@code
+   * versionDomain}, {@code pinnedVersionId}, and {@code retentionOrderMillis} (including
+   * conservative {@code 0} lower bounds when an action's creation or snapshot timestamp is
+   * unknown).
+   *
+   * @return immutable list of active {@link VersionPin}s, or an empty list if none are active
+   */
+  default List<VersionPin> getActiveVersionPins() {
+    return Collections.emptyList();
+  }
+
+  /**
+   * Returns active immutable {@link VersionPin} views in {@code versionDomain} held by in-flight
+   * control-plane actions that maintenance expiration must retain.
+   *
+   * <p>The default implementation filters {@link #getActiveVersionPins()} by trimmed {@code
+   * versionDomain} (matching {@link VersionPin#getVersionDomain()}) and returns an unmodifiable
+   * list, returning an empty list when {@code versionDomain} is {@code null} or blank.
+   *
+   * @param versionDomain version domain identifier (for example {@code default}, {@code base}, or
+   *     {@code change})
+   * @return immutable list of active {@link VersionPin}s matching {@code versionDomain}, or an
+   *     empty list if none match or {@code versionDomain} is {@code null} or blank
+   */
+  default List<VersionPin> getActiveVersionPins(String versionDomain) {
+    if (versionDomain == null) {
+      return Collections.emptyList();
+    }
+    String normalizedDomain = versionDomain.trim();
+    if (normalizedDomain.isEmpty()) {
+      return Collections.emptyList();
+    }
+    List<VersionPin> activePins = getActiveVersionPins();
+    if (activePins == null || activePins.isEmpty()) {
+      return Collections.emptyList();
+    }
+    List<VersionPin> filtered = new ArrayList<>();
+    for (VersionPin pin : activePins) {
+      if (pin != null && normalizedDomain.equals(pin.getVersionDomain())) {
+        filtered.add(pin);
+      }
+    }
+    return filtered.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(filtered);
   }
 }

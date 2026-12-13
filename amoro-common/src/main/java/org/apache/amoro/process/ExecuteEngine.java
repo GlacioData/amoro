@@ -20,6 +20,8 @@ package org.apache.amoro.process;
 
 import org.apache.amoro.ActivePlugin;
 
+import javax.annotation.Nullable;
+
 import java.util.Collections;
 import java.util.Map;
 
@@ -62,6 +64,27 @@ public interface ExecuteEngine extends ActivePlugin {
    * @return external process identifier in engine
    */
   String submitTableProcess(TableProcess tableProcess);
+
+  /** Recovery guarantees for an attempt whose dispatch outcome is unknown. */
+  default SubmitRecoveryCapability submitRecoveryCapability() {
+    return SubmitRecoveryCapability.NONE;
+  }
+
+  /**
+   * Submit with a stable key for this attempt. Legacy engines ignore the key and provide no
+   * deduplication guarantee.
+   *
+   * @throws RemoteSubmitRejectedBeforeDispatchException only when no work could have been
+   *     dispatched
+   */
+  default String submitTableProcess(TableProcess tableProcess, @Nullable String submitIntentKey) {
+    return submitTableProcess(tableProcess);
+  }
+
+  /** Look up an intent without submitting work. An inconclusive lookup must return UNKNOWN. */
+  default SubmitProbeResult probeSubmitIntent(String submitIntentKey) {
+    return SubmitProbeResult.unknown();
+  }
 
   /**
    * Cancel a table process in engine.

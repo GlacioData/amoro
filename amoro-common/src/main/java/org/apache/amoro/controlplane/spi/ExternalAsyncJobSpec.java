@@ -53,42 +53,94 @@ public final class ExternalAsyncJobSpec implements Serializable {
   private final Map<String, String> parameters;
   private final int maxRetries;
   @Nullable private final transient TableProcess preparedProcess;
+  private final CleanupTimestampField cleanupTimestampField;
+  @Nullable private final Long cleanupTimestampOverrideMillis;
 
   private ExternalAsyncJobSpec(
       String actionName,
       String executionEngine,
       @Nullable Map<String, String> parameters,
       int maxRetries,
-      @Nullable TableProcess preparedProcess) {
+      @Nullable TableProcess preparedProcess,
+      @Nullable CleanupTimestampField cleanupTimestampField,
+      @Nullable Long cleanupTimestampOverrideMillis) {
     Preconditions.checkArgument(
         actionName != null && !actionName.trim().isEmpty(), "actionName must not be blank");
     Preconditions.checkArgument(
         executionEngine != null && !executionEngine.trim().isEmpty(),
         "executionEngine must not be blank");
     Preconditions.checkArgument(maxRetries >= 0, "maxRetries must be >= 0, got %s", maxRetries);
+    if (cleanupTimestampOverrideMillis != null) {
+      Preconditions.checkArgument(
+          cleanupTimestampOverrideMillis >= 0L,
+          "cleanupTimestampOverrideMillis must be >= 0, got %s",
+          cleanupTimestampOverrideMillis);
+    }
     this.actionName = actionName.trim();
     this.executionEngine = executionEngine.trim();
     this.parameters = immutableParameters(parameters);
     this.maxRetries = maxRetries;
     this.preparedProcess = preparedProcess;
+    this.cleanupTimestampField =
+        cleanupTimestampField != null ? cleanupTimestampField : CleanupTimestampField.NONE;
+    this.cleanupTimestampOverrideMillis = cleanupTimestampOverrideMillis;
   }
 
   /** Strict JSON creator for persisted external job specifications without transient handles. */
+  public static ExternalAsyncJobSpec fromJson(
+      JsonNode actionNameNode,
+      JsonNode executionEngineNode,
+      @Nullable Map<String, String> parameters,
+      JsonNode maxRetriesNode) {
+    return fromJson(actionNameNode, executionEngineNode, parameters, maxRetriesNode, null, null);
+  }
+
+  /** Strict JSON creator supporting optional completion watermark directives. */
   @JsonCreator
   public static ExternalAsyncJobSpec fromJson(
       @JsonProperty(value = "actionName", required = true) JsonNode actionNameNode,
       @JsonProperty(value = "executionEngine", required = true) JsonNode executionEngineNode,
       @JsonProperty("parameters") @Nullable Map<String, String> parameters,
-      @JsonProperty(value = "maxRetries", required = true) JsonNode maxRetriesNode) {
+      @JsonProperty(value = "maxRetries", required = true) JsonNode maxRetriesNode,
+      @JsonProperty("cleanupTimestampField") @Nullable JsonNode cleanupTimestampFieldNode,
+      @JsonProperty("cleanupTimestampOverrideMillis") @Nullable
+          JsonNode cleanupTimestampOverrideMillisNode) {
     String parsedActionName = VersionPin.parseRequiredText(actionNameNode, "actionName");
     String parsedEngine = VersionPin.parseRequiredText(executionEngineNode, "executionEngine");
     int parsedMaxRetries = VersionPin.parseRequiredInt(maxRetriesNode, "maxRetries");
+    CleanupTimestampField parsedTimestampField =
+        cleanupTimestampFieldNode == null || cleanupTimestampFieldNode.isNull()
+            ? CleanupTimestampField.NONE
+            : VersionPin.parseEnumText(cleanupTimestampFieldNode, CleanupTimestampField.class);
+    Long parsedOverrideMillis =
+        cleanupTimestampOverrideMillisNode == null || cleanupTimestampOverrideMillisNode.isNull()
+            ? null
+            : VersionPin.parseRequiredLong(
+                cleanupTimestampOverrideMillisNode, "cleanupTimestampOverrideMillis");
     return new ExternalAsyncJobSpec(
-        parsedActionName, parsedEngine, parameters, parsedMaxRetries, null);
+        parsedActionName,
+        parsedEngine,
+        parameters,
+        parsedMaxRetries,
+        null,
+        parsedTimestampField,
+        parsedOverrideMillis);
   }
 
   /** Creates a durable specification from a newly constructed {@link TableProcess}. */
   public static ExternalAsyncJobSpec fromProcess(TableProcess process, int maxRetries) {
+    return fromProcess(process, maxRetries, CleanupTimestampField.NONE, null);
+  }
+
+  /**
+   * Creates a durable specification from a newly constructed {@link TableProcess} with frozen
+   * completion watermark directives.
+   */
+  public static ExternalAsyncJobSpec fromProcess(
+      TableProcess process,
+      int maxRetries,
+      @Nullable CleanupTimestampField cleanupTimestampField,
+      @Nullable Long cleanupTimestampOverrideMillis) {
     Objects.requireNonNull(process, "TableProcess must not be null");
     Objects.requireNonNull(process.getAction(), "TableProcess action must not be null");
     return new ExternalAsyncJobSpec(
@@ -96,7 +148,9 @@ public final class ExternalAsyncJobSpec implements Serializable {
         process.getExecutionEngine(),
         process.getProcessParameters(),
         maxRetries,
-        process);
+        process,
+        cleanupTimestampField,
+        cleanupTimestampOverrideMillis);
   }
 
   /** Creates a durable specification without a pre-built {@link TableProcess} handle. */
@@ -105,7 +159,35 @@ public final class ExternalAsyncJobSpec implements Serializable {
       String executionEngine,
       @Nullable Map<String, String> parameters,
       int maxRetries) {
-    return new ExternalAsyncJobSpec(actionName, executionEngine, parameters, maxRetries, null);
+    return new ExternalAsyncJobSpec(
+        actionName,
+        executionEngine,
+        parameters,
+        maxRetries,
+        null,
+        CleanupTimestampField.NONE,
+        null);
+  }
+
+  /**
+   * Creates a durable specification without a pre-built {@link TableProcess} handle, carrying
+   * frozen completion watermark directives.
+   */
+  public static ExternalAsyncJobSpec of(
+      String actionName,
+      String executionEngine,
+      @Nullable Map<String, String> parameters,
+      int maxRetries,
+      @Nullable CleanupTimestampField cleanupTimestampField,
+      @Nullable Long cleanupTimestampOverrideMillis) {
+    return new ExternalAsyncJobSpec(
+        actionName,
+        executionEngine,
+        parameters,
+        maxRetries,
+        null,
+        cleanupTimestampField,
+        cleanupTimestampOverrideMillis);
   }
 
   /** Creates a specification optionally carrying a prepared {@link TableProcess} handle. */
@@ -116,7 +198,49 @@ public final class ExternalAsyncJobSpec implements Serializable {
       int maxRetries,
       @Nullable TableProcess preparedProcess) {
     return new ExternalAsyncJobSpec(
-        actionName, executionEngine, parameters, maxRetries, preparedProcess);
+        actionName,
+        executionEngine,
+        parameters,
+        maxRetries,
+        preparedProcess,
+        CleanupTimestampField.NONE,
+        null);
+  }
+
+  /**
+   * Creates a specification optionally carrying a prepared {@link TableProcess} handle and frozen
+   * completion watermark directives.
+   */
+  public static ExternalAsyncJobSpec of(
+      String actionName,
+      String executionEngine,
+      @Nullable Map<String, String> parameters,
+      int maxRetries,
+      @Nullable TableProcess preparedProcess,
+      @Nullable CleanupTimestampField cleanupTimestampField,
+      @Nullable Long cleanupTimestampOverrideMillis) {
+    return new ExternalAsyncJobSpec(
+        actionName,
+        executionEngine,
+        parameters,
+        maxRetries,
+        preparedProcess,
+        cleanupTimestampField,
+        cleanupTimestampOverrideMillis);
+  }
+
+  /** Returns a copy of this specification with updated completion watermark directives. */
+  public ExternalAsyncJobSpec withCleanupTimestamp(
+      @Nullable CleanupTimestampField cleanupTimestampField,
+      @Nullable Long cleanupTimestampOverrideMillis) {
+    return new ExternalAsyncJobSpec(
+        actionName,
+        executionEngine,
+        parameters,
+        maxRetries,
+        preparedProcess,
+        cleanupTimestampField,
+        cleanupTimestampOverrideMillis);
   }
 
   private static Map<String, String> immutableParameters(@Nullable Map<String, String> source) {
@@ -158,6 +282,17 @@ public final class ExternalAsyncJobSpec implements Serializable {
     return preparedProcess;
   }
 
+  @JsonProperty("cleanupTimestampField")
+  public CleanupTimestampField getCleanupTimestampField() {
+    return cleanupTimestampField;
+  }
+
+  @Nullable
+  @JsonProperty("cleanupTimestampOverrideMillis")
+  public Long getCleanupTimestampOverrideMillis() {
+    return cleanupTimestampOverrideMillis;
+  }
+
   @Override
   public boolean equals(Object o) {
     if (this == o) {
@@ -170,12 +305,20 @@ public final class ExternalAsyncJobSpec implements Serializable {
     return maxRetries == that.maxRetries
         && actionName.equals(that.actionName)
         && executionEngine.equals(that.executionEngine)
-        && parameters.equals(that.parameters);
+        && parameters.equals(that.parameters)
+        && cleanupTimestampField == that.cleanupTimestampField
+        && Objects.equals(cleanupTimestampOverrideMillis, that.cleanupTimestampOverrideMillis);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(actionName, executionEngine, parameters, maxRetries);
+    return Objects.hash(
+        actionName,
+        executionEngine,
+        parameters,
+        maxRetries,
+        cleanupTimestampField,
+        cleanupTimestampOverrideMillis);
   }
 
   @Override
@@ -191,6 +334,10 @@ public final class ExternalAsyncJobSpec implements Serializable {
         + maxRetries
         + ", hasPreparedProcess="
         + (preparedProcess != null)
+        + ", cleanupTimestampField="
+        + cleanupTimestampField
+        + ", cleanupTimestampOverrideMillis="
+        + cleanupTimestampOverrideMillis
         + '}';
   }
 }

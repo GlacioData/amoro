@@ -33,6 +33,32 @@ public interface ExternalTableMetadataSyncer {
   /** Persist or update synchronized metadata for an external table. */
   void sync(ExternalTableMetadataSnapshot snapshot);
 
+  /**
+   * Persist only if the snapshot matches the trusted target table and the caller still owns the
+   * expected shard epoch. Implementations must enforce the fence in the write transaction.
+   */
+  default void syncFenced(
+      long expectedTableId, long expectedShardEpoch, ExternalTableMetadataSnapshot snapshot) {
+    throw new UnsupportedOperationException("Fenced metadata sync is required");
+  }
+
+  /** Require exactly one provider and propagate any failure to enforce the fence. */
+  static void syncFencedWithRegistered(
+      long expectedTableId, long expectedShardEpoch, ExternalTableMetadataSnapshot snapshot) {
+    Iterator<ExternalTableMetadataSyncer> providers =
+        ServiceLoader.load(ExternalTableMetadataSyncer.class).iterator();
+    if (!providers.hasNext()) {
+      throw new IllegalStateException(
+          "No ExternalTableMetadataSyncer SPI implementation registered");
+    }
+    ExternalTableMetadataSyncer syncer = providers.next();
+    if (providers.hasNext()) {
+      throw new IllegalStateException(
+          "Multiple ExternalTableMetadataSyncer SPI implementations registered");
+    }
+    syncer.syncFenced(expectedTableId, expectedShardEpoch, snapshot);
+  }
+
   /** Dispatches {@code snapshot} to the AMS-registered syncer when running inside AMS. */
   static void syncWithRegistered(ExternalTableMetadataSnapshot snapshot) {
     Logger log = LoggerFactory.getLogger(ExternalTableMetadataSyncer.class);

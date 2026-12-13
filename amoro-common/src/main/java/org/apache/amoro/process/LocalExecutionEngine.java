@@ -29,12 +29,15 @@ import org.slf4j.LoggerFactory;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.time.Duration;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -55,18 +58,26 @@ public class LocalExecutionEngine implements ExecuteEngine {
   public static final String DEFAULT_POOL = "default";
   public static final String POOL_CONFIG_PREFIX = "pool.";
   public static final String POOL_SIZE_SUFFIX = ".thread-count";
+  public static final String POOL_QUEUE_CAPACITY_SUFFIX = ".queue-capacity";
   public static final String TABLE_META_SYNC_POOL = "table-meta-sync";
   public static final ConfigOption<Integer> DEFAULT_POOL_SIZE =
       ConfigOptions.key(POOL_CONFIG_PREFIX + DEFAULT_POOL + POOL_SIZE_SUFFIX)
           .intType()
           .defaultValue(10);
+  /** Waiting tasks per pool. Override a named pool with {@code pool.<name>.queue-capacity}. */
+  public static final ConfigOption<Integer> DEFAULT_QUEUE_CAPACITY =
+      ConfigOptions.key(POOL_CONFIG_PREFIX + DEFAULT_POOL + POOL_QUEUE_CAPACITY_SUFFIX)
+          .intType()
+          .defaultValue(256);
+
   public static final ConfigOption<Duration> PROCESS_STATUS_TTL =
       ConfigOptions.key("process.status.ttl").durationType().defaultValue(Duration.ofHours(4));
 
-  private final Map<String, ThreadPoolExecutor> pools = new ConcurrentHashMap<>();
+  private final Object lifecycleLock = new Object();
+  private volatile Map<String, ThreadPoolExecutor> pools = Collections.emptyMap();
   private final ConcurrentHashMap<String, ProcessHolder> processes = new ConcurrentHashMap<>();
 
-  private long statusTtl = PROCESS_STATUS_TTL.defaultValue().toMillis();
+  private volatile long statusTtl = PROCESS_STATUS_TTL.defaultValue().toMillis();
 
   @Override
   public EngineType engineType() {
@@ -95,16 +106,27 @@ public class LocalExecutionEngine implements ExecuteEngine {
   @Override
   public String submitTableProcess(TableProcess tableProcess) {
     if (!(tableProcess instanceof LocalProcess)) {
-      throw new IllegalArgumentException(
-          "LocalExecutionEngine only supports LocalProcess, but got: " + tableProcess.getClass());
+      throw new RemoteSubmitRejectedBeforeDispatchException(
+          "LocalExecutionEngine requires a LocalProcess");
     }
 
     LocalProcess localProcess = (LocalProcess) tableProcess;
-    String identifier = UUID.randomUUID().toString();
+    String tag = localProcess.tag();
+    ThreadPoolExecutor executor = getPool(tag);
+    if (executor == null || executor.isShutdown()) {
+      throw new RemoteSubmitRejectedBeforeDispatchException("Local pool is unavailable for " + tag);
+    }
 
-    ThreadPoolExecutor executor = getPool(localProcess.tag());
-    CompletableFuture<?> future = CompletableFuture.runAsync(localProcess::run, executor);
-    processes.put(identifier, new ProcessHolder(future));
+    String identifier = UUID.randomUUID().toString();
+    ProcessHolder holder = new ProcessHolder(executor, localProcess::run);
+    try {
+      // AbortPolicy rejects synchronously even if close() races with admission.
+      executor.execute(holder.futureTask());
+    } catch (RejectedExecutionException e) {
+      throw new RemoteSubmitRejectedBeforeDispatchException(
+          "Local pool rejected submission for " + tag, e);
+    }
+    processes.put(identifier, holder);
     expire();
     return identifier;
   }
@@ -124,37 +146,67 @@ public class LocalExecutionEngine implements ExecuteEngine {
 
   @Override
   public void open(Map<String, String> properties) {
-    Configurations configs = Configurations.fromMap(properties);
+    Map<String, String> effectiveProperties =
+        properties == null ? Collections.emptyMap() : properties;
+    Configurations configs = Configurations.fromMap(effectiveProperties);
     int defaultSize = configs.getInteger(DEFAULT_POOL_SIZE);
-    pools.put(DEFAULT_POOL, newFixedPool(DEFAULT_POOL, defaultSize));
+    int defaultCapacity = configs.getInteger(DEFAULT_QUEUE_CAPACITY);
+    Map<String, ThreadPoolExecutor> configuredPools = new HashMap<>();
+    try {
+      configuredPools.put(DEFAULT_POOL, newFixedPool(DEFAULT_POOL, defaultSize, defaultCapacity));
 
-    Set<String> customPools =
-        properties.keySet().stream()
-            .filter(key -> key.startsWith(POOL_CONFIG_PREFIX))
-            .map(key -> key.substring(POOL_CONFIG_PREFIX.length()))
-            .map(key -> key.substring(0, key.indexOf(".")))
-            .map(String::toLowerCase)
-            .filter(name -> !DEFAULT_POOL.equalsIgnoreCase(name))
-            .collect(Collectors.toSet());
+      Set<String> customPools =
+          effectiveProperties.keySet().stream()
+              .filter(key -> key.startsWith(POOL_CONFIG_PREFIX))
+              .map(key -> key.substring(POOL_CONFIG_PREFIX.length()))
+              .map(key -> key.substring(0, key.indexOf(".")))
+              .map(String::toLowerCase)
+              .filter(name -> !DEFAULT_POOL.equalsIgnoreCase(name))
+              .collect(Collectors.toSet());
 
-    customPools.forEach(
-        name -> {
-          ConfigOption<Integer> poolSizeOpt =
-              ConfigOptions.key(POOL_CONFIG_PREFIX + name + POOL_SIZE_SUFFIX)
-                  .intType()
-                  .defaultValue(-1);
-          int size = configs.getInteger(poolSizeOpt);
-          Preconditions.checkArgument(size > 0, "Pool thread-count is not configured for %s", name);
-          pools.put(name, newFixedPool(name, size));
-          LOG.info("Initialize local execute pool:{} with size:{}", name, size);
-        });
-    this.statusTtl = configs.getDurationInMillis(PROCESS_STATUS_TTL);
+      customPools.forEach(
+          name -> {
+            ConfigOption<Integer> poolSizeOpt =
+                ConfigOptions.key(POOL_CONFIG_PREFIX + name + POOL_SIZE_SUFFIX)
+                    .intType()
+                    .defaultValue(-1);
+            int size = configs.getInteger(poolSizeOpt);
+            Preconditions.checkArgument(
+                size > 0, "Pool thread-count is not configured for %s", name);
+            ConfigOption<Integer> capacityOpt =
+                ConfigOptions.key(POOL_CONFIG_PREFIX + name + POOL_QUEUE_CAPACITY_SUFFIX)
+                    .intType()
+                    .defaultValue(defaultCapacity);
+            int capacity = configs.getInteger(capacityOpt);
+            configuredPools.put(name, newFixedPool(name, size, capacity));
+            LOG.info(
+                "Initialize local pool {} with {} threads and queue capacity {}",
+                name,
+                size,
+                capacity);
+          });
+    } catch (RuntimeException e) {
+      configuredPools.values().forEach(ThreadPoolExecutor::shutdown);
+      throw e;
+    }
+    long newStatusTtl = configs.getDurationInMillis(PROCESS_STATUS_TTL);
+    Map<String, ThreadPoolExecutor> previousPools;
+    synchronized (lifecycleLock) {
+      previousPools = this.pools;
+      this.statusTtl = newStatusTtl;
+      this.pools = Collections.unmodifiableMap(configuredPools);
+    }
+    previousPools.values().forEach(ThreadPoolExecutor::shutdown);
   }
 
   @Override
   public void close() {
-    pools.values().forEach(ThreadPoolExecutor::shutdown);
-    pools.clear();
+    Map<String, ThreadPoolExecutor> previousPools;
+    synchronized (lifecycleLock) {
+      previousPools = this.pools;
+      this.pools = Collections.emptyMap();
+    }
+    previousPools.values().forEach(ThreadPoolExecutor::shutdown);
   }
 
   @Override
@@ -163,20 +215,22 @@ public class LocalExecutionEngine implements ExecuteEngine {
   }
 
   private ThreadPoolExecutor getPool(String tag) {
-    if (pools.containsKey(tag)) {
-      return pools.get(tag);
-    }
-    return pools.get(DEFAULT_POOL);
+    Map<String, ThreadPoolExecutor> currentPools = this.pools;
+    ThreadPoolExecutor pool = tag == null ? null : currentPools.get(tag);
+    return pool != null ? pool : currentPools.get(DEFAULT_POOL);
   }
 
-  private ThreadPoolExecutor newFixedPool(String tag, int size) {
+  private ThreadPoolExecutor newFixedPool(String tag, int size, int queueCapacity) {
+    Preconditions.checkArgument(
+        queueCapacity > 0, "Pool queue-capacity must be positive for %s", tag);
     return new ThreadPoolExecutor(
         size,
         size,
         60,
         TimeUnit.SECONDS,
-        new LinkedBlockingQueue<>(),
-        new ThreadFactoryBuilder().setDaemon(false).setNameFormat("local-" + tag + "-%d").build());
+        new LinkedBlockingQueue<>(queueCapacity),
+        new ThreadFactoryBuilder().setDaemon(false).setNameFormat("local-" + tag + "-%d").build(),
+        new ThreadPoolExecutor.AbortPolicy());
   }
 
   private void expire() {
@@ -190,15 +244,37 @@ public class LocalExecutionEngine implements ExecuteEngine {
   }
 
   private static class ProcessHolder {
-    private final CompletableFuture<?> future;
+    private final ThreadPoolExecutor executor;
+    private final FutureTask<Void> futureTask;
     private final AtomicLong finishTime = new AtomicLong(-1);
     private final AtomicReference<ProcessStatus> status =
         new AtomicReference<>(ProcessStatus.RUNNING);
     private final AtomicReference<String> failedInfo = new AtomicReference<>("");
 
-    public ProcessHolder(CompletableFuture<?> future) {
-      this.future = future;
-      this.future.whenComplete((v, t) -> onComplete(t));
+    public ProcessHolder(ThreadPoolExecutor executor, Runnable task) {
+      this.executor = executor;
+      this.futureTask =
+          new FutureTask<Void>(
+              () -> {
+                try {
+                  task.run();
+                  onComplete(null);
+                } catch (Throwable t) {
+                  onComplete(t);
+                }
+              },
+              null) {
+            @Override
+            protected void done() {
+              if (isCancelled()) {
+                onCancelled();
+              }
+            }
+          };
+    }
+
+    public FutureTask<Void> futureTask() {
+      return futureTask;
     }
 
     private void onComplete(Throwable e) {
@@ -209,6 +285,11 @@ public class LocalExecutionEngine implements ExecuteEngine {
       } else {
         status.compareAndSet(ProcessStatus.RUNNING, ProcessStatus.SUCCESS);
       }
+    }
+
+    private void onCancelled() {
+      finishTime.compareAndSet(-1, System.currentTimeMillis());
+      status.compareAndSet(ProcessStatus.RUNNING, ProcessStatus.CANCELED);
     }
 
     private static String exceptionToString(Throwable throwable) {
@@ -226,7 +307,8 @@ public class LocalExecutionEngine implements ExecuteEngine {
         return;
       }
       status.compareAndSet(ProcessStatus.RUNNING, ProcessStatus.CANCELED);
-      future.cancel(true);
+      futureTask.cancel(true);
+      executor.remove(futureTask);
     }
 
     public long finishTime() {

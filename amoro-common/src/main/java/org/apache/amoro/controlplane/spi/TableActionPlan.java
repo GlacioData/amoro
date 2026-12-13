@@ -43,10 +43,12 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li>{@link PlanStatus#READY} + {@link ExecutionMode#OPTIMIZER_TASKS}: carries 1..N {@link
  *       StagedTaskDescriptor}s whose capability tags match or inherit {@link
  *       ActionDescriptor#getRequiredCapability()} (rejecting conflicting task capability tags);
+ *   <li>{@link PlanStatus#READY} + {@link ExecutionMode#LOCAL_AMS_MAINTENANCE}: carries a non-null
+ *       {@link LocalMaintenanceSpec};
  *   <li>{@link PlanStatus#READY} + {@link ExecutionMode#EXTERNAL_ASYNC_ENGINE}: carries a durable
  *       non-null {@link ExternalAsyncJobSpec};
  *   <li>{@link PlanStatus#EMPTY} / {@link PlanStatus#REPLAN_REQUIRED}: zero executable tasks, no
- *       external job spec, and {@code requiresCentralCommit == false}.
+ *       external job spec, no local maintenance spec, and {@code requiresCentralCommit == false}.
  * </ul>
  */
 public final class TableActionPlan {
@@ -69,6 +71,7 @@ public final class TableActionPlan {
   private final boolean requiresCentralCommit;
   private final List<StagedTaskDescriptor<?, ?, ?>> tasks;
   @Nullable private final ExternalAsyncJobSpec externalJobSpec;
+  @Nullable private final LocalMaintenanceSpec localMaintenanceSpec;
   private final Map<String, Long> fromSequence;
   private final Map<String, Long> toSequence;
   private final int maxTaskRetries;
@@ -83,6 +86,7 @@ public final class TableActionPlan {
       boolean requiresCentralCommit,
       @Nullable List<? extends StagedTaskDescriptor<?, ?, ?>> tasks,
       @Nullable ExternalAsyncJobSpec externalJobSpec,
+      @Nullable LocalMaintenanceSpec localMaintenanceSpec,
       @Nullable Map<String, Long> fromSequence,
       @Nullable Map<String, Long> toSequence,
       int maxTaskRetries,
@@ -110,9 +114,14 @@ public final class TableActionPlan {
           "Non-READY plan (%s) must not carry an ExternalAsyncJobSpec",
           status);
       Preconditions.checkArgument(
+          localMaintenanceSpec == null,
+          "Non-READY plan (%s) must not carry a LocalMaintenanceSpec",
+          status);
+      Preconditions.checkArgument(
           !requiresCentralCommit, "Non-READY plan (%s) must not require central commit", status);
       this.tasks = Collections.emptyList();
       this.externalJobSpec = null;
+      this.localMaintenanceSpec = null;
       this.requiresCentralCommit = false;
     } else if (mode == ExecutionMode.OPTIMIZER_TASKS) {
       Preconditions.checkArgument(
@@ -120,12 +129,32 @@ public final class TableActionPlan {
           "READY OPTIMIZER_TASKS plan requires at least one staged task");
       Preconditions.checkArgument(
           externalJobSpec == null, "OPTIMIZER_TASKS plan must not contain an ExternalAsyncJobSpec");
+      Preconditions.checkArgument(
+          localMaintenanceSpec == null,
+          "OPTIMIZER_TASKS plan must not contain a LocalMaintenanceSpec");
       this.tasks =
           validateAndEnrichTasks(
               tasks, descriptor.getRequiredCapability(), descriptor.getActionClass());
       this.externalJobSpec = null;
+      this.localMaintenanceSpec = null;
       this.requiresCentralCommit = requiresCentralCommit;
-    } else {
+    } else if (mode == ExecutionMode.LOCAL_AMS_MAINTENANCE) {
+      Preconditions.checkArgument(
+          localMaintenanceSpec != null,
+          "READY LOCAL_AMS_MAINTENANCE plan requires a non-null LocalMaintenanceSpec");
+      Preconditions.checkArgument(
+          tasks == null || tasks.isEmpty(),
+          "LOCAL_AMS_MAINTENANCE plan must not contain staged tasks");
+      Preconditions.checkArgument(
+          externalJobSpec == null,
+          "LOCAL_AMS_MAINTENANCE plan must not contain an ExternalAsyncJobSpec");
+      Preconditions.checkArgument(
+          !requiresCentralCommit, "LOCAL_AMS_MAINTENANCE plan must not require central commit");
+      this.tasks = Collections.emptyList();
+      this.externalJobSpec = null;
+      this.localMaintenanceSpec = localMaintenanceSpec;
+      this.requiresCentralCommit = false;
+    } else if (mode == ExecutionMode.EXTERNAL_ASYNC_ENGINE) {
       Preconditions.checkArgument(
           externalJobSpec != null,
           "READY EXTERNAL_ASYNC_ENGINE plan requires a non-null ExternalAsyncJobSpec");
@@ -133,10 +162,16 @@ public final class TableActionPlan {
           tasks == null || tasks.isEmpty(),
           "EXTERNAL_ASYNC_ENGINE plan must not contain staged tasks");
       Preconditions.checkArgument(
+          localMaintenanceSpec == null,
+          "EXTERNAL_ASYNC_ENGINE plan must not contain a LocalMaintenanceSpec");
+      Preconditions.checkArgument(
           !requiresCentralCommit, "EXTERNAL_ASYNC_ENGINE plan must not require central commit");
       this.tasks = Collections.emptyList();
       this.externalJobSpec = externalJobSpec;
+      this.localMaintenanceSpec = null;
       this.requiresCentralCommit = false;
+    } else {
+      throw new IllegalArgumentException("Unsupported ExecutionMode: " + mode);
     }
 
     this.plannedProcessId = plannedProcessId;
@@ -190,6 +225,7 @@ public final class TableActionPlan {
           false,
           Collections.emptyList(),
           null,
+          null,
           fromSequence,
           toSequence,
           maxTaskRetries,
@@ -204,13 +240,37 @@ public final class TableActionPlan {
         requiresCentralCommit,
         tasks,
         null,
+        null,
         fromSequence,
         toSequence,
         maxTaskRetries,
         optimizingType);
   }
 
-  /** Creates a plan delegated to an asynchronous external or local {@code TableProcess} engine. */
+  /** Creates a plan executed natively by AMS in its bounded local maintenance pool. */
+  public static TableActionPlan localMaintenance(
+      ActionDescriptor descriptor,
+      TableVersionStamp pinnedVersion,
+      long plannedProcessId,
+      LocalMaintenanceSpec localSpec) {
+    Objects.requireNonNull(localSpec, "localSpec must not be null");
+    return new TableActionPlan(
+        PlanStatus.READY,
+        ExecutionMode.LOCAL_AMS_MAINTENANCE,
+        descriptor,
+        pinnedVersion,
+        plannedProcessId,
+        false,
+        Collections.emptyList(),
+        null,
+        localSpec,
+        null,
+        null,
+        0,
+        null);
+  }
+
+  /** Creates a plan delegated to an asynchronous external {@code TableProcess} engine. */
   public static TableActionPlan externalAsyncEngine(
       ActionDescriptor descriptor,
       TableVersionStamp pinnedVersion,
@@ -226,6 +286,7 @@ public final class TableActionPlan {
         false,
         Collections.emptyList(),
         externalJobSpec,
+        null,
         null,
         null,
         externalJobSpec.getMaxRetries(),
@@ -246,6 +307,7 @@ public final class TableActionPlan {
         plannedProcessId,
         false,
         Collections.emptyList(),
+        null,
         null,
         null,
         null,
@@ -270,6 +332,7 @@ public final class TableActionPlan {
         plannedProcessId,
         false,
         Collections.emptyList(),
+        null,
         null,
         null,
         null,
@@ -443,6 +506,11 @@ public final class TableActionPlan {
     return externalJobSpec;
   }
 
+  @Nullable
+  public LocalMaintenanceSpec getLocalMaintenanceSpec() {
+    return localMaintenanceSpec;
+  }
+
   public Map<String, Long> getFromSequence() {
     return fromSequence;
   }
@@ -479,6 +547,7 @@ public final class TableActionPlan {
         && pinnedVersion.equals(that.pinnedVersion)
         && tasks.equals(that.tasks)
         && Objects.equals(externalJobSpec, that.externalJobSpec)
+        && Objects.equals(localMaintenanceSpec, that.localMaintenanceSpec)
         && fromSequence.equals(that.fromSequence)
         && toSequence.equals(that.toSequence);
   }
@@ -494,6 +563,7 @@ public final class TableActionPlan {
         requiresCentralCommit,
         tasks,
         externalJobSpec,
+        localMaintenanceSpec,
         fromSequence,
         toSequence,
         maxTaskRetries,
@@ -519,6 +589,8 @@ public final class TableActionPlan {
         + tasks.size()
         + ", hasExternalJobSpec="
         + (externalJobSpec != null)
+        + ", hasLocalMaintenanceSpec="
+        + (localMaintenanceSpec != null)
         + ", maxTaskRetries="
         + maxTaskRetries
         + '}';

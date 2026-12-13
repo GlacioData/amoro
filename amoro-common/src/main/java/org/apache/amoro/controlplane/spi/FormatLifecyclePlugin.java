@@ -31,11 +31,14 @@ import org.apache.amoro.process.RecoverProcessFailedException;
 import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.process.TableProcessStore;
+import org.apache.amoro.table.StateKey;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -56,6 +59,30 @@ public interface FormatLifecyclePlugin extends ActivePlugin {
 
   /** Declares the {@link TableFormat}s handled by this lifecycle plugin. */
   Set<TableFormat> supportedFormats();
+
+  /**
+   * Stateless, zero-side-effect pre-validation hook invoked by {@code FormatLifecyclePluginManager}
+   * on all configured plugins before any plugin's {@link #open(Map)} method runs.
+   *
+   * <p>Implementations must validate format-specific property keys and values without allocating
+   * resources, starting threads, opening external connections, or mutating plugin/global state.
+   */
+  default void validateProperties(Map<String, String> properties) {}
+
+  /**
+   * Returns whether table optimization (any optimizing lane in {@link TableActionClass}) is enabled
+   * for {@code format} under this plugin's configuration.
+   */
+  default boolean isOptimizingEnabled(TableFormat format) {
+    if (format == null) {
+      return false;
+    }
+    Set<TableActionClass> actionClasses = supportedActionClasses(format);
+    return actionClasses != null
+        && actionClasses.stream()
+            .filter(Objects::nonNull)
+            .anyMatch(TableActionClass::isOptimizingLane);
+  }
 
   /**
    * Returns whether {@code runtime} is eligible for format-specific optimizing based on its
@@ -83,6 +110,42 @@ public interface FormatLifecyclePlugin extends ActivePlugin {
       return Collections.emptyList();
     }
     return Collections.singletonList(actionClass.defaultActionName());
+  }
+
+  /**
+   * Declares additional plugin-private {@link StateKey}s required for {@code format} so runtime
+   * state restoration preserves them across restarts.
+   *
+   * <p>Format-intrinsic keys owned by {@link org.apache.amoro.table.TableRuntimeSupport} (for
+   * example, {@code PaimonTableCreationTime.KEY}) must <strong>not</strong> be duplicated here,
+   * because runtime initialization rejects duplicate state-key ownership and disabling a lifecycle
+   * plugin must not lose format-intrinsic persisted state.
+   */
+  default List<StateKey<?>> requiredStates(TableFormat format) {
+    return Collections.emptyList();
+  }
+
+  /**
+   * Returns the optional configured initial delay before the first periodic execution of {@code
+   * actionName} for {@code format}.
+   *
+   * <p>{@link Optional#empty()} means no explicit initial delay is configured (defaulting to the
+   * scheduler startup grace delay {@code START_DELAY + interval}), whereas {@code
+   * Optional.of(Duration.ZERO)} means an explicit {@code 0s} initial delay ({@code START_DELAY +
+   * 0s}).
+   */
+  default Optional<Duration> initialDelay(TableFormat format, String actionName) {
+    return Optional.empty();
+  }
+
+  /**
+   * Returns the baseline periodic scheduling interval for {@code actionName} on {@code format} and
+   * {@code runtime}, if the action runs on a periodic schedule, driving real {@code nextDueAtMs}
+   * anti-starvation calculations.
+   */
+  default Optional<Duration> scheduleInterval(
+      TableFormat format, TableRuntime runtime, String actionName) {
+    return Optional.empty();
   }
 
   /**

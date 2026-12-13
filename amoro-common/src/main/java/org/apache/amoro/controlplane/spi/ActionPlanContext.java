@@ -49,6 +49,7 @@ public final class ActionPlanContext {
   private final TableVersionStamp expectedPinnedVersion;
   private final List<VersionPin> activePins;
   @Nullable private final FormatTableAnalysis reusableAnalysis;
+  @Nullable private final ExecutionRequirement admittedRequirement;
   private final long planTimeMillis;
   private final Map<String, String> properties;
 
@@ -76,6 +77,7 @@ public final class ActionPlanContext {
             builder.expectedPinnedVersion, "expectedPinnedVersion must not be null");
     this.activePins = SpiContextSupport.immutablePins(builder.activePins);
     this.reusableAnalysis = builder.reusableAnalysis;
+    this.admittedRequirement = builder.admittedRequirement;
     this.planTimeMillis = builder.planTimeMillis;
     this.properties = SpiContextSupport.immutableProperties(builder.properties);
   }
@@ -83,6 +85,23 @@ public final class ActionPlanContext {
   /** Creates a new builder for {@link ActionPlanContext}. */
   public static Builder builder(TableRuntime tableRuntime, ActionDescriptor descriptor) {
     return new Builder(tableRuntime, descriptor);
+  }
+
+  /**
+   * Returns a builder initialized with all current context values for creating targeted variants.
+   */
+  public Builder toBuilder() {
+    return new Builder(tableRuntime, descriptor)
+        .table(table)
+        .processId(processId)
+        .availableCores(availableCores)
+        .maxInputSizePerThread(maxInputSizePerThread)
+        .expectedPinnedVersion(expectedPinnedVersion)
+        .activePins(activePins)
+        .reusableAnalysis(reusableAnalysis)
+        .admittedRequirement(admittedRequirement)
+        .planTimeMillis(planTimeMillis)
+        .properties(properties);
   }
 
   public TableRuntime getTableRuntime() {
@@ -145,6 +164,15 @@ public final class ActionPlanContext {
     return reusableAnalysis;
   }
 
+  /**
+   * Returns the {@link ExecutionRequirement} admitted during arbitration for this planning cycle,
+   * or {@code null} when invoked outside requirement-admitted scheduling.
+   */
+  @Nullable
+  public ExecutionRequirement getAdmittedRequirement() {
+    return admittedRequirement;
+  }
+
   public long getPlanTimeMillis() {
     return planTimeMillis;
   }
@@ -164,6 +192,7 @@ public final class ActionPlanContext {
     private TableVersionStamp expectedPinnedVersion = TableVersionStamp.empty();
     private final List<VersionPin> activePins = new ArrayList<>();
     @Nullable private FormatTableAnalysis reusableAnalysis;
+    @Nullable private ExecutionRequirement admittedRequirement;
     private long planTimeMillis = 0L;
     private final Map<String, String> properties = new LinkedHashMap<>();
 
@@ -205,6 +234,11 @@ public final class ActionPlanContext {
 
     public Builder reusableAnalysis(@Nullable FormatTableAnalysis reusableAnalysis) {
       this.reusableAnalysis = reusableAnalysis;
+      return this;
+    }
+
+    public Builder admittedRequirement(@Nullable ExecutionRequirement admittedRequirement) {
+      this.admittedRequirement = admittedRequirement;
       return this;
     }
 

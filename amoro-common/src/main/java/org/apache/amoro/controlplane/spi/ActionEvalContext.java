@@ -47,6 +47,8 @@ public final class ActionEvalContext {
   @Nullable private final OptimizationContext optimizationContext;
   private final TableActionClass actionClass;
   @Nullable private final String actionName;
+  @Nullable private final String explicitActionKey;
+  private final String actionKey;
   @Nullable private final Action legacyAction;
   private final List<VersionPin> activePins;
   private final TableVersionStamp observedVersion;
@@ -77,6 +79,11 @@ public final class ActionEvalContext {
           this.actionName,
           this.legacyAction.getName());
     }
+    this.explicitActionKey = builder.explicitActionKey;
+    this.actionKey =
+        this.explicitActionKey != null
+            ? this.explicitActionKey
+            : canonicalActionKey(this.actionClass, this.actionName, this.legacyAction);
     this.activePins = SpiContextSupport.immutablePins(builder.activePins);
     this.observedVersion =
         Objects.requireNonNull(builder.observedVersion, "observedVersion must not be null");
@@ -116,6 +123,28 @@ public final class ActionEvalContext {
     return trimmed;
   }
 
+  private static @Nullable String normalizeActionKey(@Nullable String actionKey) {
+    if (actionKey == null) {
+      return null;
+    }
+    String trimmed = actionKey.trim();
+    Preconditions.checkArgument(!trimmed.isEmpty(), "actionKey must not be blank");
+    return trimmed;
+  }
+
+  private static String canonicalActionKey(
+      TableActionClass actionClass, @Nullable String actionName, @Nullable Action legacyAction) {
+    String resolvedName;
+    if (actionName != null) {
+      resolvedName = actionName;
+    } else if (legacyAction != null) {
+      resolvedName = legacyAction.getName();
+    } else {
+      resolvedName = actionClass.defaultActionName();
+    }
+    return actionClass.name() + ":" + resolvedName;
+  }
+
   /**
    * Returns a builder initialized with all current context values for creating targeted variants.
    */
@@ -125,6 +154,7 @@ public final class ActionEvalContext {
         .optimizationContext(optimizationContext)
         .actionName(actionName)
         .legacyAction(legacyAction)
+        .actionKey(explicitActionKey)
         .activePins(activePins)
         .observedVersion(observedVersion)
         .lastReconciledVersion(lastReconciledVersion)
@@ -161,6 +191,14 @@ public final class ActionEvalContext {
   @Nullable
   public String getActionName() {
     return actionName;
+  }
+
+  /**
+   * Returns the deterministic stable action identity key ({@code actionClass:actionName} by
+   * default, or the explicit builder override if supplied).
+   */
+  public String getActionKey() {
+    return actionKey;
   }
 
   @Nullable
@@ -224,6 +262,7 @@ public final class ActionEvalContext {
     @Nullable private AmoroTable<?> table;
     @Nullable private OptimizationContext optimizationContext;
     @Nullable private String actionName;
+    @Nullable private String explicitActionKey;
     @Nullable private Action legacyAction;
     private final List<VersionPin> activePins = new ArrayList<>();
     private TableVersionStamp observedVersion = TableVersionStamp.empty();
@@ -249,13 +288,32 @@ public final class ActionEvalContext {
       return this;
     }
 
+    /**
+     * Sets the target concrete action name and resets any prior explicit {@code actionKey} override
+     * so the canonical key is recomputed unless {@link #actionKey(String)} is called afterward.
+     */
     public Builder actionName(@Nullable String actionName) {
       this.actionName = normalizeActionName(actionName);
+      this.explicitActionKey = null;
       return this;
     }
 
+    /**
+     * Overrides the deterministic {@code actionKey} carried by this evaluation request, or clears
+     * any explicit override back to {@code actionClass:actionName} when {@code null}.
+     */
+    public Builder actionKey(@Nullable String actionKey) {
+      this.explicitActionKey = normalizeActionKey(actionKey);
+      return this;
+    }
+
+    /**
+     * Sets the legacy action hint and resets any prior explicit {@code actionKey} override so the
+     * canonical key is recomputed unless {@link #actionKey(String)} is called afterward.
+     */
     public Builder legacyAction(@Nullable Action legacyAction) {
       this.legacyAction = legacyAction;
+      this.explicitActionKey = null;
       return this;
     }
 
