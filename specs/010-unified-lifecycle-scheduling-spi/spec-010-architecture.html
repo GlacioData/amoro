@@ -257,7 +257,7 @@
               <rect class="node-frame" x="38" y="190" width="246" height="82" rx="7" fill="var(--success)" fill-opacity="0.08" stroke="var(--success)" stroke-width="1.5" />
               <text x="52" y="213" fill="var(--foreground)" font-size="13" font-weight="700">SingleFlightMailBox</text>
               <text x="52" y="235" fill="var(--muted-foreground)" font-size="12">单飞合并唤醒 · 严禁慢 I/O 回退</text>
-              <text x="52" y="256" fill="var(--success)" font-size="12" font-weight="600">复用不变 · 100k 表热路径 &lt;10ms</text>
+              <text x="52" y="256" fill="var(--success)" font-size="12" font-weight="600">真零慢 I/O · 009基线 / 010千表&lt;10ms目标</text>
             </g>
 
             <g class="svg-node" data-node="controller">
@@ -294,10 +294,10 @@
               <rect x="20" y="350" width="352" height="152" rx="9" fill="var(--card)" />
               <rect class="node-frame" x="20" y="350" width="352" height="152" rx="9" fill="var(--success)" fill-opacity="0.08" stroke="var(--success)" stroke-width="1.8" />
               <text x="36" y="375" fill="var(--success)" font-size="12" font-weight="700">通道 1 · LOCAL_AMS_MAINTENANCE（本地 AMS 执行）</text>
-              <text x="36" y="399" fill="var(--foreground)" font-size="13" font-weight="600">有界本地维护异步池 + TableMaintainerRegistry</text>
-              <text x="36" y="423" fill="var(--muted-foreground)" font-size="12">• 原生调用 TableMaintainer（透传活跃 VersionPin）</text>
+              <text x="36" y="399" fill="var(--foreground)" font-size="13" font-weight="600">LocalMaintenanceExecutor（有界池 + Provider）</text>
+              <text x="36" y="423" fill="var(--muted-foreground)" font-size="12">• 原生调用 TableMaintainer（完整 VersionPin 视图）</text>
               <text x="36" y="445" fill="var(--muted-foreground)" font-size="12">• 兼容轻量本地动作（Hive 同步 / Paimon 元数据同步）</text>
-              <text x="36" y="467" fill="var(--muted-foreground)" font-size="12">• 队列饱和延期背压 · 活旧主迁移排空 / 安全窗口</text>
+              <text x="36" y="467" fill="var(--muted-foreground)" font-size="12">• 迁移前两阶段排空 · DB/ZK OwnerLiveness 安全窗口</text>
               <text x="36" y="489" fill="var(--success)" font-size="12" font-weight="600">不依赖 Optimizer Group 与在线核心</text>
             </g>
 
@@ -307,8 +307,8 @@
               <rect class="node-frame" x="404" y="350" width="352" height="152" rx="9" fill="var(--warning)" fill-opacity="0.08" stroke="var(--warning)" stroke-width="1.8" />
               <text x="420" y="375" fill="var(--warning)" font-size="12" font-weight="700">通道 2 · EXTERNAL_ASYNC_ENGINE（远程异步提交）</text>
               <text x="420" y="399" fill="var(--foreground)" font-size="13" font-weight="600">ExecuteEngineManager + AsyncExternalActionTracker</text>
-              <text x="420" y="423" fill="var(--muted-foreground)" font-size="12">• 提交前落盘稳定提交意图键 · 支持幂等 / 反查恢复</text>
-              <text x="420" y="445" fill="var(--muted-foreground)" font-size="12">• 未知态保守锁槽并告警 · CANCELING 持续追踪至终态</text>
+              <text x="420" y="423" fill="var(--muted-foreground)" font-size="12">• 发布事务固化意图键与 SQL（PREPARED→DISPATCHING）</text>
+              <text x="420" y="445" fill="var(--muted-foreground)" font-size="12">• 类型化探针恢复 / 未知态锁槽 · CANCELING 轮询终态</text>
               <text x="420" y="467" fill="var(--muted-foreground)" font-size="12">• 有界重试 + qid 归档 · 分片迁出脱离追踪不误杀作业</text>
               <text x="420" y="489" fill="var(--warning)" font-size="12" font-weight="600">承载 Paimon 远程 Spark 过期 / 清孤儿</text>
             </g>
@@ -368,7 +368,7 @@
               <text x="34" y="720" fill="var(--success)" font-size="12" font-weight="700">amoro-format-iceberg / mixed-hive</text>
               <text x="34" y="742" fill="var(--foreground)" font-size="13" font-weight="600">IcebergFormatLifecyclePlugin</text>
               <text x="34" y="764" fill="var(--muted-foreground)" font-size="12">• 优化 → 通道 3（直连去壳）</text>
-              <text x="34" y="784" fill="var(--muted-foreground)" font-size="12">• 5 维护 → TableMaintainer（通道 1）</text>
+              <text x="34" y="784" fill="var(--muted-foreground)" font-size="12">• Iceberg 5 维护 / Mixed 3 维护（通道 1）</text>
               <text x="34" y="802" fill="var(--muted-foreground)" font-size="12">• Hive 同步 → MixedHiveExtension</text>
             </g>
 
@@ -503,8 +503,8 @@
             <text x="316" y="94" fill="var(--muted-foreground)" font-size="12">单表串行调度 · ActionArbiter · 恢复</text>
 
             <rect x="614" y="48" width="248" height="66" rx="7" fill="var(--card)" stroke="var(--success)" stroke-width="1.5" />
-            <text x="628" y="72" fill="var(--foreground)" font-size="13" font-weight="700">TableMaintainerRegistry</text>
-            <text x="628" y="94" fill="var(--muted-foreground)" font-size="12">本地有界维护池 + Context 装配</text>
+            <text x="628" y="72" fill="var(--foreground)" font-size="13" font-weight="700">LocalMaintenanceExecutor</text>
+            <text x="628" y="94" fill="var(--muted-foreground)" font-size="12">有界维护池 + Provider + 排空</text>
 
             <rect x="888" y="48" width="236" height="66" rx="7" fill="var(--card)" stroke="var(--warning)" stroke-width="1.5" />
             <text x="902" y="72" fill="var(--foreground)" font-size="13" font-weight="700">ExecuteEngineManager</text>
@@ -518,7 +518,7 @@
             <text x="48" y="246" fill="var(--foreground)" font-size="12">+ supportedFormats() / supportedActionNames()</text>
             <text x="48" y="266" fill="var(--foreground)" font-size="12">+ evaluateAll(ctx) / plan(ctx) / createCommitter()</text>
             <text x="48" y="286" fill="var(--foreground)" font-size="12">+ publicationProbe() / recoverExternalAction()</text>
-            <text x="48" y="306" fill="var(--primary)" font-size="12" font-weight="600">+ requiredStates() / isOptimizingEnabled() [扩展]</text>
+            <text x="48" y="306" fill="var(--primary)" font-size="12" font-weight="600">+ requiredStates(fmt) / isOptimizingEnabled(fmt)</text>
             <text x="48" y="328" fill="var(--error)" font-size="12">- 移除 bindProcessFactory(ProcessFactory)</text>
 
             <!-- TableActionPlan & ExecutionMode -->
@@ -529,7 +529,7 @@
             <text x="410" y="268" fill="var(--success)" font-size="12" font-weight="600">• LOCAL_AMS_MAINTENANCE [新增]</text>
             <text x="410" y="288" fill="var(--warning)" font-size="12" font-weight="600">• EXTERNAL_ASYNC_ENGINE [复用]</text>
             <text x="410" y="308" fill="var(--primary)" font-size="12" font-weight="600">• OPTIMIZER_TASKS [复用]</text>
-            <text x="398" y="330" fill="var(--muted-foreground)" font-size="12">+ LocalMaintenanceSpec / ExternalJobSpec</text>
+            <text x="398" y="330" fill="var(--muted-foreground)" font-size="12">+ LocalMaintenanceSpec / ExternalAsyncJobSpec</text>
 
             <!-- TableMaintainerProvider & TableMaintainer -->
             <rect x="688" y="198" width="230" height="146" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.8" />
@@ -537,19 +537,19 @@
             <text x="702" y="218" fill="var(--success)" font-size="13" font-weight="700">&lt;&lt;SPI&gt;&gt; TableMaintainer [可选]</text>
             <text x="702" y="246" fill="var(--foreground)" font-size="12">Provider: supportedFormats()</text>
             <text x="702" y="266" fill="var(--foreground)" font-size="12">Provider: create(table, ctx)</text>
-            <text x="702" y="286" fill="var(--primary)" font-size="12" font-weight="600">+ supportedActions() [扩展]</text>
-            <text x="702" y="306" fill="var(--muted-foreground)" font-size="12">expireSnapshots / cleanOrphans</text>
-            <text x="702" y="328" fill="var(--muted-foreground)" font-size="12">expireData / autoCreateTags / ...</text>
+            <text x="702" y="286" fill="var(--muted-foreground)" font-size="12">expireSnapshots / cleanOrphanFiles</text>
+            <text x="702" y="306" fill="var(--muted-foreground)" font-size="12">cleanDanglingDeleteFiles / expireData</text>
+            <text x="702" y="328" fill="var(--muted-foreground)" font-size="12">autoCreateTags() → void（执行器包装）</text>
 
             <!-- ExecuteEngine -->
             <rect x="946" y="198" width="178" height="146" rx="8" fill="var(--card)" stroke="var(--warning)" stroke-width="1.6" />
             <rect x="946" y="198" width="178" height="30" rx="8" fill="var(--warning)" fill-opacity="0.15" />
             <text x="958" y="218" fill="var(--warning)" font-size="13" font-weight="700">&lt;&lt;SPI&gt;&gt; ExecuteEngine</text>
-            <text x="958" y="246" fill="var(--foreground)" font-size="12">+ submitTableProcess()</text>
-            <text x="958" y="266" fill="var(--foreground)" font-size="12">+ getStatus() / cancel()</text>
-            <text x="958" y="286" fill="var(--foreground)" font-size="12">+ buildRetrySummary()</text>
-            <text x="958" y="308" fill="var(--primary)" font-size="12" font-weight="600">+ findByIntentKey() [扩展]</text>
-            <text x="958" y="328" fill="var(--muted-foreground)" font-size="12">支撑未知提交反查</text>
+            <text x="958" y="246" fill="var(--foreground)" font-size="12">+ submitTableProcess(p, key)</text>
+            <text x="958" y="266" fill="var(--foreground)" font-size="12">+ getStatusInfo(id)</text>
+            <text x="958" y="286" fill="var(--foreground)" font-size="12">+ tryCancelTableProcess()</text>
+            <text x="958" y="308" fill="var(--primary)" font-size="12" font-weight="600">+ submitRecoveryCapability()</text>
+            <text x="958" y="328" fill="var(--primary)" font-size="12" font-weight="600">+ probeSubmitIntent(key)</text>
 
             <!-- ===== TIER 2 ROW 2: ORTHOGONAL REUSED SPIs (y=386..518) ===== -->
             <rect x="34" y="386" width="246" height="130" rx="8" fill="var(--card)" stroke="var(--primary)" stroke-width="1.5" />
@@ -577,8 +577,8 @@
             <text x="856" y="410" fill="var(--success)" font-size="12" font-weight="700">TableMaintainerContext [复用]</text>
             <text x="856" y="434" fill="var(--foreground)" font-size="12">+ getTableConfiguration()</text>
             <text x="856" y="456" fill="var(--foreground)" font-size="12">+ getMetrics() / getOptimizingInfo()</text>
-            <text x="856" y="478" fill="var(--success)" font-size="12" font-weight="600">+ getPinnedVersionIds(domain)</text>
-            <text x="856" y="498" fill="var(--muted-foreground)" font-size="12">直接对接生产 VersionPinStore</text>
+            <text x="856" y="478" fill="var(--success)" font-size="12" font-weight="600">+ getActiveVersionPins(domain)</text>
+            <text x="856" y="498" fill="var(--muted-foreground)" font-size="12">保留 retentionOrderMillis 完整下界</text>
 
             <!-- ===== TIER 3: FORMAT IMPLEMENTATIONS + DELETED LEGACY (y=608..796) ===== -->
             <rect x="34" y="608" width="268" height="186" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.6" />
@@ -586,8 +586,8 @@
             <text x="48" y="654" fill="var(--foreground)" font-size="13" font-weight="700">IcebergFormatLifecyclePlugin</text>
             <text x="48" y="678" fill="var(--muted-foreground)" font-size="12">• 彻底去除 IcebergProcessFactory</text>
             <text x="48" y="698" fill="var(--muted-foreground)" font-size="12">• 直连 UnKeyed/Keyed Planner &amp; Commit</text>
-            <text x="48" y="718" fill="var(--muted-foreground)" font-size="12">• 5 项维护直走 IcebergTableMaintainer</text>
-            <text x="48" y="738" fill="var(--muted-foreground)" font-size="12">  （精确避开 base/change 域 Pin）</text>
+            <text x="48" y="718" fill="var(--muted-foreground)" font-size="12">• Iceberg / MixedTableMaintainer 分派</text>
+            <text x="48" y="738" fill="var(--muted-foreground)" font-size="12">  （Mixed 跳过悬挂删除与自动 Tag）</text>
             <text x="48" y="758" fill="var(--muted-foreground)" font-size="12">• Hive 同步走 MixedHiveExtension</text>
             <text x="48" y="780" fill="var(--success)" font-size="12" font-weight="600">通道：LOCAL_AMS + OPTIMIZER</text>
 
@@ -641,7 +641,7 @@
         <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-1.5">
           <div class="font-bold text-[var(--warning)]">单实例生命周期治理</div>
           <p class="text-[var(--muted-foreground)] leading-relaxed">
-            由 <code class="font-mono text-[var(--code-foreground)]">FormatLifecyclePluginManager</code> 唯一负责插件发现 → 配置校验 → 启用插件初始化 → <code class="font-mono text-[var(--code-foreground)]">open(props)</code> → 注入 <code class="font-mono text-[var(--code-foreground)]">ExecuteEngine</code> → 停机 <code class="font-mono text-[var(--code-foreground)]">close()</code>，消除启动双次发现与未启用插件副作用。
+            由 <code class="font-mono text-[var(--code-foreground)]">FormatLifecyclePluginManager</code> 唯一负责插件发现 → 配置校验 → <code class="font-mono text-[var(--code-foreground)]">open(props)</code> → <code class="font-mono text-[var(--code-foreground)]">initializeServerRuntime()</code> → <code class="font-mono text-[var(--code-foreground)]">availableExecuteEngines()</code> → 失败/停机逆序 <code class="font-mono text-[var(--code-foreground)]">close()</code>，消除启动双次发现与未启用插件副作用。
           </p>
         </div>
       </div>
@@ -725,8 +725,8 @@
             <!-- Nodes: Slot-Held -->
             <rect x="446" y="72" width="158" height="84" rx="8" fill="var(--card)" stroke="var(--primary)" stroke-width="1.8" />
             <text x="525" y="98" fill="var(--foreground)" font-size="13" font-weight="700" text-anchor="middle">PLANNING</text>
-            <text x="525" y="119" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">锁定单表执行槽位</text>
-            <text x="525" y="139" fill="var(--primary)" font-size="12" text-anchor="middle">落盘意图键 / Pin</text>
+            <text x="525" y="119" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">持有规划 owner / Pin</text>
+            <text x="525" y="139" fill="var(--primary)" font-size="12" text-anchor="middle">发布事务固化参数与意图</text>
 
             <!-- Executing 3 channels -->
             <rect x="674" y="58" width="228" height="72" rx="8" fill="var(--card)" stroke="var(--success)" stroke-width="1.7" />
@@ -736,8 +736,8 @@
 
             <rect x="674" y="140" width="228" height="72" rx="8" fill="var(--card)" stroke="var(--warning)" stroke-width="1.7" />
             <text x="688" y="164" fill="var(--warning)" font-size="12" font-weight="700">EXECUTING · 远程通道</text>
-            <text x="688" y="184" fill="var(--foreground)" font-size="12">Spark 异步提交 + 意图键</text>
-            <text x="688" y="202" fill="var(--muted-foreground)" font-size="12">轮询追踪 / 未知态保守锁槽</text>
+            <text x="688" y="184" fill="var(--foreground)" font-size="12">PREPARED → DISPATCHING 提交</text>
+            <text x="688" y="202" fill="var(--muted-foreground)" font-size="12">探针恢复 / 未知态保守锁槽</text>
 
             <rect x="674" y="222" width="228" height="78" rx="8" fill="var(--card)" stroke="var(--primary)" stroke-width="1.7" />
             <text x="688" y="246" fill="var(--primary)" font-size="12" font-weight="700">EXECUTING · 分布式通道</text>
@@ -820,17 +820,17 @@
               </tr>
               <tr>
                 <td class="py-2.5 px-3 font-semibold">Iceberg / Mixed</td>
-                <td class="py-2.5 px-3">快照过期 / 孤儿清理 / 悬挂删除 / 数据过期 / 自动 Tag</td>
+                <td class="py-2.5 px-3">Iceberg 5 项维护（Mixed 仅快照过期 / 孤儿清理 / 数据过期；评估期跳过悬挂删除与自动 Tag）</td>
                 <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded badge-reuse font-mono">LOCAL_AMS_MAINTENANCE</span></td>
                 <td class="py-2.5 px-3">独立表级开关（不依赖优化开关与优化组）</td>
-                <td class="py-2.5 px-3">本地 TableMaintainer 细粒度避开 base/change 域 Pin</td>
+                <td class="py-2.5 px-3">Iceberg/MixedTableMaintainer 接收完整 VersionPin（含 retentionOrderMillis 下界）避开 base/change 域 Pin</td>
               </tr>
               <tr>
                 <td class="py-2.5 px-3 font-semibold">Mixed-Hive</td>
                 <td class="py-2.5 px-3">Hive 表提交同步（sync-hive-tables）</td>
                 <td class="py-2.5 px-3"><span class="px-2 py-0.5 rounded badge-reuse font-mono">LOCAL_AMS_MAINTENANCE</span></td>
-                <td class="py-2.5 px-3">轻量本地动作（MixedHiveExtension，不依赖优化组）</td>
-                <td class="py-2.5 px-3">不被 OPTIMIZE Blocker 误拦；写入受分片围栏</td>
+                <td class="py-2.5 px-3">轻量本地动作（强校验 MixedHiveExtension，不依赖优化组）</td>
+                <td class="py-2.5 px-3">AMS 过程写受分片围栏；外部 HMS 靠幂等同步与迁移排空保护</td>
               </tr>
               <tr>
                 <td class="py-2.5 px-3 font-semibold">Paimon</td>
@@ -892,7 +892,7 @@
               <tr><td class="py-2 px-3 font-medium">表优化历史与分页总数</td><td class="py-2 px-3 text-[var(--primary)]">包含</td><td class="py-2 px-3 text-[var(--success)] font-medium">按 action_class 严格排除</td></tr>
               <tr><td class="py-2 px-3 font-medium">通用表过程历史（/processes）</td><td class="py-2 px-3">完整可见</td><td class="py-2 px-3">完整可见且支持统一取消路由</td></tr>
               <tr><td class="py-2 px-3 font-medium">优化配额统计报表</td><td class="py-2 px-3 text-[var(--primary)]">计入</td><td class="py-2 px-3 text-[var(--success)] font-medium">按 action_class 排除（含分布式通道维护）</td></tr>
-              <tr><td class="py-2 px-3 font-medium">执行通道有界资源与背压</td><td class="py-2 px-3">受优化组核心/内存预算约束</td><td class="py-2 px-3">受独立有界维护池/远程引擎限流约束</td></tr>
+              <tr><td class="py-2 px-3 font-medium">执行通道有界资源与背压</td><td class="py-2 px-3">受优化组核心/内存预算约束</td><td class="py-2 px-3">本地受有界池、远程受引擎限流、分布式维护仍受优化组资源约束（统计按 action_class 隔离）</td></tr>
             </tbody>
           </table>
         </div>
@@ -932,8 +932,8 @@
         title: 'FormatLifecyclePluginManager & 统一插件配置',
         desc: '取代历史分散的 process-factories.yaml，每个湖格式在单一配置单元内集中管理优化与维护开关、周期、通道选项与专属属性，彻底解决“同格式拆两份配置”和“纯插件无 open() 生命周期”的断层。',
         bullets: [
-          '单实例治理：发现 → 校验 → 启用插件初始化 → open(props) → 注入 ExecuteEngine → 停机 close()',
-          '废弃保护：仅存旧配置而缺新配置时启动快败并给迁移指引；共存时打告警且只加载新配置'
+          '事务化单实例治理：发现 → 校验 → open(props) → initializeServerRuntime() → availableExecuteEngines() → 失败/停机逆序 close()',
+          '废弃保护：覆盖 dist/ 与 prev-conf/ 两份 process-factories.yaml，仅存旧配置快败、共存打 WARN 仅载 lifecycle-plugins.yaml'
         ]
       },
       compat: {
@@ -957,7 +957,7 @@
       mailbox: {
         badge: '复用不变', badgeClass: 'badge-reuse', fr: 'FR-010 / SC-006',
         title: 'SingleFlightMailBoxScheduler（单飞调度邮箱）',
-        desc: '同表所有并发唤醒事件合并串行投递，严禁任何本地慢维护或远程 HTTP 轮询占用或回退到邮箱工作线程，守住千表混合负载下热表调和 <10ms P99 基线。',
+        desc: '同表所有并发唤醒事件合并串行投递，严禁任何本地慢维护、数据库同步校验或远程 HTTP 轮询占用邮箱线程；区分 009 既有规模基线、010 千表混合调和/派发 <10ms P99 验收目标（带邮箱 I/O 计数==0）与完整 100k 实测口径。',
         bullets: [
           '全部本地维护与远程轮询 I/O 卸载至独立有界异步执行池',
           '有界队列饱和时执行确定性延期背压，容量释放后安全重唤醒'
@@ -995,8 +995,8 @@
         title: '本地管理服务执行通道（LOCAL_AMS_MAINTENANCE）',
         desc: '将 TableMaintainer 契约（经 TableMaintainerProvider + 带 VersionPinStore 的 TableMaintainerContext）原生融入有界本地异步池，同时支持格式自有轻量本地动作（如 Hive / Paimon 元数据同步）。',
         bullets: [
-          '正常迁移/停机先做有界排空；原进程确认死亡或租约失效且安全窗口期满后直接收敛释放槽位',
-          '活旧主异常失权时新主等待退出确认或租约安全窗口期满，且 cleanup_state 与 table_metadata 写入均纳分片围栏'
+          '主动迁移采用两阶段交接：在 transferBucket() 之前停止准入、等工作线程 finally 真实退出并原 epoch 落盘确认',
+          '异常失权结合 DB/ZK 三态 OwnerLiveness 与安全窗口防存储重叠；AMS 持久化（table_process/cleanup_state/table_metadata）全纳单锁序围栏'
         ]
       },
       'ch-remote': {
@@ -1004,8 +1004,8 @@
         title: '远程异步引擎提交通道（EXTERNAL_ASYNC_ENGINE）',
         desc: '保留并强化 Paimon 远程 Spark 快照过期/清孤儿等重型外部作业能力，补齐提交未知窗口与远程取消确认的安全闭环。',
         bullets: [
-          '提交前落盘稳定提交意图键；支持幂等/反查的引擎自动恢复，无法证明远端停止时保留槽位并告警',
-          '远程取消返回 CANCELING 须持续追踪至远端确认终态；保留有界重试、原始参数与 qid 历史归档'
+          '发布事务固化冻结参数与意图键（PREPARED→DISPATCHING）；通过 SubmitRecoveryCapability / SubmitProbeResult 区分自动恢复与 UNKNOWN_SUBMIT_HOLD',
+          'DefaultTableProcessStore 放行 CANCELING→terminal 全流转，持续轮询至远端终态；单事务原子归档 qids 重试与成功水位回写'
         ]
       },
       'ch-optimizer': {
@@ -1029,10 +1029,10 @@
       'fmt-iceberg': {
         badge: '直连去壳', badgeClass: 'badge-reuse', fr: 'FR-004 / FR-006',
         title: 'Iceberg & Mixed-Format 原生插件',
-        desc: '彻底删除 IcebergProcessFactory 与桥接层，由 IcebergFormatLifecyclePlugin 直接编排：优化走通道 3，5 类标准维护直调 IcebergTableMaintainer（通道 1），Mixed-Hive 同步经 MixedHiveExtension 走通道 1。',
+        desc: '彻底删除 IcebergProcessFactory 与 6 个旧维护流程包装类，由 IcebergFormatLifecyclePlugin 直接编排：优化走通道 3，标准维护经 IcebergTableMaintainerProvider 分别创建 IcebergTableMaintainer / MixedTableMaintainer（通道 1），Mixed-Hive 同步经强校验 MixedHiveExtension 走通道 1。',
         bullets: [
-          '完整保留 6 项既有维护动作的表级开关、独立完成时间戳与 base/change 分域 VersionPin 排除',
-          'Mixed 不适用子动作（悬挂删除 / 自动 Tag）按契约安全跳过'
+          '向维护器传递完整 VersionPin 视图（含未知时间戳 0 下界），精确避开 base/change 域受保护快照',
+          '评估期明确跳过 Mixed 不适用子动作（悬挂删除 / 自动 Tag），外部 HMS 同步依赖幂等与迁移排空保护'
         ]
       },
       'fmt-paimon': {
@@ -1096,12 +1096,12 @@
         ]
       },
       'live-old-owner': {
-        title: 'Q2（B-04）· 本地维护遇到“进程死亡”vs“活旧主分片迁出”',
+        title: 'Q2（B-04）· 本地维护两阶段迁出、迟到退出凭据与安全释放门禁',
         steps: [
-          '1. 确认原进程死亡，或旧主租约已失效且租约安全窗口已期满：新主直接将本地在途过程收敛为失败终态并释放槽位。',
-          '2. 正常分片迁移或服务优雅停机：旧主对正在执行的本地表维护器先执行有界排空后再移交所有权。',
-          '3. 异常失权/脑裂且旧主进程仍可能存活、安全窗口尚未期满：新主等待旧主退出确认或租约安全窗口期满后才释放槽位，防止两节点在存储层并发执行删除与重写。',
-          '4. 全链路围栏：旧主的 table_process、cleanup_state 与 table_metadata 迟到写入全部受 shard_epoch 围栏 100% 拦截。'
+          '1. 主动分片迁移采用两阶段交接：在 transferBucket() 推进 epoch 之前先停准入、等待工作线程 finally 真实退出并在原 epoch 落盘 localGracefulReleased = true；若超过 drain-timeout 才退出，旧主向新主递交绑定 (tableId, processId, oldEpoch, ownerIncarnationId) 的不可变退出凭据，由新主在当前 epoch 围栏事务中收敛释槽。',
+          '2. 统一安全释放条件：verifiedWorkerExit OR verifiedProcessDeath OR (ownerLiveness == EXPIRED AND safetyWindowElapsed AND boundedStorageIOProven)。',
+          '3. 其余全部异常失权场景（含活旧主仍心跳、HA 证据 UNKNOWN、安全窗口未满或无法证明超长破坏性 I/O 已停止）：新主保持 DRAINING 占槽与告警，严禁提前释放槽位造成存储层并发重叠。',
+          '4. 全链路单锁序围栏：旧主的 table_process、cleanup_state、paimon_table_creation_time 与 table_metadata 迟到写入全部受 FencedTableTransaction 100% 拒绝。'
         ]
       },
       'eligibility': {
@@ -1116,7 +1116,7 @@
         title: 'Q4（B-02）· 仅执行期占槽 + 稳定动作身份跨版本防饥饿',
         steps: [
           '1. 等待资源（零核 / 缺 GPU）或动作终结后的退避期不占单表执行槽位，立即让位给其他可执行动作参与仲裁。',
-          '2. 每个具体维护动作按稳定动作身份（如 expire-snapshots vs expire-data vs auto-create-tags，不混用粗粒度大类）跨表版本保留首次到期时间戳。',
+          '2. 周期动作退避过滤前移至慢评估前，按 eligibleAtMs = Math.max(nextDueAtMs, backoffUntilMs) 唤醒，同时按稳定动作身份基于真实计划截止时间（nextDueAtMs）跨表版本与跨重启保留 firstDueAtMs。',
           '3. 即使持续写入使表每轮重写完立刻再次满足重写条件，当某维护动作等待达到防饥饿阈值时，在当前动作释放槽位后的下一次可用仲裁窗口按最早到期顺序优先获得准入。'
         ]
       }
