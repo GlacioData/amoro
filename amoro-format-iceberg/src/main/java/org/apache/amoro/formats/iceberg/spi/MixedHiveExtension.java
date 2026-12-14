@@ -19,13 +19,10 @@
 package org.apache.amoro.formats.iceberg.spi;
 
 import org.apache.amoro.ServerTableIdentifier;
-import org.apache.amoro.TableRuntime;
 import org.apache.amoro.config.OptimizingConfig;
 import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.optimizing.plan.AbstractOptimizingEvaluator;
 import org.apache.amoro.optimizing.plan.AbstractOptimizingPlanner;
-import org.apache.amoro.process.ExecuteEngine;
-import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.table.MixedTable;
 import org.apache.amoro.table.TableSnapshot;
 import org.apache.iceberg.DataFile;
@@ -35,7 +32,6 @@ import javax.annotation.Nullable;
 
 import java.util.Collection;
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiConsumer;
 
@@ -88,13 +84,6 @@ public interface MixedHiveExtension {
   /** Sets Hive commit properties on the Iceberg snapshot update when committing a Hive table. */
   void configureHiveCommitProperties(
       MixedTable table, boolean moveFileToHive, BiConsumer<String, String> propertySetter);
-
-  /** Triggers Hive commit synchronization for the given table runtime. */
-  Optional<TableProcess> triggerHiveCommitSync(
-      TableRuntime tableRuntime, ExecuteEngine localEngine);
-
-  /** Recovers a persisted Hive commit synchronization process for the given table runtime. */
-  TableProcess recoverHiveCommitSync(TableRuntime tableRuntime, ExecuteEngine localEngine);
 
   /**
    * Idempotently reconciles Hive Metastore partition/table locations with the committed Iceberg

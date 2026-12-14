@@ -31,10 +31,15 @@ import org.apache.amoro.AmoroTable;
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
+import org.apache.amoro.controlplane.spi.ActionDescriptor;
+import org.apache.amoro.controlplane.spi.ActionPlanContext;
+import org.apache.amoro.controlplane.spi.ActionUrgency;
+import org.apache.amoro.controlplane.spi.TableActionClass;
+import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.controlplane.PaimonFormatLifecyclePlugin;
 import org.apache.amoro.formats.paimon.optimizing.PaimonPendingInput;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyIntervalTestSupport;
-import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
 import org.apache.amoro.optimizing.FormatTableAnalysis;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.PendingInputResult;
@@ -240,9 +245,9 @@ class TestRuntimeEvaluationDeadline extends PersistentBase {
       assertTrue(runtime.evaluatePendingInputAndTransition(table, 20));
       assertEquals(runtime.getCurrentSnapshotId(), runtime.getLastOptimizedSnapshotId());
       assertTrue(((PaimonPendingInput) runtime.getPendingInput()).isSameSnapshotPlanningPending());
-      PaimonProcessFactory factory = new PaimonProcessFactory();
-      factory.open(Collections.singletonMap(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true"));
-      assertTrue(factory.createPlanner(runtime, table, 1, 64L * 1024 * 1024).isNecessary());
+      PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
+      plugin.open(Collections.emptyMap());
+      assertTrue(planRewrite(plugin, runtime, table).isReady());
       if (change.equals("consumed")) {
         PaimonPrimaryKeyIntervalTestSupport.compact(nativeTable, OptimizingType.MINOR, 1L);
       } else if (change.equals("disabled")) {
@@ -259,7 +264,7 @@ class TestRuntimeEvaluationDeadline extends PersistentBase {
       runtime.refresh(table);
       // Keep the stale persisted marker: the planner itself must revalidate it before any task.
       assertTrue(((PaimonPendingInput) runtime.getPendingInput()).isSameSnapshotPlanningPending());
-      assertFalse(factory.createPlanner(runtime, table, 1, 64L * 1024 * 1024).isNecessary());
+      assertFalse(planRewrite(plugin, runtime, table).isReady());
       if (change.equals("empty")) {
         store.begin().updateStatusCode(ignored -> OptimizingStatus.PLANNING.getCode()).commit();
         runtime.completeEmptyProcess();
@@ -276,7 +281,7 @@ class TestRuntimeEvaluationDeadline extends PersistentBase {
         assertFalse(table.shouldEvaluatePendingInput(runtime, false, Long.MAX_VALUE));
         assertFalse(
             ((PaimonPendingInput) runtime.getPendingInput()).isSameSnapshotPlanningPending());
-        assertFalse(factory.createPlanner(runtime, table, 1, 64L * 1024 * 1024).isNecessary());
+        assertFalse(planRewrite(plugin, runtime, table).isReady());
       } else {
         assertFalse(runtime.shouldEvaluateCurrentPlanningAnalysis());
         assertEquals(change.equals("interval") || change.equals("empty"), due(Long.MAX_VALUE));
@@ -523,6 +528,22 @@ class TestRuntimeEvaluationDeadline extends PersistentBase {
         "test-v1",
         -1L,
         0L);
+  }
+
+  private static TableActionPlan planRewrite(
+      PaimonFormatLifecyclePlugin plugin, TableRuntime runtime, PaimonTable table) {
+    ActionDescriptor descriptor =
+        ActionDescriptor.builder(
+                TableActionClass.REWRITE_DATA,
+                TableActionClass.REWRITE_DATA.defaultActionName(),
+                ActionUrgency.REWRITE)
+            .build();
+    return plugin.plan(
+        ActionPlanContext.builder(runtime, descriptor)
+            .table(table)
+            .availableCores(1)
+            .maxInputSizePerThread(64L * 1024 * 1024)
+            .build());
   }
 
   private void reload() {

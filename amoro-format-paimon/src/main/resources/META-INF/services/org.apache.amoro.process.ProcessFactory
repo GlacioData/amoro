@@ -1,2 +1,0 @@
-org.apache.amoro.formats.paimon.process.PaimonProcessFactory
-org.apache.amoro.formats.paimon.process.PaimonMaintainProcessFactory

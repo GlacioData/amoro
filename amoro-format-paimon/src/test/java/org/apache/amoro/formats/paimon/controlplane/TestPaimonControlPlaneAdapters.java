@@ -36,6 +36,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import org.apache.amoro.AmoroTable;
 import org.apache.amoro.ServerTableIdentifier;
@@ -81,17 +82,20 @@ import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionInput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionOutput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionTask;
 import org.apache.amoro.formats.paimon.optimizing.PaimonOptimizingEligibility;
+import org.apache.amoro.formats.paimon.optimizing.health.PaimonAppendSnapshotAnalysis;
+import org.apache.amoro.formats.paimon.optimizing.health.PaimonHealthEvaluationContext;
 import org.apache.amoro.formats.paimon.optimizing.plan.PaimonOptimizingPlanner;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonBucketCompactionUnit;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionExecutorFactory;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionInput;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionOutput;
 import org.apache.amoro.maintainer.ExternalTableMetadataSnapshot;
+import org.apache.amoro.optimizing.FormatTableAnalysis;
 import org.apache.amoro.optimizing.OptimizationContext;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
+import org.apache.amoro.optimizing.TableOptimizingPlanner;
 import org.apache.amoro.process.HttpRemoteSparkStandAloneSubmit;
-import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.table.TableCleanupState;
 import org.apache.amoro.table.TableIdentifier;
 import org.apache.amoro.utils.JacksonUtil;
@@ -171,6 +175,8 @@ import java.util.PriorityQueue;
 import java.util.ServiceLoader;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
@@ -505,8 +511,6 @@ public class TestPaimonControlPlaneAdapters {
     }
     assertTrue(discovered);
     PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
-    ProcessFactory unused = mock(ProcessFactory.class);
-    assertSame(plugin, plugin.bindProcessFactory(unused));
     plugin.open(Collections.emptyMap());
     TableRuntime runtime = maintenanceRuntime(Collections.emptyMap(), new TableCleanupState());
     assertEquals("paimon", plugin.name());
@@ -599,7 +603,6 @@ public class TestPaimonControlPlaneAdapters {
     assertEquals(
         Optional.empty(), plugin.scheduleInterval(TableFormat.PAIMON, runtime, "expire-snapshots"));
     verify(runtime, never()).getTableConfig();
-    verifyNoInteractions(unused);
   }
 
   @Test
@@ -1399,7 +1402,9 @@ public class TestPaimonControlPlaneAdapters {
         ActionCommitContext.builder(pkTable, pkEval.getDescriptor())
             .successTasks(Arrays.asList(plan.getTasks().get(0), pkPlan.getTasks().get(0)))
             .build();
-    assertThrows(IllegalStateException.class, () -> plugin.createCommitter(mixed));
+    IllegalStateException mixedEx =
+        assertThrows(IllegalStateException.class, () -> plugin.createCommitter(mixed));
+    assertTrue(mixedEx.getMessage().contains("mixed Paimon task types"));
     PaimonCompactionTask other =
         new PaimonCompactionTask(
             1L,
@@ -1418,6 +1423,61 @@ public class TestPaimonControlPlaneAdapters {
             .successTasks(Arrays.asList(plan.getTasks().get(0), other))
             .build();
     assertThrows(IllegalStateException.class, () -> plugin.createCommitter(inconsistent));
+    PaimonCompactionTask otherUser =
+        new PaimonCompactionTask(
+            1L,
+            "other-user",
+            new PaimonCompactionInput(
+                appendTable,
+                new byte[] {1},
+                2,
+                input.getCommitUser() + "-other",
+                "other",
+                2L,
+                input.getCommitIdentifier()),
+            new HashMap<>());
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            plugin.createCommitter(
+                ActionCommitContext.builder(appendTable, enabledEval.getDescriptor())
+                    .successTasks(Arrays.asList(plan.getTasks().get(0), otherUser))
+                    .build()));
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            plugin.createCommitter(
+                ActionCommitContext.builder(appendTable, enabledEval.getDescriptor())
+                    .successTasks(Collections.emptyList())
+                    .build()));
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            plugin.createCommitter(
+                ActionCommitContext.builder(appendTable, enabledEval.getDescriptor())
+                    .successTasks(
+                        Collections.singletonList(
+                            new PaimonCompactionTask(
+                                1L,
+                                "missing-user",
+                                new PaimonCompactionInput(
+                                    appendTable, new byte[] {1}, 2, "", "p", 3L, 101L),
+                                new HashMap<>())))
+                    .build()));
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            plugin.createCommitter(
+                ActionCommitContext.builder(appendTable, enabledEval.getDescriptor())
+                    .successTasks(
+                        Collections.singletonList(
+                            new PaimonCompactionTask(
+                                1L,
+                                "missing-id",
+                                new PaimonCompactionInput(
+                                    appendTable, new byte[] {1}, 2, "user-abc", "p", 3L, 0L),
+                                new HashMap<>())))
+                    .build()));
     TableActionPlan drifted =
         plugin.plan(
             ActionPlanContext.builder(runtime, enabledEval.getDescriptor())
@@ -1427,6 +1487,166 @@ public class TestPaimonControlPlaneAdapters {
     assertTrue(drifted.isReplanRequired());
     assertEquals(
         TableVersionStamp.UNKNOWN_ORDER, drifted.getPinnedVersion().getRetentionOrderMillis());
+    plugin.close();
+  }
+
+  @Test
+  @DisplayName(
+      "PaimonFormatLifecyclePlugin.plan forwards reusable analysis and recaptures mutated runtime state")
+  void planForwardsReusableAnalysisAndRecapturesMutatedRuntimeContext(@TempDir Path warehouse)
+      throws Exception {
+    PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
+    plugin.open(Collections.emptyMap());
+
+    PaimonTable appendTable = createAppendTable(warehouse, "append_reuse_recapture");
+    commitBatchAppend(appendTable.originalTable(), 1, "a");
+    commitBatchAppend(appendTable.originalTable(), 2, "b");
+
+    OptimizingConfig minorConfig =
+        new OptimizingConfig()
+            .setEnabled(true)
+            .setMinorLeastInterval(0)
+            .setFullTriggerInterval(-1)
+            .setFullRewriteAllFiles(false)
+            .setMaxTaskSize(64L * 1024L * 1024L);
+    OptimizingConfig fullConfig =
+        new OptimizingConfig()
+            .setEnabled(true)
+            .setMinorLeastInterval(3600000)
+            .setFullTriggerInterval(1)
+            .setFullRewriteAllFiles(true)
+            .setMaxTaskSize(64L * 1024L * 1024L);
+
+    TableRuntime forwardingRuntime =
+        mock(TableRuntime.class, withSettings().extraInterfaces(OptimizationContext.class));
+    when(forwardingRuntime.getFormat()).thenReturn(TableFormat.PAIMON);
+    when(forwardingRuntime.getTableIdentifier())
+        .thenReturn(
+            ServerTableIdentifier.of(
+                12L, "cat", "db1", "append_reuse_recapture", TableFormat.PAIMON));
+    when(forwardingRuntime.getTableConfig()).thenReturn(appendTable.properties());
+    when(forwardingRuntime.getTableConfiguration()).thenReturn(null);
+    OptimizationContext forwardingOpt = (OptimizationContext) forwardingRuntime;
+    when(forwardingOpt.getOptimizingConfig()).thenReturn(fullConfig);
+
+    TableActionEvaluation forwardedEval =
+        plugin.evaluate(
+            ActionEvalContext.builder(forwardingRuntime, TableActionClass.REWRITE_DATA)
+                .table(appendTable)
+                .optimizationContext(forwardingOpt)
+                .build());
+    assertTrue(forwardedEval.isNecessary());
+    FormatTableAnalysis analysis = forwardedEval.getReusableAnalysis();
+    assertTrue(analysis instanceof PaimonAppendSnapshotAnalysis);
+
+    TableOptimizingPlanner directPlanner =
+        new PaimonOptimizingPlanner(
+            appendTable,
+            12L,
+            1L,
+            1.0,
+            64L * 1024L * 1024L,
+            fullConfig,
+            0L,
+            0L,
+            0L,
+            null,
+            forwardingOpt,
+            analysis);
+    assertTrue(directPlanner.isNecessary());
+    assertTrue(directPlanner.tableAnalysis().isPresent());
+    assertSame(analysis, directPlanner.tableAnalysis().get());
+
+    // Fresh evaluate -> plugin.plan forwards and consumes the prepared scope in reusableAnalysis.
+    TableActionEvaluation pluginEval =
+        plugin.evaluate(
+            ActionEvalContext.builder(forwardingRuntime, TableActionClass.REWRITE_DATA)
+                .table(appendTable)
+                .optimizationContext(forwardingOpt)
+                .build());
+    PaimonAppendSnapshotAnalysis pluginAnalysis =
+        (PaimonAppendSnapshotAnalysis) pluginEval.getReusableAnalysis();
+    assertNotNull(pluginAnalysis);
+    TableActionPlan forwardedPlan =
+        plugin.plan(
+            ActionPlanContext.builder(forwardingRuntime, pluginEval.getDescriptor())
+                .table(appendTable)
+                .processId(2000L)
+                .reusableAnalysis(pluginAnalysis)
+                .build());
+    assertTrue(forwardedPlan.isReady());
+    assertEquals(OptimizingType.FULL, forwardedPlan.getOptimizingType());
+    assertFalse(forwardedPlan.getTasks().isEmpty());
+    assertNull(pluginAnalysis.consumePreparedScope());
+
+    // Mutate config and baseline after evaluation -> plugin.plan recaptures live runtime state
+    // instead of reusing the stale analysis.
+    AtomicReference<OptimizingConfig> configRef = new AtomicReference<>(fullConfig);
+    AtomicLong baselineId = new AtomicLong(10L);
+    TableRuntime mutableRuntime =
+        mock(TableRuntime.class, withSettings().extraInterfaces(OptimizationContext.class));
+    when(mutableRuntime.getFormat()).thenReturn(TableFormat.PAIMON);
+    when(mutableRuntime.getTableIdentifier())
+        .thenReturn(
+            ServerTableIdentifier.of(
+                13L, "cat", "db1", "append_reuse_recapture", TableFormat.PAIMON));
+    when(mutableRuntime.getTableConfig()).thenReturn(appendTable.properties());
+    when(mutableRuntime.getTableConfiguration()).thenReturn(null);
+    OptimizationContext mutableOpt = (OptimizationContext) mutableRuntime;
+    when(mutableOpt.getOptimizingConfig()).thenAnswer(ignored -> configRef.get());
+    when(mutableOpt.getLastOptimizedSnapshotId()).thenAnswer(ignored -> baselineId.get());
+
+    TableActionEvaluation staleEval =
+        plugin.evaluate(
+            ActionEvalContext.builder(mutableRuntime, TableActionClass.REWRITE_DATA)
+                .table(appendTable)
+                .optimizationContext(mutableOpt)
+                .build());
+    PaimonAppendSnapshotAnalysis supplied =
+        (PaimonAppendSnapshotAnalysis) staleEval.getReusableAnalysis();
+    assertNotNull(supplied);
+
+    TableOptimizingPlanner recapturingPlanner =
+        new PaimonOptimizingPlanner(
+            appendTable,
+            13L,
+            2L,
+            1.0,
+            64L * 1024L * 1024L,
+            fullConfig,
+            0L,
+            0L,
+            0L,
+            null,
+            mutableOpt,
+            supplied);
+
+    configRef.set(minorConfig);
+    baselineId.set(11L);
+
+    TableActionPlan recapturedPlan =
+        plugin.plan(
+            ActionPlanContext.builder(mutableRuntime, staleEval.getDescriptor())
+                .table(appendTable)
+                .processId(2001L)
+                .reusableAnalysis(supplied)
+                .build());
+    assertTrue(recapturedPlan.isReady());
+    assertFalse(recapturedPlan.getTasks().isEmpty());
+    assertEquals(OptimizingType.MINOR, recapturedPlan.getOptimizingType());
+    assertNotNull(supplied.consumePreparedScope());
+
+    assertTrue(recapturingPlanner.isNecessary());
+    assertTrue(recapturingPlanner.tableAnalysis().isPresent());
+    assertFalse(recapturingPlanner.tableAnalysis().get() == supplied);
+    assertEquals(
+        PaimonHealthEvaluationContext.capture(
+                (FileStoreTable) appendTable.originalTable(),
+                appendTable.id().toString(),
+                mutableOpt)
+            .key(),
+        recapturingPlanner.tableAnalysis().get().key());
+
     plugin.close();
   }
 

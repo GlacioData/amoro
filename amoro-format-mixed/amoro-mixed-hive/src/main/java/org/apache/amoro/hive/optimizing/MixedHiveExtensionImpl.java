@@ -22,14 +22,12 @@ import static org.apache.amoro.hive.op.UpdateHiveFiles.DELETE_UNTRACKED_HIVE_FIL
 import static org.apache.amoro.hive.op.UpdateHiveFiles.SYNC_DATA_TO_HIVE;
 
 import org.apache.amoro.ServerTableIdentifier;
-import org.apache.amoro.TableRuntime;
 import org.apache.amoro.config.OptimizingConfig;
 import org.apache.amoro.data.FileNameRules;
 import org.apache.amoro.formats.iceberg.spi.MixedHiveExtension;
 import org.apache.amoro.hive.HMSClientPool;
 import org.apache.amoro.hive.optimizing.plan.MixedHiveOptimizingEvaluator;
 import org.apache.amoro.hive.optimizing.plan.MixedHiveOptimizingPlanner;
-import org.apache.amoro.hive.process.HiveCommitSyncProcess;
 import org.apache.amoro.hive.table.SupportHive;
 import org.apache.amoro.hive.utils.HiveLocationUtil;
 import org.apache.amoro.hive.utils.HiveMetaSynchronizer;
@@ -40,8 +38,6 @@ import org.apache.amoro.optimizing.RewriteFilesOutput;
 import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.optimizing.plan.AbstractOptimizingEvaluator;
 import org.apache.amoro.optimizing.plan.AbstractOptimizingPlanner;
-import org.apache.amoro.process.ExecuteEngine;
-import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.properties.HiveTableProperties;
 import org.apache.amoro.table.MixedTable;
 import org.apache.amoro.table.TableSnapshot;
@@ -66,7 +62,6 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
@@ -194,17 +189,6 @@ public final class MixedHiveExtensionImpl implements MixedHiveExtension {
       }
       propertySetter.accept(SYNC_DATA_TO_HIVE, "true");
     }
-  }
-
-  @Override
-  public Optional<TableProcess> triggerHiveCommitSync(
-      TableRuntime tableRuntime, ExecuteEngine localEngine) {
-    return Optional.of(new HiveCommitSyncProcess(tableRuntime, localEngine));
-  }
-
-  @Override
-  public TableProcess recoverHiveCommitSync(TableRuntime tableRuntime, ExecuteEngine localEngine) {
-    return new HiveCommitSyncProcess(tableRuntime, localEngine);
   }
 
   @Override

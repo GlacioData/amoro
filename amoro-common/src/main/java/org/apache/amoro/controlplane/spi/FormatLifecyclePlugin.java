@@ -26,7 +26,6 @@ import org.apache.amoro.config.Configurations;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.process.ExecuteEngine;
-import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.process.RecoverProcessFailedException;
 import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.process.TableProcess;
@@ -122,11 +121,6 @@ public interface FormatLifecyclePlugin extends ActivePlugin {
       return isOptimizingEnabled(format) && isOptimizingEligible(runtime);
     }
     return true;
-  }
-
-  /** Uses the configured process factory when the format supplies an adapter for it. */
-  default FormatLifecyclePlugin bindProcessFactory(ProcessFactory factory) {
-    return new LegacyProcessFactoryBridge(factory);
   }
 
   /** Declares the lifecycle action classes supported for {@code format}. */

@@ -21,9 +21,9 @@ package org.apache.amoro.optimizing;
 import org.apache.amoro.exception.OptimizingCommitException;
 
 /**
- * Internal abstraction for committing optimizing results, used by ProcessFactory implementations.
- * Each format module provides its own committer implementation (e.g., UnKeyedTableCommit,
- * KeyedTableCommit for Iceberg).
+ * Internal abstraction for committing optimizing results, used by {@code FormatLifecyclePlugin}
+ * implementations. Each format module provides its own committer implementation (e.g.,
+ * UnKeyedTableCommit, KeyedTableCommit for Iceberg).
  */
 public interface TableOptimizingCommitter {
 

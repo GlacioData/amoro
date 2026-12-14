@@ -26,9 +26,13 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -40,20 +44,35 @@ import org.apache.amoro.TableRuntime;
 import org.apache.amoro.api.OptimizingTaskId;
 import org.apache.amoro.client.AmsServerInfo;
 import org.apache.amoro.config.Configurations;
+import org.apache.amoro.controlplane.spi.ActionDescriptor;
+import org.apache.amoro.controlplane.spi.ActionUrgency;
+import org.apache.amoro.controlplane.spi.ExecutionMode;
+import org.apache.amoro.controlplane.spi.TableActionClass;
+import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.exception.PersistenceException;
+import org.apache.amoro.formats.iceberg.controlplane.IcebergFormatLifecyclePlugin;
 import org.apache.amoro.optimizing.TaskProperties;
 import org.apache.amoro.process.ExecuteEngine;
 import org.apache.amoro.process.ProcessEvent;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.ProcessStatusInfo;
-import org.apache.amoro.process.SimpleFuture;
 import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.server.AmoroManagementConf;
 import org.apache.amoro.server.BucketAssignStore;
+import org.apache.amoro.server.DefaultOptimizingService;
 import org.apache.amoro.server.catalog.CatalogManager;
 import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
+import org.apache.amoro.server.controlplane.envelope.ControlPhase;
+import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
+import org.apache.amoro.server.controlplane.reconcile.LifecycleCheckpoint;
+import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
+import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker;
+import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker.AttemptGuard;
+import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker.AttemptUpdate;
+import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker.FencedAttemptDelegate;
 import org.apache.amoro.server.ha.HighAvailabilityContainer;
+import org.apache.amoro.server.manager.FormatLifecyclePluginManager;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.PersistentBase;
@@ -62,11 +81,16 @@ import org.apache.amoro.server.persistence.TableRuntimeMeta;
 import org.apache.amoro.server.persistence.mapper.TableMetaMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
-import org.apache.amoro.server.process.ProcessService;
+import org.apache.amoro.server.process.DefaultTableProcessStore;
+import org.apache.amoro.server.process.ExecuteEngineManager;
+import org.apache.amoro.server.process.TableProcessMeta;
+import org.apache.amoro.server.resource.OptimizerManager;
+import org.apache.amoro.server.table.DefaultTableRuntime;
+import org.apache.amoro.server.table.DefaultTableRuntimeStore;
 import org.apache.amoro.server.table.DefaultTableService;
 import org.apache.amoro.server.table.DerbyPersistence;
 import org.apache.amoro.server.table.RuntimeHandlerChain;
-import org.apache.amoro.server.table.TableService;
+import org.apache.amoro.table.StateKey;
 import org.apache.amoro.table.TableRuntimeFactory;
 import org.apache.amoro.table.TableRuntimeStore;
 import org.apache.ibatis.executor.Executor;
@@ -85,15 +109,17 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 class TestEpochShardCoordinatorAndMigration extends PersistentBase {
   private static final String CLUSTER = "pr05-shards";
@@ -327,23 +353,26 @@ class TestEpochShardCoordinatorAndMigration extends PersistentBase {
 
   @Test
   void migrationStopsPollingAndDropCancelsTheExternalProcess() throws Exception {
-    ServerTableIdentifier id =
-        ServerTableIdentifier.of(1L, "cat", "db", "table", TableFormat.ICEBERG);
-    TableRuntime runtime = mock(TableRuntime.class);
-    when(runtime.getTableIdentifier()).thenReturn(id);
-    when(runtime.getFormat()).thenReturn(TableFormat.ICEBERG);
+    Configurations config = new Configurations();
+    CatalogManager catalogs = mock(CatalogManager.class);
+    DefaultTableService tables =
+        new DefaultTableService(config, catalogs, mock(TableRuntimeFactory.class));
+    FormatLifecyclePluginManager plugins = mock(FormatLifecyclePluginManager.class);
+    when(plugins.pluginsByFormat())
+        .thenReturn(
+            Collections.singletonMap(TableFormat.ICEBERG, new IcebergFormatLifecyclePlugin()));
+    ExecuteEngineManager engines = mock(ExecuteEngineManager.class);
     ExecuteEngine engine = mock(ExecuteEngine.class);
     when(engine.name()).thenReturn("remote");
     when(engine.tryCancelTableProcess(any(), any())).thenReturn(ProcessStatus.CANCELED);
-    TableProcess process = mock(TableProcess.class);
-    when(process.getTableRuntime()).thenReturn(runtime);
-    when(process.getTableIdentifier()).thenReturn(id);
-    when(process.getAction()).thenReturn(Action.register("PR05_MIGRATION_TEST"));
-    when(process.getExecutionEngine()).thenReturn("remote");
-    when(process.getProcessStage()).thenReturn("default");
-    when(process.getSubmitFuture()).thenReturn(new SimpleFuture());
-    when(process.getCompleteFuture()).thenReturn(new SimpleFuture());
-    when(engine.submitTableProcess(process)).thenReturn("external-1", "external-2");
+    when(engines.engineResolver()).thenReturn(name -> engine);
+    AtomicReference<TableProcess> submitted = new AtomicReference<>();
+    when(engine.submitTableProcess(any(), any()))
+        .thenAnswer(
+            call -> {
+              TableProcess job = call.getArgument(0);
+              return submitted.getAndSet(job) == null ? "external-1" : "external-2";
+            });
     CountDownLatch firstPoll = new CountDownLatch(1);
     CountDownLatch interrupted = new CountDownLatch(1);
     when(engine.getStatusInfo("external-1"))
@@ -360,51 +389,198 @@ class TestEpochShardCoordinatorAndMigration extends PersistentBase {
             });
     CountDownLatch secondPoll = new CountDownLatch(1);
     when(engine.getStatusInfo("external-2"))
-        .thenAnswer(
-            ignored -> {
-              secondPoll.countDown();
-              return ProcessStatusInfo.of(ProcessStatus.RUNNING);
-            });
+        .thenReturn(ProcessStatusInfo.of(ProcessStatus.RUNNING));
 
-    ProcessService service = new ProcessService(mock(TableService.class));
-    service.getTableHandlerChain().initialize(Collections.emptyList());
-    service.installExecuteEngine(engine);
+    DefaultOptimizingService service =
+        new DefaultOptimizingService(
+            config,
+            catalogs,
+            mock(OptimizerManager.class),
+            tables,
+            null,
+            null,
+            plugins,
+            engines,
+            null);
+    RuntimeHandlerChain handler = service.getTableRuntimeHandler();
+    AsyncExternalActionTracker tracker = service.controlPlane().externalTracker();
+    ExecutorService pool = service.controlPlane().pools().asyncExternalPollerExecutor();
+    TableProcess process = mock(TableProcess.class);
+    TableProcess second = mock(TableProcess.class);
+    long migrated;
     try {
-      service.register(runtime, process);
+      tables.addHandlerChain(handler);
+      tables.initialize();
+      DefaultTableRuntime runtime = externalRuntime("migrated");
+      tables.setRuntime(runtime);
+      service.controlPlane().attachAndRecover(runtime, null);
+      DefaultTableProcessStore store = submit(tracker, runtime, process, engine, () -> {});
+      long tableId = store.getTableId();
+      migrated = store.getProcessId();
       assertTrue(firstPoll.await(10, TimeUnit.SECONDS));
-      long migrated = service.getTableProcessInstances(id).keySet().iterator().next();
       assertTrue(
-          service
-              .getTableProcessInstances(id)
-              .get(migrated)
-              .getStore()
-              .tryTransitState(
-                  ProcessStatus.RUNNING,
-                  ProcessEvent.SUBMIT_REQUESTED,
-                  "external-1",
-                  "Running",
-                  Collections.emptyMap(),
-                  Collections.emptyMap()));
-      service.getTableHandlerChain().fireTableRemoved(runtime, TableRemovalCause.SHARD_MIGRATED);
-      assertTrue(interrupted.await(10, TimeUnit.SECONDS));
-      assertTrue(service.getTableProcessInstances(id).isEmpty());
+          store.tryTransitState(
+              ProcessStatus.RUNNING,
+              ProcessEvent.SUBMIT_REQUESTED,
+              "external-1",
+              "Running",
+              Collections.emptyMap(),
+              Collections.emptyMap()));
+      assertTrue(tracker.isTracked(tableId, migrated));
+      handler.fireTableRemoved(runtime, TableRemovalCause.SHARD_MIGRATED);
+      assertFalse(tracker.isTracked(tableId, migrated));
+      assertFalse(tracker.nudge(tableId, migrated));
+      // The detached worker may still be blocked in the client. No new poll can be scheduled.
+      assertEquals(0, tracker.trackedCount());
       assertEquals(ProcessStatus.RUNNING, statusOf(migrated));
       verify(engine, never()).tryCancelTableProcess(any(), any());
 
-      service.register(runtime, process);
+      // Drop preparation targets all active processes of a table. Use a separate local table
+      // so the migrated job remains owned by the other shard.
+      DefaultTableRuntime local = externalRuntime("dropped");
+      tables.setRuntime(local);
+      service.controlPlane().attachAndRecover(local, null);
+      long dropped = submit(tracker, local, second, engine, secondPoll::countDown).getProcessId();
       assertTrue(secondPoll.await(10, TimeUnit.SECONDS));
-      long dropped = service.getTableProcessInstances(id).keySet().iterator().next();
-      service.getTableHandlerChain().fireTableRemoved(runtime, TableRemovalCause.TABLE_DROPPED);
-      assertEquals(ProcessStatus.CANCELED, statusOf(dropped));
-      assertEquals(ProcessStatus.RUNNING, statusOf(migrated));
-      verify(engine).tryCancelTableProcess(process, "external-2");
+      verify(engine, atLeastOnce()).getStatusInfo("external-2");
+      assertSame(local, submitted.get().getTableRuntime());
+      assertEquals(ProcessStatus.RUNNING, statusOf(dropped));
+      DefaultTableService.DropGuard guard = tables.prepareTableDrop(local.getTableIdentifier());
+      try {
+        handler.fireTableRemoved(local, TableRemovalCause.TABLE_DROPPED);
+        assertEquals(ProcessStatus.CANCELED, statusOf(dropped));
+        assertEquals(ProcessStatus.RUNNING, statusOf(migrated));
+        verify(engine).tryCancelTableProcess(same(submitted.get()), eq("external-2"));
+      } finally {
+        tables.releaseDropGuard(guard);
+      }
     } finally {
+      // Shutdown must interrupt any remote call that outlived its shard, without canceling it.
       service.dispose();
+      tables.dispose();
     }
-    Field pool = ProcessService.class.getDeclaredField("processExecutionPool");
-    pool.setAccessible(true);
-    assertTrue(((ThreadPoolExecutor) pool.get(service)).awaitTermination(10, TimeUnit.SECONDS));
+    assertTrue(interrupted.await(10, TimeUnit.SECONDS));
+    assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+    assertEquals(ProcessStatus.RUNNING, statusOf(migrated));
+    verify(engine, never()).tryCancelTableProcess(any(), eq("external-1"));
+    verify(engine, times(2)).submitTableProcess(any(), any());
+    verify(engine, times(1)).getStatusInfo("external-1");
     verify(process, never()).afterComplete(any());
+    verify(second, never()).afterComplete(any());
+  }
+
+  private DefaultTableRuntime externalRuntime(String name) {
+    ServerTableIdentifier id = insertBucketRuntime(name);
+    TableRuntimeMeta meta =
+        getAs(TableRuntimeMapper.class, mapper -> mapper.selectRuntime(id.getId()));
+    List<StateKey<?>> states = new ArrayList<>(DefaultTableRuntime.REQUIRED_STATES);
+    states.add(DefaultTableRuntime.DEFAULT_PENDING_INPUT_KEY);
+    DefaultTableRuntimeStore store =
+        new DefaultTableRuntimeStore(id, meta, states, Collections.emptyList());
+    AmoroTable<?> table = mock(AmoroTable.class);
+    when(table.id()).thenReturn(id.getIdentifier());
+    when(table.format()).thenReturn(id.getFormat());
+    DefaultTableRuntime runtime = new DefaultTableRuntime(store, () -> table);
+    store.setTableRuntime(runtime);
+    return runtime;
+  }
+
+  private DefaultTableProcessStore submit(
+      AsyncExternalActionTracker tracker,
+      DefaultTableRuntime runtime,
+      TableProcess process,
+      ExecuteEngine engine,
+      Runnable onRunning)
+      throws InterruptedException {
+    when(process.getTableRuntime()).thenReturn(runtime);
+    when(process.getTableIdentifier()).thenReturn(runtime.getTableIdentifier());
+    when(process.getAction()).thenReturn(Action.register("PR05_MIGRATION_TEST"));
+    when(process.getExecutionEngine()).thenReturn("remote");
+    when(process.getProcessStage()).thenReturn("default");
+    TableProcessMeta meta = TableProcessMeta.createProcessMeta(process);
+    long tableId = meta.getTableId();
+    long pid = meta.getProcessId();
+    doAs(
+        TableProcessMapper.class,
+        mapper ->
+            mapper.insertProcessWithActionClass(
+                tableId,
+                pid,
+                "",
+                ProcessStatus.PENDING,
+                meta.getProcessType(),
+                meta.getProcessStage(),
+                engine.name(),
+                0,
+                meta.getCreateTime(),
+                Collections.emptyMap(),
+                Collections.emptyMap(),
+                TableActionClass.EXPIRE_VERSIONS.name()));
+    DefaultTableProcessStore store =
+        new DefaultTableProcessStore(pid, runtime, meta, process.getAction(), 0);
+    CountDownLatch submitted = new CountDownLatch(1);
+    // Keep the submit cursor in memory. The process rows and drop intent live in Derby.
+    FencedAttemptDelegate attempt =
+        new FencedAttemptDelegate() {
+          private LifecycleCheckpoint checkpoint =
+              TableTransitions.recoveredCursor(
+                  LifecycleCheckpoint.initial(new TableControlEnvelope(tableId, (byte) 0)),
+                  ControlPhase.EXECUTING,
+                  pid,
+                  ActionDescriptor.builder(
+                          TableActionClass.EXPIRE_VERSIONS,
+                          meta.getProcessType(),
+                          ActionUrgency.NORMAL_MAINTENANCE)
+                      .build(),
+                  TableVersionStamp.empty(),
+                  ExecutionMode.EXTERNAL_ASYNC_ENGINE);
+
+          @Override
+          public LifecycleCheckpoint checkpoint() {
+            return checkpoint;
+          }
+
+          @Override
+          public AttemptUpdate commit(int retry, Function<AttemptGuard, AttemptUpdate> decide) {
+            store.syncFromPersisted(
+                getAs(TableProcessMapper.class, mapper -> mapper.getProcessMeta(pid)));
+            if (retry != store.getRetryNumber()) {
+              return null;
+            }
+            boolean cancel = store.getStatus() == ProcessStatus.CANCELING;
+            AttemptUpdate change = decide.apply(new AttemptGuard(cancel, true, false, 0, 0));
+            if (change == null) {
+              return null;
+            }
+            ProcessStatus status = change.getStatus();
+            ProcessEvent event =
+                status == ProcessStatus.CANCELED
+                    ? ProcessEvent.CANCEL_REQUESTED
+                    : ProcessEvent.SUBMIT_REQUESTED;
+            if (!store.tryTransitState(
+                status,
+                event,
+                change.getExternalId(),
+                change.getMessage(),
+                change.getProcessParameters(),
+                change.getSummary())) {
+              return null;
+            }
+            checkpoint = change.applyTo(checkpoint);
+            if (status == ProcessStatus.SUBMITTED) {
+              submitted.countDown();
+            } else if (status == ProcessStatus.RUNNING) {
+              onRunning.run();
+            }
+            return change;
+          }
+        };
+    assertTrue(
+        tracker.trackAndSubmit(
+            tableId, pid, process, store, engine, attempt, (tid, id, status) -> {}));
+    assertTrue(submitted.await(10, TimeUnit.SECONDS));
+    assertTrue(tracker.nudge(tableId, pid));
+    return store;
   }
 
   @Test

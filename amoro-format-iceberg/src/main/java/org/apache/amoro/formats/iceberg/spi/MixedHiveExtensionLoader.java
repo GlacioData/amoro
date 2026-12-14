@@ -18,10 +18,7 @@
 
 package org.apache.amoro.formats.iceberg.spi;
 
-import org.apache.amoro.TableRuntime;
 import org.apache.amoro.optimizing.RewriteStageTask;
-import org.apache.amoro.process.ExecuteEngine;
-import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.table.MixedTable;
 import org.apache.iceberg.DataFile;
 
@@ -81,16 +78,6 @@ public final class MixedHiveExtensionLoader {
       MixedTable table, boolean moveFileToHive, BiConsumer<String, String> propertySetter) {
     find()
         .ifPresent(ext -> ext.configureHiveCommitProperties(table, moveFileToHive, propertySetter));
-  }
-
-  public static Optional<TableProcess> triggerHiveCommitSync(
-      TableRuntime tableRuntime, ExecuteEngine localEngine) {
-    return find().flatMap(ext -> ext.triggerHiveCommitSync(tableRuntime, localEngine));
-  }
-
-  public static TableProcess recoverHiveCommitSync(
-      TableRuntime tableRuntime, ExecuteEngine localEngine) {
-    return require().recoverHiveCommitSync(tableRuntime, localEngine);
   }
 
   public static boolean isHiveTable(MixedTable table) {

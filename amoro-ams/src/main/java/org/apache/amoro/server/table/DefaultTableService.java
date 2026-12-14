@@ -61,7 +61,6 @@ import org.apache.amoro.server.persistence.TableRuntimeState;
 import org.apache.amoro.server.persistence.mapper.TableMetaMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
-import org.apache.amoro.server.process.ProcessFactoryRouter;
 import org.apache.amoro.server.process.TableProcessMeta;
 import org.apache.amoro.shade.guava32.com.google.common.annotations.VisibleForTesting;
 import org.apache.amoro.shade.guava32.com.google.common.base.MoreObjects;
@@ -173,13 +172,7 @@ public class DefaultTableService extends PersistentBase implements TableService 
       Configurations configuration,
       CatalogManager catalogManager,
       TableRuntimeFactory tableRuntimeFactory) {
-    this(
-        configuration,
-        catalogManager,
-        tableRuntimeFactory,
-        null,
-        null,
-        (FormatLifecyclePluginManager) null);
+    this(configuration, catalogManager, tableRuntimeFactory, null, null, null);
   }
 
   public DefaultTableService(
@@ -188,13 +181,7 @@ public class DefaultTableService extends PersistentBase implements TableService 
       TableRuntimeFactory tableRuntimeFactory,
       HighAvailabilityContainer haContainer,
       BucketAssignStore bucketAssignStore) {
-    this(
-        configuration,
-        catalogManager,
-        tableRuntimeFactory,
-        haContainer,
-        bucketAssignStore,
-        (FormatLifecyclePluginManager) null);
+    this(configuration, catalogManager, tableRuntimeFactory, haContainer, bucketAssignStore, null);
   }
 
   public DefaultTableService(
@@ -204,41 +191,6 @@ public class DefaultTableService extends PersistentBase implements TableService 
       HighAvailabilityContainer haContainer,
       BucketAssignStore bucketAssignStore,
       @Nullable FormatLifecyclePluginManager pluginManager) {
-    this(
-        configuration,
-        catalogManager,
-        tableRuntimeFactory,
-        haContainer,
-        bucketAssignStore,
-        pluginManager,
-        null);
-  }
-
-  public DefaultTableService(
-      Configurations configuration,
-      CatalogManager catalogManager,
-      TableRuntimeFactory tableRuntimeFactory,
-      HighAvailabilityContainer haContainer,
-      BucketAssignStore bucketAssignStore,
-      @Nullable ProcessFactoryRouter optimizingRouter) {
-    this(
-        configuration,
-        catalogManager,
-        tableRuntimeFactory,
-        haContainer,
-        bucketAssignStore,
-        null,
-        optimizingRouter);
-  }
-
-  private DefaultTableService(
-      Configurations configuration,
-      CatalogManager catalogManager,
-      TableRuntimeFactory tableRuntimeFactory,
-      HighAvailabilityContainer haContainer,
-      BucketAssignStore bucketAssignStore,
-      @Nullable FormatLifecyclePluginManager pluginManager,
-      @Nullable ProcessFactoryRouter optimizingRouter) {
     this.catalogManager = catalogManager;
     this.externalCatalogRefreshingInterval =
         configuration.get(AmoroManagementConf.REFRESH_EXTERNAL_CATALOGS_INTERVAL).toMillis();
@@ -253,15 +205,10 @@ public class DefaultTableService extends PersistentBase implements TableService 
     this.drainTimeoutMillis =
         configuration.get(AmoroManagementConf.LIFECYCLE_LOCAL_MAINTENANCE_DRAIN_TIMEOUT).toMillis();
     this.selfOptimizingTableMetrics =
-        pluginManager != null
-            ? new SelfOptimizingTableMetrics(
-                MetricManager.getInstance().getGlobalRegistry(),
-                tableRuntimeMap::values,
-                pluginManager)
-            : new SelfOptimizingTableMetrics(
-                MetricManager.getInstance().getGlobalRegistry(),
-                tableRuntimeMap::values,
-                optimizingRouter);
+        new SelfOptimizingTableMetrics(
+            MetricManager.getInstance().getGlobalRegistry(),
+            tableRuntimeMap::values,
+            pluginManager);
   }
 
   @Override

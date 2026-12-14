@@ -1605,7 +1605,7 @@ public class IcebergTableMaintainer implements TableMaintainer {
                   .latestExpiredSeq;
           // only expire delete files with sequence-number less or equal to expired data file
           // there may be some dangling delete files, they will be cleaned by
-          // OrphanFilesCleaningProcess
+          // cleanDanglingDeleteFiles
           return fileEntry.getFile().dataSequenceNumber() <= seqUpperBound;
         } else {
           return true;

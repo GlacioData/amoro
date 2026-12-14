@@ -32,20 +32,21 @@ import org.apache.amoro.TableFormat;
 import org.apache.amoro.api.OptimizingTaskId;
 import org.apache.amoro.api.OptimizingTaskResult;
 import org.apache.amoro.config.Configurations;
+import org.apache.amoro.controlplane.spi.ActionCommitContext;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
 import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
-import org.apache.amoro.controlplane.spi.LegacyProcessFactoryBridge;
 import org.apache.amoro.exception.PersistenceException;
 import org.apache.amoro.exception.RuntimeStateConflictException;
-import org.apache.amoro.formats.iceberg.process.IcebergProcessFactory;
+import org.apache.amoro.formats.iceberg.controlplane.IcebergFormatLifecyclePlugin;
 import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.controlplane.PaimonFormatLifecyclePlugin;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutorFactory;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionInput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionOutput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionTask;
+import org.apache.amoro.formats.paimon.optimizing.PaimonOptimizingEligibility;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCommitTestSupport;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionTask;
-import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
 import org.apache.amoro.optimizing.BaseOptimizingInput;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.RewriteFilesInput;
@@ -53,7 +54,6 @@ import org.apache.amoro.optimizing.RewriteFilesOutput;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.optimizing.TableOptimizingCommitter.CommitMode;
 import org.apache.amoro.optimizing.TaskProperties;
-import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.server.AmoroManagementConf;
@@ -82,7 +82,6 @@ import org.apache.amoro.server.persistence.TaskFilesPersistence;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
-import org.apache.amoro.server.process.ProcessFactoryRouter;
 import org.apache.amoro.server.process.TableProcessMeta;
 import org.apache.amoro.server.resource.OptimizerThread;
 import org.apache.amoro.server.table.DefaultTableRuntime;
@@ -98,6 +97,7 @@ import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.Logger;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
+import org.apache.paimon.CoreOptions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -120,11 +120,11 @@ import java.sql.ResultSet;
 import java.sql.SQLTransientException;
 import java.sql.Statement;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -291,7 +291,7 @@ class TestOptimizingRecoveryWithMySQL {
     insertTask(tableId, processId, 1, TaskRuntime.Status.ACKED, null, paimonTaskProperties());
     insertTask(tableId, processId, 2, TaskRuntime.Status.SUCCESS, null, paimonTaskProperties());
 
-    OptimizingControlPlaneRuntime controlPlane = controlPlane(router(TableFormat.PAIMON));
+    OptimizingControlPlaneRuntime controlPlane = controlPlane(TableFormat.PAIMON, paimonPlugin());
     try {
       OptimizingGroupCoordinator group = group(controlPlane, runtime.getGroupName());
       controlPlane.attachAndRecover(runtime, group);
@@ -334,7 +334,8 @@ class TestOptimizingRecoveryWithMySQL {
         new byte[] {0x1f, (byte) 0x8b, 0x00},
         null);
 
-    OptimizingControlPlaneRuntime controlPlane = controlPlane(router(TableFormat.ICEBERG));
+    OptimizingControlPlaneRuntime controlPlane =
+        controlPlane(TableFormat.ICEBERG, new IcebergFormatLifecyclePlugin());
     try {
       OptimizingGroupCoordinator group = group(controlPlane, runtime.getGroupName());
       controlPlane.attachAndRecover(runtime, group);
@@ -430,7 +431,7 @@ class TestOptimizingRecoveryWithMySQL {
     envelope.setShardEpoch(runtime.shardEpoch());
     envelope.setGroupName(runtime.getGroupName());
     SingleFlightMailBoxScheduler scheduler = Mockito.mock(SingleFlightMailBoxScheduler.class);
-    FormatLifecyclePlugin plugin = new LegacyProcessFactoryBridge(new IcebergProcessFactory());
+    FormatLifecyclePlugin plugin = new IcebergFormatLifecyclePlugin();
 
     OptimizingRecoveryCoordinator.Result first =
         recovery.recover(
@@ -507,7 +508,7 @@ class TestOptimizingRecoveryWithMySQL {
     envelope.setShardEpoch(runtime.shardEpoch());
     envelope.setGroupName(runtime.getGroupName());
     SingleFlightMailBoxScheduler scheduler = Mockito.mock(SingleFlightMailBoxScheduler.class);
-    FormatLifecyclePlugin plugin = new LegacyProcessFactoryBridge(new IcebergProcessFactory());
+    FormatLifecyclePlugin plugin = new IcebergFormatLifecyclePlugin();
 
     OptimizingRecoveryCoordinator.Result first =
         recovery.recover(
@@ -572,29 +573,19 @@ class TestOptimizingRecoveryWithMySQL {
         paimonTaskProperties());
 
     RecordingCommitter committer = new RecordingCommitter();
-    ProcessFactory factory = Mockito.mock(ProcessFactory.class);
-    Mockito.when(factory.name()).thenReturn(PaimonProcessFactory.PLUGIN_NAME);
-    Mockito.when(factory.supportedFormats()).thenReturn(Collections.singleton(TableFormat.PAIMON));
-    Mockito.when(factory.isOptimizingEligible(Mockito.any())).thenReturn(true);
-    Mockito.when(
-            factory.createCommitter(
-                Mockito.any(),
-                Mockito.anyLong(),
-                Mockito.anyLong(),
-                Mockito.anyCollection(),
-                Mockito.anyMap(),
-                Mockito.anyMap()))
-        .thenAnswer(
+    PaimonFormatLifecyclePlugin plugin = Mockito.spy(paimonPlugin());
+    Mockito.doAnswer(
             invocation -> {
-              Collection<?> tasks = invocation.getArgument(3);
-              PaimonCompactionTask task = (PaimonCompactionTask) tasks.iterator().next();
+              ActionCommitContext context = invocation.getArgument(0);
+              PaimonCompactionTask task = (PaimonCompactionTask) context.getSuccessTasks().get(0);
               committer.commitUser = task.getInput().getCommitUser();
               committer.commitIdentifier = task.getInput().getCommitIdentifier();
-              return committer;
-            });
+              return Optional.of(committer);
+            })
+        .when(plugin)
+        .createCommitter(Mockito.any(ActionCommitContext.class));
 
-    OptimizingControlPlaneRuntime controlPlane =
-        controlPlane(new ProcessFactoryRouter(Collections.singletonList(factory)));
+    OptimizingControlPlaneRuntime controlPlane = controlPlane(TableFormat.PAIMON, plugin);
     try {
       OptimizingGroupCoordinator group = group(controlPlane, runtime.getGroupName());
       controlPlane.attachAndRecover(runtime, group);
@@ -670,15 +661,12 @@ class TestOptimizingRecoveryWithMySQL {
               Mockito.any(),
               Mockito.anyLong(),
               Mockito.any(),
+              Mockito.any(),
               Mockito.anyLong(),
               Mockito.anyLong(),
               Mockito.anyLong(),
               Mockito.anyBoolean(),
               Mockito.anyLong());
-
-      PaimonProcessFactory factory = new PaimonProcessFactory();
-      factory.open(Collections.singletonMap(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true"));
-      ProcessFactoryRouter router = new ProcessFactoryRouter(Collections.singletonList(factory));
 
       Logger backend = (Logger) LogManager.getLogger(TableTransitions.class);
       Level previousLevel = backend.getLevel();
@@ -694,7 +682,7 @@ class TestOptimizingRecoveryWithMySQL {
       backend.addAppender(capture);
       backend.setLevel(Level.INFO);
 
-      OptimizingControlPlaneRuntime first = controlPlane(router);
+      OptimizingControlPlaneRuntime first = controlPlane(TableFormat.PAIMON, paimonPlugin());
       OptimizingControlPlaneRuntime second = null;
       try {
         OptimizingGroupCoordinator group1 = group(first, runtime.getGroupName());
@@ -707,6 +695,7 @@ class TestOptimizingRecoveryWithMySQL {
                         event ->
                             event.contains("stage=persist_completion outcome=persistence_failed")
                                 && event.contains("committing_end_to_end_ms=unavailable")));
+        assertTrue(completions.get() >= 1);
         long published = fixture.table().snapshotManager().latestSnapshotId();
         assertEquals(
             processId, fixture.table().snapshotManager().latestSnapshot().commitIdentifier());
@@ -730,7 +719,7 @@ class TestOptimizingRecoveryWithMySQL {
                   PERSISTENCE.runtimeStates());
           DefaultTableRuntime fresh = new DefaultTableRuntime(restored, () -> table);
           restored.setTableRuntime(fresh);
-          second = controlPlane(router);
+          second = controlPlane(TableFormat.PAIMON, paimonPlugin());
           OptimizingGroupCoordinator group2 = group(second, fresh.getGroupName());
           second.attachAndRecover(fresh, group2);
           await(
@@ -777,9 +766,13 @@ class TestOptimizingRecoveryWithMySQL {
     }
   }
 
-  private static OptimizingControlPlaneRuntime controlPlane(ProcessFactoryRouter router) {
+  private static OptimizingControlPlaneRuntime controlPlane(
+      TableFormat format, FormatLifecyclePlugin plugin) {
     return new OptimizingControlPlaneRuntime(
-        new Configurations(), router, ignored -> true, new TaskTimeoutReaper(60_000L, 60_000L));
+        new Configurations(),
+        Collections.singletonMap(format, plugin),
+        ignored -> true,
+        new TaskTimeoutReaper(60_000L, 60_000L));
   }
 
   private static OptimizingGroupCoordinator group(
@@ -788,15 +781,15 @@ class TestOptimizingRecoveryWithMySQL {
         groupName, new OptimizingGroupCoordinator.Config(1, 1, 1, 1, false, null));
   }
 
-  private static ProcessFactoryRouter router(TableFormat format) {
-    if (format == TableFormat.ICEBERG) {
-      return new ProcessFactoryRouter(Collections.singletonList(new IcebergProcessFactory()));
-    }
-    ProcessFactory factory = Mockito.mock(ProcessFactory.class);
-    Mockito.when(factory.name()).thenReturn(PaimonProcessFactory.PLUGIN_NAME);
-    Mockito.when(factory.supportedFormats()).thenReturn(Collections.singleton(format));
-    Mockito.when(factory.isOptimizingEligible(Mockito.any())).thenReturn(true);
-    return new ProcessFactoryRouter(Collections.singletonList(factory));
+  private static PaimonFormatLifecyclePlugin paimonPlugin() {
+    PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
+    Map<String, String> properties = new HashMap<>();
+    properties.put("optimizing.enabled", "true");
+    properties.put("sync-table-meta.enabled", "false");
+    properties.put("expire-snapshots.enabled", "false");
+    properties.put("clean-orphans.enabled", "false");
+    plugin.open(properties);
+    return plugin;
   }
 
   private static DefaultTableRuntime runtime(
@@ -807,6 +800,12 @@ class TestOptimizingRecoveryWithMySQL {
     TableRuntimeMeta meta = new TableRuntimeMeta();
     meta.setTableId(tableId);
     meta.setGroupName("mysql-recovery-" + tableId);
+    if (format == TableFormat.PAIMON) {
+      Map<String, String> properties = new HashMap<>();
+      properties.put(CoreOptions.WRITE_ONLY.key(), "true");
+      properties.put(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "true");
+      meta.setTableConfig(properties);
+    }
     meta.setStatusCode(OptimizingStatus.MAJOR_OPTIMIZING.getCode());
     PERSISTENCE.insertRuntime(meta);
 

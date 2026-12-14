@@ -18,17 +18,23 @@
 
 package org.apache.amoro.server.controlplane.reconcile;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -43,6 +49,7 @@ import org.apache.amoro.api.OptimizingTaskResult;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.controlplane.ControlFailure;
 import org.apache.amoro.controlplane.Either;
+import org.apache.amoro.controlplane.spi.ActionCommitContext;
 import org.apache.amoro.controlplane.spi.ActionDescriptor;
 import org.apache.amoro.controlplane.spi.ActionPlanContext;
 import org.apache.amoro.controlplane.spi.ActionUrgency;
@@ -61,11 +68,15 @@ import org.apache.amoro.controlplane.spi.TableActionEvaluation;
 import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.controlplane.spi.VersionPin;
+import org.apache.amoro.exception.PersistenceException;
 import org.apache.amoro.formats.iceberg.IcebergTable;
 import org.apache.amoro.maintainer.ExternalTableMetadataSnapshot;
+import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.RewriteFilesInput;
 import org.apache.amoro.optimizing.RewriteFilesOutput;
 import org.apache.amoro.optimizing.RewriteStageTask;
+import org.apache.amoro.optimizing.TableOptimizingCommitter;
+import org.apache.amoro.optimizing.TaskProperties;
 import org.apache.amoro.process.ExecuteEngine;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.ProcessStatusInfo;
@@ -77,6 +88,8 @@ import org.apache.amoro.server.controlplane.dispatch.ReadyProcessRing;
 import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
 import org.apache.amoro.server.controlplane.envelope.ControlPhase;
 import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
+import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcess;
+import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcessView;
 import org.apache.amoro.server.controlplane.optimizing.ManagedProcessFinalizer;
 import org.apache.amoro.server.controlplane.optimizing.ManagedReadyProcessRing;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
@@ -97,8 +110,12 @@ import org.apache.amoro.server.controlplane.sharding.OwnerLivenessProbe;
 import org.apache.amoro.server.controlplane.sharding.OwnerLivenessProbe.Observation;
 import org.apache.amoro.server.controlplane.sharding.OwnerLivenessProbe.OwnerLiveness;
 import org.apache.amoro.server.optimizing.OptimizingOwnership;
+import org.apache.amoro.server.optimizing.OptimizingProcess;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
+import org.apache.amoro.server.optimizing.OptimizingTaskMeta;
+import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.NestedSqlSession;
+import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.SqlSessionFactoryProvider;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
 import org.apache.amoro.server.persistence.TableRuntimeState;
@@ -150,25 +167,33 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Collectors;
 
 /** Isolated Derby unit tests verifying 3-channel unified lifecycle transitions and recovery. */
-class TestUnifiedThreeChannelTransitions {
+class TestUnifiedThreeChannelTransitions extends PersistentBase {
   private static final long EPOCH = 11L;
   private static final long RECONCILE_TIMEOUT_MILLIS = TimeUnit.SECONDS.toMillis(30);
   private static final AtomicLong IDS = new AtomicLong(610_000L);
   private static final AtomicLong TABLE_SEQ = new AtomicLong(1L);
   private static final TableVersionStamp VERSION = TableVersionStamp.singleDomain(41L, 100L);
 
+  private static final ActionDescriptor REWRITE_ACTION =
+      ActionDescriptor.builder(TableActionClass.REWRITE_DATA, "MAJOR", ActionUrgency.REWRITE)
+          .build();
   private static final ActionDescriptor EXPIRE_ACTION =
       ActionDescriptor.builder(
               TableActionClass.EXPIRE_VERSIONS,
@@ -1857,6 +1882,303 @@ class TestUnifiedThreeChannelTransitions {
     }
   }
 
+  @Test
+  void processCompletionRetryDoesNotPublishTwice() throws Exception {
+    AtomicInteger persistCalls = new AtomicInteger();
+    AtomicBoolean failOnce = new AtomicBoolean(true);
+    AtomicBoolean planned = new AtomicBoolean();
+    AtomicInteger commits = new AtomicInteger();
+    List<String> committedPartitions = new CopyOnWriteArrayList<>();
+
+    try (Harness h =
+        new Harness(
+            "completion-retry",
+            "group",
+            true,
+            optimizingConfig(),
+            null,
+            Harness.TIMER_CAPACITY,
+            true)) {
+      doAnswer(
+              invocation -> {
+                persistCalls.incrementAndGet();
+                if (failOnce.compareAndSet(true, false)) {
+                  throw new PersistenceException("injected process completion failure");
+                }
+                return invocation.callRealMethod();
+              })
+          .when(h.runtime)
+          .persistManagedCompletion(
+              any(),
+              anyLong(),
+              any(),
+              any(),
+              anyLong(),
+              anyLong(),
+              anyLong(),
+              anyBoolean(),
+              anyLong());
+      h.bindPullGroup(new AtomicLong(2));
+      h.transitions.enableUnifiedMaintenance(null, h.metrics, new Configurations());
+      h.stubRewriteTasks(1, planned, commits, committedPartitions);
+
+      h.startMailbox();
+      OptimizingTask task = h.pollUntilTask("opt-1", 1);
+      long processId = task.getTaskId().getProcessId();
+      assertTrue(h.pullGroup.ackTask("opt-1", 1, task.getTaskId()));
+
+      h.completeRewriteTask("opt-1", task);
+      h.await(() -> !failOnce.get() && persistCalls.get() >= 1 && commits.get() == 1);
+      h.scheduler.wakeUp(h.envelope, 0);
+      h.await(
+          () ->
+              persistCalls.get() >= 2
+                  && h.runtime.getProcessId() == 0L
+                  && h.runtime.getOptimizingStatus() == OptimizingStatus.IDLE
+                  && h.envelope.getPhase() == ControlPhase.IDLE);
+
+      assertEquals(ProcessStatus.SUCCESS, h.derby.process(processId).getStatus());
+      assertEquals(1, commits.get());
+      h.assertReleased();
+    }
+  }
+
+  @Test
+  void rolledBackPlanningMustDetachItsUnpublishedProcessAndAllowARealRetry() throws Exception {
+    try (Harness h = new Harness("rollback-plan", "group", true, optimizingConfig(), null)) {
+      long tableId = h.id.getId();
+      TableControlEnvelope probeEnvelope = new TableControlEnvelope(tableId, (byte) 1);
+      probeEnvelope.setShardEpoch(h.runtime.shardEpoch());
+      probeEnvelope.setGroupName("group");
+      PlanningMemoryBudget budget = new PlanningMemoryBudget(1024 * 1024);
+      ManagedReadyProcessRing ring = new ManagedReadyProcessRing();
+      ring.configure("group", 1, null);
+      PlanningAdmissionCoordinator admission = new PlanningAdmissionCoordinator(budget, ring);
+      admission.configure("group", 1);
+
+      AtomicLong failedPid = new AtomicLong();
+      RuntimeException injectedFailure =
+          new IllegalStateException("outer planning transaction failed");
+      RuntimeException thrown =
+          assertThrows(
+              IllegalStateException.class,
+              () ->
+                  admission.plan(
+                      probeEnvelope,
+                      () -> true,
+                      () -> true,
+                      () -> {
+                        long pid = h.nextProcessId.getAndIncrement();
+                        failedPid.set(pid);
+                        return new PlanningAdmissionCoordinator.PlannedWork(
+                            16L,
+                            h.id.getIdentifier(),
+                            (session, fence) -> {
+                              getMapper(session, TableProcessMapper.class)
+                                  .insertProcess(
+                                      tableId,
+                                      pid,
+                                      "",
+                                      ProcessStatus.RUNNING,
+                                      "MINOR",
+                                      "executing",
+                                      "AMORO",
+                                      0,
+                                      System.currentTimeMillis(),
+                                      Collections.emptyMap(),
+                                      Collections.emptyMap());
+                              throw injectedFailure;
+                            });
+                      }));
+      assertSame(injectedFailure, thrown);
+      assertAll(
+          () -> assertEquals(0L, h.runtime.getProcessId()),
+          () -> assertNull(h.runtime.getOptimizingProcess()),
+          () -> assertNull(ring.get(failedPid.get())),
+          () -> assertEquals(1, admission.availableSlots("group")),
+          () -> assertNull(h.derby.process(failedPid.get())),
+          () ->
+              assertTrue(
+                  h.derby
+                      .read(
+                          OptimizingProcessMapper.class,
+                          m ->
+                              m.selectOptimizeTaskMetas(Collections.singletonList(failedPid.get())))
+                      .isEmpty()));
+
+      AtomicBoolean planned = new AtomicBoolean();
+      AtomicInteger commits = new AtomicInteger();
+      List<String> committedPartitions = new CopyOnWriteArrayList<>();
+      h.bindPullGroup(new AtomicLong(2));
+      h.transitions.enableUnifiedMaintenance(null, h.metrics, new Configurations());
+      h.stubRewriteTasks(1, planned, commits, committedPartitions);
+
+      h.startMailbox();
+      OptimizingTask retry = h.pollUntilTask("opt-1", 1);
+      assertNotEquals(failedPid.get(), retry.getTaskId().getProcessId());
+      assertTrue(h.pullGroup.ackTask("opt-1", 1, retry.getTaskId()));
+      h.completeRewriteTask("opt-1", retry);
+      h.await(
+          () ->
+              h.runtime.getProcessId() == 0L
+                  && h.runtime.getOptimizingStatus() == OptimizingStatus.IDLE
+                  && h.envelope.getPhase() == ControlPhase.IDLE);
+      assertEquals(1, commits.get());
+      assertEquals(
+          ProcessStatus.SUCCESS, h.derby.process(retry.getTaskId().getProcessId()).getStatus());
+      h.assertReleased();
+    }
+  }
+
+  @Test
+  void losingConcurrentRecoveryCannotResetTheWinnersCompletedRetry() throws Exception {
+    ExecutorService recoveryExecutor = Executors.newFixedThreadPool(2);
+    AtomicBoolean planned = new AtomicBoolean();
+    AtomicInteger commits = new AtomicInteger();
+    List<String> committedPartitions = new CopyOnWriteArrayList<>();
+
+    try (Harness h = new Harness("concurrent-recovery", "group", true, optimizingConfig(), null)) {
+      h.bindPullGroup(new AtomicLong(2));
+      h.transitions.enableUnifiedMaintenance(null, h.metrics, new Configurations());
+      h.stubRewriteTasks(1, planned, commits, committedPartitions);
+
+      h.startMailbox();
+      OptimizingTask assigned = h.pollUntilTask("opt-1", 1);
+      long processId = assigned.getTaskId().getProcessId();
+      assertTrue(h.pullGroup.ackTask("opt-1", 1, assigned.getTaskId()));
+      assertTrue(
+          h.pullGroup.completeTask(
+              "opt-1",
+              new OptimizingTaskResult(assigned.getTaskId(), 1)
+                  .setSummary(assigned.getProperties())
+                  .setErrorMessage("failure persisted before process recovery")));
+
+      h.simulateFullRestart();
+      assertNull(h.runtime.getOptimizingProcess());
+      assertEquals(TaskRuntime.Status.PLANNED, h.taskMeta(processId).getStatus());
+      assertEquals(ProcessStatus.RUNNING, h.derby.process(processId).getStatus());
+
+      h.bindPullGroup(new AtomicLong(2));
+
+      CountDownLatch winnerPublished = new CountDownLatch(1);
+      CountDownLatch releaseLoser = new CountDownLatch(1);
+      Future<?> winnerFuture =
+          recoveryExecutor.submit(
+              () -> {
+                assertEquals(0L, h.controller.recoverAtStartup());
+                winnerPublished.countDown();
+              });
+      winnerFuture.get(10, TimeUnit.SECONDS);
+      assertTrue(winnerPublished.await(10, TimeUnit.SECONDS));
+      OptimizingProcess winnerProcess = h.runtime.getOptimizingProcess();
+      assertNotNull(winnerProcess);
+      assertEquals(processId, winnerProcess.getProcessId());
+
+      h.startMailbox();
+      OptimizingTask retried = h.pollUntilTask("opt-1", 1);
+      assertEquals(assigned.getTaskId(), retried.getTaskId());
+      assertEquals("2", retried.getProperties().get(TaskProperties.TASK_ATTEMPT_ID));
+      assertTrue(h.pullGroup.ackTask("opt-1", 1, retried.getTaskId()));
+
+      // Competing recovery while canonical process is live must NOT reset SUCCESS/ACKED task.
+      Future<?> loserFuture =
+          recoveryExecutor.submit(
+              () -> {
+                try {
+                  releaseLoser.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                  Thread.currentThread().interrupt();
+                }
+                h.pullGroup.recover(
+                    h.envelope,
+                    h.plugin,
+                    h.runtime.isAllowPartialCommit(),
+                    CapabilityTag.CPU_GENERAL,
+                    h.runtime,
+                    null,
+                    null,
+                    h.scheduler);
+                h.controller.recoverAtStartup();
+              });
+      h.completeRewriteTask("opt-1", retried);
+      releaseLoser.countDown();
+      loserFuture.get(10, TimeUnit.SECONDS);
+      h.await(
+          () ->
+              h.runtime.getProcessId() == 0L
+                  && h.runtime.getOptimizingStatus() == OptimizingStatus.IDLE
+                  && h.envelope.getPhase() == ControlPhase.IDLE);
+
+      assertNotNull(winnerProcess);
+      assertEquals(1, commits.get());
+      assertEquals(Collections.singletonList("p=0"), committedPartitions);
+      assertEquals(ProcessStatus.SUCCESS, h.derby.process(processId).getStatus());
+      assertEquals(TaskRuntime.Status.SUCCESS, h.taskMeta(processId).getStatus());
+      h.assertReleased();
+    } finally {
+      recoveryExecutor.shutdownNow();
+      assertTrue(recoveryExecutor.awaitTermination(10, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void partialCommitPublishesOnlyTheSuccessfulTaskAndRetainsTheFailedTaskState() throws Exception {
+    Map<String, String> tableConfig = optimizingConfig();
+    tableConfig.put(TableProperties.SELF_OPTIMIZING_ALLOW_PARTIAL_COMMIT, "true");
+    tableConfig.put(TableProperties.SELF_OPTIMIZING_EXECUTE_RETRY_NUMBER, "0");
+
+    AtomicBoolean planned = new AtomicBoolean();
+    AtomicInteger commits = new AtomicInteger();
+    List<String> committedPartitions = new CopyOnWriteArrayList<>();
+
+    try (Harness h = new Harness("partial-commit", "group", true, tableConfig, null)) {
+      h.bindPullGroup(new AtomicLong(2));
+      h.transitions.enableUnifiedMaintenance(null, h.metrics, new Configurations());
+      h.stubRewriteTasks(2, planned, commits, committedPartitions);
+
+      h.startMailbox();
+      OptimizingTask successful = h.pollUntilTask("opt-1", 1);
+      long processId = successful.getTaskId().getProcessId();
+      assertTrue(h.pullGroup.ackTask("opt-1", 1, successful.getTaskId()));
+      h.completeRewriteTask("opt-1", successful);
+      assertEquals(
+          TaskRuntime.Status.SUCCESS,
+          h.taskMeta(processId, successful.getTaskId().getTaskId()).getStatus());
+
+      OptimizingTask failed = h.pollUntilTask("opt-1", 1);
+      assertTrue(h.pullGroup.ackTask("opt-1", 1, failed.getTaskId()));
+      assertTrue(
+          h.pullGroup.completeTask(
+              "opt-1",
+              new OptimizingTaskResult(failed.getTaskId(), 1)
+                  .setSummary(failed.getProperties())
+                  .setErrorMessage("only the second task failed")));
+      h.await(
+          () ->
+              h.runtime.getProcessId() == 0L
+                  && h.runtime.getOptimizingStatus() == OptimizingStatus.IDLE
+                  && h.envelope.getPhase() == ControlPhase.IDLE);
+
+      assertEquals(1, commits.get());
+      assertEquals(Collections.singletonList("p=0"), committedPartitions);
+      assertEquals(ProcessStatus.FAILED, h.derby.process(processId).getStatus());
+      assertEquals(
+          TaskRuntime.Status.SUCCESS,
+          h.taskMeta(processId, successful.getTaskId().getTaskId()).getStatus());
+      assertEquals(
+          TaskRuntime.Status.FAILED,
+          h.taskMeta(processId, failed.getTaskId().getTaskId()).getStatus());
+      h.assertReleased();
+    }
+  }
+
+  private static Map<String, String> optimizingConfig() {
+    Map<String, String> options = new HashMap<>();
+    options.put(TableProperties.ENABLE_SELF_OPTIMIZING, "true");
+    options.put(TableProperties.SELF_OPTIMIZING_MIN_PLAN_INTERVAL, "0");
+    return options;
+  }
+
   private static boolean isMailboxThread() {
     return Thread.currentThread().getName().startsWith("ams-mailbox-");
   }
@@ -1978,6 +2300,17 @@ class TestUnifiedThreeChannelTransitions {
         Map<String, String> tableConfig,
         List<StateKey<?>> extraStates,
         int timerCapacity) {
+      this(name, groupName, bindRuntimeProjection, tableConfig, extraStates, timerCapacity, false);
+    }
+
+    Harness(
+        String name,
+        String groupName,
+        boolean bindRuntimeProjection,
+        Map<String, String> tableConfig,
+        List<StateKey<?>> extraStates,
+        int timerCapacity,
+        boolean spyRuntime) {
       this.timerCapacity = timerCapacity;
       this.id = derby.createTable(name + "-" + TABLE_SEQ.getAndIncrement(), EPOCH);
       if ((groupName != null && !"group".equals(groupName)) || !tableConfig.isEmpty()) {
@@ -2008,7 +2341,8 @@ class TestUnifiedThreeChannelTransitions {
       }
       this.runtimeStore =
           new DefaultTableRuntimeStore(id, seeded, requiredStates, Collections.emptyList());
-      this.runtime = new DefaultTableRuntime(runtimeStore, () -> target);
+      DefaultTableRuntime created = new DefaultTableRuntime(runtimeStore, () -> target);
+      this.runtime = spyRuntime ? spy(created) : created;
       this.runtimeStore.setTableRuntime(runtime);
       this.runtime.enableManagedLifecycle();
 
@@ -2023,6 +2357,8 @@ class TestUnifiedThreeChannelTransitions {
       when(plugin.conflictPolicy(TableFormat.ICEBERG)).thenCallRealMethod();
       when(plugin.publicationProbe(TableFormat.ICEBERG)).thenCallRealMethod();
       when(plugin.isActionEnabled(any(), any())).thenCallRealMethod();
+      when(plugin.isOptimizingEnabled(TableFormat.ICEBERG)).thenCallRealMethod();
+      when(plugin.isOptimizingEligible(any())).thenCallRealMethod();
       when(plugin.supportedActionNames(any(), any())).thenReturn(Collections.emptyList());
       when(plugin.evaluateAll(any())).thenReturn(Collections.emptyList());
 
@@ -2185,17 +2521,137 @@ class TestUnifiedThreeChannelTransitions {
               finalizer);
       controller.bindOptimizingGroup(
           pullGroup,
-          () ->
-              pullGroup.recover(
-                  envelope,
-                  plugin,
-                  false,
-                  CapabilityTag.CPU_GENERAL,
-                  runtime,
-                  null,
-                  null,
-                  scheduler),
+          () -> {
+            OptimizingRecoveryCoordinator.Result result =
+                pullGroup.recover(
+                    envelope,
+                    plugin,
+                    runtime.isAllowPartialCommit(),
+                    CapabilityTag.CPU_GENERAL,
+                    runtime,
+                    null,
+                    null,
+                    scheduler);
+            ManagedOptimizingProcess process = pullGroup.process(result.processId);
+            if (process != null && result.hasProcessState()) {
+              runtime.publishManagedProcess(
+                  new ManagedOptimizingProcessView(
+                      process,
+                      result.targetSnapshotId,
+                      result.targetChangeSnapshotId,
+                      result.createTime,
+                      () -> scheduler.wakeUp(envelope, 0)));
+            }
+            return result;
+          },
           () -> true);
+    }
+
+    void stubRewriteTasks(
+        int taskCount,
+        AtomicBoolean planned,
+        AtomicInteger commits,
+        List<String> committedPartitions) {
+      when(plugin.supportedActionClasses(TableFormat.ICEBERG))
+          .thenReturn(Collections.singleton(TableActionClass.REWRITE_DATA));
+      when(plugin.evaluateAll(any()))
+          .thenAnswer(
+              invocation ->
+                  planned.get()
+                      ? Collections.singletonList(TableActionEvaluation.notNecessary(VERSION))
+                      : Collections.singletonList(
+                          TableActionEvaluation.necessary(REWRITE_ACTION, VERSION, VERSION)));
+      doAnswer(
+              invocation -> {
+                ActionPlanContext ctx = invocation.getArgument(0);
+                planned.set(true);
+                List<RewriteStageTask> tasks = new ArrayList<>(taskCount);
+                for (int i = 0; i < taskCount; i++) {
+                  tasks.add(
+                      new RewriteStageTask(
+                          id.getId(),
+                          "p=" + i,
+                          new RewriteFilesInput(
+                              new DataFile[0],
+                              new DataFile[0],
+                              new ContentFile<?>[0],
+                              new ContentFile<?>[0],
+                              null),
+                          new HashMap<>()));
+                }
+                return TableActionPlan.optimizerTasks(
+                    REWRITE_ACTION,
+                    VERSION,
+                    ctx.getProcessId(),
+                    true,
+                    tasks,
+                    Collections.emptyMap(),
+                    Collections.emptyMap(),
+                    0,
+                    OptimizingType.MINOR);
+              })
+          .when(plugin)
+          .plan(any());
+      when(plugin.createCommitter(any()))
+          .thenAnswer(
+              invocation -> {
+                ActionCommitContext ctx = invocation.getArgument(0);
+                List<String> partitions =
+                    ctx.getSuccessTasks().stream()
+                        .map(task -> ((RewriteStageTask) task).getPartition())
+                        .collect(Collectors.toList());
+                return Optional.of(
+                    (TableOptimizingCommitter)
+                        () -> {
+                          commits.incrementAndGet();
+                          committedPartitions.addAll(partitions);
+                        });
+              });
+    }
+
+    OptimizingTask pollUntilTask(String token, int threadId) throws InterruptedException {
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+      while (System.nanoTime() < deadline) {
+        OptimizingTask task =
+            pullGroup.pollTask(null, token, threadId, TimeUnit.MILLISECONDS.toNanos(50));
+        if (task != null) {
+          return task;
+        }
+      }
+      throw new AssertionError(
+          "Timed out waiting for optimizer task: "
+              + envelope.diagnosticSnapshot()
+              + ", visited="
+              + visited,
+          lastFailure.get());
+    }
+
+    void completeRewriteTask(String token, OptimizingTask task) {
+      RewriteFilesOutput output =
+          new RewriteFilesOutput(new DataFile[0], new DeleteFile[0], Collections.emptyMap());
+      OptimizingTaskResult result =
+          new OptimizingTaskResult(task.getTaskId(), 1)
+              .setSummary(task.getProperties())
+              .setTaskOutput(SerializationUtil.simpleSerialize(output).array());
+      assertTrue(pullGroup.completeTask(token, result));
+    }
+
+    OptimizingTaskMeta taskMeta(long processId) {
+      return derby
+          .read(
+              OptimizingProcessMapper.class,
+              mapper -> mapper.selectOptimizeTaskMetas(Collections.singletonList(processId)))
+          .get(0);
+    }
+
+    OptimizingTaskMeta taskMeta(long processId, int taskId) {
+      return derby.read(
+          OptimizingProcessMapper.class,
+          mapper ->
+              mapper.selectOptimizeTaskMetas(Collections.singletonList(processId)).stream()
+                  .filter(meta -> meta.getTaskId() == taskId)
+                  .findFirst()
+                  .orElseThrow(() -> new AssertionError("Missing task " + taskId)));
     }
 
     void seedOptimizingEnvelopeState(
@@ -2312,10 +2768,12 @@ class TestUnifiedThreeChannelTransitions {
 
     void await(BooleanSupplier condition) throws InterruptedException {
       long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-      while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+      boolean satisfied = condition.getAsBoolean();
+      while (!satisfied && System.nanoTime() < deadline) {
         Thread.sleep(5);
+        satisfied = condition.getAsBoolean();
       }
-      if (!condition.getAsBoolean()) {
+      if (!satisfied) {
         throw new AssertionError(
             "Lifecycle transition timed out: "
                 + controller.envelope.diagnosticSnapshot()
@@ -2330,8 +2788,10 @@ class TestUnifiedThreeChannelTransitions {
         scheduler.close();
       }
       if (pullGroup != null) {
+        pullGroup.detach(envelope);
         pullGroup.close();
         pullGroup = null;
+        runtime.publishManagedProcess(null);
       }
       if (external != null) {
         external.close();

@@ -23,7 +23,7 @@ import org.apache.amoro.exception.RuntimeStateConflictException;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
-import org.apache.amoro.server.process.ActionCoordinatorScheduler;
+import org.apache.amoro.server.process.ExecuteEngineManager;
 import org.apache.amoro.server.scheduler.PeriodicTableScheduler;
 import org.apache.amoro.server.table.TableService;
 import org.apache.amoro.utils.SnowflakeIdGenerator;
@@ -93,7 +93,7 @@ public class ProcessDataExpiringExecutor extends PeriodicTableScheduler {
     }
 
     private void expire(long tableId, long maxProcessId, boolean withoutOptimizingData) {
-      int maxRetryTime = ActionCoordinatorScheduler.PROCESS_MAX_RETRY_NUMBER;
+      int maxRetryTime = ExecuteEngineManager.DEFAULT_REMOTE_MAINTENANCE_MAX_RETRY_COUNT;
       long deleted;
       do {
         deleted =

@@ -26,7 +26,7 @@ import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.SqlSessionFactoryProvider;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
-import org.apache.amoro.server.process.ActionCoordinatorScheduler;
+import org.apache.amoro.server.process.ExecuteEngineManager;
 import org.apache.amoro.server.process.TableProcessMeta;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.server.table.DerbyPersistence;
@@ -88,11 +88,7 @@ public class TestProcessDataExpiringExecutor {
             ProcessStatus.KILLED);
     for (int i = 0; i < terminal.size(); i++) {
       persistency.insertProcess(
-          TABLE_ID,
-          first + i,
-          terminal.get(i),
-          old,
-          ActionCoordinatorScheduler.PROCESS_MAX_RETRY_NUMBER);
+          TABLE_ID, first + i, terminal.get(i), old, ExecuteEngineManager.PROCESS_MAX_RETRY_NUMBER);
     }
     long oldestActive = first + terminal.size();
     List<ProcessStatus> active =
@@ -312,7 +308,7 @@ public class TestProcessDataExpiringExecutor {
         pidFailed,
         ProcessStatus.FAILED,
         tenDaysAgo,
-        ActionCoordinatorScheduler.PROCESS_MAX_RETRY_NUMBER);
+        ExecuteEngineManager.PROCESS_MAX_RETRY_NUMBER);
 
     Assert.assertEquals(6, persistency.listProcesses(TABLE_ID).size());
 

@@ -20,7 +20,6 @@ package org.apache.amoro;
 
 import org.apache.amoro.config.TableConfiguration;
 import org.apache.amoro.metrics.MetricRegistry;
-import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.process.TableProcessStore;
 import org.apache.amoro.table.StateKey;
 
@@ -29,9 +28,8 @@ import java.util.Map;
 import java.util.function.Function;
 
 /**
- * TableRuntime is the key interface for the AMS framework to interact with the table. Typically, it
- * is used to get the table's configuration, process states, and table identifier. The key usage is
- * {@link ProcessFactory} to create and recover Process.
+ * TableRuntime is the key interface for the AMS control plane to interact with a table, exposing
+ * its configuration, read-only process states, runtime state keys, and table identifier.
  */
 public interface TableRuntime {
 

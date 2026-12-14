@@ -341,13 +341,7 @@ public class TestOptimizerQueryCounts extends PersistentBase {
     insert(initial);
     DefaultOptimizingService service =
         new DefaultOptimizingService(
-            config,
-            catalogs,
-            manager,
-            mock(TableService.class),
-            null,
-            null,
-            Collections.emptyList());
+            config, catalogs, manager, mock(TableService.class), null, null, null, null, null);
     try {
       selects.set(0);
       call(service, "loadGroups", new Class<?>[] {List.class}, Collections.emptyList());

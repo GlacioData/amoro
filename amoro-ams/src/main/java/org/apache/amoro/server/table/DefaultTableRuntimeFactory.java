@@ -18,14 +18,11 @@
 
 package org.apache.amoro.server.table;
 
-import org.apache.amoro.Action;
 import org.apache.amoro.AmoroTable;
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
 import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
-import org.apache.amoro.process.ActionCoordinator;
-import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Lists;
 import org.apache.amoro.table.FormatPendingInput;
 import org.apache.amoro.table.StateKey;
@@ -34,7 +31,6 @@ import org.apache.amoro.table.TableRuntimeStore;
 import org.apache.amoro.table.TableRuntimeSupport;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -47,20 +43,13 @@ import java.util.function.Function;
  * Default {@link TableRuntimeFactory} implementation used by AMS.
  *
  * <p>Creates {@link DefaultTableRuntime} instances for all supported formats, with format-specific
- * pending-input state keys. Also aggregates {@link ProcessFactory} declarations to expose {@link
- * ActionCoordinator} plugins for different {@link TableFormat}/{@link Action} combinations.
+ * pending-input and lifecycle plugin state keys.
  */
 public class DefaultTableRuntimeFactory implements TableRuntimeFactory {
-
-  /** Mapping from table format to its supported actions and corresponding process factory. */
-  private final Map<TableFormat, Map<Action, ProcessFactory>> factoriesByFormat = new HashMap<>();
 
   /** Mapping from table format to registered unified lifecycle plugins. */
   private final Map<TableFormat, List<FormatLifecyclePlugin>> lifecyclePluginsByFormat =
       new HashMap<>();
-
-  /** Coordinators derived from all installed process factories. */
-  private final List<ActionCoordinator> supportedCoordinators = Lists.newArrayList();
 
   private Function<ServerTableIdentifier, AmoroTable<?>> loader;
   private java.util.function.ToLongFunction<String> maxInputSizePerThreadResolver;
@@ -72,42 +61,6 @@ public class DefaultTableRuntimeFactory implements TableRuntimeFactory {
 
   DefaultTableRuntimeFactory(TableFormatSupports formatSupports) {
     this.formatSupports = formatSupports;
-  }
-
-  @Override
-  public List<ActionCoordinator> supportedCoordinators() {
-    return Collections.unmodifiableList(supportedCoordinators);
-  }
-
-  @Override
-  public void initialize(List<ProcessFactory> factories) {
-    factoriesByFormat.clear();
-    supportedCoordinators.clear();
-
-    for (ProcessFactory factory : factories) {
-      Map<TableFormat, Set<Action>> supported = factory.supportedActions();
-      if (supported == null || supported.isEmpty()) {
-        continue;
-      }
-
-      for (Map.Entry<TableFormat, Set<Action>> entry : supported.entrySet()) {
-        TableFormat format = entry.getKey();
-        Map<Action, ProcessFactory> byAction =
-            factoriesByFormat.computeIfAbsent(format, k -> new HashMap<>());
-
-        for (Action action : entry.getValue()) {
-          ProcessFactory existed = byAction.get(action);
-          if (existed != null && existed != factory) {
-            throw new IllegalArgumentException(
-                String.format(
-                    "ProcessFactory conflict for format %s and action %s, existing: %s, new: %s",
-                    format, action, existed.name(), factory.name()));
-          }
-          byAction.put(action, factory);
-          supportedCoordinators.add(new DefaultActionCoordinator(format, action, factory));
-        }
-      }
-    }
   }
 
   @Override
@@ -173,21 +126,6 @@ public class DefaultTableRuntimeFactory implements TableRuntimeFactory {
           .healthSupport(format)
           .requiredStates()
           .forEach(key -> addState(merged, key, "health support " + format));
-
-      Map<Action, ProcessFactory> byAction = factoriesByFormat.get(format);
-      if (byAction != null) {
-        Map<String, ProcessFactory> deFactories = new HashMap<>();
-        byAction.forEach((a, f) -> deFactories.putIfAbsent(f.name(), f));
-        deFactories
-            .values()
-            .forEach(
-                factory ->
-                    factory
-                        .requiredStates()
-                        .forEach(
-                            stateKey ->
-                                addState(merged, stateKey, "process-factory " + factory.name())));
-      }
 
       List<FormatLifecyclePlugin> registeredPlugins = lifecyclePluginsByFormat.get(format);
       if (registeredPlugins != null) {

@@ -27,7 +27,6 @@ import org.apache.amoro.metrics.MetricDefine;
 import org.apache.amoro.metrics.MetricKey;
 import org.apache.amoro.metrics.MetricRegistry;
 import org.apache.amoro.server.manager.FormatLifecyclePluginManager;
-import org.apache.amoro.server.process.ProcessFactoryRouter;
 import org.apache.amoro.shade.guava32.com.google.common.collect.ImmutableMap;
 import org.apache.amoro.table.TableProperties;
 import org.apache.amoro.utils.CompatiblePropertyUtil;
@@ -57,37 +56,20 @@ final class SelfOptimizingTableMetrics implements AutoCloseable {
   private final MetricRegistry registry;
   private final Supplier<Collection<TableRuntime>> runtimes;
   @Nullable private final FormatLifecyclePluginManager pluginManager;
-  @Nullable private final ProcessFactoryRouter optimizingRouter;
   private final Map<List<String>, List<MetricKey>> registered = new HashMap<>();
   private boolean closed;
 
   SelfOptimizingTableMetrics(MetricRegistry registry, Supplier<Collection<TableRuntime>> runtimes) {
-    this(registry, runtimes, null, null);
+    this(registry, runtimes, null);
   }
 
   SelfOptimizingTableMetrics(
       MetricRegistry registry,
       Supplier<Collection<TableRuntime>> runtimes,
       @Nullable FormatLifecyclePluginManager pluginManager) {
-    this(registry, runtimes, pluginManager, null);
-  }
-
-  SelfOptimizingTableMetrics(
-      MetricRegistry registry,
-      Supplier<Collection<TableRuntime>> runtimes,
-      @Nullable ProcessFactoryRouter optimizingRouter) {
-    this(registry, runtimes, null, optimizingRouter);
-  }
-
-  private SelfOptimizingTableMetrics(
-      MetricRegistry registry,
-      Supplier<Collection<TableRuntime>> runtimes,
-      @Nullable FormatLifecyclePluginManager pluginManager,
-      @Nullable ProcessFactoryRouter optimizingRouter) {
     this.registry = registry;
     this.runtimes = runtimes;
     this.pluginManager = pluginManager;
-    this.optimizingRouter = optimizingRouter;
   }
 
   synchronized void register(TableRuntime runtime) {
@@ -150,11 +132,6 @@ final class SelfOptimizingTableMetrics implements AutoCloseable {
       if (pluginManager != null) {
         TableFormat format = runtime.getFormat();
         return format != null && tableEnabled && pluginManager.isOptimizingEligible(runtime);
-      }
-      if (optimizingRouter != null) {
-        return tableEnabled
-            && optimizingRouter.supportedFormats().contains(runtime.getFormat())
-            && optimizingRouter.isOptimizingEligible(runtime);
       }
       return tableEnabled;
     } catch (RuntimeException e) {

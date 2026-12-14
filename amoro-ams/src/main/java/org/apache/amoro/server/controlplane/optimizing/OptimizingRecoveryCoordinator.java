@@ -30,7 +30,6 @@ import org.apache.amoro.controlplane.spi.CapabilityTag;
 import org.apache.amoro.controlplane.spi.CommitReceipt;
 import org.apache.amoro.controlplane.spi.ExecutionMode;
 import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
-import org.apache.amoro.controlplane.spi.LegacyProcessFactoryBridge;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.TableActionEvaluation;
 import org.apache.amoro.controlplane.spi.TableActionPlan;
@@ -128,7 +127,6 @@ public final class OptimizingRecoveryCoordinator extends PersistentBase {
     RECOVERY_REPLAY,
     PROBE,
     DRAIN,
-    LEGACY,
     CLOSED,
     RETRY
   }
@@ -404,8 +402,7 @@ public final class OptimizingRecoveryCoordinator extends PersistentBase {
     if (channel.getOutcome() != ProcessChannelResolver.Outcome.RECOVER_OPTIMIZER_TASKS
         || !OptimizingProjectionPolicy.allowStatusProjection(channel.getActionClass())
         || type == null) {
-      return Outcome.of(
-          plugin instanceof LegacyProcessFactoryBridge ? Route.LEGACY : Route.NONE, false);
+      return Outcome.of(Route.NONE, false);
     }
     boolean orphanedPlanning =
         (dbRuntime != null

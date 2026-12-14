@@ -33,10 +33,18 @@ import static org.mockito.Mockito.when;
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
+import org.apache.amoro.controlplane.spi.ActionDescriptor;
+import org.apache.amoro.controlplane.spi.ActionEvalContext;
+import org.apache.amoro.controlplane.spi.ActionPlanContext;
+import org.apache.amoro.controlplane.spi.ActionUrgency;
+import org.apache.amoro.controlplane.spi.LocalActionExecutionContext;
+import org.apache.amoro.controlplane.spi.TableActionClass;
+import org.apache.amoro.controlplane.spi.TableActionEvaluation;
+import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.formats.paimon.PaimonCatalogFactory;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.PaimonTableCreationTime;
-import org.apache.amoro.formats.paimon.process.PaimonTableMetaSyncProcess;
+import org.apache.amoro.formats.paimon.controlplane.PaimonFormatLifecyclePlugin;
 import org.apache.amoro.server.persistence.SqlSessionFactoryProvider;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
 import org.apache.amoro.server.persistence.mapper.TableMetaMapper;
@@ -157,19 +165,10 @@ class TestPaimonTableCreationTime {
               Collections.emptyList());
       TableRuntime runtime = mock(TableRuntime.class);
       when(runtime.getTableIdentifier()).thenReturn(identifier);
-      doReturn(new PaimonTable(TableIdentifier.of("creation-test", "db", "test"), table))
-          .when(runtime)
-          .loadTable();
-      doAnswer(
-              call -> {
-                Function<PaimonTableCreationTime, PaimonTableCreationTime> updater =
-                    call.getArgument(1);
-                store.begin().updateState(PaimonTableCreationTime.KEY, updater).commit();
-                return null;
-              })
-          .when(runtime)
-          .updateState(eq(PaimonTableCreationTime.KEY), any());
-      new PaimonTableMetaSyncProcess(runtime).run();
+      when(runtime.getFormat()).thenReturn(TableFormat.PAIMON);
+      PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
+      plugin.open(Collections.singletonMap("sync-table-meta.initial-delay", "0s"));
+      runMetadataSync(plugin, runtime, identifier, table, store);
       long expected = table.schema().timeMillis();
       assertEquals(expected, store.getState(PaimonTableCreationTime.KEY).getCreateTime());
       try (SqlSession session = SqlSessionFactoryProvider.getInstance().get().openSession(true)) {
@@ -187,8 +186,50 @@ class TestPaimonTableCreationTime {
       }
       // No schemas remain: ancillary read failure must preserve the last successful state.
       table.fileIO().delete(table.schemaManager().toSchemaPath(0), false);
-      new PaimonTableMetaSyncProcess(runtime).run();
+      runMetadataSync(plugin, runtime, identifier, table, store);
       assertEquals(expected, store.getState(PaimonTableCreationTime.KEY).getCreateTime());
     }
+  }
+
+  private static void runMetadataSync(
+      PaimonFormatLifecyclePlugin plugin,
+      TableRuntime runtime,
+      ServerTableIdentifier identifier,
+      FileStoreTable table,
+      DefaultTableRuntimeStore store)
+      throws Exception {
+    long due = System.currentTimeMillis() + 20_000L;
+    TableActionEvaluation evaluation =
+        plugin.evaluate(
+            ActionEvalContext.builder(runtime, TableActionClass.SYNC_METADATA)
+                .actionName("sync-table-meta")
+                .evaluateTimeMillis(due)
+                .build());
+    ActionDescriptor descriptor =
+        evaluation.isNecessary()
+            ? evaluation.getDescriptor()
+            : ActionDescriptor.builder(
+                    TableActionClass.SYNC_METADATA,
+                    "sync-table-meta",
+                    ActionUrgency.NORMAL_MAINTENANCE)
+                .createdAtMillis(due)
+                .build();
+    TableActionPlan plan =
+        plugin.plan(ActionPlanContext.builder(runtime, descriptor).planTimeMillis(due).build());
+    LocalActionExecutionContext context = mock(LocalActionExecutionContext.class);
+    when(context.getTableIdentifier()).thenReturn(identifier);
+    doReturn(new PaimonTable(TableIdentifier.of("creation-test", "db", "test"), table))
+        .when(context)
+        .loadTable();
+    doAnswer(
+            call -> {
+              Function<PaimonTableCreationTime, PaimonTableCreationTime> updater =
+                  call.getArgument(1);
+              store.begin().updateState(PaimonTableCreationTime.KEY, updater).commit();
+              return null;
+            })
+        .when(context)
+        .updateFormatStateFenced(eq(PaimonTableCreationTime.KEY), any());
+    plan.getLocalMaintenanceSpec().getCustomTask().execute(context);
   }
 }

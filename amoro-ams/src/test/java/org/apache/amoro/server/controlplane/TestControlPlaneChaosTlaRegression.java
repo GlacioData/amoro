@@ -673,7 +673,9 @@ class TestControlPlaneChaosTlaRegression {
             mock(TableService.class),
             null,
             null,
-            Collections.emptyList());
+            null,
+            null,
+            null);
     try {
       service.createResourceGroup(new ResourceGroup.Builder(GROUP, "chaos-container").build());
       OptimizerRegisterInfo registration = new OptimizerRegisterInfo();

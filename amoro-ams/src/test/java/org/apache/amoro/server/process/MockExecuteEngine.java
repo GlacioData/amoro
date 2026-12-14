@@ -107,7 +107,7 @@ public class MockExecuteEngine implements ExecuteEngine {
   @Override
   public String submitTableProcess(TableProcess tableProcess) {
     String identifier = generateUnique128String();
-    Future<?> future = executionPool.submit(new TableProcessExecutor(tableProcess, this));
+    Future<?> future = executionPool.submit(new SimulatedProcessRunner(tableProcess, this));
     activeInstances.put(identifier, future);
     return identifier;
   }
@@ -201,18 +201,18 @@ public class MockExecuteEngine implements ExecuteEngine {
     return cancelingInstances;
   }
 
-  /** Executor that simulates running tasks. */
-  private class TableProcessExecutor extends PersistentBase implements Runnable {
+  /** Runner that simulates executing tasks. */
+  private class SimulatedProcessRunner extends PersistentBase implements Runnable {
     public ExecuteEngine executeEngine;
     protected TableProcess tableProcess;
 
     /**
-     * Construct executor.
+     * Construct runner.
      *
      * @param tableProcess process
      * @param executeEngine engine
      */
-    public TableProcessExecutor(TableProcess tableProcess, ExecuteEngine executeEngine) {
+    public SimulatedProcessRunner(TableProcess tableProcess, ExecuteEngine executeEngine) {
       this.tableProcess = tableProcess;
       this.executeEngine = executeEngine;
     }

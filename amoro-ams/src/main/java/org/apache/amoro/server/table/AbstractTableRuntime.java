@@ -20,29 +20,31 @@ package org.apache.amoro.server.table;
 
 import org.apache.amoro.Action;
 import org.apache.amoro.ServerTableIdentifier;
+import org.apache.amoro.TableRuntime;
 import org.apache.amoro.config.TableConfiguration;
 import org.apache.amoro.process.TableProcessStore;
 import org.apache.amoro.server.persistence.PersistentBase;
-import org.apache.amoro.shade.guava32.com.google.common.collect.Lists;
-import org.apache.amoro.shade.zookeeper3.org.apache.curator.shaded.com.google.common.collect.Maps;
 import org.apache.amoro.table.StateKey;
 import org.apache.amoro.table.TableRuntimeStore;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
-import java.util.stream.Collectors;
+import java.util.function.Supplier;
 
-public abstract class AbstractTableRuntime extends PersistentBase
-    implements SupportProcessManagement {
+public abstract class AbstractTableRuntime extends PersistentBase implements TableRuntime {
 
   private final TableRuntimeStore store;
-  private final Map<Action, TableProcessContainer> processContainerMap = Maps.newConcurrentMap();
+  private volatile Supplier<List<TableProcessStore>> processStateReader = Collections::emptyList;
 
   protected AbstractTableRuntime(TableRuntimeStore store) {
     this.store = store;
+  }
+
+  public void bindProcessStateReader(Supplier<List<TableProcessStore>> reader) {
+    this.processStateReader = reader == null ? Collections::emptyList : reader;
   }
 
   public TableRuntimeStore store() {
@@ -74,42 +76,38 @@ public abstract class AbstractTableRuntime extends PersistentBase
     store().begin().updateState(key, updater).commit();
   }
 
+  /** Returns an unmodifiable snapshot of active control-plane process stores for this table. */
   @Override
   public List<TableProcessStore> getProcessStates() {
-    return processContainerMap.values().stream()
-        .flatMap(container -> container.getProcessStates().stream())
-        .collect(Collectors.toList());
+    List<TableProcessStore> states = processStateReader.get();
+    if (states == null || states.isEmpty()) {
+      return Collections.emptyList();
+    }
+    List<TableProcessStore> snapshot = new ArrayList<>(states.size());
+    for (TableProcessStore processStore : states) {
+      if (processStore != null) {
+        snapshot.add(processStore);
+      }
+    }
+    return snapshot.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(snapshot);
   }
 
   @Override
   public List<TableProcessStore> getProcessStates(Action action) {
-    return processContainerMap.get(action).getProcessStates();
-  }
-
-  @Override
-  public void registerProcess(TableProcessStore processStore) {
-    processContainerMap
-        .computeIfAbsent(processStore.getAction(), k -> new TableProcessContainer())
-        .processLock
-        .lock();
-    try {
-      processContainerMap
-          .get(processStore.getAction())
-          .processMap
-          .put(processStore.getProcessId(), processStore);
-    } finally {
-      processContainerMap.get(processStore.getAction()).processLock.unlock();
+    if (action == null) {
+      return Collections.emptyList();
     }
-  }
-
-  @Override
-  public void removeProcess(TableProcessStore processStore) {
-    processContainerMap.computeIfPresent(
-        processStore.getAction(),
-        (action, container) -> {
-          container.processMap.remove(processStore.getProcessId());
-          return container;
-        });
+    List<TableProcessStore> states = getProcessStates();
+    if (states.isEmpty()) {
+      return Collections.emptyList();
+    }
+    List<TableProcessStore> filtered = new ArrayList<>(states.size());
+    for (TableProcessStore processStore : states) {
+      if (action.equals(processStore.getAction())) {
+        filtered.add(processStore);
+      }
+    }
+    return filtered.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(filtered);
   }
 
   @Override
@@ -124,14 +122,5 @@ public abstract class AbstractTableRuntime extends PersistentBase
   @Override
   public void dispose() {
     store().dispose();
-  }
-
-  private static class TableProcessContainer {
-    private final Lock processLock = new ReentrantLock();
-    private final Map<Long, TableProcessStore> processMap = Maps.newConcurrentMap();
-
-    public List<TableProcessStore> getProcessStates() {
-      return Lists.newArrayList(processMap.values());
-    }
   }
 }

@@ -31,13 +31,17 @@ import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
 import org.apache.amoro.config.OptimizingConfig;
 import org.apache.amoro.config.TableConfiguration;
+import org.apache.amoro.controlplane.spi.ActionDescriptor;
+import org.apache.amoro.controlplane.spi.ActionPlanContext;
+import org.apache.amoro.controlplane.spi.ActionUrgency;
+import org.apache.amoro.controlplane.spi.TableActionClass;
+import org.apache.amoro.controlplane.spi.TableActionPlan;
+import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.controlplane.PaimonFormatLifecyclePlugin;
 import org.apache.amoro.formats.paimon.optimizing.health.PaimonAppendSnapshotAnalysis;
-import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
 import org.apache.amoro.optimizing.OptimizationContext;
-import org.apache.amoro.optimizing.OptimizingPlanResult;
 import org.apache.amoro.optimizing.PendingInputResult;
-import org.apache.amoro.optimizing.TableOptimizingPlanner;
 import org.apache.amoro.table.TableIdentifier;
 import org.apache.amoro.utils.SerializationUtil;
 import org.apache.paimon.CoreOptions;
@@ -74,17 +78,33 @@ class TestPaimonFixedBucketPendingEligibility {
       assertTrue(pending.tableAnalysis().isPresent());
       assertTrue(((PaimonPendingInput) pending.pendingInput()).getHealthScore() >= 0);
 
-      PaimonProcessFactory disabled = new PaimonProcessFactory();
-      disabled.open(null);
-      assertFalse(disabled.supportedFormats().contains(TableFormat.PAIMON));
+      PaimonFormatLifecyclePlugin disabled = new PaimonFormatLifecyclePlugin();
+      disabled.open(Collections.singletonMap("optimizing.enabled", "false"));
+      assertFalse(disabled.isOptimizingEnabled(TableFormat.PAIMON));
 
-      PaimonProcessFactory enabled = new PaimonProcessFactory();
-      enabled.open(Collections.singletonMap(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true"));
-      assertTrue(enabled.supportedFormats().contains(TableFormat.PAIMON));
-      TableOptimizingPlanner planner =
-          enabled.createPlanner(runtime, table, 8.0D, MAX_TASK_BYTES, pending.tableAnalysis());
-      OptimizingPlanResult<?> plan = planner.plan();
-      assertEquals(fixture.table.latestSnapshot().get().id(), plan.getTargetSnapshotId());
+      PaimonFormatLifecyclePlugin enabled = new PaimonFormatLifecyclePlugin();
+      enabled.open(Collections.singletonMap("optimizing.enabled", "true"));
+      assertTrue(enabled.isOptimizingEnabled(TableFormat.PAIMON));
+      ActionDescriptor descriptor =
+          ActionDescriptor.builder(
+                  TableActionClass.REWRITE_DATA,
+                  TableActionClass.REWRITE_DATA.defaultActionName(),
+                  ActionUrgency.REWRITE)
+              .build();
+      TableActionPlan plan =
+          enabled.plan(
+              ActionPlanContext.builder(runtime, descriptor)
+                  .table(table)
+                  .availableCores(8.0D)
+                  .maxInputSizePerThread(MAX_TASK_BYTES)
+                  .reusableAnalysis(pending.tableAnalysis().orElse(null))
+                  .build());
+      assertTrue(plan.isReady());
+      long targetSnapshotId =
+          plan.getPinnedVersion()
+              .versionOf(TableVersionStamp.DEFAULT_DOMAIN)
+              .orElseThrow(AssertionError::new);
+      assertEquals(fixture.table.latestSnapshot().get().id(), targetSnapshotId);
       assertFalse(plan.getTasks().isEmpty());
       for (Object planned : plan.getTasks()) {
         PaimonCompactionTask task = (PaimonCompactionTask) planned;
@@ -94,7 +114,7 @@ class TestPaimonFixedBucketPendingEligibility {
             new PaimonFixedBucketTaskSerializer()
                 .deserialize(input.getSerializerVersion(), input.getTaskBytes());
         assertEquals(ordered, fixed.ordered());
-        assertEquals(plan.getTargetSnapshotId(), fixed.snapshotId());
+        assertEquals(targetSnapshotId, fixed.snapshotId());
 
         ByteBuffer bytes = SerializationUtil.simpleSerialize(input);
         PaimonCompactionInput restored = SerializationUtil.simpleDeserialize(bytes.array());
@@ -209,6 +229,8 @@ class TestPaimonFixedBucketPendingEligibility {
             .setMaxTaskSize(MAX_TASK_BYTES);
     TableRuntime runtime =
         mock(TableRuntime.class, withSettings().extraInterfaces(OptimizationContext.class));
+    when(runtime.getFormat()).thenReturn(TableFormat.PAIMON);
+    when(runtime.getTableConfig()).thenReturn(baseOptions());
     when(runtime.getTableConfiguration())
         .thenReturn(new TableConfiguration().setOptimizingConfig(config));
     when(((OptimizationContext) runtime).getOptimizingConfig()).thenReturn(config);

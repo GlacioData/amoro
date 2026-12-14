@@ -36,6 +36,7 @@ import org.apache.amoro.maintainer.ExternalTableMetadataSyncer;
 import org.apache.amoro.maintainer.TableMaintainer;
 import org.apache.amoro.maintainer.TableMaintainerContext;
 import org.apache.amoro.process.ProcessStatus;
+import org.apache.amoro.process.TableProcessStore;
 import org.apache.amoro.server.controlplane.commit.FencedTableTransaction;
 import org.apache.amoro.server.controlplane.envelope.ControlPhase;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
@@ -312,7 +313,9 @@ public final class LocalMaintenanceExecutor extends PersistentBase {
                 tableId,
                 pid,
                 epoch,
+                plan.getDescriptor().getActionName(),
                 plan.getLocalMaintenanceSpec(),
+                System.currentTimeMillis(),
                 Objects.requireNonNull(completion, "completion"));
         if (ACTIVE.putIfAbsent(tableId, worker) != null) {
           throw new RuntimeStateConflictException(tableId, EpochShardCoordinator.LOCAL_WORKER_KEY);
@@ -370,7 +373,7 @@ public final class LocalMaintenanceExecutor extends PersistentBase {
         || executing.isCancelRequested()) {
       throw conflict(id);
     }
-    long now = System.currentTimeMillis();
+    long now = worker.createTime;
     lanes.replaceLaneProcessId(id, planningId, publication.getMigratedLane(), worker.epoch);
     if (!planning.getPin().getDomainVersions().isEmpty()) {
       pins.transferPins(id, planningId, pid, worker.epoch);
@@ -414,12 +417,23 @@ public final class LocalMaintenanceExecutor extends PersistentBase {
     return worker != null && worker.processId == processId;
   }
 
+  /** Returns a read-only process-store snapshot for any active local run on {@code tableId}. */
+  public List<TableProcessStore> activeProcessStores(long tableId) {
+    Worker worker = ACTIVE.get(tableId);
+    if (worker == null) {
+      return Collections.emptyList();
+    }
+    return Collections.singletonList(worker.toReadOnlyStore());
+  }
+
   private final class Worker {
     private final DefaultTableRuntime runtime;
     private final long tableId;
     private final long processId;
     private final long epoch;
+    private final String actionName;
     private final LocalMaintenanceSpec spec;
+    private final long createTime;
     private final BiConsumer<Outcome, Throwable> completion;
     private Binding binding;
     private volatile boolean cancelled;
@@ -431,14 +445,36 @@ public final class LocalMaintenanceExecutor extends PersistentBase {
         long tableId,
         long processId,
         long epoch,
+        String actionName,
         LocalMaintenanceSpec spec,
+        long createTime,
         BiConsumer<Outcome, Throwable> completion) {
       this.runtime = runtime;
       this.tableId = tableId;
       this.processId = processId;
       this.epoch = epoch;
+      this.actionName = actionName;
       this.spec = spec;
+      this.createTime = createTime;
       this.completion = completion;
+    }
+
+    private TableProcessStore toReadOnlyStore() {
+      return new AsyncExternalActionTracker.ReadOnlyProcessStoreSnapshot(
+          processId,
+          tableId,
+          "",
+          ProcessStatus.RUNNING,
+          actionName,
+          "executing",
+          ActionArbiter.LOCAL_AMS_ENGINE,
+          0,
+          createTime,
+          0L,
+          "",
+          spec.getProcessParameters(),
+          Collections.emptyMap(),
+          actionName == null ? null : Action.register(actionName));
     }
 
     private synchronized boolean cancel() {

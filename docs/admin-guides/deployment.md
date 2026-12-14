@@ -222,29 +222,30 @@ scrape_configs:
       - targets: ['localhost:9090']  # The host and port that you configured in Amoro plugins configs file.
 ```
 
-### Configure process factories
+### Configure lifecycle plugins
 
-Process factories manage table maintenance actions like snapshot expiration and orphan file cleaning.
-They are configured in `$AMORO_CONF_DIR/plugins/process-factories.yaml`.
+Lifecycle plugins (`FormatLifecyclePlugin`) manage table optimizing and maintenance actions such as snapshot expiration, orphan file cleaning, data expiration, tag auto-creation, and metadata synchronization.
+They are configured in `$AMORO_CONF_DIR/plugins/lifecycle-plugins.yaml`.
 
 The configuration format is:
 
 ```yaml
-process-factories:
+lifecycle-plugins:
   - name:                 # the unified plugin name.
     enabled:              # if this plugin is enabled, default is true.
     priority:             # plugin priority for loading order.
     properties:           # a map defines properties of plugin.
 ```
 
-Currently, the `iceberg` process factory is available for Iceberg, Mixed-Iceberg, and Mixed-Hive formats:
+Currently, the `iceberg` (for Iceberg, Mixed-Iceberg, and Mixed-Hive) and `paimon` lifecycle plugins are enabled by default:
 
 ```yaml
-process-factories:
+lifecycle-plugins:
   - name: iceberg
     enabled: true
     priority: 100
     properties:
+      optimizing.enabled: "true"             # enable optimizing
       expire-snapshots.enabled: "true"       # enable snapshots expiring
       expire-snapshots.interval: "1h"        # interval for expiring snapshots
       clean-orphan-files.enabled: "true"     # enable orphan files cleaning
@@ -254,13 +255,31 @@ process-factories:
       expire-data.enabled: "true"            # enable data expiration
       expire-data.interval: "1d"             # interval for data expiration
       auto-create-tags.enabled: "true"       # enable auto creating tags
-      auto-create-tags.interval: "1m"        # interval for auto creating tags
-      sync-hive-tables.enabled: "false"             # enable synchronizing Hive tables
-      sync-hive-tables.interval: "10min"            # interval for synchronizing Hive tables
+      auto-create-tags.interval: "1min"      # interval for auto creating tags
+      sync-hive-tables.enabled: "false"      # enable synchronizing Hive tables
+      sync-hive-tables.interval: "10min"     # interval for synchronizing Hive tables
+
+  - name: paimon
+    enabled: true
+    priority: 100
+    properties:
+      optimizing.enabled: "true"
+      sync-table-meta.enabled: "true"
+      sync-table-meta.initial-delay: "0s"
+      sync-table-meta.interval: "48h"
+      sync-table-meta.trigger-parallelism: "2"
+      expire-snapshots.enabled: "true"
+      expire-snapshots.interval: "24h"
+      expire-snapshots.engine: "sl-spark-http"
+      clean-orphans.enabled: "true"
+      clean-orphans.interval: "48h"
+      clean-orphans.static-table-threshold: "6d"
+      clean-orphans.engine: "sl-spark-http"
+      spark-version: "354"
 ```
 
 {{< hint info >}}
-Process-level properties control whether an action is registered. Table-level properties (see [Table Configurations](../../user-guides/configurations/)) control whether a specific table executes the action.
+Lifecycle-plugin properties control whether optimizing and maintenance actions are enabled for a format. Table-level properties (see [Table Configurations](../../user-guides/configurations/)) control whether a specific table executes the action.
 {{< /hint >}}
 
 ### Configure execute engines

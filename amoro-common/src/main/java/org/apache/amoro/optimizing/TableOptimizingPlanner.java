@@ -22,9 +22,9 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * Internal abstraction for table optimizing planning, used by ProcessFactory implementations. This
- * is NOT a standalone SPI interface; ProcessFactory implementations encapsulate planner creation
- * internally.
+ * Internal abstraction for table optimizing planning, used by {@code FormatLifecyclePlugin}
+ * implementations. This is NOT a standalone SPI interface; lifecycle plugins encapsulate planner
+ * creation internally.
  */
 public interface TableOptimizingPlanner {
 

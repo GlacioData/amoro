@@ -22,8 +22,6 @@ import org.apache.amoro.AmoroTable;
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableRuntime;
 import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
-import org.apache.amoro.process.ActionCoordinator;
-import org.apache.amoro.process.ProcessFactory;
 
 import java.util.List;
 import java.util.Map;
@@ -32,10 +30,6 @@ import java.util.function.Function;
 
 /** Table runtime factory. */
 public interface TableRuntimeFactory {
-
-  List<ActionCoordinator> supportedCoordinators();
-
-  void initialize(List<ProcessFactory> factories);
 
   /** Registers enabled {@link FormatLifecyclePlugin} state declarations for runtime creation. */
   default void initializeLifecyclePlugins(List<FormatLifecyclePlugin> plugins) {}

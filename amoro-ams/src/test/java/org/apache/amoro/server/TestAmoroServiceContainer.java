@@ -400,7 +400,7 @@ public class TestAmoroServiceContainer {
           .verify(runtimeFactory)
           .initializeLifecyclePlugins(Collections.singletonList(enabledPlugin));
       startupOrder.verify(tableService).initialize();
-      // Only DefaultOptimizingService's unified handler chain is attached (never ProcessService).
+      // Attach the unified optimizing handler exactly once.
       verify(tableService, times(1)).addHandlerChain(org.mockito.ArgumentMatchers.any());
       verify(tableService).addHandlerChain(optimizingHandler);
 

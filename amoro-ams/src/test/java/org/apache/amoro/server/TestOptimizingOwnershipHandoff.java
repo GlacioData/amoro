@@ -20,6 +20,7 @@ package org.apache.amoro.server;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -37,6 +38,7 @@ import org.apache.amoro.exception.BucketAssignStoreException;
 import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.server.catalog.CatalogManager;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingControlPlaneRuntime;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
 import org.apache.amoro.server.controlplane.sharding.TableRemovalCause;
 import org.apache.amoro.server.ha.HighAvailabilityContainer;
 import org.apache.amoro.server.optimizing.OptimizingOwnership;
@@ -47,10 +49,12 @@ import org.apache.amoro.server.table.TableService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 import java.lang.reflect.Field;
 import java.util.Collections;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 public class TestOptimizingOwnershipHandoff {
 
@@ -82,7 +86,9 @@ public class TestOptimizingOwnershipHandoff {
             tableService,
             assignStore,
             haContainer,
-            Collections.emptyList());
+            null,
+            null,
+            null);
     handler = service.getTableRuntimeHandler();
     markInitialized(handler);
     service.createResourceGroup(new ResourceGroup.Builder(GROUP_NAME, "local").build());
@@ -155,7 +161,11 @@ public class TestOptimizingOwnershipHandoff {
 
     handler.fireTableAdded(table, runtime);
 
-    verify(plane).attach(eq(runtime), any());
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<Supplier<OptimizingGroupCoordinator>> supplierCaptor =
+        ArgumentCaptor.forClass(Supplier.class);
+    verify(plane).refreshGroupBinding(eq(runtime), supplierCaptor.capture());
+    assertNotNull(supplierCaptor.getValue().get());
     verify(plane, never()).refresh(runtime);
   }
 
@@ -167,6 +177,7 @@ public class TestOptimizingOwnershipHandoff {
     when(tableService.getCurrentRuntimeBucketId(runtime)).thenReturn(Optional.empty());
     handler.fireTableAdded(table, runtime);
 
+    verify(plane, never()).refreshGroupBinding(eq(runtime), any());
     verify(plane, never()).attach(eq(runtime), any());
     verify(plane, never()).refresh(runtime);
   }

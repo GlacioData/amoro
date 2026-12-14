@@ -158,6 +158,8 @@ public class TestOptimizingOwnershipGuard {
         tableService,
         assignStore,
         haContainer,
-        Collections.emptyList());
+        null,
+        null,
+        null);
   }
 }

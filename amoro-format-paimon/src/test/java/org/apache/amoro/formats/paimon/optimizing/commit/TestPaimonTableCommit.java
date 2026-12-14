@@ -33,17 +33,21 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import org.apache.amoro.controlplane.spi.ActionCommitContext;
+import org.apache.amoro.controlplane.spi.ActionDescriptor;
+import org.apache.amoro.controlplane.spi.ActionUrgency;
+import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.formats.paimon.PaimonCatalog;
 import org.apache.amoro.formats.paimon.PaimonCatalogFactory;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.controlplane.PaimonCommitPublicationProbe;
+import org.apache.amoro.formats.paimon.controlplane.PaimonFormatLifecyclePlugin;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutor;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionOutput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionTask;
 import org.apache.amoro.formats.paimon.optimizing.PaimonOptimizingEligibility;
 import org.apache.amoro.formats.paimon.optimizing.plan.PaimonOptimizingPlanner;
-import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
 import org.apache.amoro.optimizing.OptimizingPlanResult;
 import org.apache.amoro.optimizing.TableOptimizingCommitter.CommitMode;
 import org.apache.amoro.table.TableIdentifier;
@@ -882,9 +886,21 @@ public class TestPaimonTableCommit {
       long latestBefore = stale.snapshotManager().latestSnapshotId();
       List<String> expectedRows = readRowStrings(stale);
 
-      new PaimonProcessFactory()
+      PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
+      plugin.open(Collections.emptyMap());
+      ActionDescriptor descriptor =
+          ActionDescriptor.builder(
+                  TableActionClass.REWRITE_DATA,
+                  TableActionClass.REWRITE_DATA.defaultActionName(),
+                  ActionUrgency.REWRITE)
+              .build();
+      plugin
           .createCommitter(
-              cached, latestBefore, -1, tasks, Collections.emptyMap(), Collections.emptyMap())
+              ActionCommitContext.builder(cached, descriptor)
+                  .targetVersionId(latestBefore)
+                  .successTasks(tasks)
+                  .build())
+          .orElseThrow(AssertionError::new)
           .commit();
 
       catalog.invalidateTable(id);

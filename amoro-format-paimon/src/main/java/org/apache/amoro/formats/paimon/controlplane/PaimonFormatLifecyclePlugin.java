@@ -66,7 +66,6 @@ import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.optimizing.TableOptimizingPlanner;
 import org.apache.amoro.process.ExecuteEngine;
 import org.apache.amoro.process.HttpRemoteSparkStandAloneSubmit;
-import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.shade.guava32.com.google.common.base.CharMatcher;
 import org.apache.amoro.shade.guava32.com.google.common.base.Throwables;
@@ -122,20 +121,9 @@ public final class PaimonFormatLifecyclePlugin implements FormatLifecyclePlugin 
 
   public PaimonFormatLifecyclePlugin() {}
 
-  /** Temporary source compatibility for AMS callers pending migration to the native plugin. */
-  @Deprecated
-  public PaimonFormatLifecyclePlugin(ProcessFactory ignored) {
-    this();
-  }
-
   @Override
   public String name() {
     return PLUGIN_NAME;
-  }
-
-  @Override
-  public FormatLifecyclePlugin bindProcessFactory(ProcessFactory factory) {
-    return this;
   }
 
   @Override

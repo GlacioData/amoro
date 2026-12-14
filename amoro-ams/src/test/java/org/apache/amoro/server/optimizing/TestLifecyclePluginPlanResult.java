@@ -21,53 +21,51 @@ package org.apache.amoro.server.optimizing;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyDouble;
-import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import org.apache.amoro.AmoroTable;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.controlplane.spi.ActionDescriptor;
 import org.apache.amoro.controlplane.spi.ActionPlanContext;
 import org.apache.amoro.controlplane.spi.ActionUrgency;
-import org.apache.amoro.controlplane.spi.LegacyProcessFactoryBridge;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
+import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.controlplane.PaimonFormatLifecyclePlugin;
+import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionTask;
+import org.apache.amoro.formats.paimon.optimizing.PaimonOptimizingEligibility;
+import org.apache.amoro.formats.paimon.optimizing.plan.PaimonOptimizingPlanner;
 import org.apache.amoro.optimizing.OptimizingPlanResult;
 import org.apache.amoro.optimizing.OptimizingType;
-import org.apache.amoro.optimizing.TableOptimizingPlanner;
-import org.apache.amoro.process.ProcessFactory;
-import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.server.table.DefaultTableRuntime;
+import org.apache.paimon.CoreOptions;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedConstruction;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 class TestLifecyclePluginPlanResult {
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
-  @SuppressWarnings({"rawtypes", "unchecked"})
   void emptyPlanIsNotAdmittedAndNonEmptyPlanKeepsTasks(boolean empty) {
-    AmoroTable<?> table = mock(AmoroTable.class);
+    PaimonTable table = mock(PaimonTable.class);
     DefaultTableRuntime runtime = mock(DefaultTableRuntime.class);
     when(runtime.getFormat()).thenReturn(TableFormat.PAIMON);
-    ProcessFactory factory = mock(ProcessFactory.class);
-    when(factory.supportedFormats()).thenReturn(Collections.singleton(TableFormat.PAIMON));
-    when(factory.isOptimizingEligible(runtime)).thenReturn(true);
-    TableOptimizingPlanner planner = mock(TableOptimizingPlanner.class);
-    when(planner.isNecessary()).thenReturn(true);
-    List<StagedTaskDescriptor<?, ?, ?>> tasks =
-        empty
-            ? Collections.emptyList()
-            : Collections.singletonList(mock(StagedTaskDescriptor.class));
-    OptimizingPlanResult<?> result =
-        new OptimizingPlanResult(
+    Map<String, String> properties = new HashMap<>();
+    properties.put(CoreOptions.WRITE_ONLY.key(), "true");
+    properties.put(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "true");
+    when(runtime.getTableConfig()).thenReturn(properties);
+    List<PaimonCompactionTask> tasks =
+        empty ? Collections.emptyList() : Collections.singletonList(new PaimonCompactionTask());
+    OptimizingPlanResult<PaimonCompactionTask> result =
+        new OptimizingPlanResult<>(
             7L,
             OptimizingType.MINOR,
             1L,
@@ -76,8 +74,6 @@ class TestLifecyclePluginPlanResult {
             tasks,
             Collections.emptyMap(),
             Collections.emptyMap());
-    when(planner.plan()).thenAnswer(invocation -> result);
-    when(factory.createPlanner(any(), any(), anyDouble(), anyLong(), any())).thenReturn(planner);
 
     ActionDescriptor action =
         ActionDescriptor.builder(
@@ -88,15 +84,26 @@ class TestLifecyclePluginPlanResult {
             Collections.singletonMap(TableVersionStamp.DEFAULT_DOMAIN, 2L),
             TableVersionStamp.UNKNOWN_ORDER,
             null);
-    TableActionPlan plan =
-        new LegacyProcessFactoryBridge(factory)
-            .plan(
-                ActionPlanContext.builder(runtime, action)
-                    .table(table)
-                    .processId(7L)
-                    .expectedPinnedVersion(pinned)
-                    .build());
-    verify(planner).plan();
+    TableActionPlan plan;
+    try (MockedConstruction<PaimonOptimizingPlanner> planners =
+        mockConstruction(
+            PaimonOptimizingPlanner.class,
+            (planner, context) -> {
+              when(planner.isNecessary()).thenReturn(true);
+              when(planner.plan()).thenReturn(result);
+            })) {
+      plan =
+          new PaimonFormatLifecyclePlugin()
+              .plan(
+                  ActionPlanContext.builder(runtime, action)
+                      .table(table)
+                      .processId(7L)
+                      .expectedPinnedVersion(pinned)
+                      .build());
+      assertEquals(1, planners.constructed().size());
+      verify(planners.constructed().get(0)).plan();
+    }
+    assertEquals(pinned, plan.getPinnedVersion());
     assertEquals(!empty, plan.isReady());
     assertEquals(tasks, plan.getTasks());
     if (empty) {

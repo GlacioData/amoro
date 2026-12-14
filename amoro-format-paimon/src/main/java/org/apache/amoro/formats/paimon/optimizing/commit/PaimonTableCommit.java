@@ -110,7 +110,7 @@ public class PaimonTableCommit implements TableOptimizingCommitter {
   /**
    * Paimon commit identifier; must be monotonic per {@code commitUser} so that {@code
    * FileStoreCommitImpl.filterCommitted} can dedupe replayed commits. The caller (see {@code
-   * PaimonProcessFactory.createCommitter}) validates that all success tasks carry the same
+   * PaimonFormatLifecyclePlugin.createCommitter}) validates that all success tasks carry the same
    * persisted value.
    */
   private final long commitIdentifier;

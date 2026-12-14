@@ -19,7 +19,7 @@
 package org.apache.amoro;
 
 /**
- * Plugin interface for all pluggable services including MetricEmitter, TableProcessFactory, etc.
+ * Plugin interface for all pluggable services including MetricEmitter, FormatLifecyclePlugin, etc.
  */
 public interface AmoroPlugin {
 

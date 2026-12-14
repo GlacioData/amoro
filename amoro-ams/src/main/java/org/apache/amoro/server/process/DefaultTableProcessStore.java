@@ -76,7 +76,7 @@ public class DefaultTableProcessStore extends PersistentBase implements TablePro
         tableRuntime,
         meta,
         action,
-        ActionCoordinatorScheduler.PROCESS_MAX_RETRY_NUMBER);
+        ExecuteEngineManager.DEFAULT_REMOTE_MAINTENANCE_MAX_RETRY_COUNT);
   }
 
   /**

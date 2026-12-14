@@ -442,7 +442,9 @@ class TestJdbcConnectionTimeoutWithMySQL {
             tableService,
             null,
             null,
-            Collections.emptyList());
+            null,
+            null,
+            null);
     try (PersistenceFailureReporter.StartupScope scope =
         PersistenceFailureReporter.startupScope()) {
       long start = System.nanoTime();

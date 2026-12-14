@@ -47,9 +47,12 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
@@ -269,6 +272,33 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
 
   public boolean isTracked(long tableId, long processId) {
     return findActive(tableId, processId) != null;
+  }
+
+  /** Returns immutable, non-terminal process-store snapshots tracked for {@code tableId}. */
+  public List<TableProcessStore> activeProcessStores(long tableId) {
+    List<TableProcessStore> active = new ArrayList<>();
+    synchronized (handles) {
+      for (Handle handle : handles.values()) {
+        if (handle.key.tableId == tableId && handle.active && handle.store != null) {
+          ReadOnlyProcessStoreSnapshot snapshot = ReadOnlyProcessStoreSnapshot.copyOf(handle.store);
+          if (!isTerminalStatus(snapshot)) {
+            active.add(snapshot);
+          }
+        }
+      }
+    }
+    return active.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(active);
+  }
+
+  private static boolean isTerminalStatus(@Nullable TableProcessStore store) {
+    if (store == null) {
+      return true;
+    }
+    ProcessStatus status = store.getStatus();
+    if (status == ProcessStatus.FAILED) {
+      return TableProcessMeta.FAILED_TERMINAL_STAGE.equals(store.getProcessStage());
+    }
+    return status != null && isTerminal(status);
   }
 
   /** Requests an early poll. A queued or in-flight probe absorbs concurrent nudges. */
@@ -1282,6 +1312,177 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
       }
       ProcessKey key = (ProcessKey) other;
       return tableId == key.tableId && processId == key.processId;
+    }
+  }
+
+  /** Immutable value snapshot of a {@link TableProcessStore} for read-only inspection. */
+  public static final class ReadOnlyProcessStoreSnapshot implements TableProcessStore {
+    private static final String READ_ONLY_MESSAGE = "Read-only table process snapshot";
+
+    private final long processId;
+    private final long tableId;
+    private final String externalProcessIdentifier;
+    private final ProcessStatus status;
+    private final String processType;
+    private final String processStage;
+    private final String executionEngine;
+    private final int retryNumber;
+    private final long createTime;
+    private final long finishTime;
+    private final String failMessage;
+    private final Map<String, String> processParameters;
+    private final Map<String, String> summary;
+    private final Action action;
+
+    public ReadOnlyProcessStoreSnapshot(
+        long processId,
+        long tableId,
+        @Nullable String externalProcessIdentifier,
+        @Nullable ProcessStatus status,
+        @Nullable String processType,
+        @Nullable String processStage,
+        @Nullable String executionEngine,
+        int retryNumber,
+        long createTime,
+        long finishTime,
+        @Nullable String failMessage,
+        @Nullable Map<String, String> processParameters,
+        @Nullable Map<String, String> summary,
+        @Nullable Action action) {
+      this.processId = processId;
+      this.tableId = tableId;
+      this.externalProcessIdentifier = externalProcessIdentifier;
+      this.status = status;
+      this.processType = processType;
+      this.processStage = processStage;
+      this.executionEngine = executionEngine;
+      this.retryNumber = retryNumber;
+      this.createTime = createTime;
+      this.finishTime = finishTime;
+      this.failMessage = failMessage;
+      this.processParameters = unmodifiableMapCopy(processParameters);
+      this.summary = unmodifiableMapCopy(summary);
+      this.action = action;
+    }
+
+    public static ReadOnlyProcessStoreSnapshot copyOf(TableProcessStore store) {
+      Objects.requireNonNull(store, "store");
+      if (store instanceof ReadOnlyProcessStoreSnapshot) {
+        return (ReadOnlyProcessStoreSnapshot) store;
+      }
+      return new ReadOnlyProcessStoreSnapshot(
+          store.getProcessId(),
+          store.getTableId(),
+          store.getExternalProcessIdentifier(),
+          store.getStatus(),
+          store.getProcessType(),
+          store.getProcessStage(),
+          store.getExecutionEngine(),
+          store.getRetryNumber(),
+          store.getCreateTime(),
+          store.getFinishTime(),
+          store.getFailMessage(),
+          store.getProcessParameters(),
+          store.getSummary(),
+          store.getAction());
+    }
+
+    private static Map<String, String> unmodifiableMapCopy(@Nullable Map<String, String> source) {
+      if (source == null || source.isEmpty()) {
+        return Collections.emptyMap();
+      }
+      return Collections.unmodifiableMap(new LinkedHashMap<>(source));
+    }
+
+    @Override
+    public long getProcessId() {
+      return processId;
+    }
+
+    @Override
+    public long getTableId() {
+      return tableId;
+    }
+
+    @Override
+    public String getExternalProcessIdentifier() {
+      return externalProcessIdentifier;
+    }
+
+    @Override
+    public ProcessStatus getStatus() {
+      return status;
+    }
+
+    @Override
+    public String getProcessType() {
+      return processType;
+    }
+
+    @Override
+    public String getProcessStage() {
+      return processStage;
+    }
+
+    @Override
+    public String getExecutionEngine() {
+      return executionEngine;
+    }
+
+    @Override
+    public int getRetryNumber() {
+      return retryNumber;
+    }
+
+    @Override
+    public long getCreateTime() {
+      return createTime;
+    }
+
+    @Override
+    public long getFinishTime() {
+      return finishTime;
+    }
+
+    @Override
+    public String getFailMessage() {
+      return failMessage;
+    }
+
+    @Override
+    public Map<String, String> getProcessParameters() {
+      return processParameters;
+    }
+
+    @Override
+    public Map<String, String> getSummary() {
+      return summary;
+    }
+
+    @Override
+    public Action getAction() {
+      return action;
+    }
+
+    @Override
+    public void dispose() {
+      throw new UnsupportedOperationException(READ_ONLY_MESSAGE);
+    }
+
+    @Override
+    public boolean tryTransitState(
+        ProcessStatus newStatus,
+        ProcessEvent processEvent,
+        String externalProcessIdentifier,
+        String reason,
+        Map<String, String> processParameters,
+        Map<String, String> summary) {
+      throw new UnsupportedOperationException(READ_ONLY_MESSAGE);
+    }
+
+    @Override
+    public TableProcessOperation begin() {
+      throw new UnsupportedOperationException(READ_ONLY_MESSAGE);
     }
   }
 }

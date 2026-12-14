@@ -24,15 +24,16 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import org.apache.amoro.Action;
 import org.apache.amoro.AmoroTable;
 import org.apache.amoro.TableFormat;
-import org.apache.amoro.TableRuntime;
 import org.apache.amoro.TableSnapshot;
-import org.apache.amoro.process.ProcessFactory;
-import org.apache.amoro.process.RecoverProcessFailedException;
-import org.apache.amoro.process.TableProcess;
-import org.apache.amoro.process.TableProcessStore;
+import org.apache.amoro.controlplane.spi.ActionCommitContext;
+import org.apache.amoro.controlplane.spi.ActionEvalContext;
+import org.apache.amoro.controlplane.spi.ActionPlanContext;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.controlplane.spi.TableActionClass;
+import org.apache.amoro.controlplane.spi.TableActionEvaluation;
+import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.table.FormatPendingInput;
 import org.apache.amoro.table.TableIdentifier;
 import org.apache.amoro.table.health.TableAnalysisKey;
@@ -188,27 +189,19 @@ public class TestOptimizingSpiInterfaces {
   }
 
   @Test
-  @DisplayName("Five argument planner factory should delegate to the legacy overload")
-  void testProcessFactoryPlannerOverloadDelegatesToLegacyMethod() {
-    AtomicInteger legacyInvocationCount = new AtomicInteger();
+  @DisplayName("TableOptimizingPlanner tableAnalysis() should default to empty")
+  void testPlannerTableAnalysisDefaultsToEmpty() {
     TableOptimizingPlanner planner = new TestPlanner();
-    ProcessFactory factory = new TestProcessFactory(legacyInvocationCount, planner);
-    TestFormatTableAnalysis analysis = new TestFormatTableAnalysis();
 
-    TableOptimizingPlanner actual =
-        factory.createPlanner(null, null, 1.0D, 1024L, Optional.of(analysis));
-
-    assertSame(planner, actual);
-    assertEquals(1, legacyInvocationCount.get());
     assertFalse(planner.tableAnalysis().isPresent());
   }
 
   @Test
-  @DisplayName("Process factory optimizing eligibility should default to true")
-  void testProcessFactoryOptimizingEligibilityDefaultsToTrue() {
-    ProcessFactory factory = new TestProcessFactory(new AtomicInteger(), new TestPlanner());
+  @DisplayName("FormatLifecyclePlugin optimizing eligibility should default to true")
+  void testFormatLifecyclePluginOptimizingEligibilityDefaultsToTrue() {
+    FormatLifecyclePlugin plugin = new TestFormatLifecyclePlugin();
 
-    assertTrue(factory.isOptimizingEligible(null));
+    assertTrue(plugin.isOptimizingEligible(null));
   }
 
   private BaseOptimizingInput createTestInput() {
@@ -369,16 +362,7 @@ public class TestOptimizingSpiInterfaces {
     }
   }
 
-  private static class TestProcessFactory implements ProcessFactory {
-    private final AtomicInteger legacyInvocationCount;
-    private final TableOptimizingPlanner planner;
-
-    private TestProcessFactory(
-        AtomicInteger legacyInvocationCount, TableOptimizingPlanner planner) {
-      this.legacyInvocationCount = legacyInvocationCount;
-      this.planner = planner;
-    }
-
+  private static class TestFormatLifecyclePlugin implements FormatLifecyclePlugin {
     @Override
     public String name() {
       return "test";
@@ -391,29 +375,28 @@ public class TestOptimizingSpiInterfaces {
     public void close() {}
 
     @Override
-    public Map<TableFormat, Set<Action>> supportedActions() {
-      return Collections.emptyMap();
+    public Set<TableFormat> supportedFormats() {
+      return Collections.emptySet();
     }
 
     @Override
-    public TableOptimizingPlanner createPlanner(
-        TableRuntime tableRuntime,
-        AmoroTable<?> table,
-        double availableCore,
-        long maxInputSizePerThread) {
-      legacyInvocationCount.incrementAndGet();
-      return planner;
+    public Set<TableActionClass> supportedActionClasses(TableFormat format) {
+      return Collections.emptySet();
     }
 
     @Override
-    public Optional<TableProcess> trigger(TableRuntime tableRuntime, Action action) {
-      return Optional.empty();
-    }
-
-    @Override
-    public TableProcess recover(TableRuntime tableRuntime, TableProcessStore store)
-        throws RecoverProcessFailedException {
+    public TableActionEvaluation evaluate(ActionEvalContext context) {
       return null;
+    }
+
+    @Override
+    public TableActionPlan plan(ActionPlanContext context) {
+      return null;
+    }
+
+    @Override
+    public Optional<TableOptimizingCommitter> createCommitter(ActionCommitContext context) {
+      return Optional.empty();
     }
   }
 }

@@ -455,13 +455,7 @@ class TestTwoPhaseResourceAndOptimizerLifecycle extends PersistentBase {
         };
     DefaultOptimizingService service =
         new DefaultOptimizingService(
-            config,
-            catalog,
-            manager,
-            mock(TableService.class),
-            null,
-            null,
-            Collections.emptyList());
+            config, catalog, manager, mock(TableService.class), null, null, null, null, null);
     try {
       service.createResourceGroup(new ResourceGroup.Builder(GROUP, CONTAINER).build());
       OptimizingGroupCoordinator coordinator = mockCoordinator(service);
@@ -752,7 +746,9 @@ class TestTwoPhaseResourceAndOptimizerLifecycle extends PersistentBase {
             mock(TableService.class),
             null,
             null,
-            Collections.emptyList());
+            null,
+            null,
+            null);
     service.createResourceGroup(new ResourceGroup.Builder(GROUP, CONTAINER).build());
     return service;
   }

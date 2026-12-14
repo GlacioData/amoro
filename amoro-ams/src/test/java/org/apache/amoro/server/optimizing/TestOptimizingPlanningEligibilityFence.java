@@ -18,21 +18,28 @@
 
 package org.apache.amoro.server.optimizing;
 
-import org.apache.amoro.AmoroTable;
 import org.apache.amoro.BasicTableTestHelper;
+import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
-import org.apache.amoro.TableRuntime;
+import org.apache.amoro.TableTestHelper;
+import org.apache.amoro.UnifiedCatalog;
+import org.apache.amoro.api.CatalogMeta;
 import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.catalog.BasicCatalogTestHelper;
 import org.apache.amoro.config.Configurations;
+import org.apache.amoro.controlplane.spi.ActionPlanContext;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
-import org.apache.amoro.formats.iceberg.process.IcebergProcessFactory;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.formats.iceberg.controlplane.IcebergFormatLifecyclePlugin;
+import org.apache.amoro.formats.iceberg.utils.IcebergTableUtil;
 import org.apache.amoro.io.MixedDataTestHelpers;
 import org.apache.amoro.metrics.MetricKey;
 import org.apache.amoro.metrics.MetricRegistry;
-import org.apache.amoro.optimizing.TableOptimizingPlanner;
+import org.apache.amoro.optimizing.plan.AbstractOptimizingPlanner;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.resource.ResourceGroup;
+import org.apache.amoro.server.AMSServiceTestBase;
+import org.apache.amoro.server.catalog.ExternalCatalog;
 import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingControlPlaneRuntime;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
@@ -40,10 +47,8 @@ import org.apache.amoro.server.controlplane.optimizing.PlanningMemoryBudget;
 import org.apache.amoro.server.manager.MetricManager;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
-import org.apache.amoro.server.process.ProcessFactoryRouter;
 import org.apache.amoro.server.process.TableProcessMeta;
 import org.apache.amoro.server.resource.OptimizerThread;
-import org.apache.amoro.server.table.AMSTableTestBase;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.server.table.DefaultTableRuntimeStore;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Lists;
@@ -52,17 +57,24 @@ import org.apache.amoro.table.TableProperties;
 import org.apache.amoro.table.UnkeyedTable;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.Record;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.io.IOException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -74,7 +86,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
-public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
+public class TestOptimizingPlanningEligibilityFence extends IcebergEligibilityFixture {
 
   private static final String GROUP_NAME = "planning-eligibility-fence";
   private static final long TIMEOUT_SECONDS = 5L;
@@ -91,13 +103,6 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
           return "planning-fence";
         }
       };
-
-  public TestOptimizingPlanningEligibilityFence() {
-    super(
-        new BasicCatalogTestHelper(TableFormat.ICEBERG),
-        new BasicTableTestHelper(false, true),
-        true);
-  }
 
   @Before
   public void clearMetrics() {
@@ -120,9 +125,9 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
   public void ineligibleCandidateNeverStartsPlanning() throws Exception {
     DefaultTableRuntime runtime = pendingRuntime();
     disableOptimizing(runtime);
-    GatedIcebergProcessFactory factory = new GatedIcebergProcessFactory();
+    PlanningProbe probe = new PlanningProbe();
     try (OptimizingControlPlaneRuntime controlPlane =
-        controlPlane(factory, ignored -> OptimizingOwnership.OWNED)) {
+        controlPlane(probe.plugin, ignored -> OptimizingOwnership.OWNED)) {
       OptimizingGroupCoordinator group = group(controlPlane);
       controlPlane.attachAndRecover(runtime, group);
 
@@ -130,7 +135,7 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
       await(() -> runtime.getOptimizingStatus() == OptimizingStatus.IDLE);
       Assert.assertEquals(OptimizingStatus.IDLE, runtime.getOptimizingStatus());
       Assert.assertEquals(0L, runtime.getProcessId());
-      Assert.assertEquals(0, factory.getPlannerCreationCount());
+      Assert.assertEquals(0, probe.getPlannerCreationCount());
       assertPlanningResourcesReleased(controlPlane);
     }
   }
@@ -148,9 +153,9 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
             })
         .when(runtime)
         .loadTable();
-    GatedIcebergProcessFactory factory = new GatedIcebergProcessFactory();
+    PlanningProbe probe = new PlanningProbe();
     try (OptimizingControlPlaneRuntime controlPlane =
-        controlPlane(factory, ignored -> OptimizingOwnership.OWNED)) {
+        controlPlane(probe.plugin, ignored -> OptimizingOwnership.OWNED)) {
       OptimizingGroupCoordinator group = group(controlPlane);
       controlPlane.attachAndRecover(runtime, group);
 
@@ -165,7 +170,7 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
           () ->
               runtime.getOptimizingStatus() == OptimizingStatus.IDLE
                   && runtime.getProcessId() == 0L);
-      Assert.assertEquals(0, factory.getPlannerCreationCount());
+      Assert.assertEquals(0, probe.getPlannerCreationCount());
       assertClosedBeforePersistence(runtime, controlPlane, group);
     }
   }
@@ -174,10 +179,10 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
   public void revocationDuringPlanningStopsBeforeProcessPersistence() throws Exception {
     DefaultTableRuntime runtime = pendingRuntime();
     Gate planGate = new Gate();
-    GatedIcebergProcessFactory factory = new GatedIcebergProcessFactory();
-    factory.blockNextPlan(planGate);
+    PlanningProbe probe = new PlanningProbe();
+    probe.blockNextPlan(planGate);
     try (OptimizingControlPlaneRuntime controlPlane =
-        controlPlane(factory, ignored -> OptimizingOwnership.OWNED)) {
+        controlPlane(probe.plugin, ignored -> OptimizingOwnership.OWNED)) {
       OptimizingGroupCoordinator group = group(controlPlane);
       controlPlane.attachAndRecover(runtime, group);
 
@@ -204,18 +209,18 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
     Gate preOfferGate = new Gate();
     Mockito.doAnswer(
             invocation -> {
-              Object view = invocation.getArgument(0);
+              long persistedId = invocation.getArgument(0);
               Object result = invocation.callRealMethod();
-              if (view != null) {
+              if (persistedId > 0L) {
                 preOfferGate.entered.countDown();
                 await(preOfferGate.release);
               }
               return result;
             })
         .when(runtime)
-        .publishManagedProcess(Mockito.any());
+        .publishManagedProcessId(Mockito.anyLong());
     try (OptimizingControlPlaneRuntime controlPlane =
-        controlPlane(new GatedIcebergProcessFactory(), ignored -> OptimizingOwnership.OWNED)) {
+        controlPlane(optimizingPlugin(), ignored -> OptimizingOwnership.OWNED)) {
       OptimizingGroupCoordinator group = group(controlPlane);
       controlPlane.attachAndRecover(runtime, group);
 
@@ -223,9 +228,17 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
       Assert.assertTrue(preOfferGate.entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
       long processId = runtime.getProcessId();
       Assert.assertTrue(processId > 0L);
+      Assert.assertEquals(ProcessStatus.RUNNING, persistency.process(processId).getStatus());
+      // Revoke after the row commits but before admission reads the configuration. Notify
+      // the controller once the group owns the process so this is a config revocation, not
+      // an operator cancellation of an unregistered process.
       disableOptimizing(runtime);
-      controlPlane.refreshConfiguration(runtime);
       preOfferGate.release.countDown();
+      await(
+          () ->
+              group.process(processId) != null
+                  || persistency.process(processId).getStatus() == ProcessStatus.CLOSED);
+      controlPlane.refreshConfiguration(runtime);
 
       Assert.assertNull(poll.get(TIMEOUT_SECONDS, TimeUnit.SECONDS));
       await(
@@ -259,7 +272,7 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
     AtomicInteger finalFenceAttempts = new AtomicInteger();
     try (OptimizingControlPlaneRuntime controlPlane =
         controlPlane(
-            new GatedIcebergProcessFactory(),
+            optimizingPlugin(),
             ignored -> {
               if (runtime.getProcessId() != 0L && finalFenceAttempts.getAndIncrement() == 0) {
                 return OptimizingOwnership.UNKNOWN;
@@ -307,7 +320,7 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
         .when(runtime)
         .publishManagedProcess(Mockito.any());
     try (OptimizingControlPlaneRuntime controlPlane =
-        controlPlane(new GatedIcebergProcessFactory(), ignored -> ownership.get())) {
+        controlPlane(optimizingPlugin(), ignored -> ownership.get())) {
       OptimizingGroupCoordinator group = group(controlPlane);
       controlPlane.attachAndRecover(runtime, group);
 
@@ -344,10 +357,10 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
     Gate planGate = new Gate();
     AtomicReference<OptimizingOwnership> ownership =
         new AtomicReference<>(OptimizingOwnership.OWNED);
-    GatedIcebergProcessFactory factory = new GatedIcebergProcessFactory();
-    factory.blockNextPlan(planGate);
+    PlanningProbe probe = new PlanningProbe();
+    probe.blockNextPlan(planGate);
     try (OptimizingControlPlaneRuntime controlPlane =
-        controlPlane(factory, ignored -> ownership.get())) {
+        controlPlane(probe.plugin, ignored -> ownership.get())) {
       OptimizingGroupCoordinator group = group(controlPlane);
       controlPlane.attachAndRecover(runtime, group);
 
@@ -364,6 +377,10 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
       ownership.set(OptimizingOwnership.OWNED);
       controlPlane.attachAndRecover(runtime, group);
 
+      await(
+          () ->
+              runtime.getOptimizingStatus() == OptimizingStatus.PENDING
+                  && group.tableCount(OptimizingStatus.PENDING) == 1L);
       Assert.assertEquals(OptimizingStatus.PENDING, runtime.getOptimizingStatus());
       Assert.assertEquals(0L, runtime.getProcessId());
       Assert.assertEquals(1L, group.tableCount(OptimizingStatus.PENDING));
@@ -374,10 +391,10 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
   public void duplicateAttachAndRecoverPreservesActivePlanning() throws Exception {
     DefaultTableRuntime planRuntime = pendingRuntime();
     Gate planGate = new Gate();
-    GatedIcebergProcessFactory planFactory = new GatedIcebergProcessFactory();
-    planFactory.blockNextPlan(planGate);
+    PlanningProbe probe = new PlanningProbe();
+    probe.blockNextPlan(planGate);
     try (OptimizingControlPlaneRuntime controlPlane =
-        controlPlane(planFactory, ignored -> OptimizingOwnership.OWNED)) {
+        controlPlane(probe.plugin, ignored -> OptimizingOwnership.OWNED)) {
       OptimizingGroupCoordinator group = group(controlPlane);
       controlPlane.attachAndRecover(planRuntime, group);
 
@@ -392,7 +409,7 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
       Assert.assertTrue(
           controlPlane.planning().isPlanning(planRuntime.getTableIdentifier().getId()));
       Assert.assertEquals(OptimizingStatus.PLANNING, planRuntime.getOptimizingStatus());
-      Assert.assertEquals(1, planFactory.getPlannerCreationCount());
+      Assert.assertEquals(1, probe.getPlannerCreationCount());
 
       planGate.release.countDown();
       OptimizingTask plannedTask = poll.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
@@ -420,9 +437,12 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
         .when(admitRuntime)
         .publishManagedProcess(Mockito.any());
     try (OptimizingControlPlaneRuntime controlPlane =
-        controlPlane(new GatedIcebergProcessFactory(), ignored -> OptimizingOwnership.OWNED)) {
+        controlPlane(optimizingPlugin(), ignored -> OptimizingOwnership.OWNED)) {
       OptimizingGroupCoordinator group = group(controlPlane);
       controlPlane.attachAndRecover(admitRuntime, group);
+      Assert.assertTrue(
+          admitRuntime.requestManagedEvaluationAndAwait(
+              TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS)));
 
       Future<OptimizingTask> poll = pollExecutor.submit(() -> poll(group, POLL_WAIT_MILLIS));
       Assert.assertTrue(preOfferGate.entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
@@ -457,7 +477,7 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
         .when(runtime)
         .publishManagedProcess(Mockito.any());
     try (OptimizingControlPlaneRuntime controlPlane =
-        controlPlane(new GatedIcebergProcessFactory(), ignored -> ownership.get())) {
+        controlPlane(optimizingPlugin(), ignored -> ownership.get())) {
       OptimizingGroupCoordinator group = group(controlPlane);
       controlPlane.attachAndRecover(runtime, group);
 
@@ -478,8 +498,7 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
   }
 
   private DefaultTableRuntime pendingRuntime() {
-    MixedTable mixedTable =
-        (MixedTable) tableService().loadTable(serverTableIdentifier()).originalTable();
+    MixedTable mixedTable = (MixedTable) tableService().loadTable(tableId).originalTable();
     mixedTable
         .updateProperties()
         .set(TableProperties.SELF_OPTIMIZING_GROUP, GROUP_NAME)
@@ -488,12 +507,9 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
         .commit();
     appendData(mixedTable.asUnkeyedTable(), 1);
     appendData(mixedTable.asUnkeyedTable(), 2);
-    DefaultTableRuntime runtime =
-        Mockito.spy(getDefaultTableRuntime(serverTableIdentifier().getId()));
-    optimizingService().controlPlane().detach(runtime);
-    runtime.publishManagedProcess(null);
-    ((DefaultTableRuntimeStore) runtime.store()).setRuntimeHandler(null);
-    runtime.refresh(tableService().loadTable(serverTableIdentifier()));
+    DefaultTableRuntime runtime = Mockito.spy(getDefaultTableRuntime(tableId.getId()));
+    ((DefaultTableRuntimeStore) runtime.store()).setTableRuntime(runtime);
+    runtime.refresh(tableService().loadTable(tableId));
     runtime
         .store()
         .begin()
@@ -501,17 +517,6 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
         .updateGroup(ignored -> GROUP_NAME)
         .commit();
     return runtime;
-  }
-
-  private void appendData(UnkeyedTable table, int id) {
-    ArrayList<Record> records =
-        Lists.newArrayList(
-            MixedDataTestHelpers.createRecord(
-                table.schema(), id, "111", 0L, "2022-01-01T12:00:00"));
-    List<DataFile> dataFiles = MixedDataTestHelpers.writeBaseStore(table, 0L, records, false);
-    AppendFiles appendFiles = table.newAppend();
-    dataFiles.forEach(appendFiles::appendFile);
-    appendFiles.commit();
   }
 
   private void disableOptimizing(DefaultTableRuntime runtime) {
@@ -523,13 +528,17 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
   }
 
   private OptimizingControlPlaneRuntime controlPlane(
-      GatedIcebergProcessFactory factory,
+      FormatLifecyclePlugin plugin,
       Function<DefaultTableRuntime, OptimizingOwnership> ownershipGuard) {
     return new OptimizingControlPlaneRuntime(
         new Configurations(),
-        new ProcessFactoryRouter(Collections.singletonList(factory)),
+        Collections.singletonMap(TableFormat.ICEBERG, plugin),
+        name -> null,
+        null,
+        null,
         new TaskTimeoutReaper(60_000L, 60_000L),
-        ownershipGuard);
+        ownershipGuard,
+        ignored -> true);
   }
 
   private OptimizingGroupCoordinator group(OptimizingControlPlaneRuntime controlPlane) {
@@ -595,41 +604,56 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
     private final CountDownLatch release = new CountDownLatch(1);
   }
 
-  private static class GatedIcebergProcessFactory extends IcebergProcessFactory {
+  private static class PlanningProbe {
+    private final IcebergFormatLifecyclePlugin plugin = Mockito.spy(optimizingPlugin());
     private final AtomicInteger plannerCreationCount = new AtomicInteger();
     private volatile Gate nextPlanGate;
 
+    private PlanningProbe() {
+      // Static mocks are thread-local. Observe planner creation on the actual planning worker.
+      Mockito.doAnswer(
+              invocation -> {
+                try (MockedStatic<IcebergTableUtil> ignored =
+                    Mockito.mockStatic(
+                        IcebergTableUtil.class,
+                        call -> {
+                          Object result = call.callRealMethod();
+                          return result instanceof AbstractOptimizingPlanner
+                              ? observePlanner((AbstractOptimizingPlanner) result)
+                              : result;
+                        })) {
+                  return invocation.callRealMethod();
+                }
+              })
+          .when(plugin)
+          .plan(Mockito.any(ActionPlanContext.class));
+    }
+
     private void blockNextPlan(Gate gate) {
-      this.nextPlanGate = gate;
+      nextPlanGate = gate;
     }
 
     private int getPlannerCreationCount() {
       return plannerCreationCount.get();
     }
 
-    @Override
-    public TableOptimizingPlanner createPlanner(
-        TableRuntime tableRuntime,
-        AmoroTable<?> table,
-        double availableCore,
-        long maxInputSizePerThread) {
+    private AbstractOptimizingPlanner observePlanner(AbstractOptimizingPlanner planner) {
       plannerCreationCount.incrementAndGet();
-      TableOptimizingPlanner planner =
-          Mockito.spy(
-              super.createPlanner(tableRuntime, table, availableCore, maxInputSizePerThread));
       Gate gate = nextPlanGate;
-      if (gate != null) {
-        nextPlanGate = null;
-        Mockito.doAnswer(
-                invocation -> {
-                  gate.entered.countDown();
-                  await(gate.release);
-                  return invocation.callRealMethod();
-                })
-            .when(planner)
-            .plan();
+      if (gate == null) {
+        return planner;
       }
-      return planner;
+      nextPlanGate = null;
+      AbstractOptimizingPlanner observed = Mockito.spy(planner);
+      Mockito.doAnswer(
+              invocation -> {
+                gate.entered.countDown();
+                await(gate.release);
+                return invocation.callRealMethod();
+              })
+          .when(observed)
+          .plan();
+      return observed;
     }
   }
 
@@ -643,5 +667,83 @@ public class TestOptimizingPlanningEligibilityFence extends AMSTableTestBase {
           getAs(TableProcessMapper.class, mapper -> mapper.listProcessMeta(tableId, null, null));
       return processes.stream().mapToLong(TableProcessMeta::getProcessId).max().orElse(0L);
     }
+  }
+}
+
+/** Shared Hadoop catalog fixture for the planning and commit fences. */
+abstract class IcebergEligibilityFixture extends AMSServiceTestBase {
+  @Rule public TemporaryFolder warehouse = new TemporaryFolder();
+
+  protected ServerTableIdentifier tableId;
+  private UnifiedCatalog catalog;
+  private ExternalCatalog external;
+
+  @Before
+  public void createIcebergTable() throws IOException {
+    BasicCatalogTestHelper helper = new BasicCatalogTestHelper(TableFormat.ICEBERG);
+    BasicTableTestHelper table = new BasicTableTestHelper(false, true);
+    CatalogMeta meta = helper.buildCatalogMeta(warehouse.newFolder().getPath());
+    catalog = helper.buildUnifiedCatalog(meta);
+    catalogManager().createCatalog(meta);
+    external = (ExternalCatalog) catalogManager().getServerCatalog(meta.getCatalogName());
+    catalog.createDatabase(TableTestHelper.TEST_DB_NAME);
+    helper
+        .buildIcebergCatalog(meta)
+        .createTable(
+            TableIdentifier.of(TableTestHelper.TEST_DB_NAME, TableTestHelper.TEST_TABLE_NAME),
+            table.tableSchema(),
+            table.partitionSpec(),
+            table.tableProperties());
+    tableService().exploreExternalCatalog(external);
+    tableId =
+        external.getServerTableIdentifier(
+            TableTestHelper.TEST_DB_NAME, TableTestHelper.TEST_TABLE_NAME);
+    Assert.assertNotNull(tableId);
+    // Detach the exact registered instance before creating the planning spy or changing the table.
+    DefaultTableRuntime runtime = getDefaultTableRuntime(tableId.getId());
+    optimizingService().controlPlane().detach(runtime);
+    runtime.publishManagedProcess(null);
+    runtime.bindManagedRefresh(() -> {});
+    ((DefaultTableRuntimeStore) runtime.store()).setRuntimeHandler(null);
+  }
+
+  @After
+  public void dropIcebergTable() {
+    if (external != null) {
+      try {
+        if (tableId != null) {
+          optimizingService().controlPlane().detach(getDefaultTableRuntime(tableId.getId()));
+        }
+        catalog.dropTable(TableTestHelper.TEST_DB_NAME, TableTestHelper.TEST_TABLE_NAME, true);
+        tableService().exploreExternalCatalog(external);
+        catalog.dropDatabase(TableTestHelper.TEST_DB_NAME);
+      } finally {
+        catalogManager().dropCatalog(external.name());
+      }
+    }
+  }
+
+  protected static IcebergFormatLifecyclePlugin optimizingPlugin() {
+    IcebergFormatLifecyclePlugin plugin = new IcebergFormatLifecyclePlugin();
+    Map<String, String> properties = new HashMap<>();
+    properties.put(IcebergFormatLifecyclePlugin.EXPIRE_SNAPSHOTS_ENABLED_KEY, "false");
+    properties.put(IcebergFormatLifecyclePlugin.CLEAN_ORPHAN_FILES_ENABLED_KEY, "false");
+    properties.put(IcebergFormatLifecyclePlugin.CLEAN_DANGLING_DELETE_FILES_ENABLED_KEY, "false");
+    properties.put(IcebergFormatLifecyclePlugin.EXPIRE_DATA_ENABLED_KEY, "false");
+    properties.put(IcebergFormatLifecyclePlugin.AUTO_CREATE_TAGS_ENABLED_KEY, "false");
+    properties.put(IcebergFormatLifecyclePlugin.SYNC_HIVE_TABLES_ENABLED_KEY, "false");
+    plugin.open(properties);
+    return plugin;
+  }
+
+  protected void appendData(UnkeyedTable table, int id) {
+    ArrayList<Record> records =
+        Lists.newArrayList(
+            MixedDataTestHelpers.createRecord(
+                table.schema(), id, "111", 0L, "2022-01-01T12:00:00"));
+    List<DataFile> dataFiles = MixedDataTestHelpers.writeBaseStore(table, 0L, records, false);
+    AppendFiles appendFiles = table.newAppend();
+    dataFiles.forEach(appendFiles::appendFile);
+    appendFiles.commit();
   }
 }

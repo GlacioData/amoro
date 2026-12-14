@@ -159,7 +159,7 @@ ALTER TABLE test_db.test_log_store set tblproperties (
 ## Configure data expiration
 
 Amoro can periodically clean data based on the table's expiration policy, which includes properties such as whether to enable expiration, retention duration, expiration level, and the selection of the field for expiration. 
-it's also necessary for AMS to have the data expiration process enabled. You can enable the 'expire-data' property in the process-factories plugin configuration file
+It is also necessary for AMS to have data expiration enabled in `$AMORO_CONF_DIR/plugins/lifecycle-plugins.yaml` by setting `expire-data.enabled: "true"` on the `iceberg` `FormatLifecyclePlugin`.
 
 ### Enable or disable data expiration
 

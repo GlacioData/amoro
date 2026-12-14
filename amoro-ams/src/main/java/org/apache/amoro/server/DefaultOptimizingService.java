@@ -36,7 +36,6 @@ import org.apache.amoro.exception.OptimizingClosedException;
 import org.apache.amoro.exception.PluginRetryAuthException;
 import org.apache.amoro.exception.TaskNotFoundException;
 import org.apache.amoro.exception.TaskRuntimeException;
-import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.resource.Resource;
 import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.resource.ResourceType;
@@ -60,7 +59,6 @@ import org.apache.amoro.server.persistence.StatedPersistentBase;
 import org.apache.amoro.server.persistence.mapper.OptimizerMapper;
 import org.apache.amoro.server.persistence.mapper.ResourceMapper;
 import org.apache.amoro.server.process.ExecuteEngineManager;
-import org.apache.amoro.server.process.ProcessFactoryRouter;
 import org.apache.amoro.server.resource.OptimizerInstance;
 import org.apache.amoro.server.resource.OptimizerManager;
 import org.apache.amoro.server.resource.QuotaProvider;
@@ -146,7 +144,6 @@ public class DefaultOptimizingService extends StatedPersistentBase
   private final BucketAssignStore bucketAssignStore;
   private final HighAvailabilityContainer haContainer;
   private final boolean isMasterSlaveMode;
-  @Nullable private final ProcessFactoryRouter router;
 
   /**
    * Production constructor wired from {@link FormatLifecyclePluginManager} and shared cancel
@@ -162,52 +159,6 @@ public class DefaultOptimizingService extends StatedPersistentBase
       @Nullable FormatLifecyclePluginManager pluginManager,
       @Nullable ExecuteEngineManager engineManager,
       @Nullable UnifiedProcessCancelService cancelService) {
-    this(
-        serviceConfig,
-        catalogManager,
-        optimizerManager,
-        tableService,
-        bucketAssignStore,
-        haContainer,
-        pluginManager,
-        engineManager,
-        cancelService,
-        null);
-  }
-
-  public DefaultOptimizingService(
-      Configurations serviceConfig,
-      CatalogManager catalogManager,
-      OptimizerManager optimizerManager,
-      TableService tableService,
-      BucketAssignStore bucketAssignStore,
-      HighAvailabilityContainer haContainer,
-      List<ProcessFactory> processFactories) {
-    this(
-        serviceConfig,
-        catalogManager,
-        optimizerManager,
-        tableService,
-        bucketAssignStore,
-        haContainer,
-        null,
-        null,
-        null,
-        new ProcessFactoryRouter(
-            Optional.ofNullable(processFactories).orElseGet(Collections::emptyList)));
-  }
-
-  private DefaultOptimizingService(
-      Configurations serviceConfig,
-      CatalogManager catalogManager,
-      OptimizerManager optimizerManager,
-      TableService tableService,
-      BucketAssignStore bucketAssignStore,
-      HighAvailabilityContainer haContainer,
-      @Nullable FormatLifecyclePluginManager pluginManager,
-      @Nullable ExecuteEngineManager engineManager,
-      @Nullable UnifiedProcessCancelService cancelService,
-      @Nullable ProcessFactoryRouter legacyRouter) {
     this.optimizerTouchTimeout =
         serviceConfig.getDurationInMillis(AmoroManagementConf.OPTIMIZER_HB_TIMEOUT);
     this.touchFlushIntervalMs =
@@ -246,36 +197,23 @@ public class DefaultOptimizingService extends StatedPersistentBase
     this.isMasterSlaveMode =
         haContainer != null
             && serviceConfig.getBoolean(AmoroManagementConf.HA_USE_MASTER_SLAVE_MODE);
-    this.router = legacyRouter;
     this.tableHandlerChain = new TableRuntimeHandlerImpl();
-    if (legacyRouter != null) {
-      this.controlPlane =
-          new OptimizingControlPlaneRuntime(
-              serviceConfig, legacyRouter, taskTimeoutReaper, this::currentOwnership);
-      LOG.info(
-          "Optimizing router initialised: delegates={} formats={}",
-          legacyRouter.delegates().stream().map(ProcessFactory::name).collect(Collectors.toList()),
-          legacyRouter.supportedFormats());
-    } else {
-      DefaultTableService defaultTableService =
-          tableService instanceof DefaultTableService ? (DefaultTableService) tableService : null;
-      this.controlPlane =
-          new OptimizingControlPlaneRuntime(
-              serviceConfig,
-              pluginManager,
-              engineManager,
-              defaultTableService,
-              cancelService,
-              taskTimeoutReaper,
-              this::currentOwnership,
-              runtime -> true);
-      LOG.info(
-          "Unified lifecycle control plane initialised: plugins={} formats={}",
-          pluginManager == null ? Collections.emptyList() : pluginManager.pluginsByName().keySet(),
-          pluginManager == null
-              ? Collections.emptySet()
-              : pluginManager.pluginsByFormat().keySet());
-    }
+    DefaultTableService defaultTableService =
+        tableService instanceof DefaultTableService ? (DefaultTableService) tableService : null;
+    this.controlPlane =
+        new OptimizingControlPlaneRuntime(
+            serviceConfig,
+            pluginManager,
+            engineManager,
+            defaultTableService,
+            cancelService,
+            taskTimeoutReaper,
+            this::currentOwnership,
+            runtime -> true);
+    LOG.info(
+        "Unified lifecycle control plane initialised: plugins={} formats={}",
+        pluginManager == null ? Collections.emptyList() : pluginManager.pluginsByName().keySet(),
+        pluginManager == null ? Collections.emptySet() : pluginManager.pluginsByFormat().keySet());
   }
 
   public RuntimeHandlerChain getTableRuntimeHandler() {
@@ -733,18 +671,6 @@ public class DefaultOptimizingService extends StatedPersistentBase
     }
     controlPlane.close();
     groups.values().forEach(GroupRegistration::close);
-    if (router != null) {
-      router
-          .delegates()
-          .forEach(
-              factory -> {
-                try {
-                  factory.close();
-                } catch (Exception e) {
-                  LOG.warn("Error closing ProcessFactory '{}': {}", factory.name(), e.getMessage());
-                }
-              });
-    }
     tableHandlerChain.dispose();
     groups.clear();
     authOptimizers.clear();

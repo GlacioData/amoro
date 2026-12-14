@@ -26,8 +26,13 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.gson.Gson;
+import org.apache.amoro.controlplane.spi.ActionCommitContext;
+import org.apache.amoro.controlplane.spi.ActionDescriptor;
+import org.apache.amoro.controlplane.spi.ActionUrgency;
+import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.formats.paimon.PaimonCatalogFactory;
 import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.controlplane.PaimonFormatLifecyclePlugin;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutor;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutorFactory;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionInput;
@@ -38,7 +43,6 @@ import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompac
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionInput;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionOutput;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionTask;
-import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
 import org.apache.amoro.optimizing.BaseOptimizingInput;
 import org.apache.amoro.optimizing.IcebergRewriteExecutorFactory;
 import org.apache.amoro.optimizing.MetricsSummary;
@@ -130,9 +134,7 @@ public class TestPaimonOptimizingE2E {
   // Test 1 · Happy path: plan → execute → commit end-to-end against a real Paimon FS table.
   // ---------------------------------------------------------------------------------------------
   @Test
-  @DisplayName(
-      "End-to-end: Paimon AppendOnly BUCKET_UNAWARE compacts via Planner→Executor→ProcessFactory"
-          + ".createCommitter and the final snapshot is a compact with fewer files")
+  @DisplayName("Paimon BUCKET_UNAWARE compaction publishes one compact snapshot with fewer files")
   void testEndToEndHappyPath(@TempDir Path warehouse) throws Exception {
     Catalog catalog = fsCatalog(warehouse);
     Table table = createBucketUnawareAppendTable(catalog, "t_e2e", /* commits= */ 6);
@@ -178,19 +180,8 @@ public class TestPaimonOptimizingE2E {
       t.setOutputBytes(bytes);
     }
 
-    // === Committer built via PaimonProcessFactory — same entry AMS hits during commit ===
-    PaimonProcessFactory factory = new PaimonProcessFactory();
-    Map<String, String> props = new HashMap<>();
-    props.put(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true");
-    factory.open(props);
     TableOptimizingCommitter committer =
-        factory.createCommitter(
-            wrapped,
-            plan.getTargetSnapshotId(),
-            /* targetChangeSnapshotId= */ -1L,
-            new ArrayList<StagedTaskDescriptor<?, ?, ?>>(tasks),
-            Collections.emptyMap(),
-            Collections.emptyMap());
+        createCommitter(wrapped, plan.getProcessId(), plan.getTargetSnapshotId(), tasks);
     assertNotNull(committer);
     committer.commit();
 
@@ -333,27 +324,19 @@ public class TestPaimonOptimizingE2E {
       t.setOutputBytes(bytes);
     }
 
-    // --- Phase 6: combine the still-remembered first task with resumed ones, commit via factory
-    // ---
-    PaimonProcessFactory factory = new PaimonProcessFactory();
-    Map<String, String> props = new HashMap<>();
-    props.put(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true");
-    factory.open(props);
+    // Commit the retained first task together with the restored tasks.
     List<StagedTaskDescriptor<?, ?, ?>> allSuccess = new ArrayList<>();
     allSuccess.add(firstTask);
     allSuccess.addAll(resumedTasks);
 
-    // targetSnapshotId remains the planner's scan baseline; commit identity is carried by each
-    // PaimonCompactionInput and validated inside PaimonProcessFactory.createCommitter.
-    long targetSnapshotId = firstTask.getInput().getTargetSnapshotId();
+    // The restored inputs carry both the scan baseline and the commit identity.
+    PaimonCompactionInput firstInput = firstTask.getInput();
     TableOptimizingCommitter committer =
-        factory.createCommitter(
+        createCommitter(
             wrapped,
-            targetSnapshotId,
-            -1L,
-            allSuccess,
-            Collections.emptyMap(),
-            Collections.emptyMap());
+            firstInput.getCommitIdentifier(),
+            firstInput.getTargetSnapshotId(),
+            allSuccess);
     committer.commit();
 
     assertEquals(
@@ -425,15 +408,7 @@ public class TestPaimonOptimizingE2E {
       recoveredSuccessTasks.add(recovered);
     }
 
-    PaimonProcessFactory factory = enabledPaimonFactory();
-    factory
-        .createCommitter(
-            wrapped,
-            plan.getTargetSnapshotId(),
-            -1L,
-            asDescriptors(recoveredSuccessTasks),
-            Collections.emptyMap(),
-            Collections.emptyMap())
+    createCommitter(wrapped, plan.getProcessId(), plan.getTargetSnapshotId(), recoveredSuccessTasks)
         .commit();
 
     AppendOnlyFileStoreTable afterFirstCommit = (AppendOnlyFileStoreTable) catalog.getTable(id);
@@ -453,14 +428,7 @@ public class TestPaimonOptimizingE2E {
         snapshotBeforeReplay > snapshotAfterFirst,
         "Fixture must place another commit user's snapshot after the compact snapshot");
 
-    factory
-        .createCommitter(
-            wrapped,
-            plan.getTargetSnapshotId(),
-            -1L,
-            asDescriptors(recoveredSuccessTasks),
-            Collections.emptyMap(),
-            Collections.emptyMap())
+    createCommitter(wrapped, plan.getProcessId(), plan.getTargetSnapshotId(), recoveredSuccessTasks)
         .commit(CommitMode.RECOVERY_REPLAY);
 
     AppendOnlyFileStoreTable afterReplay = (AppendOnlyFileStoreTable) catalog.getTable(id);
@@ -677,17 +645,28 @@ public class TestPaimonOptimizingE2E {
     return bytes;
   }
 
-  private static PaimonProcessFactory enabledPaimonFactory() {
-    PaimonProcessFactory factory = new PaimonProcessFactory();
-    Map<String, String> props = new HashMap<>();
-    props.put(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true");
-    factory.open(props);
-    return factory;
-  }
-
-  private static List<StagedTaskDescriptor<?, ?, ?>> asDescriptors(
-      Collection<PaimonCompactionTask> tasks) {
-    return new ArrayList<StagedTaskDescriptor<?, ?, ?>>(tasks);
+  private static TableOptimizingCommitter createCommitter(
+      PaimonTable table,
+      long processId,
+      long targetSnapshotId,
+      Collection<? extends StagedTaskDescriptor<?, ?, ?>> tasks) {
+    PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
+    plugin.open(Collections.singletonMap("optimizing.enabled", "true"));
+    ActionDescriptor rewrite =
+        ActionDescriptor.builder(
+                TableActionClass.REWRITE_DATA,
+                TableActionClass.REWRITE_DATA.defaultActionName(),
+                ActionUrgency.REWRITE)
+            .build();
+    return plugin
+        .createCommitter(
+            ActionCommitContext.builder(table, rewrite)
+                .processId(processId)
+                .targetVersionId(targetSnapshotId)
+                .targetChangeVersionId(-1L)
+                .successTasks(tasks)
+                .build())
+        .orElseThrow(() -> new AssertionError("Paimon rewrite requires a central committer"));
   }
 
   private static RewriteStageTask icebergTask() {

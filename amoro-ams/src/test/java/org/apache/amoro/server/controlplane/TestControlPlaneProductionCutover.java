@@ -999,7 +999,7 @@ class TestControlPlaneProductionCutover {
                             p.getStatus() == ProcessStatus.CANCELED
                                 || p.getStatus() == ProcessStatus.CLOSED);
           });
-      assertEquals(1, maintenanceRuns.get(), "No legacy ProcessService double execution allowed");
+      assertEquals(1, maintenanceRuns.get(), "Maintenance must run exactly once");
     } finally {
       allowMaintenanceFinish.countDown();
       service.dispose();

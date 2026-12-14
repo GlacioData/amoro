@@ -30,7 +30,6 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
@@ -95,7 +94,6 @@ import org.apache.amoro.optimizing.RewriteFilesInput;
 import org.apache.amoro.optimizing.RewriteFilesOutput;
 import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
-import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.properties.CatalogMetaProperties;
 import org.apache.amoro.table.KeyedTable;
 import org.apache.amoro.table.PrimaryKeySpec;
@@ -1537,9 +1535,6 @@ public class TestIcebergAndMixedControlPlaneAdapters {
     assertTrue(foundViaSpi, "ServiceLoader must discover IcebergFormatLifecyclePlugin");
 
     IcebergFormatLifecyclePlugin plugin = new IcebergFormatLifecyclePlugin();
-    ProcessFactory legacyFactory = mock(ProcessFactory.class);
-    assertSame(plugin, plugin.bindProcessFactory(legacyFactory));
-    verifyNoInteractions(legacyFactory);
 
     // Default state: all 3 formats enabled for optimizing, sync-hive-tables disabled
     assertEquals(IcebergFormatLifecyclePlugin.PLUGIN_NAME, plugin.name());

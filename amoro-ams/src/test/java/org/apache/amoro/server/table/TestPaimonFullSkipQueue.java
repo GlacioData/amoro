@@ -25,7 +25,6 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
-import static org.mockito.ArgumentMatchers.anyDouble;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -42,25 +41,25 @@ import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.api.OptimizingTaskId;
 import org.apache.amoro.api.OptimizingTaskResult;
 import org.apache.amoro.config.Configurations;
+import org.apache.amoro.controlplane.spi.ActionPlanContext;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
 import org.apache.amoro.controlplane.spi.DomainVersionedSnapshot;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.exception.OptimizingCommitSkippedException;
 import org.apache.amoro.exception.PersistenceException;
 import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.controlplane.PaimonFormatLifecyclePlugin;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionInput;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionOutput;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionTask;
-import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
-import org.apache.amoro.optimizing.OptimizingPlanResult;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.PendingInputResult;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
-import org.apache.amoro.optimizing.TableOptimizingPlanner;
 import org.apache.amoro.optimizing.TableRuntimeOptimizingState;
 import org.apache.amoro.optimizing.TaskProperties;
-import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
 import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcess;
@@ -77,7 +76,6 @@ import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableMetaMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
-import org.apache.amoro.server.process.ProcessFactoryRouter;
 import org.apache.amoro.server.process.TableProcessMeta;
 import org.apache.amoro.table.TableProperties;
 import org.apache.amoro.utils.SerializationUtil;
@@ -122,7 +120,7 @@ class TestPaimonFullSkipQueue extends PersistentBase {
   private SnapshotManager snapshotManager;
   private OptimizingControlPlaneRuntime controlPlane;
   private OptimizingGroupCoordinator group;
-  private ProcessFactory processFactory;
+  private FormatLifecyclePlugin lifecyclePlugin;
   private final List<OptimizingTask> assignedTasks = new ArrayList<>();
   private final Map<OptimizingTaskId, Integer> assignedThreads = new HashMap<>();
   private final AtomicInteger commits = new AtomicInteger();
@@ -231,14 +229,27 @@ class TestPaimonFullSkipQueue extends PersistentBase {
 
     runtime = spy(new DefaultTableRuntime(store, () -> amoroTable));
     doReturn(runtime).when(runtime).refresh(any());
-    doAnswer(
-            call -> {
-              Answer<Object> write = completionWrite.get();
-              return write == null ? call.callRealMethod() : write.answer(call);
-            })
+    Answer<Object> completionInterceptor =
+        call -> {
+          Answer<Object> write = completionWrite.get();
+          return write == null ? call.callRealMethod() : write.answer(call);
+        };
+    doAnswer(completionInterceptor)
         .when(runtime)
         .persistManagedCompletion(
             any(), anyLong(), any(), anyLong(), anyLong(), anyLong(), anyBoolean(), anyLong());
+    doAnswer(completionInterceptor)
+        .when(runtime)
+        .persistManagedCompletion(
+            any(),
+            anyLong(),
+            any(),
+            any(),
+            anyLong(),
+            anyLong(),
+            anyLong(),
+            anyBoolean(),
+            anyLong());
 
     List<PaimonPrimaryKeyCompactionTask> tasks = new ArrayList<>();
     for (int i = 0; i < 2; i++) {
@@ -253,32 +264,44 @@ class TestPaimonFullSkipQueue extends PersistentBase {
                 org.apache.amoro.formats.paimon.optimizing.primary
                     .PaimonPrimaryKeyCompactionExecutorFactory.class
                     .getName()));
-    TableOptimizingPlanner planner = mock(TableOptimizingPlanner.class);
-    when(planner.getProcessId()).thenReturn(processId);
-    when(planner.isNecessary()).thenReturn(true);
-    doReturn(
-            new OptimizingPlanResult<>(
-                processId,
-                optimizingType,
-                System.currentTimeMillis(),
-                10,
-                6,
-                tasks,
-                Collections.emptyMap(),
-                Collections.emptyMap()))
-        .when(planner)
-        .plan();
-    ProcessFactory factory = mock(ProcessFactory.class);
-    processFactory = factory;
-    when(factory.name()).thenReturn(PaimonProcessFactory.PLUGIN_NAME);
-    when(factory.supportedFormats()).thenReturn(Collections.singleton(TableFormat.PAIMON));
-    when(factory.isOptimizingEligible(any())).thenAnswer(ignored -> eligible.get());
-    when(factory.replanOnRecovery(any(), any()))
-        .thenAnswer(invocation -> invocation.getArgument(1) == OptimizingType.FULL);
-    when(factory.createPlanner(any(), any(), anyDouble(), anyLong(), any())).thenReturn(planner);
-    when(factory.createPlanner(any(), any(), anyDouble(), anyLong())).thenReturn(planner);
-    when(factory.createCommitter(any(), anyLong(), anyLong(), any(), any(), any()))
-        .thenAnswer(
+    PaimonFormatLifecyclePlugin rawPlugin = new PaimonFormatLifecyclePlugin();
+    Map<String, String> pluginProps = new HashMap<>();
+    pluginProps.put("optimizing.enabled", "true");
+    pluginProps.put("sync-table-meta.enabled", "false");
+    pluginProps.put("expire-snapshots.enabled", "false");
+    pluginProps.put("clean-orphans.enabled", "false");
+    rawPlugin.open(pluginProps);
+    FormatLifecyclePlugin plugin = spy(rawPlugin);
+    lifecyclePlugin = plugin;
+    doAnswer(ignored -> eligible.get()).when(plugin).isOptimizingEligible(any());
+    doAnswer(ignored -> eligible.get()).when(plugin).isActionEnabled(any(), any());
+    doAnswer(invocation -> invocation.getArgument(1) == OptimizingType.FULL)
+        .when(plugin)
+        .supportsReplanOnRecovery(any(), any());
+    doAnswer(invocation -> invocation.getArgument(0) == OptimizingType.FULL)
+        .when(plugin)
+        .supportsReplanOnRecovery(any());
+    doAnswer(
+            invocation -> {
+              ActionPlanContext context = invocation.getArgument(0);
+              TableVersionStamp pin =
+                  context.getExpectedPinnedVersion().isEmpty()
+                      ? TableVersionStamp.of(snapshotDomains, TableVersionStamp.UNKNOWN_ORDER, null)
+                      : context.getExpectedPinnedVersion();
+              return TableActionPlan.optimizerTasks(
+                  context.getDescriptor(),
+                  pin,
+                  processId,
+                  true,
+                  tasks,
+                  Collections.emptyMap(),
+                  Collections.emptyMap(),
+                  runtime.getOptimizingConfig().getMaxExecuteRetryCount(),
+                  optimizingType);
+            })
+        .when(plugin)
+        .plan(any());
+    doAnswer(
             ignored -> {
               if (pauseOnCreateCommitter) {
                 try {
@@ -299,50 +322,53 @@ class TestPaimonFullSkipQueue extends PersistentBase {
                   }
                 }
               }
-              return new TableOptimizingCommitter() {
-                @Override
-                public void commit() throws OptimizingCommitException {
-                  commit(CommitMode.NORMAL);
-                }
+              return Optional.of(
+                  new TableOptimizingCommitter() {
+                    @Override
+                    public void commit() throws OptimizingCommitException {
+                      commit(CommitMode.NORMAL);
+                    }
 
-                @Override
-                public void commit(CommitMode mode) throws OptimizingCommitException {
-                  try {
-                    if (!pauseOnCreateCommitter) {
-                      CountDownLatch reached = commitReached;
-                      if (reached != null) {
-                        reached.countDown();
-                      }
-                      CountDownLatch gate = pauseBeforeCommit;
-                      if (gate != null) {
-                        try {
-                          gate.await(10, TimeUnit.SECONDS);
-                        } catch (InterruptedException interrupted) {
-                          Thread.currentThread().interrupt();
-                          throw new OptimizingCommitException("interrupted", interrupted);
+                    @Override
+                    public void commit(CommitMode mode) throws OptimizingCommitException {
+                      try {
+                        if (!pauseOnCreateCommitter) {
+                          CountDownLatch reached = commitReached;
+                          if (reached != null) {
+                            reached.countDown();
+                          }
+                          CountDownLatch gate = pauseBeforeCommit;
+                          if (gate != null) {
+                            try {
+                              gate.await(10, TimeUnit.SECONDS);
+                            } catch (InterruptedException interrupted) {
+                              Thread.currentThread().interrupt();
+                              throw new OptimizingCommitException("interrupted", interrupted);
+                            }
+                          }
+                        }
+                        commits.incrementAndGet();
+                        if (!successfulCommit) {
+                          throw new OptimizingCommitSkippedException(
+                              OptimizingCommitSkippedException.Reason.STALE_FULL, "stale");
+                        }
+                        if (throwUncertainAfterCommit) {
+                          throw new OptimizingCommitException("commit response lost", true);
+                        }
+                        stubSnapshotPublished(true);
+                      } finally {
+                        if (!pauseOnCreateCommitter) {
+                          CountDownLatch exited = commitExited;
+                          if (exited != null) {
+                            exited.countDown();
+                          }
                         }
                       }
                     }
-                    commits.incrementAndGet();
-                    if (!successfulCommit) {
-                      throw new OptimizingCommitSkippedException(
-                          OptimizingCommitSkippedException.Reason.STALE_FULL, "stale");
-                    }
-                    if (throwUncertainAfterCommit) {
-                      throw new OptimizingCommitException("commit response lost", true);
-                    }
-                    stubSnapshotPublished(true);
-                  } finally {
-                    if (!pauseOnCreateCommitter) {
-                      CountDownLatch exited = commitExited;
-                      if (exited != null) {
-                        exited.countDown();
-                      }
-                    }
-                  }
-                }
-              };
-            });
+                  });
+            })
+        .when(plugin)
+        .createCommitter(any());
 
     if (!allowAutoCommit) {
       pauseBeforeCommit = new CountDownLatch(1);
@@ -357,7 +383,7 @@ class TestPaimonFullSkipQueue extends PersistentBase {
     controlPlane =
         new OptimizingControlPlaneRuntime(
             new Configurations(),
-            new ProcessFactoryRouter(Collections.singletonList(factory)),
+            Collections.singletonMap(TableFormat.PAIMON, plugin),
             ignored -> owned.get(),
             new TaskTimeoutReaper(60_000L, 60_000L));
     group =
@@ -508,7 +534,7 @@ class TestPaimonFullSkipQueue extends PersistentBase {
     controlPlane =
         new OptimizingControlPlaneRuntime(
             new Configurations(),
-            new ProcessFactoryRouter(Collections.singletonList(processFactory)),
+            Collections.singletonMap(TableFormat.PAIMON, lifecyclePlugin),
             ignored -> owned.get(),
             new TaskTimeoutReaper(60_000L, 60_000L));
     group =
@@ -577,7 +603,7 @@ class TestPaimonFullSkipQueue extends PersistentBase {
     controlPlane =
         new OptimizingControlPlaneRuntime(
             new Configurations(),
-            new ProcessFactoryRouter(Collections.singletonList(processFactory)),
+            Collections.singletonMap(TableFormat.PAIMON, lifecyclePlugin),
             ignored -> owned.get(),
             new TaskTimeoutReaper(60_000L, 60_000L));
     group =
@@ -613,7 +639,7 @@ class TestPaimonFullSkipQueue extends PersistentBase {
     controlPlane =
         new OptimizingControlPlaneRuntime(
             new Configurations(),
-            new ProcessFactoryRouter(Collections.singletonList(processFactory)),
+            Collections.singletonMap(TableFormat.PAIMON, lifecyclePlugin),
             ignored -> owned.get(),
             new TaskTimeoutReaper(60_000L, 60_000L));
     group =
@@ -683,8 +709,7 @@ class TestPaimonFullSkipQueue extends PersistentBase {
         ProcessStatus.FAILED,
         getAs(TableProcessMapper.class, m -> m.getProcessMeta(processId)).getStatus());
     assertEquals(0, commits.get());
-    verify(processFactory, never())
-        .createCommitter(any(), anyLong(), anyLong(), any(), any(), any());
+    verify(lifecyclePlugin, never()).createCommitter(any());
   }
 
   @Test
@@ -739,7 +764,7 @@ class TestPaimonFullSkipQueue extends PersistentBase {
     controlPlane =
         new OptimizingControlPlaneRuntime(
             new Configurations(),
-            new ProcessFactoryRouter(Collections.singletonList(processFactory)),
+            Collections.singletonMap(TableFormat.PAIMON, lifecyclePlugin),
             ignored -> owned.get(),
             new TaskTimeoutReaper(60_000L, 60_000L));
     group =
@@ -775,9 +800,13 @@ class TestPaimonFullSkipQueue extends PersistentBase {
     controlPlane =
         new OptimizingControlPlaneRuntime(
             new Configurations(),
-            new ProcessFactoryRouter(Collections.singletonList(processFactory)),
+            Collections.singletonMap(TableFormat.PAIMON, lifecyclePlugin),
+            name -> null,
+            null,
+            null,
             new TaskTimeoutReaper(60_000L, 60_000L),
-            ignored -> recoveryOwnership.get());
+            ignored -> recoveryOwnership.get(),
+            ignored -> true);
     group =
         controlPlane.createGroup(
             groupName, new OptimizingGroupCoordinator.Config(1, 2, 1, 1, false, null));
@@ -810,7 +839,7 @@ class TestPaimonFullSkipQueue extends PersistentBase {
     controlPlane =
         new OptimizingControlPlaneRuntime(
             new Configurations(),
-            new ProcessFactoryRouter(Collections.singletonList(processFactory)),
+            Collections.singletonMap(TableFormat.PAIMON, lifecyclePlugin),
             ignored -> owned.get(),
             new TaskTimeoutReaper(60_000L, 60_000L));
     group =
@@ -1011,7 +1040,7 @@ class TestPaimonFullSkipQueue extends PersistentBase {
     controlPlane =
         new OptimizingControlPlaneRuntime(
             new Configurations(),
-            new ProcessFactoryRouter(Collections.singletonList(processFactory)),
+            Collections.singletonMap(TableFormat.PAIMON, lifecyclePlugin),
             ignored -> owned.get(),
             new TaskTimeoutReaper(60_000L, 60_000L));
     group =

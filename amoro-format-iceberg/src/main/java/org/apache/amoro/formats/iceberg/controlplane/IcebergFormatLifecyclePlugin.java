@@ -60,7 +60,6 @@ import org.apache.amoro.optimizing.OptimizingPlanResult;
 import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.optimizing.TableOptimizingPlanner;
-import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.table.BaseTable;
 import org.apache.amoro.table.ChangeTable;
@@ -101,8 +100,7 @@ import java.util.concurrent.CancellationException;
  *
  * <p>Implements unified configuration validation, per-format optimizing gates, native Iceberg /
  * Mixed optimizing planning and token-stamping commits, and all six {@link
- * ExecutionMode#LOCAL_AMS_MAINTENANCE} maintenance actions without delegating to {@link
- * ProcessFactory}.
+ * ExecutionMode#LOCAL_AMS_MAINTENANCE} maintenance actions.
  */
 public final class IcebergFormatLifecyclePlugin implements FormatLifecyclePlugin {
 
@@ -210,16 +208,6 @@ public final class IcebergFormatLifecyclePlugin implements FormatLifecyclePlugin
     int commitThreadPoolSize =
         Math.max(halfCores, configs.getInteger(TABLE_MANIFEST_IO_COMMIT_THREAD_COUNT));
     IcebergThreadPools.init(planningThreadPoolSize, commitThreadPoolSize);
-  }
-
-  /**
-   * Temporary no-op compatibility shim until {@code bindProcessFactory} is removed in S010-PR5.
-   *
-   * <p>Native lifecycle execution never delegates to legacy {@link ProcessFactory} implementations.
-   */
-  @Override
-  public FormatLifecyclePlugin bindProcessFactory(ProcessFactory factory) {
-    return this;
   }
 
   @Override

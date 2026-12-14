@@ -83,21 +83,30 @@ is set to `-1` (the `BUCKET_UNAWARE` mode). This AppendOnly planner does not han
 primary-key tables or tables with a fixed positive bucket count. Eligible primary-key
 tables use the independent planner described below.
 
-### Enable the optimizer plugin
+### Enable the lifecycle plugin
 
-The Paimon optimizer plugin is **disabled by default**. To turn it on, add the
-following property to the plugin-properties section of the Paimon `ProcessFactory`
-in your AMS configuration:
+The Paimon `FormatLifecyclePlugin` (`name: paimon`) is configured in
+`$AMORO_CONF_DIR/plugins/lifecycle-plugins.yaml` under `lifecycle-plugins:`:
 
 ```yaml
-optimizing-plugins:
-  paimon:
-    paimon-optimizer.enabled: true
+lifecycle-plugins:
+  - name: paimon
+    enabled: true
+    priority: 100
+    properties:
+      optimizing.enabled: "true"
 ```
 
-When this flag is off, `PaimonProcessFactory.supportedFormats()` returns an empty
-set, so the AMS optimizer queue cannot route any Paimon table into this factory —
-it is a clean kill-switch for grey-scale rollout.
+The plugin provides two distinct kill-switches for grey-scale rollout:
+
+* Top-level `enabled: false` disables registration of the entire `paimon`
+  `FormatLifecyclePlugin`, so neither self-optimizing nor any Paimon maintenance
+  actions (`sync-table-meta`, `expire-snapshots`, `clean-orphans`) run.
+* `properties.optimizing.enabled: "false"` disables only `REWRITE_DATA`
+  self-optimizing (`PaimonFormatLifecyclePlugin.isOptimizingEnabled(TableFormat.PAIMON)`
+  returns `false`), so the AMS scheduler does not route Paimon tables into optimizing
+  while independently enabled maintenance actions (such as `sync-table-meta`,
+  `expire-snapshots`, `clean-orphans`) continue to run.
 
 ### Table eligibility
 
@@ -113,7 +122,8 @@ This unified eligibility rule applies to both AppendOnly and primary-key compact
 and to optimization maintenance actions including snapshot expiration and orphan-file
 cleanup. Metadata synchronization is independent of this rule. In addition to the
 unified rule, the table must still match the shape supported by its planner: AppendOnly
-requires `bucket=-1` and no primary key; primary-key tables require `HASH_FIXED` or
+tables (no primary key) support `bucket=-1` (`BUCKET_UNAWARE`) as well as eligible
+`HASH_FIXED` AppendOnly tables; primary-key tables support `HASH_FIXED` or
 `HASH_DYNAMIC` and must not enable `pk-clustering-override`.
 
 ### Watching progress
@@ -134,7 +144,7 @@ Planner 与任务执行器的分派取决于表形态，不能将所有 Paimon �
 
 | 表路径 | Planner | 规划结果 `OptimizingType` | `task-executor-factory-impl` |
 | --- | --- | --- | --- |
-| AppendOnly、`bucket=-1` | `PaimonOptimizingPlanner` | 根据分区评估结果生成 `MINOR`、`MAJOR` 或 `FULL`；同一轮存在多种候选时，Plan 使用其中最高的类型 | `org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutorFactory` |
+| AppendOnly（`bucket=-1` 或受支持的 `HASH_FIXED`，无主键） | `PaimonOptimizingPlanner` | 根据分区或 bucket 评估结果生成 `MINOR`、`MAJOR` 或 `FULL`；同一轮存在多种候选时，Plan 使用其中最高的类型 | `org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutorFactory` |
 | 主键表、`HASH_FIXED`/`HASH_DYNAMIC` | `PaimonPrimaryKeyOptimizingPlanner` | 根据下文的主键表单次决策生成 `MINOR`、`MAJOR` 或 `FULL` | `org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionExecutorFactory` |
 
 `task-executor-factory-impl` 实际保存对应 Factory 的完整类名。核对运行状态或排查
@@ -151,7 +161,7 @@ compacted-files, compacted-bytes, produced-files, produced-bytes
 
 | Symptom | Likely cause / fix |
 | --- | --- |
-| Table stays `IDLE` even though many small files exist | Check `paimon-optimizer.enabled=true` in AMS config, then check the effective table properties are `write-only=true` and `self-optimizing.enabled=true`. Finally verify the table shape is supported: `AppendOnly + bucket=-1`, or a primary-key table using `HASH_FIXED`/`HASH_DYNAMIC` without `pk-clustering-override`. |
+| Table stays `IDLE` even though many small files exist | Check that the `paimon` `FormatLifecyclePlugin` has `enabled: true` and `optimizing.enabled: "true"` in `$AMORO_CONF_DIR/plugins/lifecycle-plugins.yaml`, then check the effective table properties are `write-only=true` and `self-optimizing.enabled=true`. Finally verify the table shape is supported: an AppendOnly table (no primary key) with `bucket=-1` or an eligible `HASH_FIXED` layout, or a primary-key table using `HASH_FIXED`/`HASH_DYNAMIC` without `pk-clustering-override`. |
 | `NoClassDefFoundError: org.apache.paimon.append.AppendCompactCoordinator` in the Optimizer log | `paimon-bundle` jar is missing from the Optimizer distribution `lib/` directory. Rebuild the distribution or drop the jar in manually. |
 | `OptimizingCommitException: Paimon commit failed … RuntimeException` | An external writer committed concurrently between plan and commit; AMS will mark this process failed and re-plan automatically on the next tick. No action needed unless it repeats indefinitely. |
 | `IllegalStateException: missing required fields (table / taskBytes)` in Optimizer | The task input was truncated or the Planner shipped an empty `PaimonCompactionInput`; usually an upgrade-skew issue. Check that AMS and Optimizer are on the same Amoro version. |
@@ -159,8 +169,9 @@ compacted-files, compacted-bytes, produced-files, produced-bytes
 
 ### Limitations in the first version
 
-* This AppendOnly path only supports AppendOnly tables (`bucket=-1`, no primary key).
-  Primary-key HASH_FIXED and HASH_DYNAMIC tables use a separate path and configuration.
+* The AppendOnly path supports AppendOnly tables (no primary key) with `bucket=-1`
+  (`BUCKET_UNAWARE`) or eligible `HASH_FIXED` buckets.
+  Primary-key `HASH_FIXED` and `HASH_DYNAMIC` tables use a separate path and configuration.
 * REST Catalog is not tested; FileSystem and Hive Metastore catalogs are the
   tested code paths.
 * Paimon-specific metrics (compaction lag, rewrite throughput) are not yet

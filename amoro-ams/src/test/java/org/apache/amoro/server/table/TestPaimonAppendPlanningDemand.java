@@ -33,7 +33,7 @@ import org.apache.amoro.formats.paimon.PaimonCatalogFactory;
 import org.apache.amoro.formats.paimon.PaimonRuntimeSupport;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.optimizing.PaimonPendingInput;
-import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
+import org.apache.amoro.formats.paimon.optimizing.plan.PaimonOptimizingPlanner;
 import org.apache.amoro.optimizing.OptimizationContext;
 import org.apache.amoro.optimizing.OptimizingPlanResult;
 import org.apache.amoro.optimizing.OptimizingType;
@@ -49,6 +49,7 @@ import org.apache.amoro.server.scheduler.inline.TableRuntimeRefreshExecutor;
 import org.apache.amoro.table.TableIdentifier;
 import org.apache.amoro.table.TableRuntimeFactory;
 import org.apache.amoro.table.health.TableAnalysisKey;
+import org.apache.amoro.utils.SnowflakeIdGenerator;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
@@ -325,9 +326,19 @@ class TestPaimonAppendPlanningDemand extends PersistentBase {
 
   private TableOptimizingPlanner startPlanning() {
     runtime.beginPlanning();
-    PaimonProcessFactory factory = new PaimonProcessFactory();
-    factory.open(Collections.singletonMap("paimon-optimizer.enabled", "true"));
-    return factory.createPlanner(runtime, table, 4, 64L * 1024 * 1024);
+    return new PaimonOptimizingPlanner(
+        table,
+        runtime.getTableIdentifier().getId(),
+        SnowflakeIdGenerator.INSTANCE.generateId(),
+        4,
+        64L * 1024 * 1024,
+        runtime.getOptimizingConfig(),
+        runtime.getLastMinorOptimizingTime(),
+        runtime.getLastMajorOptimizingTime(),
+        runtime.getLastFullOptimizingTime(),
+        null,
+        runtime,
+        null);
   }
 
   private void finishEmpty(TableOptimizingPlanner planner) {

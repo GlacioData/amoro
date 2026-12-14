@@ -19,15 +19,11 @@
 package org.apache.amoro.server.process;
 
 import org.apache.amoro.Action;
-import org.apache.amoro.ServerTableIdentifier;
-import org.apache.amoro.TableFormat;
-import org.apache.amoro.TableRuntime;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.exception.PersistenceException;
 import org.apache.amoro.exception.RuntimeStateConflictException;
 import org.apache.amoro.process.ProcessEvent;
 import org.apache.amoro.process.ProcessStatus;
-import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.table.DerbyPersistence;
@@ -35,7 +31,6 @@ import org.apache.amoro.utils.SnowflakeIdGenerator;
 import org.junit.Assert;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.mockito.Mockito;
 
 import java.lang.reflect.Modifier;
 import java.util.Collections;
@@ -68,44 +63,26 @@ public class TestDefaultTableProcessStore {
   }
 
   @Test
-  void processServiceRecoveryKeepsRetryBudgetForARunningProcess() {
+  void recoveredStoreKeepsRetryBudgetForARunningProcess() {
     TableProcessMeta meta = runningProcess();
-    ServerTableIdentifier identifier =
-        ServerTableIdentifier.of(
-            meta.getTableId(), "catalog", "db", "recovered", TableFormat.ICEBERG);
-    TableRuntime runtime = Mockito.mock(TableRuntime.class);
-    Mockito.when(runtime.getTableIdentifier()).thenReturn(identifier);
-    Mockito.when(runtime.getFormat()).thenReturn(TableFormat.ICEBERG);
-
-    ActionCoordinatorScheduler scheduler = Mockito.mock(ActionCoordinatorScheduler.class);
-    Mockito.when(scheduler.getAction()).thenReturn(TEST_ACTION);
-    Mockito.when(scheduler.formatSupported(TableFormat.ICEBERG)).thenReturn(true);
-    TableProcess process = Mockito.mock(TableProcess.class);
-    Mockito.when(process.getTableIdentifier()).thenReturn(identifier);
-    Mockito.when(scheduler.recover(Mockito.eq(runtime), Mockito.any())).thenReturn(process);
-    ProcessService service = new ProcessService(null);
-    try {
-      service
-          .getActionCoordinators()
-          .put(TEST_ACTION.getName(), Collections.singletonList(scheduler));
-      service.recoverProcesses(Collections.singletonList(runtime));
-      DefaultTableProcessStore recovered =
-          (DefaultTableProcessStore)
-              service.getTableProcessInstances(identifier).get(meta.getProcessId()).getStore();
-      Assert.assertEquals(0, recovered.getRetryNumber());
-      Assert.assertTrue(transit(recovered, ProcessStatus.FAILED, ProcessEvent.COMPLETE_FAILED));
-      Assert.assertTrue(transit(recovered, ProcessStatus.PENDING, ProcessEvent.RETRY_REQUESTED));
-      Assert.assertEquals(1, persistency.get(meta.getProcessId()).getRetryNumber());
-    } finally {
-      service.dispose();
-    }
+    DefaultTableProcessStore recovered =
+        new DefaultTableProcessStore(
+            meta.getProcessId(),
+            null,
+            persistency.get(meta.getProcessId()),
+            TEST_ACTION,
+            ExecuteEngineManager.PROCESS_MAX_RETRY_NUMBER);
+    Assert.assertEquals(0, recovered.getRetryNumber());
+    Assert.assertTrue(transit(recovered, ProcessStatus.FAILED, ProcessEvent.COMPLETE_FAILED));
+    Assert.assertTrue(transit(recovered, ProcessStatus.PENDING, ProcessEvent.RETRY_REQUESTED));
+    Assert.assertEquals(1, persistency.get(meta.getProcessId()).getRetryNumber());
   }
 
   @Test
   void recoveredStoreUsesTheSchedulerRetryBudget() {
     TableProcessMeta meta = runningProcess();
     DefaultTableProcessStore initial = new DefaultTableProcessStore(null, meta, TEST_ACTION);
-    for (int retry = 0; retry < ActionCoordinatorScheduler.PROCESS_MAX_RETRY_NUMBER; retry++) {
+    for (int retry = 0; retry < ExecuteEngineManager.PROCESS_MAX_RETRY_NUMBER; retry++) {
       Assert.assertTrue(transit(initial, ProcessStatus.FAILED, ProcessEvent.COMPLETE_FAILED));
       TableProcessMeta recovered = persistency.get(meta.getProcessId());
       DefaultTableProcessStore restored =
@@ -118,6 +95,21 @@ public class TestDefaultTableProcessStore {
     Assert.assertTrue(transit(initial, ProcessStatus.FAILED, ProcessEvent.COMPLETE_FAILED));
     DefaultTableProcessStore exhausted =
         new DefaultTableProcessStore(null, persistency.get(meta.getProcessId()), TEST_ACTION);
+    Assert.assertFalse(transit(exhausted, ProcessStatus.PENDING, ProcessEvent.RETRY_REQUESTED));
+  }
+
+  @Test
+  void explicitRetryBudgetOverridesDefaultLimit() {
+    TableProcessMeta meta = runningProcess();
+    DefaultTableProcessStore store =
+        new DefaultTableProcessStore(meta.getProcessId(), null, meta, TEST_ACTION, 1);
+    Assert.assertTrue(transit(store, ProcessStatus.FAILED, ProcessEvent.COMPLETE_FAILED));
+    Assert.assertTrue(transit(store, ProcessStatus.PENDING, ProcessEvent.RETRY_REQUESTED));
+    Assert.assertTrue(transit(store, ProcessStatus.RUNNING, ProcessEvent.SUBMIT_REQUESTED));
+    Assert.assertTrue(transit(store, ProcessStatus.FAILED, ProcessEvent.COMPLETE_FAILED));
+    DefaultTableProcessStore exhausted =
+        new DefaultTableProcessStore(
+            meta.getProcessId(), null, persistency.get(meta.getProcessId()), TEST_ACTION, 1);
     Assert.assertFalse(transit(exhausted, ProcessStatus.PENDING, ProcessEvent.RETRY_REQUESTED));
   }
 
@@ -192,27 +184,24 @@ public class TestDefaultTableProcessStore {
   @Test
   void newlyPersistedProcessCanRetryAfterItsFirstFailure() {
     long tableId = SnowflakeIdGenerator.INSTANCE.generateId();
-    TableRuntime runtime = Mockito.mock(TableRuntime.class);
-    ServerTableIdentifier identifier =
-        ServerTableIdentifier.of(tableId, "catalog", "db", "retry", TableFormat.ICEBERG);
-    Mockito.when(runtime.getTableIdentifier()).thenReturn(identifier);
-    TableProcess process = Mockito.mock(TableProcess.class);
-    Mockito.when(process.getTableRuntime()).thenReturn(runtime);
-    Mockito.when(process.getTableIdentifier()).thenReturn(identifier);
-    Mockito.when(process.getAction()).thenReturn(TEST_ACTION);
-    Mockito.when(process.getProcessStage()).thenReturn("test");
-    Mockito.when(process.getExecutionEngine()).thenReturn("test-engine");
-    ProcessService service = new ProcessService(null);
-    try {
-      DefaultTableProcessStore store = service.persistTableProcess(process);
-      Assert.assertTrue(transit(store, ProcessStatus.FAILED, ProcessEvent.COMPLETE_FAILED));
-      Assert.assertTrue(transit(store, ProcessStatus.PENDING, ProcessEvent.RETRY_REQUESTED));
-      TableProcessMeta persisted = persistency.get(store.getProcessId());
-      Assert.assertEquals(ProcessStatus.PENDING, persisted.getStatus());
-      Assert.assertEquals(1, persisted.getRetryNumber());
-    } finally {
-      service.dispose();
-    }
+    long processId = SnowflakeIdGenerator.INSTANCE.generateId();
+    TableProcessMeta meta =
+        TableProcessMeta.of(
+            processId, tableId, TEST_ACTION.getName(), "test-engine", Collections.emptyMap());
+    meta.setStatus(ProcessStatus.PENDING);
+    persistency.persist(meta);
+    DefaultTableProcessStore store =
+        new DefaultTableProcessStore(
+            processId,
+            null,
+            persistency.get(processId),
+            TEST_ACTION,
+            ExecuteEngineManager.PROCESS_MAX_RETRY_NUMBER);
+    Assert.assertTrue(transit(store, ProcessStatus.FAILED, ProcessEvent.COMPLETE_FAILED));
+    Assert.assertTrue(transit(store, ProcessStatus.PENDING, ProcessEvent.RETRY_REQUESTED));
+    TableProcessMeta persisted = persistency.get(store.getProcessId());
+    Assert.assertEquals(ProcessStatus.PENDING, persisted.getStatus());
+    Assert.assertEquals(1, persisted.getRetryNumber());
   }
 
   @Test

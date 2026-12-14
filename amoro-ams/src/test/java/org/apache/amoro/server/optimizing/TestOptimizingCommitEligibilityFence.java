@@ -18,24 +18,24 @@
 
 package org.apache.amoro.server.optimizing;
 
-import org.apache.amoro.AmoroTable;
-import org.apache.amoro.BasicTableTestHelper;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+
 import org.apache.amoro.TableFormat;
-import org.apache.amoro.TableRuntime;
 import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.api.OptimizingTaskResult;
-import org.apache.amoro.catalog.BasicCatalogTestHelper;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
 import org.apache.amoro.exception.OptimizingCommitException;
-import org.apache.amoro.formats.iceberg.process.IcebergProcessFactory;
-import org.apache.amoro.io.MixedDataTestHelpers;
+import org.apache.amoro.formats.iceberg.controlplane.IcebergFormatLifecyclePlugin;
 import org.apache.amoro.metrics.MetricKey;
 import org.apache.amoro.metrics.MetricRegistry;
 import org.apache.amoro.optimizing.RewriteFilesOutput;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.process.ProcessStatus;
-import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingControlPlaneRuntime;
@@ -44,30 +44,20 @@ import org.apache.amoro.server.manager.MetricManager;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
-import org.apache.amoro.server.process.ProcessFactoryRouter;
 import org.apache.amoro.server.process.TableProcessMeta;
 import org.apache.amoro.server.resource.OptimizerThread;
-import org.apache.amoro.server.table.AMSTableTestBase;
 import org.apache.amoro.server.table.DefaultTableRuntime;
-import org.apache.amoro.server.table.DefaultTableRuntimeStore;
-import org.apache.amoro.shade.guava32.com.google.common.collect.Lists;
 import org.apache.amoro.table.MixedTable;
 import org.apache.amoro.table.TableProperties;
-import org.apache.amoro.table.UnkeyedTable;
 import org.apache.amoro.utils.SerializationUtil;
-import org.apache.iceberg.AppendFiles;
-import org.apache.iceberg.DataFile;
-import org.apache.iceberg.data.Record;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -77,14 +67,16 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
-public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
+public class TestOptimizingCommitEligibilityFence extends IcebergEligibilityFixture {
 
   private static final String GROUP_NAME = "commit-eligibility-fence";
   private static final long TIMEOUT_SECONDS = 5L;
 
   private final ExecutorService raceExecutor = Executors.newFixedThreadPool(2);
   private final Persistency persistency = new Persistency();
-  private final FencedIcebergProcessFactory processFactory = new FencedIcebergProcessFactory();
+  private final IcebergFormatLifecyclePlugin iceberg = optimizingPlugin();
+  private final FormatLifecyclePlugin plugin =
+      mock(FormatLifecyclePlugin.class, delegatesTo(iceberg));
   private final OptimizerThread optimizerThread =
       new OptimizerThread(7, null) {
         @Override
@@ -92,13 +84,6 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
           return "commit-fence";
         }
       };
-
-  public TestOptimizingCommitEligibilityFence() {
-    super(
-        new BasicCatalogTestHelper(TableFormat.ICEBERG),
-        new BasicTableTestHelper(false, true),
-        true);
-  }
 
   @Before
   public void clearMetrics() {
@@ -114,7 +99,6 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
 
   @After
   public void shutdownExecutors() {
-    processFactory.releaseCommitGate();
     raceExecutor.shutdownNow();
   }
 
@@ -177,8 +161,16 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
     Fixture fixture = runningFixture(false);
     EligibilityGate gate = new EligibilityGate();
     EligibilityGate commitGate = new EligibilityGate();
-    processFactory.blockNextEligibility(gate);
-    processFactory.blockNextCommit(commitGate);
+    doAnswer(
+            invocation -> {
+              gate.entered.countDown();
+              await(gate.release);
+              return iceberg.isOptimizingEligible(invocation.getArgument(0));
+            })
+        .doAnswer(invocation -> iceberg.isOptimizingEligible(invocation.getArgument(0)))
+        .when(plugin)
+        .isOptimizingEligible(any());
+    blockNextCommit(commitGate);
     try {
       Future<?> completion =
           raceExecutor.submit(
@@ -219,6 +211,7 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
       Assert.assertEquals(
           ProcessStatus.RUNNING, persistency.process(fixture.processId).getStatus());
       Assert.assertFalse(fixture.runtime.getOptimizingConfig().isEnabled());
+      finishCommit(fixture, commitGate);
     } finally {
       commitGate.release.countDown();
       fixture.close();
@@ -269,7 +262,7 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
         new AtomicReference<>(OptimizingOwnership.OWNED);
     Fixture fixture = runningFixture(false, ignored -> ownership.get());
     EligibilityGate commitGate = new EligibilityGate();
-    processFactory.blockNextCommit(commitGate);
+    blockNextCommit(commitGate);
     try {
       ownership.set(OptimizingOwnership.UNKNOWN);
 
@@ -294,6 +287,7 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
       Assert.assertEquals(fixture.processId, fixture.runtime.getProcessId());
       Assert.assertEquals(
           ProcessStatus.RUNNING, persistency.process(fixture.processId).getStatus());
+      finishCommit(fixture, commitGate);
     } finally {
       commitGate.release.countDown();
       fixture.close();
@@ -336,9 +330,13 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
     OptimizingControlPlaneRuntime controlPlane =
         new OptimizingControlPlaneRuntime(
             new Configurations(),
-            new ProcessFactoryRouter(Collections.singletonList(processFactory)),
-            r -> ownershipGuard.apply(r) == OptimizingOwnership.OWNED,
-            new TaskTimeoutReaper(60_000L, 60_000L));
+            Collections.singletonMap(TableFormat.ICEBERG, plugin),
+            name -> null,
+            null,
+            null,
+            new TaskTimeoutReaper(60_000L, 60_000L),
+            ownershipGuard,
+            r -> ownershipGuard.apply(r) == OptimizingOwnership.OWNED);
     ResourceGroup resourceGroup = new ResourceGroup.Builder(GROUP_NAME, "local").build();
     OptimizingGroupCoordinator group =
         controlPlane.createGroup(
@@ -346,6 +344,8 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
             new OptimizingGroupCoordinator.Config(
                 1, 1, 3, 0, true, SchedulingPolicy.sorterFor(resourceGroup), () -> 1));
     controlPlane.attachAndRecover(runtime, group);
+    Assert.assertTrue(
+        runtime.requestManagedEvaluationAndAwait(TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS)));
     OptimizingTask task =
         group.pollTask(
             Collections.singleton(CapabilityTag.CPU_GENERAL),
@@ -359,8 +359,7 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
   }
 
   private DefaultTableRuntime runtimeWithProcessInput(boolean allowPartialCommit) {
-    MixedTable mixedTable =
-        (MixedTable) tableService().loadTable(serverTableIdentifier()).originalTable();
+    MixedTable mixedTable = (MixedTable) tableService().loadTable(tableId).originalTable();
     mixedTable
         .updateProperties()
         .set(TableProperties.SELF_OPTIMIZING_GROUP, GROUP_NAME)
@@ -372,11 +371,8 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
         .commit();
     appendData(mixedTable.asUnkeyedTable(), 1);
     appendData(mixedTable.asUnkeyedTable(), 2);
-    DefaultTableRuntime runtime = getDefaultTableRuntime(serverTableIdentifier().getId());
-    optimizingService().controlPlane().detach(runtime);
-    runtime.publishManagedProcess(null);
-    ((DefaultTableRuntimeStore) runtime.store()).setRuntimeHandler(null);
-    runtime.refresh(tableService().loadTable(serverTableIdentifier()));
+    DefaultTableRuntime runtime = getDefaultTableRuntime(tableId.getId());
+    runtime.refresh(tableService().loadTable(tableId));
     runtime
         .store()
         .begin()
@@ -384,17 +380,6 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
         .updateGroup(ignored -> GROUP_NAME)
         .commit();
     return runtime;
-  }
-
-  private void appendData(UnkeyedTable table, int id) {
-    ArrayList<Record> records =
-        Lists.newArrayList(
-            MixedDataTestHelpers.createRecord(
-                table.schema(), id, "111", 0L, "2022-01-01T12:00:00"));
-    List<DataFile> dataFiles = MixedDataTestHelpers.writeBaseStore(table, 0L, records, false);
-    AppendFiles appendFiles = table.newAppend();
-    dataFiles.forEach(appendFiles::appendFile);
-    appendFiles.commit();
   }
 
   private OptimizingTaskResult successfulResult(OptimizingTask task) {
@@ -427,95 +412,40 @@ public class TestOptimizingCommitEligibilityFence extends AMSTableTestBase {
     private final CountDownLatch release = new CountDownLatch(1);
   }
 
-  private static class FencedIcebergProcessFactory extends IcebergProcessFactory {
-    private volatile EligibilityGate nextGate;
-    private volatile EligibilityGate nextCommitGate;
+  private void finishCommit(Fixture fixture, EligibilityGate gate) throws InterruptedException {
+    Assert.assertTrue(gate.entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+    gate.release.countDown();
+    // Let the controller settle the receipt before the catalog fixture drops the table.
+    await(() -> fixture.runtime.getProcessId() == 0L);
+    Assert.assertEquals(ProcessStatus.SUCCESS, persistency.process(fixture.processId).getStatus());
+  }
 
-    private void blockNextEligibility(EligibilityGate gate) {
-      this.nextGate = gate;
-    }
+  private void blockNextCommit(EligibilityGate gate) {
+    doAnswer(
+            invocation ->
+                iceberg
+                    .createCommitter(invocation.getArgument(0))
+                    .map(committer -> gatedCommitter(committer, gate)))
+        .doAnswer(invocation -> iceberg.createCommitter(invocation.getArgument(0)))
+        .when(plugin)
+        .createCommitter(any());
+  }
 
-    private void blockNextCommit(EligibilityGate gate) {
-      this.nextCommitGate = gate;
-    }
-
-    private void releaseCommitGate() {
-      EligibilityGate gate = nextCommitGate;
-      nextCommitGate = null;
-      if (gate != null) {
-        gate.release.countDown();
+  private static TableOptimizingCommitter gatedCommitter(
+      TableOptimizingCommitter delegate, EligibilityGate gate) {
+    return new TableOptimizingCommitter() {
+      @Override
+      public void commit() throws OptimizingCommitException {
+        commit(CommitMode.NORMAL);
       }
-    }
 
-    @Override
-    public boolean isOptimizingEligible(TableRuntime tableRuntime) {
-      EligibilityGate gate = nextGate;
-      if (gate != null) {
-        nextGate = null;
+      @Override
+      public void commit(CommitMode mode) throws OptimizingCommitException {
         gate.entered.countDown();
         await(gate.release);
+        delegate.commit(mode);
       }
-      return true;
-    }
-
-    @Override
-    public TableOptimizingCommitter createCommitter(
-        AmoroTable<?> table,
-        long targetSnapshotId,
-        long targetChangeSnapshotId,
-        Collection<? extends StagedTaskDescriptor<?, ?, ?>> tasks,
-        Map<String, Long> fromSequence,
-        Map<String, Long> toSequence) {
-      return createCommitter(
-          table,
-          targetSnapshotId,
-          targetChangeSnapshotId,
-          tasks,
-          fromSequence,
-          toSequence,
-          0L,
-          null);
-    }
-
-    @Override
-    public TableOptimizingCommitter createCommitter(
-        AmoroTable<?> table,
-        long targetSnapshotId,
-        long targetChangeSnapshotId,
-        Collection<? extends StagedTaskDescriptor<?, ?, ?>> tasks,
-        Map<String, Long> fromSequence,
-        Map<String, Long> toSequence,
-        long processId,
-        String commitToken) {
-      TableOptimizingCommitter delegate =
-          super.createCommitter(
-              table,
-              targetSnapshotId,
-              targetChangeSnapshotId,
-              tasks,
-              fromSequence,
-              toSequence,
-              processId,
-              commitToken);
-      EligibilityGate gate = nextCommitGate;
-      if (gate == null) {
-        return delegate;
-      }
-      nextCommitGate = null;
-      return new TableOptimizingCommitter() {
-        @Override
-        public void commit() throws OptimizingCommitException {
-          commit(CommitMode.NORMAL);
-        }
-
-        @Override
-        public void commit(CommitMode mode) throws OptimizingCommitException {
-          gate.entered.countDown();
-          await(gate.release);
-          delegate.commit(mode);
-        }
-      };
-    }
+    };
   }
 
   private static class Fixture implements AutoCloseable {
