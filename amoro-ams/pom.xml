@@ -420,6 +420,13 @@
         </dependency>
 
         <dependency>
+            <groupId>org.apache.amoro</groupId>
+            <artifactId>amoro-format-lance</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
             <groupId>org.apache.curator</groupId>
             <artifactId>curator-test</artifactId>
             <version>${curator.version}</version>

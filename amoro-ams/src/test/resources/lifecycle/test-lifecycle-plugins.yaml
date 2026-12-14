@@ -1,0 +1,61 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+lifecycle-plugins:
+  - name: iceberg
+    enabled: true
+    priority: 100
+    properties:
+      optimizing.enabled: "true"
+      expire-snapshots.enabled: "true"
+      expire-snapshots.interval: "1h"
+      clean-orphan-files.enabled: "true"
+      clean-orphan-files.interval: "1d"
+      clean-dangling-delete-files.enabled: "true"
+      clean-dangling-delete-files.interval: "1d"
+      expire-data.enabled: "true"
+      expire-data.interval: "1d"
+      auto-create-tags.enabled: "true"
+      auto-create-tags.interval: "1min"
+      sync-hive-tables.enabled: "false"
+      sync-hive-tables.interval: "10min"
+
+  - name: paimon
+    enabled: true
+    priority: 100
+    properties:
+      optimizing.enabled: "true"
+      sync-table-meta.enabled: "true"
+      sync-table-meta.initial-delay: "0s"
+      sync-table-meta.interval: "48h"
+      sync-table-meta.trigger-parallelism: "2"
+      expire-snapshots.enabled: "true"
+      expire-snapshots.interval: "24h"
+      expire-snapshots.engine: "sl-spark-http"
+      clean-orphans.enabled: "true"
+      clean-orphans.interval: "48h"
+      clean-orphans.static-table-threshold: "6d"
+      clean-orphans.engine: "sl-spark-http"
+      spark-version: "354"
+
+  - name: lance
+    enabled: true
+    priority: 100
+    properties:
+      optimizing.enabled: "true"
+      prune-versions.enabled: "true"
+      reclaim-storage.enabled: "true"
