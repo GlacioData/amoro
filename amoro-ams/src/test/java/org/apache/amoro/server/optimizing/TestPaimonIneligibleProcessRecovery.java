@@ -19,60 +19,76 @@
 package org.apache.amoro.server.optimizing;
 
 import org.apache.amoro.AmoroTable;
-import org.apache.amoro.BasicTableTestHelper;
+import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
+import org.apache.amoro.TableRuntime;
+import org.apache.amoro.TableSnapshot;
 import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.api.OptimizingTaskResult;
-import org.apache.amoro.catalog.BasicCatalogTestHelper;
 import org.apache.amoro.config.Configurations;
+import org.apache.amoro.controlplane.spi.ActionCommitContext;
+import org.apache.amoro.controlplane.spi.ActionConflictPolicy;
+import org.apache.amoro.controlplane.spi.ActionDescriptor;
+import org.apache.amoro.controlplane.spi.ActionEvalContext;
+import org.apache.amoro.controlplane.spi.ActionPlanContext;
+import org.apache.amoro.controlplane.spi.ActionUrgency;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.controlplane.spi.CommitPublicationProbe;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.controlplane.spi.TableActionClass;
+import org.apache.amoro.controlplane.spi.TableActionEvaluation;
+import org.apache.amoro.controlplane.spi.TableActionPlan;
+import org.apache.amoro.controlplane.spi.TableVersionStamp;
+import org.apache.amoro.formats.paimon.controlplane.PaimonFormatLifecyclePlugin;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutorFactory;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionInput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionOutput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionTask;
 import org.apache.amoro.formats.paimon.optimizing.PaimonOptimizingEligibility;
-import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
 import org.apache.amoro.metrics.MetricKey;
 import org.apache.amoro.metrics.MetricRegistry;
 import org.apache.amoro.optimizing.OptimizingPlanResult;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
-import org.apache.amoro.optimizing.TableOptimizingPlanner;
 import org.apache.amoro.optimizing.TaskProperties;
-import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.resource.ResourceGroup;
+import org.apache.amoro.server.controlplane.ControlPlaneDerbyFixture;
 import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingControlPlaneRuntime;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
 import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
 import org.apache.amoro.server.manager.MetricManager;
 import org.apache.amoro.server.persistence.PersistentBase;
+import org.apache.amoro.server.persistence.TableRuntimeMeta;
 import org.apache.amoro.server.persistence.TableRuntimeState;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
-import org.apache.amoro.server.process.ProcessFactoryRouter;
 import org.apache.amoro.server.process.TableProcessMeta;
 import org.apache.amoro.server.resource.OptimizerThread;
-import org.apache.amoro.server.table.AMSTableTestBase;
 import org.apache.amoro.server.table.DefaultTableRuntime;
+import org.apache.amoro.server.table.DefaultTableRuntimeFactory;
 import org.apache.amoro.server.table.DefaultTableRuntimeStore;
+import org.apache.amoro.table.StateKey;
+import org.apache.amoro.table.TableRuntimeFactory.TableRuntimeCreator;
 import org.apache.amoro.utils.SerializationUtil;
 import org.apache.amoro.utils.SnowflakeIdGenerator;
 import org.junit.After;
+import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.Mockito;
 
+import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -80,8 +96,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
-public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
+public class TestPaimonIneligibleProcessRecovery {
 
   private static final String GROUP_NAME = "paimon-ineligible-recovery";
   private static final long MAX_POLLING_TIME = 5000L;
@@ -98,11 +115,38 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
         }
       };
 
-  public TestPaimonIneligibleProcessRecovery() {
-    super(
-        new BasicCatalogTestHelper(TableFormat.ICEBERG),
-        new BasicTableTestHelper(false, true),
-        true);
+  private DefaultTableRuntime paimonRuntime;
+
+  @Before
+  public void createPaimonRuntime() {
+    ControlPlaneDerbyFixture derby = new ControlPlaneDerbyFixture();
+    ServerTableIdentifier id =
+        derby.createTable(
+            "paimon-" + SnowflakeIdGenerator.INSTANCE.generateId(), TableFormat.PAIMON, 0L);
+    TableRuntimeMeta meta =
+        derby.read(TableRuntimeMapper.class, mapper -> mapper.selectRuntime(id.getId()));
+    AmoroTable<?> table = derby.table(id);
+    Mockito.when(table.format()).thenReturn(TableFormat.PAIMON);
+    TableSnapshot snapshot = Mockito.mock(TableSnapshot.class);
+    Mockito.when(snapshot.id()).thenReturn("1");
+    Mockito.when(snapshot.commitTime()).thenReturn(1L);
+    Mockito.when(table.currentSnapshot()).thenReturn(snapshot);
+    Mockito.when(table.refreshOptimizingState(Mockito.any())).thenCallRealMethod();
+    DefaultTableRuntimeFactory factory = new DefaultTableRuntimeFactory();
+    factory.initializeLifecyclePlugins(Collections.singletonList(newPaimonPlugin()));
+    factory.withTableLoader(ignored -> table);
+    TableRuntimeCreator creator = factory.accept(id, meta.getTableConfig()).get();
+    DefaultTableRuntimeStore store =
+        new DefaultTableRuntimeStore(
+            id, meta, creator.requiredStateKeys(), Collections.emptyList());
+    paimonRuntime = (DefaultTableRuntime) creator.create(store);
+    store.setTableRuntime(paimonRuntime);
+    paimonRuntime.refresh(table);
+  }
+
+  @AfterClass
+  public static void clearDatabase() {
+    ControlPlaneDerbyFixture.clearAll();
   }
 
   @Before
@@ -119,7 +163,7 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
 
   @After
   public void releaseGates() {
-    GatedPaimonProcessFactory.releaseAll();
+    GatedPaimonPlugin.releaseAll();
   }
 
   @Test
@@ -127,7 +171,7 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
     Incident incident = createIncidentWithSuccessAndPlannedTasks();
     makePaimonIneligible(incident.runtime);
 
-    try (OptimizingControlPlaneRuntime controlPlane = controlPlane(paimonFactoryRouter())) {
+    try (OptimizingControlPlaneRuntime controlPlane = controlPlane(paimonPluginRegistry())) {
       OptimizingGroupCoordinator group = group(controlPlane);
       controlPlane.attachAndRecover(incident.runtime, group);
 
@@ -149,7 +193,7 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
       Assert.assertTrue(group.tasks().isEmpty());
     }
 
-    try (OptimizingControlPlaneRuntime repeated = controlPlane(paimonFactoryRouter())) {
+    try (OptimizingControlPlaneRuntime repeated = controlPlane(paimonPluginRegistry())) {
       OptimizingGroupCoordinator group = group(repeated);
       repeated.attachAndRecover(incident.runtime, group);
       Assert.assertEquals(
@@ -170,11 +214,10 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
     CountDownLatch releaseCommit = new CountDownLatch(1);
     AtomicReference<OptimizingOwnership> ownership =
         new AtomicReference<>(OptimizingOwnership.OWNED);
-    GatedPaimonProcessFactory factory = new GatedPaimonProcessFactory(commitBlocked, releaseCommit);
+    GatedPaimonPlugin plugin = new GatedPaimonPlugin(commitBlocked, releaseCommit);
     try (OptimizingControlPlaneRuntime controlPlane =
         controlPlane(
-            new ProcessFactoryRouter(Collections.singletonList(factory)),
-            ignored -> ownership.get())) {
+            Collections.singletonMap(TableFormat.PAIMON, plugin), ignored -> ownership.get())) {
       try {
         OptimizingGroupCoordinator group = group(controlPlane);
         controlPlane.attachAndRecover(runtime, group);
@@ -198,7 +241,7 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
     makePaimonIneligible(incident.runtime);
 
     try (OptimizingControlPlaneRuntime controlPlane =
-        controlPlane(paimonFactoryRouter(), ignored -> OptimizingOwnership.UNKNOWN)) {
+        controlPlane(paimonPluginRegistry(), ignored -> OptimizingOwnership.UNKNOWN)) {
       OptimizingGroupCoordinator group = group(controlPlane);
       controlPlane.attachAndRecover(incident.runtime, group);
 
@@ -216,15 +259,14 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
   @Test
   public void startupDoesNotCloseWhenEligibilityCannotBeEvaluated() {
     Incident incident = createIncidentWithSuccessAndPlannedTasks();
-    ProcessFactory failingFactory = Mockito.mock(ProcessFactory.class);
-    Mockito.when(failingFactory.supportedFormats())
-        .thenReturn(Collections.singleton(TableFormat.PAIMON));
-    Mockito.when(failingFactory.isOptimizingEligible(incident.runtime))
-        .thenThrow(new IllegalStateException("eligibility unavailable"));
+    FormatLifecyclePlugin failingPlugin = Mockito.spy(newPaimonPlugin());
+    Mockito.doThrow(new IllegalStateException("eligibility unavailable"))
+        .when(failingPlugin)
+        .isOptimizingEligible(incident.runtime);
 
     try (OptimizingControlPlaneRuntime controlPlane =
         controlPlane(
-            new ProcessFactoryRouter(Collections.singletonList(failingFactory)),
+            Collections.singletonMap(TableFormat.PAIMON, failingPlugin),
             ignored -> OptimizingOwnership.OWNED)) {
       OptimizingGroupCoordinator group = group(controlPlane);
       controlPlane.attachAndRecover(incident.runtime, group);
@@ -240,12 +282,7 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
 
   @Test
   public void startupNormalizesIneligiblePlanningTableWithoutProcess() {
-    DefaultTableRuntime managedRuntime = getDefaultTableRuntime(serverTableIdentifier().getId());
-    optimizingService().controlPlane().detach(managedRuntime);
-    managedRuntime.publishManagedProcess(null);
-    ((DefaultTableRuntimeStore) managedRuntime.store()).setRuntimeHandler(null);
-    DefaultTableRuntime runtime = Mockito.spy(managedRuntime);
-    Mockito.doReturn(TableFormat.PAIMON).when(runtime).getFormat();
+    DefaultTableRuntime runtime = paimonRuntime;
     runtime
         .store()
         .begin()
@@ -259,7 +296,7 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
         .commit();
     Assert.assertEquals(0L, runtime.getProcessId());
 
-    try (OptimizingControlPlaneRuntime controlPlane = controlPlane(paimonFactoryRouter())) {
+    try (OptimizingControlPlaneRuntime controlPlane = controlPlane(paimonPluginRegistry())) {
       OptimizingGroupCoordinator group = group(controlPlane);
       controlPlane.attachAndRecover(runtime, group);
 
@@ -333,10 +370,10 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
   @Test
   public void liveConfigReconciliationDoesNotCloseWhenEligibilityIsUnknown() throws Exception {
     PlannedPaimonProcess planned = plannedPaimonProcess();
-    ProcessFactory factory = sourceFactory(planned);
+    FormatLifecyclePlugin plugin = sourcePlugin(planned);
     try (OptimizingControlPlaneRuntime controlPlane =
         controlPlane(
-            new ProcessFactoryRouter(Collections.singletonList(factory)),
+            Collections.singletonMap(TableFormat.PAIMON, plugin),
             ignored -> OptimizingOwnership.OWNED)) {
       OptimizingGroupCoordinator group = group(controlPlane);
       controlPlane.attachAndRecover(planned.runtime, group);
@@ -344,8 +381,9 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
       OptimizingTask task = poll(group, MAX_POLLING_TIME);
       Assert.assertNotNull(task);
       long processId = planned.runtime.getProcessId();
-      Mockito.when(factory.isOptimizingEligible(planned.runtime))
-          .thenThrow(new IllegalStateException("eligibility unavailable"));
+      Mockito.doThrow(new IllegalStateException("eligibility unavailable"))
+          .when(plugin)
+          .isOptimizingEligible(planned.runtime);
 
       controlPlane.refreshConfiguration(planned.runtime);
       controlPlane.settlePreviousConfiguration(planned.runtime, group);
@@ -401,7 +439,7 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
     }
 
     ownership.set(OptimizingOwnership.OWNED);
-    try (OptimizingControlPlaneRuntime newOwner = controlPlane(paimonFactoryRouter())) {
+    try (OptimizingControlPlaneRuntime newOwner = controlPlane(paimonPluginRegistry())) {
       OptimizingGroupCoordinator newGroup = group(newOwner);
       newOwner.attachAndRecover(incident.runtime, newGroup);
 
@@ -445,8 +483,7 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
     PlannedPaimonProcess planned = plannedPaimonProcess();
     OptimizingControlPlaneRuntime controlPlane =
         controlPlane(
-            new ProcessFactoryRouter(Collections.singletonList(sourceFactory(planned))),
-            ownershipGuard);
+            Collections.singletonMap(TableFormat.PAIMON, sourcePlugin(planned)), ownershipGuard);
     OptimizingGroupCoordinator group = group(controlPlane);
     controlPlane.attachAndRecover(planned.runtime, group);
     planned.runtime.requestManagedEvaluation();
@@ -463,9 +500,9 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
       Function<DefaultTableRuntime, OptimizingOwnership> ownershipGuard)
       throws Exception {
     PlannedPaimonProcess planned = plannedPaimonProcess();
-    ProcessFactory factory = sourceFactory(planned, commitBlocked, releaseCommit);
+    FormatLifecyclePlugin plugin = sourcePlugin(planned, commitBlocked, releaseCommit);
     OptimizingControlPlaneRuntime controlPlane =
-        controlPlane(new ProcessFactoryRouter(Collections.singletonList(factory)), ownershipGuard);
+        controlPlane(Collections.singletonMap(TableFormat.PAIMON, plugin), ownershipGuard);
     OptimizingGroupCoordinator group = group(controlPlane);
     controlPlane.attachAndRecover(planned.runtime, group);
     planned.runtime.requestManagedEvaluation();
@@ -492,7 +529,7 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
     DefaultTableRuntime runtime = planned.runtime;
     try (OptimizingControlPlaneRuntime controlPlane =
         controlPlane(
-            new ProcessFactoryRouter(Collections.singletonList(sourceFactory(planned))),
+            Collections.singletonMap(TableFormat.PAIMON, sourcePlugin(planned)),
             ignored -> OptimizingOwnership.OWNED)) {
       OptimizingGroupCoordinator group = group(controlPlane);
       controlPlane.attachAndRecover(runtime, group);
@@ -543,26 +580,8 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
 
   private PlannedPaimonProcess plannedPaimonProcess() {
     long processId = SnowflakeIdGenerator.INSTANCE.generateId();
-    DefaultTableRuntime managedRuntime = getDefaultTableRuntime(serverTableIdentifier().getId());
-    optimizingService().controlPlane().detach(managedRuntime);
-    managedRuntime.publishManagedProcess(null);
-    ((DefaultTableRuntimeStore) managedRuntime.store()).setRuntimeHandler(null);
-    Assert.assertNull(managedRuntime.getOptimizingProcess());
-    AmoroTable<?> realTable = managedRuntime.loadTable();
-    AmoroTable<?> paimonTable = Mockito.spy(realTable);
-    Mockito.doReturn(TableFormat.PAIMON).when(paimonTable).format();
-    if (realTable.currentSnapshot() == null) {
-      org.apache.amoro.TableSnapshot snapshot = Mockito.mock(org.apache.amoro.TableSnapshot.class);
-      Mockito.when(snapshot.id()).thenReturn("1");
-      Mockito.when(snapshot.commitTime()).thenReturn(1L);
-      Mockito.doReturn(snapshot).when(paimonTable).currentSnapshot();
-    }
-    DefaultTableRuntime runtime = Mockito.spy(managedRuntime);
-    Mockito.doReturn(TableFormat.PAIMON).when(runtime).getFormat();
-    Mockito.doReturn(paimonTable).when(runtime).loadTable();
-    Mockito.doReturn(runtime).when(runtime).refresh(Mockito.any());
-    Mockito.doReturn(1L).when(runtime).getCurrentSnapshotId();
-    Mockito.doReturn(0L).when(runtime).getLastOptimizedSnapshotId();
+    DefaultTableRuntime runtime = paimonRuntime;
+    Assert.assertNull(runtime.getOptimizingProcess());
     runtime
         .store()
         .begin()
@@ -635,80 +654,52 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
     Assert.assertEquals(optimizingStatus, runtime.getOptimizingStatus());
   }
 
-  private ProcessFactory sourceFactory(PlannedPaimonProcess planned) {
-    return sourceFactory(planned, null, null);
+  private FormatLifecyclePlugin sourcePlugin(PlannedPaimonProcess planned) {
+    return sourcePlugin(planned, null, null);
   }
 
-  private ProcessFactory sourceFactory(
+  private FormatLifecyclePlugin sourcePlugin(
       PlannedPaimonProcess planned, CountDownLatch commitBlocked, CountDownLatch releaseCommit) {
-    TableOptimizingPlanner planner = Mockito.mock(TableOptimizingPlanner.class);
-    Mockito.when(planner.isNecessary()).thenReturn(true);
-    Mockito.doReturn(planned.planResult).when(planner).plan();
-    ProcessFactory factory = Mockito.mock(ProcessFactory.class);
-    Mockito.when(factory.name()).thenReturn(PaimonProcessFactory.PLUGIN_NAME);
-    Mockito.when(factory.supportedFormats()).thenReturn(Collections.singleton(TableFormat.PAIMON));
-    Mockito.when(factory.isOptimizingEligible(planned.runtime))
-        .thenAnswer(
-            ignored -> PaimonOptimizingEligibility.isEligible(planned.runtime.getTableConfig()));
-    Mockito.when(
-            factory.createPlanner(
-                Mockito.eq(planned.runtime),
-                Mockito.any(),
-                Mockito.anyDouble(),
-                Mockito.anyLong(),
-                Mockito.any()))
-        .thenReturn(planner);
-    Mockito.when(
-            factory.createPlanner(
-                Mockito.eq(planned.runtime), Mockito.any(), Mockito.anyDouble(), Mockito.anyLong()))
-        .thenReturn(planner);
-    Mockito.when(
-            factory.createCommitter(
-                Mockito.any(),
-                Mockito.anyLong(),
-                Mockito.anyLong(),
-                Mockito.anyCollection(),
-                Mockito.anyMap(),
-                Mockito.anyMap()))
-        .thenAnswer(
-            ignored -> {
-              if (commitBlocked != null) {
-                commitBlocked.countDown();
-                await(releaseCommit);
-              }
-              return new TableOptimizingCommitter() {
-                @Override
-                public void commit() {
-                  commit(CommitMode.NORMAL);
-                }
-
-                @Override
-                public void commit(CommitMode mode) {
-                  throw new IllegalStateException("Test commit without PaimonFileStore");
-                }
-              };
-            });
-    return factory;
+    return Mockito.spy(
+        new StubbedPaimonPlugin(newPaimonPlugin(), planned, commitBlocked, releaseCommit));
   }
 
-  private ProcessFactoryRouter paimonFactoryRouter() {
-    PaimonProcessFactory factory = new PaimonProcessFactory();
-    factory.open(Collections.singletonMap(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true"));
-    return new ProcessFactoryRouter(Collections.singletonList(factory));
+  private static Map<String, String> paimonOptimizingProperties() {
+    Map<String, String> props = new HashMap<>();
+    props.put("optimizing.enabled", "true");
+    props.put("sync-table-meta.enabled", "false");
+    props.put("expire-snapshots.enabled", "false");
+    props.put("clean-orphans.enabled", "false");
+    return props;
   }
 
-  private OptimizingControlPlaneRuntime controlPlane(ProcessFactoryRouter router) {
-    return controlPlane(router, ignored -> OptimizingOwnership.OWNED);
+  private static PaimonFormatLifecyclePlugin newPaimonPlugin() {
+    PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
+    plugin.open(paimonOptimizingProperties());
+    return plugin;
+  }
+
+  private Map<TableFormat, FormatLifecyclePlugin> paimonPluginRegistry() {
+    return Collections.singletonMap(TableFormat.PAIMON, newPaimonPlugin());
   }
 
   private OptimizingControlPlaneRuntime controlPlane(
-      ProcessFactoryRouter router,
+      Map<TableFormat, FormatLifecyclePlugin> plugins) {
+    return controlPlane(plugins, ignored -> OptimizingOwnership.OWNED);
+  }
+
+  private OptimizingControlPlaneRuntime controlPlane(
+      Map<TableFormat, FormatLifecyclePlugin> plugins,
       Function<DefaultTableRuntime, OptimizingOwnership> ownershipGuard) {
     return new OptimizingControlPlaneRuntime(
         new Configurations(),
-        router,
-        r -> ownershipGuard.apply(r) == OptimizingOwnership.OWNED,
-        new TaskTimeoutReaper(60_000L, 60_000L));
+        plugins,
+        name -> null,
+        null,
+        null,
+        new TaskTimeoutReaper(60_000L, 60_000L),
+        ownershipGuard,
+        r -> ownershipGuard.apply(r) == OptimizingOwnership.OWNED);
   }
 
   private OptimizingGroupCoordinator group(OptimizingControlPlaneRuntime controlPlane) {
@@ -755,16 +746,186 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
     Assert.assertTrue("Timed out waiting for control-plane condition", condition.getAsBoolean());
   }
 
-  private static class GatedPaimonProcessFactory extends PaimonProcessFactory {
-    private static final List<CountDownLatch> ACTIVE_RELEASES = new ArrayList<>();
+  private static class StubbedPaimonPlugin implements FormatLifecyclePlugin {
+    private final PaimonFormatLifecyclePlugin delegate;
+    private final PlannedPaimonProcess planned;
     private final CountDownLatch commitBlocked;
     private final CountDownLatch releaseCommit;
 
-    private GatedPaimonProcessFactory(CountDownLatch commitBlocked, CountDownLatch releaseCommit) {
+    private StubbedPaimonPlugin(
+        PaimonFormatLifecyclePlugin delegate,
+        PlannedPaimonProcess planned,
+        CountDownLatch commitBlocked,
+        CountDownLatch releaseCommit) {
+      this.delegate = delegate;
+      this.planned = planned;
+      this.commitBlocked = commitBlocked;
+      this.releaseCommit = releaseCommit;
+    }
+
+    @Override
+    public String name() {
+      return delegate.name();
+    }
+
+    @Override
+    public void open(Map<String, String> properties) {
+      delegate.open(properties);
+    }
+
+    @Override
+    public void close() {
+      delegate.close();
+    }
+
+    @Override
+    public Set<TableFormat> supportedFormats() {
+      return delegate.supportedFormats();
+    }
+
+    @Override
+    public boolean isOptimizingEnabled(TableFormat format) {
+      return delegate.isOptimizingEnabled(format);
+    }
+
+    @Override
+    public boolean isOptimizingEligible(TableRuntime runtime) {
+      return delegate.isOptimizingEligible(runtime);
+    }
+
+    @Override
+    public Set<TableActionClass> supportedActionClasses(TableFormat format) {
+      return delegate.supportedActionClasses(format);
+    }
+
+    @Override
+    public List<String> supportedActionNames(TableFormat format, TableActionClass actionClass) {
+      return delegate.supportedActionNames(format, actionClass);
+    }
+
+    @Override
+    public List<StateKey<?>> requiredStates(TableFormat format) {
+      return delegate.requiredStates(format);
+    }
+
+    @Override
+    public Optional<Duration> initialDelay(TableFormat format, String actionName) {
+      return delegate.initialDelay(format, actionName);
+    }
+
+    @Override
+    public Optional<Duration> scheduleInterval(
+        TableFormat format, TableRuntime runtime, String actionName) {
+      return delegate.scheduleInterval(format, runtime, actionName);
+    }
+
+    @Override
+    public ActionConflictPolicy conflictPolicy(TableFormat format) {
+      return delegate.conflictPolicy(format);
+    }
+
+    @Override
+    public TableActionEvaluation evaluate(ActionEvalContext context) {
+      if (context.getActionClass() != TableActionClass.REWRITE_DATA) {
+        return TableActionEvaluation.notNecessary(context.getObservedVersion());
+      }
+      TableVersionStamp observed = TableVersionStamp.singleDomain(1L, 1L);
+      ActionDescriptor descriptor =
+          ActionDescriptor.builder(
+                  TableActionClass.REWRITE_DATA,
+                  TableActionClass.REWRITE_DATA.defaultActionName(),
+                  ActionUrgency.REWRITE)
+              .createdAtMillis(context.getEvaluateTimeMillis())
+              .build();
+      return TableActionEvaluation.necessary(descriptor, observed, observed);
+    }
+
+    @Override
+    public TableActionPlan plan(ActionPlanContext context) {
+      int retries = Math.max(0, planned.runtime.getOptimizingConfig().getMaxExecuteRetryCount());
+      return TableActionPlan.optimizerTasks(
+          context.getDescriptor(),
+          context.getExpectedPinnedVersion(),
+          planned.planResult.getProcessId(),
+          true,
+          planned.planResult.getTasks(),
+          planned.planResult.getFromSequence(),
+          planned.planResult.getToSequence(),
+          retries,
+          planned.planResult.getOptimizingType());
+    }
+
+    @Override
+    public Optional<String> recoveryCommitToken(List<StagedTaskDescriptor<?, ?, ?>> tasks) {
+      return delegate.recoveryCommitToken(tasks);
+    }
+
+    @Override
+    public Optional<String> extractCommitToken(TableActionPlan plan) {
+      return delegate.extractCommitToken(plan);
+    }
+
+    @Override
+    public Optional<TableOptimizingCommitter> createCommitter(ActionCommitContext context) {
+      if (commitBlocked != null) {
+        commitBlocked.countDown();
+        await(releaseCommit);
+      }
+      return Optional.of(
+          new TableOptimizingCommitter() {
+            @Override
+            public void commit() {
+              commit(CommitMode.NORMAL);
+            }
+
+            @Override
+            public void commit(CommitMode mode) {
+              throw new IllegalStateException("Test commit without PaimonFileStore");
+            }
+          });
+    }
+
+    @Override
+    public boolean supportsManagedCommitRecovery(TableFormat format) {
+      return delegate.supportsManagedCommitRecovery(format);
+    }
+
+    @Override
+    public CommitPublicationProbe publicationProbe(TableFormat format) {
+      return delegate.publicationProbe(format);
+    }
+
+    @Override
+    public boolean supportsRecoveryCommitReplay() {
+      return delegate.supportsRecoveryCommitReplay();
+    }
+
+    @Override
+    public boolean supportsReplanOnRecovery(Supplier<AmoroTable<?>> table, OptimizingType type) {
+      return delegate.supportsReplanOnRecovery(table, type);
+    }
+
+    @Override
+    public boolean supportsReplanOnRecovery(OptimizingType type) {
+      return delegate.supportsReplanOnRecovery(type);
+    }
+
+    @Override
+    public boolean supportsReadOnlyFullReconciliation() {
+      return delegate.supportsReadOnlyFullReconciliation();
+    }
+  }
+
+  private static class GatedPaimonPlugin implements FormatLifecyclePlugin {
+    private static final List<CountDownLatch> ACTIVE_RELEASES = new ArrayList<>();
+    private final PaimonFormatLifecyclePlugin delegate = newPaimonPlugin();
+    private final CountDownLatch commitBlocked;
+    private final CountDownLatch releaseCommit;
+
+    private GatedPaimonPlugin(CountDownLatch commitBlocked, CountDownLatch releaseCommit) {
       this.commitBlocked = commitBlocked;
       this.releaseCommit = releaseCommit;
       ACTIVE_RELEASES.add(releaseCommit);
-      open(Collections.singletonMap(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true"));
     }
 
     private static void releaseAll() {
@@ -773,26 +934,116 @@ public class TestPaimonIneligibleProcessRecovery extends AMSTableTestBase {
     }
 
     @Override
-    public TableOptimizingCommitter createCommitter(
-        AmoroTable<?> table,
-        long targetSnapshotId,
-        long targetChangeSnapshotId,
-        Collection<? extends StagedTaskDescriptor<?, ?, ?>> tasks,
-        Map<String, Long> fromSequence,
-        Map<String, Long> toSequence) {
+    public String name() {
+      return delegate.name();
+    }
+
+    @Override
+    public void open(Map<String, String> properties) {
+      delegate.open(properties);
+    }
+
+    @Override
+    public void close() {
+      delegate.close();
+    }
+
+    @Override
+    public Set<TableFormat> supportedFormats() {
+      return delegate.supportedFormats();
+    }
+
+    @Override
+    public boolean isOptimizingEnabled(TableFormat format) {
+      return delegate.isOptimizingEnabled(format);
+    }
+
+    @Override
+    public boolean isOptimizingEligible(TableRuntime runtime) {
+      return delegate.isOptimizingEligible(runtime);
+    }
+
+    @Override
+    public Set<TableActionClass> supportedActionClasses(TableFormat format) {
+      return delegate.supportedActionClasses(format);
+    }
+
+    @Override
+    public List<String> supportedActionNames(TableFormat format, TableActionClass actionClass) {
+      return delegate.supportedActionNames(format, actionClass);
+    }
+
+    @Override
+    public ActionConflictPolicy conflictPolicy(TableFormat format) {
+      return delegate.conflictPolicy(format);
+    }
+
+    @Override
+    public TableActionEvaluation evaluate(ActionEvalContext context) {
+      return delegate.evaluate(context);
+    }
+
+    @Override
+    public TableActionPlan plan(ActionPlanContext context) {
+      return delegate.plan(context);
+    }
+
+    @Override
+    public Optional<String> recoveryCommitToken(List<StagedTaskDescriptor<?, ?, ?>> tasks) {
+      return delegate.recoveryCommitToken(tasks);
+    }
+
+    @Override
+    public Optional<String> extractCommitToken(TableActionPlan plan) {
+      return delegate.extractCommitToken(plan);
+    }
+
+    @Override
+    public Optional<TableOptimizingCommitter> createCommitter(ActionCommitContext context) {
       commitBlocked.countDown();
       await(releaseCommit);
-      return new TableOptimizingCommitter() {
-        @Override
-        public void commit() {
-          commit(CommitMode.NORMAL);
-        }
+      return Optional.of(
+          new TableOptimizingCommitter() {
+            @Override
+            public void commit() {
+              commit(CommitMode.NORMAL);
+            }
 
-        @Override
-        public void commit(CommitMode mode) {
-          throw new IllegalStateException("Test commit gated without PaimonFileStore");
-        }
-      };
+            @Override
+            public void commit(CommitMode mode) {
+              throw new IllegalStateException("Test commit gated without PaimonFileStore");
+            }
+          });
+    }
+
+    @Override
+    public boolean supportsManagedCommitRecovery(TableFormat format) {
+      return delegate.supportsManagedCommitRecovery(format);
+    }
+
+    @Override
+    public CommitPublicationProbe publicationProbe(TableFormat format) {
+      return delegate.publicationProbe(format);
+    }
+
+    @Override
+    public boolean supportsRecoveryCommitReplay() {
+      return delegate.supportsRecoveryCommitReplay();
+    }
+
+    @Override
+    public boolean supportsReplanOnRecovery(Supplier<AmoroTable<?>> table, OptimizingType type) {
+      return delegate.supportsReplanOnRecovery(table, type);
+    }
+
+    @Override
+    public boolean supportsReplanOnRecovery(OptimizingType type) {
+      return delegate.supportsReplanOnRecovery(type);
+    }
+
+    @Override
+    public boolean supportsReadOnlyFullReconciliation() {
+      return delegate.supportsReadOnlyFullReconciliation();
     }
   }
 

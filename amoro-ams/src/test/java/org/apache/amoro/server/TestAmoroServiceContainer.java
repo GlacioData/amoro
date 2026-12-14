@@ -30,6 +30,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
@@ -37,30 +38,39 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import org.apache.amoro.config.Configurations;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.server.catalog.CatalogManager;
+import org.apache.amoro.server.controlplane.reconcile.UnifiedProcessCancelService;
+import org.apache.amoro.server.manager.FormatLifecyclePluginManager;
 import org.apache.amoro.server.persistence.PersistenceFailureReporter;
 import org.apache.amoro.server.persistence.PersistenceUnavailableDuringStartupException;
-import org.apache.amoro.server.process.ProcessService.ExecuteEngineManager;
-import org.apache.amoro.server.process.TableProcessFactoryManager;
+import org.apache.amoro.server.process.ExecuteEngineManager;
 import org.apache.amoro.server.resource.OptimizerManager;
 import org.apache.amoro.server.scheduler.inline.InlineTableExecutors;
+import org.apache.amoro.server.table.DefaultTableRuntimeFactory;
 import org.apache.amoro.server.table.DefaultTableService;
+import org.apache.amoro.server.table.RuntimeHandlerChain;
 import org.apache.amoro.server.table.TableManager;
 import org.apache.amoro.server.table.TableService;
 import org.apache.iceberg.common.DynFields;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 
 import java.sql.SQLException;
+import java.util.Collections;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class TestAmoroServiceContainer {
 
@@ -288,8 +298,8 @@ public class TestAmoroServiceContainer {
     doCallRealMethod().when(container).disposeOptimizingService();
 
     IllegalStateException failure = new IllegalStateException("Table service startup failed");
-    try (MockedConstruction<TableProcessFactoryManager> factories =
-            mockConstruction(TableProcessFactoryManager.class);
+    try (MockedConstruction<FormatLifecyclePluginManager> plugins =
+            mockConstruction(FormatLifecyclePluginManager.class);
         MockedConstruction<ExecuteEngineManager> engines =
             mockConstruction(ExecuteEngineManager.class);
         MockedStatic<InlineTableExecutors> executors = mockStatic(InlineTableExecutors.class);
@@ -307,8 +317,112 @@ public class TestAmoroServiceContainer {
       assertNull(container.getTableService());
       verifyNoInteractions(tableManager);
       verify(services.constructed().get(0)).dispose();
+      verify(plugins.constructed().get(0)).close();
+      verify(engines.constructed().get(0)).close();
     } finally {
       container.disposeOptimizingService();
+    }
+  }
+
+  @Test
+  public void testInitializeAndDisposeWiresPluginAndEngineManagersInOrder() throws Exception {
+    AmoroServiceContainer container = mockServiceContainer(FOLLOWER);
+    Configurations config = new Configurations();
+    TableManager tableManager = mock(TableManager.class);
+    TABLE_MANAGER_FIELD.bind(container).set(tableManager);
+    DynFields.builder()
+        .hiddenImpl(AmoroServiceContainer.class, "serviceConfig")
+        .build()
+        .bind(container)
+        .set(config);
+    DynFields.builder()
+        .hiddenImpl(AmoroServiceContainer.class, "catalogManager")
+        .build()
+        .bind(container)
+        .set(mock(CatalogManager.class));
+    DynFields.builder()
+        .hiddenImpl(AmoroServiceContainer.class, "optimizerManager")
+        .build()
+        .bind(container)
+        .set(mock(OptimizerManager.class));
+    doCallRealMethod().when(container).getTableService();
+    doCallRealMethod().when(container).initializeOptimizingService();
+    doCallRealMethod().when(container).initializeTableService(org.mockito.ArgumentMatchers.any());
+    doCallRealMethod().when(container).disposeOptimizingService();
+
+    FormatLifecyclePlugin enabledPlugin = mock(FormatLifecyclePlugin.class);
+    RuntimeHandlerChain optimizingHandler = mock(RuntimeHandlerChain.class);
+    AtomicReference<FormatLifecyclePluginManager> passedPluginManager = new AtomicReference<>();
+    AtomicReference<ExecuteEngineManager> passedEngineManager = new AtomicReference<>();
+    AtomicReference<UnifiedProcessCancelService> passedCancelService = new AtomicReference<>();
+    try (MockedConstruction<ExecuteEngineManager> engines =
+            mockConstruction(ExecuteEngineManager.class);
+        MockedConstruction<FormatLifecyclePluginManager> plugins =
+            mockConstruction(
+                FormatLifecyclePluginManager.class,
+                (manager, context) ->
+                    when(manager.listEnabledPlugins())
+                        .thenReturn(Collections.singletonList(enabledPlugin)));
+        MockedConstruction<DefaultTableRuntimeFactory> runtimeFactories =
+            mockConstruction(DefaultTableRuntimeFactory.class);
+        MockedStatic<InlineTableExecutors> executors = mockStatic(InlineTableExecutors.class);
+        MockedConstruction<DefaultTableService> services =
+            mockConstruction(DefaultTableService.class);
+        MockedConstruction<DefaultOptimizingService> optimizingServices =
+            mockConstruction(
+                DefaultOptimizingService.class,
+                (mock, context) -> {
+                  when(mock.getTableRuntimeHandler()).thenReturn(optimizingHandler);
+                  if (context.arguments().size() == 9) {
+                    passedPluginManager.set(
+                        (FormatLifecyclePluginManager) context.arguments().get(6));
+                    passedEngineManager.set((ExecuteEngineManager) context.arguments().get(7));
+                    passedCancelService.set(
+                        (UnifiedProcessCancelService) context.arguments().get(8));
+                  }
+                })) {
+      executors
+          .when(InlineTableExecutors::getInstance)
+          .thenReturn(mock(InlineTableExecutors.class));
+
+      container.initializeOptimizingService();
+
+      ExecuteEngineManager engineManager = engines.constructed().get(0);
+      FormatLifecyclePluginManager pluginManager = plugins.constructed().get(0);
+      DefaultTableRuntimeFactory runtimeFactory = runtimeFactories.constructed().get(0);
+      DefaultTableService tableService = services.constructed().get(0);
+      DefaultOptimizingService optimizingService = optimizingServices.constructed().get(0);
+
+      InOrder startupOrder = inOrder(engineManager, pluginManager, runtimeFactory, tableService);
+      startupOrder.verify(engineManager).initialize();
+      startupOrder.verify(pluginManager).initialize(config, engineManager);
+      startupOrder
+          .verify(runtimeFactory)
+          .initializeLifecyclePlugins(Collections.singletonList(enabledPlugin));
+      startupOrder.verify(tableService).initialize();
+      // Only DefaultOptimizingService's unified handler chain is attached (never ProcessService).
+      verify(tableService, times(1)).addHandlerChain(org.mockito.ArgumentMatchers.any());
+      verify(tableService).addHandlerChain(optimizingHandler);
+
+      UnifiedProcessCancelService sharedCancelService =
+          (UnifiedProcessCancelService)
+              DynFields.builder()
+                  .hiddenImpl(AmoroServiceContainer.class, "processCancelService")
+                  .build()
+                  .bind(container)
+                  .get();
+      assertSame(pluginManager, passedPluginManager.get());
+      assertSame(engineManager, passedEngineManager.get());
+      assertSame(sharedCancelService, passedCancelService.get());
+
+      container.disposeOptimizingService();
+
+      InOrder teardownOrder =
+          inOrder(tableService, optimizingService, pluginManager, engineManager);
+      teardownOrder.verify(tableService).dispose();
+      teardownOrder.verify(optimizingService).dispose();
+      teardownOrder.verify(pluginManager).close();
+      teardownOrder.verify(engineManager).close();
     }
   }
 

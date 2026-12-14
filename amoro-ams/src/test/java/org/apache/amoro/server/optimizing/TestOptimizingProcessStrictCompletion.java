@@ -24,8 +24,9 @@ import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.catalog.BasicCatalogTestHelper;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
 import org.apache.amoro.exception.RuntimeStateConflictException;
-import org.apache.amoro.formats.iceberg.process.IcebergProcessFactory;
+import org.apache.amoro.formats.iceberg.controlplane.IcebergFormatLifecyclePlugin;
 import org.apache.amoro.io.MixedDataTestHelpers;
 import org.apache.amoro.metrics.MetricKey;
 import org.apache.amoro.metrics.MetricRegistry;
@@ -49,7 +50,6 @@ import org.apache.amoro.server.persistence.TableRuntimeState;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
-import org.apache.amoro.server.process.ProcessFactoryRouter;
 import org.apache.amoro.server.process.TableProcessMeta;
 import org.apache.amoro.server.resource.OptimizerThread;
 import org.apache.amoro.server.table.AMSTableTestBase;
@@ -71,7 +71,9 @@ import org.junit.Test;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -191,6 +193,19 @@ public class TestOptimizingProcessStrictCompletion extends AMSTableTestBase {
           TableTransitions.persistedProcessId(
               persistency.lifecycleState(runtime.getTableIdentifier().getId())));
       Assert.assertNull(runtime.getOptimizingProcess());
+
+      // Restore ownership to processId and close cleanly so AMSTableTestBase teardown can dispose
+      // the table without deferring disposal into subsequent test methods.
+      persistency.takeOverLifecycleOwner(runtime.getTableIdentifier().getId(), processId);
+      DefaultTableRuntime cleanupRuntime = reloadRuntime(runtime);
+      controlPlane.attachAndRecover(cleanupRuntime, group);
+      if (cleanupRuntime.getOptimizingProcess() != null) {
+        cleanupRuntime.getOptimizingProcess().close(false);
+        await(
+            () ->
+                cleanupRuntime.getProcessId() == 0L
+                    && cleanupRuntime.getOptimizingStatus() == OptimizingStatus.IDLE);
+      }
     }
   }
 
@@ -299,6 +314,7 @@ public class TestOptimizingProcessStrictCompletion extends AMSTableTestBase {
     appendData(mixedTable.asUnkeyedTable(), 2);
     DefaultTableRuntime runtime = getDefaultTableRuntime(serverTableIdentifier().getId());
     optimizingService().controlPlane().detach(runtime);
+    runtime.bindManagedRefresh(() -> {});
     runtime.publishManagedProcess(null);
     ((DefaultTableRuntimeStore) runtime.store()).setRuntimeHandler(null);
     runtime.refresh(tableService().loadTable(serverTableIdentifier()));
@@ -331,11 +347,15 @@ public class TestOptimizingProcessStrictCompletion extends AMSTableTestBase {
   }
 
   private OptimizingControlPlaneRuntime controlPlane() {
+    IcebergFormatLifecyclePlugin iceberg = new IcebergFormatLifecyclePlugin();
+    iceberg.open(
+        Collections.singletonMap(IcebergFormatLifecyclePlugin.OPTIMIZING_ENABLED_KEY, "true"));
+    Map<TableFormat, FormatLifecyclePlugin> plugins = new HashMap<>();
+    for (TableFormat format : iceberg.supportedFormats()) {
+      plugins.put(format, iceberg);
+    }
     return new OptimizingControlPlaneRuntime(
-        new Configurations(),
-        new ProcessFactoryRouter(Collections.singletonList(new IcebergProcessFactory())),
-        ignored -> true,
-        new TaskTimeoutReaper(60_000L, 60_000L));
+        new Configurations(), plugins, ignored -> true, new TaskTimeoutReaper(60_000L, 60_000L));
   }
 
   private OptimizingGroupCoordinator group(

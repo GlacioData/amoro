@@ -335,18 +335,14 @@ public final class TableLifecycleController implements Controller {
           }
           return Either.right(completedResult);
         }
-        if (completedResult.nextDelayNanos() > 0L
-            && checkpoint != null
-            && checkpoint.phase == ControlPhase.IDLE
-            && (hasUnsettledEvaluationRequest()
-                || (group != null && group.hasPlanningGrant(envelope, checkpoint.processId)))) {
+        if (shouldResumeAfterAsyncStep(completedResult)) {
           return Either.right(ReconcileResult.of(TransitionResult.UNCOMPLETED));
         }
         return Either.right(completedResult);
       }
 
       ControlPhase phase = envelope.getPhase();
-      Executor executor = transitions.stageExecutor(phase);
+      Executor executor = transitions.stageExecutor(this, phase);
       if (mailboxThread && checkpoint == null) {
         Executor recoveryExecutor = resolveRecoveryOffloadExecutor();
         if (recoveryExecutor != null) {
@@ -398,6 +394,29 @@ public final class TableLifecycleController implements Controller {
       mailboxVerifiedOwnership = null;
       invoking.set(false);
     }
+  }
+
+  // A poll, task completion or cancellation may share the async step's mailbox wakeup.
+  private boolean shouldResumeAfterAsyncStep(ReconcileResult result) {
+    if (checkpoint == null) {
+      return false;
+    }
+    if (retiring && result.nextDelayNanos() != 0L && !isIdleAndSettled()) {
+      return true;
+    }
+    if (checkpoint.phase == ControlPhase.IDLE && result.nextDelayNanos() > 0L) {
+      return hasUnsettledEvaluationRequest()
+          || (group != null && group.hasPlanningGrantForCheckpoint(envelope, checkpoint.processId));
+    }
+    if (checkpoint.phase == ControlPhase.EXECUTING
+        && result.nextDelayNanos() < 0L
+        && group != null) {
+      ManagedOptimizingProcess process = group.process(checkpoint.processId);
+      return envelope.getPhase() != checkpoint.phase
+          || cancelRequested(checkpoint.processId)
+          || (process != null && process.isCancelRequested());
+    }
+    return false;
   }
 
   @Nullable

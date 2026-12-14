@@ -1457,7 +1457,9 @@ class TestUnifiedThreeChannelTransitions {
       h.await(
           () ->
               h.derby.process(pidNew) != null
-                  && h.derby.process(pidNew).getStatus() == ProcessStatus.SUCCESS);
+                  && h.derby.process(pidNew).getStatus() == ProcessStatus.SUCCESS
+                  && h.controller.envelope.getActiveProcessId() == 0L
+                  && h.lanes.loadOrGetActiveLanes(h.id.getId()).isEmpty());
       h.assertReleased();
     }
   }
@@ -2020,6 +2022,7 @@ class TestUnifiedThreeChannelTransitions {
 
       when(plugin.conflictPolicy(TableFormat.ICEBERG)).thenCallRealMethod();
       when(plugin.publicationProbe(TableFormat.ICEBERG)).thenCallRealMethod();
+      when(plugin.isActionEnabled(any(), any())).thenCallRealMethod();
       when(plugin.supportedActionNames(any(), any())).thenReturn(Collections.emptyList());
       when(plugin.evaluateAll(any())).thenReturn(Collections.emptyList());
 

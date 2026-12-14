@@ -33,9 +33,9 @@ import org.apache.amoro.TableRuntime;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
 import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.metrics.MetricRegistry;
 import org.apache.amoro.optimizing.OptimizingType;
-import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.server.DefaultOptimizingService;
@@ -52,7 +52,9 @@ import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
 import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
 import org.apache.amoro.server.controlplane.persistence.VersionPinStore;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler;
+import org.apache.amoro.server.manager.FormatLifecyclePluginManager;
 import org.apache.amoro.server.manager.MetricManager;
+import org.apache.amoro.server.manager.PluginConfiguration;
 import org.apache.amoro.server.persistence.PersistenceFailureReporter;
 import org.apache.amoro.server.persistence.PersistenceUnavailableDuringStartupException;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
@@ -186,13 +188,14 @@ class TestOptimizingStartupDatabaseFailure {
   void catalogTimeoutRemainsPerTableRecoveryFailure() throws Exception {
     DefaultTableRuntime first = realRuntimeWithRunningProcess("catalog_timeout_1", 1001L);
     DefaultTableRuntime second = realRuntimeWithRunningProcess("catalog_timeout_2", 1002L);
-    ProcessFactory timeoutFactory = mock(ProcessFactory.class);
-    when(timeoutFactory.supportedFormats()).thenReturn(Collections.singleton(TableFormat.PAIMON));
-    when(timeoutFactory.isOptimizingEligible(any())).thenReturn(true);
-
     TableService tableService = mock(TableService.class);
     when(tableService.isCurrentRuntime(any())).thenReturn(true);
     FormatLifecyclePlugin plugin = mock(FormatLifecyclePlugin.class);
+    when(plugin.name()).thenReturn("paimon");
+    when(plugin.supportedFormats()).thenReturn(Collections.singleton(TableFormat.PAIMON));
+    when(plugin.supportedActionClasses(TableFormat.PAIMON))
+        .thenReturn(Collections.singleton(TableActionClass.REWRITE_DATA));
+    when(plugin.isOptimizingEnabled(TableFormat.PAIMON)).thenReturn(true);
     when(plugin.isOptimizingEligible(any())).thenReturn(true);
     try (PersistenceFailureReporter.StartupScope scope =
         PersistenceFailureReporter.startupScope()) {
@@ -228,7 +231,7 @@ class TestOptimizingStartupDatabaseFailure {
       scope.check();
 
       DefaultOptimizingService service =
-          newService(tableService, Collections.singletonList(timeoutFactory));
+          newService(tableService, Collections.singletonList(plugin));
       try {
         service.getTableRuntimeHandler().initialize(Arrays.asList(second));
         scope.check();
@@ -314,7 +317,17 @@ class TestOptimizingStartupDatabaseFailure {
   }
 
   private DefaultOptimizingService newService(
-      TableService tableService, List<ProcessFactory> factories) {
+      TableService tableService, List<FormatLifecyclePlugin> plugins) {
+    FormatLifecyclePluginManager pluginManager = null;
+    if (plugins != null && !plugins.isEmpty()) {
+      List<PluginConfiguration> configs = new ArrayList<>();
+      for (int i = 0; i < plugins.size(); i++) {
+        configs.add(
+            new PluginConfiguration(plugins.get(i).name(), true, i, Collections.emptyMap()));
+      }
+      pluginManager = new FormatLifecyclePluginManager(plugins, configs);
+      pluginManager.initialize(new Configurations(), Collections.emptyList());
+    }
     return new DefaultOptimizingService(
         new Configurations(),
         mock(CatalogManager.class),
@@ -322,7 +335,9 @@ class TestOptimizingStartupDatabaseFailure {
         tableService,
         null,
         null,
-        factories);
+        pluginManager,
+        null,
+        null);
   }
 
   private DefaultTableRuntime runtime(long id, OptimizingStatus status, String groupName) {

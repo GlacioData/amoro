@@ -21,29 +21,47 @@ package org.apache.amoro.formats.paimon.controlplane;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
-import org.apache.amoro.Action;
 import org.apache.amoro.AmoroTable;
-import org.apache.amoro.PaimonActions;
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
+import org.apache.amoro.TableSnapshot;
 import org.apache.amoro.config.OptimizingConfig;
 import org.apache.amoro.config.TableConfiguration;
 import org.apache.amoro.controlplane.spi.ActionCommitContext;
 import org.apache.amoro.controlplane.spi.ActionConflictPolicy;
+import org.apache.amoro.controlplane.spi.ActionDescriptor;
 import org.apache.amoro.controlplane.spi.ActionEvalContext;
 import org.apache.amoro.controlplane.spi.ActionPlanContext;
+import org.apache.amoro.controlplane.spi.ActionUrgency;
+import org.apache.amoro.controlplane.spi.CleanupTimestampField;
 import org.apache.amoro.controlplane.spi.CommitPublicationProbe;
 import org.apache.amoro.controlplane.spi.CommitPublicationProbe.ProbeOutcome;
 import org.apache.amoro.controlplane.spi.CommitReceipt;
 import org.apache.amoro.controlplane.spi.ExecutionMode;
+import org.apache.amoro.controlplane.spi.ExecutionRequirement;
+import org.apache.amoro.controlplane.spi.ExternalAsyncJobSpec;
 import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.controlplane.spi.LocalActionExecutionContext;
+import org.apache.amoro.controlplane.spi.LocalActionTask;
+import org.apache.amoro.controlplane.spi.LocalMaintenanceSpec;
+import org.apache.amoro.controlplane.spi.PinExclusionCapability;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.TableActionEvaluation;
 import org.apache.amoro.controlplane.spi.TableActionPlan;
@@ -52,27 +70,31 @@ import org.apache.amoro.controlplane.spi.TaskRecoveryCodec;
 import org.apache.amoro.controlplane.spi.TaskRecoveryCodecProvider;
 import org.apache.amoro.controlplane.spi.VersionPin;
 import org.apache.amoro.exception.OptimizingCommitException;
+import org.apache.amoro.exception.RuntimeStateConflictException;
 import org.apache.amoro.formats.paimon.PaimonCatalogFactory;
 import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.PaimonTableCreationTime;
 import org.apache.amoro.formats.paimon.controlplane.PaimonCommitPublicationProbe.PaimonCommitIdentity;
 import org.apache.amoro.formats.paimon.controlplane.PaimonVersionPinGuard.RetentionFloor;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutorFactory;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionInput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionOutput;
+import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionTask;
 import org.apache.amoro.formats.paimon.optimizing.PaimonOptimizingEligibility;
 import org.apache.amoro.formats.paimon.optimizing.plan.PaimonOptimizingPlanner;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonBucketCompactionUnit;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionExecutorFactory;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionInput;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionOutput;
-import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
+import org.apache.amoro.maintainer.ExternalTableMetadataSnapshot;
+import org.apache.amoro.optimizing.OptimizationContext;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
+import org.apache.amoro.process.HttpRemoteSparkStandAloneSubmit;
 import org.apache.amoro.process.ProcessFactory;
-import org.apache.amoro.process.RecoverProcessFailedException;
-import org.apache.amoro.process.TableProcess;
-import org.apache.amoro.process.TableProcessStore;
+import org.apache.amoro.table.TableCleanupState;
 import org.apache.amoro.table.TableIdentifier;
+import org.apache.amoro.utils.JacksonUtil;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hive.conf.HiveConf;
 import org.apache.paimon.CoreOptions;
@@ -123,6 +145,8 @@ import org.apache.paimon.utils.SnapshotManager;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -133,22 +157,24 @@ import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.ObjectStreamClass;
 import java.nio.file.Path;
+import java.sql.Timestamp;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.ServiceLoader;
-import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
-/** Unit and integration tests for thin Paimon control-plane SPI adapters ({@code PR-06}). */
+/** Unit and integration tests for Paimon control-plane adapters and lifecycle actions. */
 @DisplayName("Paimon Control-Plane Adapters")
 public class TestPaimonControlPlaneAdapters {
 
@@ -470,27 +496,664 @@ public class TestPaimonControlPlaneAdapters {
   }
 
   @Test
-  @DisplayName(
-      "PaimonFormatLifecyclePlugin honors ServiceLoader discovery, kill-switch, delegation, and maintenance composition")
-  void testPaimonFormatLifecyclePluginDelegationAndKillSwitch(@TempDir Path warehouse)
-      throws Exception {
-    boolean foundViaSpi = false;
-    for (FormatLifecyclePlugin plugin : ServiceLoader.load(FormatLifecyclePlugin.class)) {
-      if (plugin instanceof PaimonFormatLifecyclePlugin) {
-        foundViaSpi = true;
+  void unifiedPropertiesAreValidatedWithoutChangingTheOpenPlugin() {
+    boolean discovered = false;
+    for (FormatLifecyclePlugin candidate : ServiceLoader.load(FormatLifecyclePlugin.class)) {
+      if (candidate instanceof PaimonFormatLifecyclePlugin) {
+        discovered = true;
       }
     }
-    assertTrue(foundViaSpi, "ServiceLoader must discover PaimonFormatLifecyclePlugin");
+    assertTrue(discovered);
+    PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
+    ProcessFactory unused = mock(ProcessFactory.class);
+    assertSame(plugin, plugin.bindProcessFactory(unused));
+    plugin.open(Collections.emptyMap());
+    TableRuntime runtime = maintenanceRuntime(Collections.emptyMap(), new TableCleanupState());
+    assertEquals("paimon", plugin.name());
+    assertEquals(Collections.singleton(TableFormat.PAIMON), plugin.supportedFormats());
+    assertTrue(plugin.requiredStates(TableFormat.PAIMON).isEmpty());
+    assertTrue(plugin.isOptimizingEnabled(TableFormat.PAIMON));
+    assertFalse(plugin.isOptimizingEnabled(TableFormat.ICEBERG));
+    assertEquals(
+        EnumSet.of(
+            TableActionClass.REWRITE_DATA,
+            TableActionClass.SYNC_METADATA,
+            TableActionClass.EXPIRE_VERSIONS,
+            TableActionClass.RECLAIM_STORAGE),
+        plugin.supportedActionClasses(TableFormat.PAIMON));
+    assertTrue(plugin.supportedActionClasses(TableFormat.ICEBERG).isEmpty());
+    assertEquals(
+        Collections.singletonList("sync-table-meta"),
+        plugin.supportedActionNames(TableFormat.PAIMON, TableActionClass.SYNC_METADATA));
+    assertEquals(
+        Collections.singletonList("expire-snapshots"),
+        plugin.supportedActionNames(TableFormat.PAIMON, TableActionClass.EXPIRE_VERSIONS));
+    assertEquals(
+        Collections.singletonList("clean-orphans"),
+        plugin.supportedActionNames(TableFormat.PAIMON, TableActionClass.RECLAIM_STORAGE));
+    assertEquals(
+        Optional.of(Duration.ofHours(48)),
+        plugin.scheduleInterval(TableFormat.PAIMON, runtime, "sync-table-meta"));
+    assertEquals(
+        Optional.of(Duration.ofHours(24)),
+        plugin.scheduleInterval(TableFormat.PAIMON, runtime, "expire-snapshots"));
+    assertEquals(
+        Optional.of(Duration.ofHours(24)),
+        plugin.scheduleInterval(TableFormat.PAIMON, null, "expire-snapshots"));
+    assertEquals(
+        Optional.of(Duration.ofHours(48)),
+        plugin.scheduleInterval(TableFormat.PAIMON, runtime, "clean-orphans"));
+    assertEquals(Optional.empty(), plugin.initialDelay(TableFormat.PAIMON, "sync-table-meta"));
+    plugin.validateProperties(Collections.singletonMap("optimizing.enabled", "false"));
+    assertTrue(plugin.isOptimizingEnabled(TableFormat.PAIMON));
+    String[][] invalid = {
+      {"unknown", "true"},
+      {"optimizing.enabled", "yes"},
+      {"clean-orphans.enabled", "1"},
+      {"sync-table-meta.enabled", ""},
+      {"expire-snapshots.enabled", "invalid"},
+      {"sync-table-meta.initial-delay", "-1s"},
+      {"sync-table-meta.initial-delay", "bad"},
+      {"sync-table-meta.initial-delay", "9223372036854775807ms"},
+      {"sync-table-meta.trigger-parallelism", "2147483648"},
+      {"sync-table-meta.interval", "0s"},
+      {"sync-table-meta.interval", "-1s"},
+      {"sync-table-meta.trigger-parallelism", "0"},
+      {"sync-table-meta.trigger-parallelism", "1.5"},
+      {"expire-snapshots.interval", "0"},
+      {"expire-snapshots.interval", "42xx"},
+      {"clean-orphans.interval", "0s"},
+      {"clean-orphans.static-table-threshold", "0d"},
+      {"clean-orphans.static-table-threshold", "-2d"},
+      {"clean-orphans.engine", " "},
+      {"expire-snapshots.engine", "\t"},
+      {"spark-version", ""},
+      {"spark-version", "3.5.4"},
+      {"spark-version", "abc"},
+      {"spark-version", "0"}
+    };
+    for (String[] pair : invalid) {
+      Map<String, String> properties = Collections.singletonMap(pair[0], pair[1]);
+      assertThrows(
+          IllegalArgumentException.class, () -> plugin.validateProperties(properties), pair[0]);
+      assertThrows(IllegalArgumentException.class, () -> plugin.open(properties), pair[0]);
+    }
+    assertTrue(plugin.isOptimizingEnabled(TableFormat.PAIMON));
+    Map<String, String> disabled = new HashMap<>();
+    disabled.put("sync-table-meta.enabled", "false");
+    disabled.put("expire-snapshots.enabled", "false");
+    disabled.put("clean-orphans.enabled", "false");
+    clearInvocations(runtime);
+    plugin.open(disabled);
+    assertEquals(
+        Collections.singleton(TableActionClass.REWRITE_DATA),
+        plugin.supportedActionClasses(TableFormat.PAIMON));
+    for (TableActionClass action :
+        Arrays.asList(
+            TableActionClass.SYNC_METADATA,
+            TableActionClass.EXPIRE_VERSIONS,
+            TableActionClass.RECLAIM_STORAGE)) {
+      assertFalse(plugin.evaluate(evaluation(runtime, action, Long.MAX_VALUE)).isNecessary());
+      assertTrue(plugin.supportedActionNames(TableFormat.PAIMON, action).isEmpty());
+    }
+    assertEquals(
+        Optional.empty(), plugin.scheduleInterval(TableFormat.PAIMON, runtime, "expire-snapshots"));
+    verify(runtime, never()).getTableConfig();
+    verifyNoInteractions(unused);
+  }
 
-    PaimonFormatLifecyclePlugin defaultPlugin = new PaimonFormatLifecyclePlugin();
-    defaultPlugin.open(Collections.emptyMap());
-    assertEquals(PaimonProcessFactory.PLUGIN_NAME, defaultPlugin.name());
-    assertTrue(defaultPlugin.supportedFormats().isEmpty());
-    defaultPlugin.close();
+  @Test
+  void metadataStartupDistinguishesMissingDelayFromExplicitZero() {
+    PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
+    TableRuntime runtime = maintenanceRuntime(Collections.emptyMap(), new TableCleanupState());
+    long before = System.currentTimeMillis();
+    plugin.open(Collections.singletonMap("sync-table-meta.initial-delay", ""));
+    assertEquals(Optional.empty(), plugin.initialDelay(TableFormat.PAIMON, "sync-table-meta"));
+    TableActionEvaluation waiting =
+        plugin.evaluate(evaluation(runtime, TableActionClass.SYNC_METADATA, before));
+    assertFalse(waiting.isNecessary());
+    assertTrue(waiting.getNextCheckDelayMillis() >= Duration.ofHours(48).toMillis() + 10_000L);
+    long due = before + waiting.getNextCheckDelayMillis();
+    TableActionEvaluation ready =
+        plugin.evaluate(evaluation(runtime, TableActionClass.SYNC_METADATA, due));
+    assertEquals(
+        ExecutionRequirement.localMaintenance(2, PinExclusionCapability.NONE),
+        ready.getExecutionRequirement());
 
-    PaimonFormatLifecyclePlugin plugin =
-        new PaimonFormatLifecyclePlugin(new PaimonProcessFactory());
-    assertEquals(PaimonProcessFactory.PLUGIN_NAME, plugin.name());
+    Map<String, String> properties = new HashMap<>();
+    properties.put("sync-table-meta.initial-delay", "0s");
+    properties.put("sync-table-meta.trigger-parallelism", "5");
+    properties.put("sync-table-meta.interval", "15min");
+    properties.put("optimizing.enabled", "false");
+    before = System.currentTimeMillis();
+    plugin.open(properties);
+    long after = System.currentTimeMillis();
+    assertEquals(
+        Optional.of(Duration.ZERO), plugin.initialDelay(TableFormat.PAIMON, "sync-table-meta"));
+    assertEquals(
+        Optional.of(Duration.ofMinutes(15)),
+        plugin.scheduleInterval(TableFormat.PAIMON, runtime, "sync-table-meta"));
+    assertFalse(
+        plugin
+            .evaluate(evaluation(runtime, TableActionClass.SYNC_METADATA, before + 9999))
+            .isNecessary());
+    TableActionEvaluation enabled =
+        plugin.evaluate(evaluation(runtime, TableActionClass.SYNC_METADATA, after + 10_000));
+    assertEquals(
+        ExecutionRequirement.localMaintenance(5, PinExclusionCapability.NONE),
+        enabled.getExecutionRequirement());
+    assertTrue(plugin.plan(planning(runtime, ready, due)).isReplanRequired());
+    verify(runtime, never()).getTableConfig();
+    verify(runtime, never()).loadTable();
+  }
+
+  @Test
+  void metadataSyncFencesCreationBeforePublishingAndPropagatesEpochConflict(@TempDir Path warehouse)
+      throws Exception {
+    PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
+    plugin.open(Collections.singletonMap("sync-table-meta.initial-delay", "0s"));
+    TableRuntime runtime = maintenanceRuntime(Collections.emptyMap(), new TableCleanupState());
+    long due = System.currentTimeMillis() + 10_000L;
+    TableActionEvaluation evaluated =
+        plugin.evaluate(evaluation(runtime, TableActionClass.SYNC_METADATA, due));
+    assertEquals(
+        ExecutionMode.LOCAL_AMS_MAINTENANCE,
+        plugin
+            .plan(planning(runtime, evaluated, due).toBuilder().admittedRequirement(null).build())
+            .getMode());
+    TableActionPlan plan = plugin.plan(planning(runtime, evaluated, due));
+    assertEquals(ExecutionMode.LOCAL_AMS_MAINTENANCE, plan.getMode());
+    assertEquals(CleanupTimestampField.NONE, plan.getLocalMaintenanceSpec().getTimestampField());
+    LocalActionTask task = plan.getLocalMaintenanceSpec().getCustomTask();
+    PaimonTable table = createPrimaryKeyTable(warehouse, "sync_test");
+    commitBatchAppend(table.originalTable(), 1, "alpha");
+    LocalActionExecutionContext context = mock(LocalActionExecutionContext.class);
+    ServerTableIdentifier trusted =
+        ServerTableIdentifier.of(23L, "cat", "db1", "sync_test", TableFormat.PAIMON);
+    when(context.getTableIdentifier()).thenReturn(trusted);
+    doReturn(table).when(context).loadTable();
+    RuntimeStateConflictException conflict =
+        new RuntimeStateConflictException(23L, "paimon_table_creation_time");
+    doThrow(conflict)
+        .doThrow(new IllegalStateException("wrapped fence", conflict))
+        .doThrow(new CancellationException())
+        .doThrow(new IllegalStateException("storage unavailable"))
+        .doNothing()
+        .when(context)
+        .updateFormatStateFenced(eq(PaimonTableCreationTime.KEY), any());
+    assertSame(
+        conflict, assertThrows(RuntimeStateConflictException.class, () -> task.execute(context)));
+    assertSame(
+        conflict, assertThrows(RuntimeStateConflictException.class, () -> task.execute(context)));
+    assertThrows(CancellationException.class, () -> task.execute(context));
+    verify(context, never()).syncExternalTableMetadata(any());
+    assertTrue(task.execute(context).isEmpty());
+    ArgumentCaptor<ExternalTableMetadataSnapshot> metadata =
+        ArgumentCaptor.forClass(ExternalTableMetadataSnapshot.class);
+    verify(context).syncExternalTableMetadata(metadata.capture());
+    ExternalTableMetadataSnapshot snapshot = metadata.getValue();
+    assertSame(trusted, snapshot.getTableIdentifier());
+    assertEquals("id", snapshot.getPrimaryKey());
+    assertEquals(Integer.valueOf(1), snapshot.getNumBuckets());
+    assertEquals("1", snapshot.getSnapshotId());
+    assertTrue(snapshot.getSchemaJson().contains("name"));
+    assertNotNull(snapshot.getBaseLocation());
+    assertNotNull(snapshot.getTableLocation());
+    clearInvocations(context);
+    InOrder order = inOrder(context);
+    task.execute(context);
+    order.verify(context).updateFormatStateFenced(eq(PaimonTableCreationTime.KEY), any());
+    order.verify(context).syncExternalTableMetadata(any());
+  }
+
+  @Test
+  void expirationAppliesEligibilityThenEffectiveIntervalThenStrictSnapshotCount() {
+    PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
+    Map<String, String> config = new HashMap<>();
+    config.put("optimizing.enabled", "false");
+    config.put("expire-snapshots.interval", "4h");
+    plugin.open(config);
+    long now = Duration.ofDays(10).toMillis();
+    Map<String, String> properties = eligibleProperties();
+    TableCleanupState cleanup =
+        new TableCleanupState().setLastSnapshotsExpiringTime(now - Duration.ofHours(2).toMillis());
+    TableRuntime runtime = maintenanceRuntime(properties, cleanup);
+    ActionEvalContext context = evaluation(runtime, TableActionClass.EXPIRE_VERSIONS, now);
+    properties.put("snapshot.time-retained", "2 h");
+    properties.put("write-only", "false");
+    assertFalse(plugin.evaluate(context).isNecessary());
+    properties.put("write-only", "true");
+    properties.put("self-optimizing.enabled", "false");
+    assertFalse(plugin.evaluate(context).isNecessary());
+    verify(runtime, never()).getState(TableCleanupState.KEY);
+    properties.put("self-optimizing.enabled", "true");
+    properties.put("snapshot.time-retained", "1h");
+    assertEquals(
+        Optional.of(Duration.ofHours(4)),
+        plugin.scheduleInterval(TableFormat.PAIMON, runtime, "expire-snapshots"));
+    properties.put("snapshot.time-retained", "9223372036854776s");
+    assertEquals(
+        Optional.of(Duration.ofHours(4)),
+        plugin.scheduleInterval(TableFormat.PAIMON, runtime, "expire-snapshots"));
+    assertFalse(plugin.evaluate(context).isNecessary());
+    properties.put("snapshot.time-retained", "2 h");
+    assertEquals(
+        Optional.of(Duration.ofHours(2)),
+        plugin.scheduleInterval(TableFormat.PAIMON, runtime, "expire-snapshots"));
+    assertEquals(
+        1L,
+        plugin
+            .evaluate(context.toBuilder().evaluateTimeMillis(now - 1).build())
+            .getNextCheckDelayMillis());
+    VersionPin pin = VersionPin.of(1L, TableActionClass.REWRITE_DATA, 1L, 1000L, 1000L);
+    assertTrue(
+        plugin
+            .evaluate(context.toBuilder().activePins(Collections.singletonList(pin)).build())
+            .isRetryable());
+    verify(runtime, never()).loadTable();
+    PaimonTable table = mock(PaimonTable.class);
+    doReturn(table).when(runtime).loadTable();
+    when(table.snapshotCount()).thenReturn(10L, 11L, 12L, 13L);
+    properties.put("snapshot.num-retained.max", "5");
+    assertFalse(plugin.evaluate(context).isNecessary());
+    assertTrue(plugin.evaluate(context).isNecessary());
+    properties.put("snapshot.num-retained.max", "12");
+    assertFalse(plugin.evaluate(context).isNecessary());
+    TableActionEvaluation evaluation = plugin.evaluate(context);
+    assertEquals(
+        ExecutionRequirement.externalAsyncEngine("sl-spark-http", PinExclusionCapability.NONE),
+        evaluation.getExecutionRequirement());
+    assertFalse(evaluation.hasVersionPin());
+    HttpRemoteSparkStandAloneSubmit engine = new HttpRemoteSparkStandAloneSubmit();
+    plugin.availableExecuteEngines(Collections.singletonList(engine));
+    ActionPlanContext planning = planning(runtime, evaluation, now + 500L);
+    assertEquals(
+        "sljdp", plugin.plan(planning).getExternalJobSpec().getParameters().get("curUser"));
+    engine.open(Collections.singletonMap("execute.user", "paimon-user"));
+    plugin.availableExecuteEngines(Collections.singletonList(engine));
+    assertTrue(
+        plugin
+            .plan(
+                planning
+                    .toBuilder()
+                    .admittedRequirement(ExecutionRequirement.externalAsyncEngine("other"))
+                    .build())
+            .isReplanRequired());
+    assertEquals(
+        ExecutionMode.EXTERNAL_ASYNC_ENGINE,
+        plugin.plan(planning.toBuilder().admittedRequirement(null).build()).getMode());
+    TableActionPlan plan = plugin.plan(planning);
+    assertEquals(ExecutionMode.EXTERNAL_ASYNC_ENGINE, plan.getMode());
+    ExternalAsyncJobSpec spec = plan.getExternalJobSpec();
+    assertEquals("sl-spark-http", spec.getExecutionEngine());
+    assertEquals(
+        CleanupTimestampField.LAST_SNAPSHOTS_EXPIRING_TIME, spec.getCleanupTimestampField());
+    assertNull(spec.getCleanupTimestampOverrideMillis());
+    assertNull(spec.getPreparedProcess());
+    Map<String, String> frozen = spec.getParameters();
+    String olderThan = new Timestamp(now + 500L - Duration.ofHours(2).toMillis()).toString();
+    assertEquals(olderThan, frozen.get("older_than"));
+    assertEquals(
+        "CALL sys.expire_snapshots(table => 'db.orders', retain_max => 12, older_than => '"
+            + olderThan
+            + "', options => 'snapshot.expire.limit=500,snapshot.expire.execution-mode=async,"
+            + "snapshot.ignore-empty-commit=true,snapshot.clean-empty-directories=true')",
+        frozen.get("hql"));
+    assertEquals("paimon-user", frozen.get("curUser"));
+    assertEquals("354", frozen.get("sparkVersion"));
+    assertEquals(
+        "{\"sparkVersion\":\"354\",\"spark.custom.paimon.version\":\"1.3\"}", frozen.get("conf"));
+    properties.put("snapshot.time-retained", "3h");
+    assertEquals(olderThan, frozen.get("older_than"));
+    assertTrue(frozen.get("hql").contains(olderThan));
+    assertThrows(UnsupportedOperationException.class, () -> frozen.put("hql", "changed"));
+    assertEquals(
+        spec, JacksonUtil.parseObject(JacksonUtil.toJSONString(spec), ExternalAsyncJobSpec.class));
+    engine.close();
+  }
+
+  @Test
+  void expirationValidatesOptionsAndEscapesTableLiteralBeforePublication() {
+    PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
+    Map<String, String> config = new HashMap<>();
+    config.put("expire-snapshots.engine", "custom-engine");
+    config.put("spark-version", "355");
+    plugin.open(config);
+    Map<String, String> properties = eligibleProperties();
+    properties.put("snapshot.expire.limit", "123");
+    properties.put("snapshot.expire.execution-mode", "sync");
+    properties.put("snapshot.ignore-empty-commit", "false");
+    properties.put("snapshot.clean-empty-directories", "false");
+    TableRuntime runtime = maintenanceRuntime(properties, new TableCleanupState());
+    when(runtime.getTableIdentifier())
+        .thenReturn(ServerTableIdentifier.of(23L, "cat", "d'b", "t\\x", TableFormat.PAIMON));
+    PaimonTable table = mock(PaimonTable.class);
+    when(table.snapshotCount()).thenReturn(15L);
+    long now = Duration.ofDays(10).toMillis();
+    TableActionEvaluation evaluation =
+        plugin.evaluate(
+            evaluation(runtime, TableActionClass.EXPIRE_VERSIONS, now)
+                .toBuilder()
+                .table(table)
+                .build());
+    ActionPlanContext planning = planning(runtime, evaluation, now);
+    ExternalAsyncJobSpec job = plugin.plan(planning).getExternalJobSpec();
+    assertEquals("custom-engine", job.getExecutionEngine());
+    assertEquals("355", job.getParameters().get("sparkVersion"));
+    String sql = job.getParameters().get("hql");
+    assertTrue(sql.contains("table => 'd\\'b.t\\\\x'"));
+    assertTrue(
+        sql.contains(
+            "snapshot.expire.limit=123,snapshot.expire.execution-mode=sync,"
+                + "snapshot.ignore-empty-commit=false,snapshot.clean-empty-directories=false"));
+    HttpRemoteSparkStandAloneSubmit.validateSparkSql(sql);
+    for (String key :
+        Arrays.asList(
+            "snapshot.expire.limit",
+            "snapshot.expire.execution-mode",
+            "snapshot.ignore-empty-commit",
+            "snapshot.clean-empty-directories",
+            "snapshot.num-retained.max",
+            "snapshot.time-retained")) {
+      String original = properties.put(key, "1,untrusted=2");
+      assertThrows(IllegalArgumentException.class, () -> plugin.plan(planning), key);
+      if (original == null) {
+        properties.remove(key);
+      } else {
+        properties.put(key, original);
+      }
+    }
+    when(runtime.getTableIdentifier())
+        .thenReturn(ServerTableIdentifier.of(23L, "cat", "db", "${unsafe}", TableFormat.PAIMON));
+    assertThrows(IllegalArgumentException.class, () -> plugin.plan(planning));
+  }
+
+  @Test
+  void cleanOrphansChecksEligibilityAndIntervalBeforeReadingAndFailsOnUnreadableCommit() {
+    PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
+    plugin.open(Collections.singletonMap("clean-orphans.interval", "1h"));
+    Map<String, String> properties = eligibleProperties();
+    long now = Duration.ofDays(10).toMillis();
+    long last = now - Duration.ofHours(1).toMillis();
+    TableCleanupState cleanup = new TableCleanupState().setLastOrphanFilesCleanTime(last);
+    TableRuntime runtime = maintenanceRuntime(properties, cleanup);
+    ActionEvalContext context = evaluation(runtime, TableActionClass.RECLAIM_STORAGE, now);
+    properties.remove("write-only");
+    assertFalse(plugin.evaluate(context).isNecessary());
+    properties.put("write-only", "true");
+    assertFalse(
+        plugin.evaluate(context.toBuilder().evaluateTimeMillis(now - 1).build()).isNecessary());
+    verify(runtime, never()).loadTable();
+    PaimonTable table = mock(PaimonTable.class);
+    doReturn(table).when(runtime).loadTable();
+    TableSnapshot snapshot = mock(TableSnapshot.class);
+    when(snapshot.commitTime()).thenReturn(last);
+    IllegalStateException unreadable = new IllegalStateException("snapshot unavailable");
+    when(table.currentSnapshot()).thenReturn(null).thenThrow(unreadable).thenReturn(snapshot);
+    assertThrows(IllegalStateException.class, () -> plugin.evaluate(context));
+    assertSame(
+        unreadable,
+        assertThrows(IllegalStateException.class, () -> plugin.evaluate(context)).getCause());
+    assertFalse(plugin.evaluate(context).isNecessary());
+    assertEquals(last, cleanup.getLastOrphanFilesCleanTime());
+  }
+
+  @Test
+  void cleanOrphansPrioritizesStaticWatermarkAndReplansBothDirections() throws Exception {
+    PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
+    plugin.open(Collections.singletonMap("clean-orphans.engine", "spark-clean"));
+    long now = Duration.ofDays(10).toMillis();
+    long threshold = now - Duration.ofDays(6).toMillis();
+    long last = now - Duration.ofHours(48).toMillis();
+    TableCleanupState cleanup = new TableCleanupState().setLastOrphanFilesCleanTime(last);
+    TableRuntime runtime = maintenanceRuntime(eligibleProperties(), cleanup);
+    when(runtime.getTableIdentifier())
+        .thenReturn(ServerTableIdentifier.of(23L, "cat", "d\\b", "t'x", TableFormat.PAIMON));
+    TableSnapshot snapshot = mock(TableSnapshot.class);
+    when(snapshot.commitTime()).thenReturn(threshold);
+    PaimonTable table = mock(PaimonTable.class);
+    when(table.currentSnapshot()).thenReturn(snapshot);
+    doReturn(table).when(runtime).loadTable();
+    ActionEvalContext context = evaluation(runtime, TableActionClass.RECLAIM_STORAGE, now);
+    TableActionEvaluation local = plugin.evaluate(context);
+    assertEquals(
+        ExecutionRequirement.localMaintenance(0, PinExclusionCapability.NONE),
+        local.getExecutionRequirement());
+    ActionPlanContext staticPlan = planning(runtime, local, now + 100L);
+    TableActionPlan plan = plugin.plan(staticPlan);
+    assertEquals(ExecutionMode.LOCAL_AMS_MAINTENANCE, plan.getMode());
+    LocalMaintenanceSpec localSpec = plan.getLocalMaintenanceSpec();
+    assertEquals(CleanupTimestampField.LAST_ORPHAN_FILES_CLEAN_TIME, localSpec.getTimestampField());
+    assertEquals(Long.valueOf(now), localSpec.getTimestampOverrideMillis());
+    LocalActionExecutionContext noOp = mock(LocalActionExecutionContext.class);
+    assertTrue(localSpec.getCustomTask().execute(noOp).isEmpty());
+    verifyNoInteractions(noOp);
+    when(snapshot.commitTime()).thenReturn(last + 1L);
+    assertTrue(plugin.plan(staticPlan).isReplanRequired());
+    TableActionEvaluation remote = plugin.evaluate(context);
+    assertEquals(
+        ExecutionRequirement.externalAsyncEngine("spark-clean", PinExclusionCapability.NONE),
+        remote.getExecutionRequirement());
+    ActionPlanContext remotePlan = planning(runtime, remote, now + 200L);
+    ExternalAsyncJobSpec job = plugin.plan(remotePlan).getExternalJobSpec();
+    assertEquals("spark-clean", job.getExecutionEngine());
+    assertEquals(
+        CleanupTimestampField.LAST_ORPHAN_FILES_CLEAN_TIME, job.getCleanupTimestampField());
+    assertEquals(Long.valueOf(now + 200L), job.getCleanupTimestampOverrideMillis());
+    assertEquals(Long.toString(now + 200L), job.getParameters().get("clean-orphans-trigger-time"));
+    assertEquals(
+        "CALL sys.remove_orphan_files(table => 'd\\\\b.t\\'x')", job.getParameters().get("hql"));
+    assertThrows(UnsupportedOperationException.class, () -> job.getParameters().clear());
+    assertEquals(
+        job, JacksonUtil.parseObject(JacksonUtil.toJSONString(job), ExternalAsyncJobSpec.class));
+    when(snapshot.commitTime()).thenReturn(threshold);
+    assertTrue(plugin.plan(remotePlan).isReplanRequired());
+    plugin.open(Collections.singletonMap("clean-orphans.static-table-threshold", "7d"));
+    assertFalse(plugin.evaluate(context).isNecessary());
+    assertEquals(last, cleanup.getLastOrphanFilesCleanTime());
+    verify(runtime, never()).updateState(eq(TableCleanupState.KEY), any());
+  }
+
+  @Test
+  @DisplayName(
+      "PaimonFormatLifecyclePlugin.isActionEnabled enforces Paimon eligibility without reading Iceberg switches or performing I/O")
+  void testPaimonIsActionEnabled() {
+    PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
+    plugin.open(Collections.emptyMap());
+
+    ActionDescriptor rewriteDesc =
+        ActionDescriptor.builder(
+                TableActionClass.REWRITE_DATA, "rewrite-data", ActionUrgency.REWRITE)
+            .build();
+    ActionDescriptor syncDesc =
+        ActionDescriptor.builder(
+                TableActionClass.SYNC_METADATA, "sync-table-meta", ActionUrgency.NORMAL_MAINTENANCE)
+            .build();
+    ActionDescriptor expireDesc =
+        ActionDescriptor.builder(
+                TableActionClass.EXPIRE_VERSIONS,
+                "expire-snapshots",
+                ActionUrgency.NORMAL_MAINTENANCE)
+            .build();
+    ActionDescriptor cleanDesc =
+        ActionDescriptor.builder(
+                TableActionClass.RECLAIM_STORAGE, "clean-orphans", ActionUrgency.LOW_GC)
+            .build();
+
+    Map<String, String> properties = eligibleProperties();
+    TableRuntime runtime = maintenanceRuntime(properties, new TableCleanupState());
+    // Attach an Iceberg-style TableConfiguration with snapshot.expire.enabled=false and
+    // self-optimizing.enabled=false to ensure Paimon never consults Iceberg toggles.
+    TableConfiguration icebergDisabledCfg = new TableConfiguration();
+    icebergDisabledCfg.setExpireSnapshotEnabled(false);
+    icebergDisabledCfg.setCleanOrphanEnabled(false);
+    OptimizingConfig icebergOptCfg = new OptimizingConfig();
+    icebergOptCfg.setEnabled(false);
+    icebergDisabledCfg.setOptimizingConfig(icebergOptCfg);
+    when(runtime.getTableConfiguration()).thenReturn(icebergDisabledCfg);
+
+    assertFalse(plugin.isActionEnabled(null, expireDesc));
+    assertFalse(plugin.isActionEnabled(runtime, null));
+
+    TableRuntime icebergRuntime = mock(TableRuntime.class);
+    when(icebergRuntime.getFormat()).thenReturn(TableFormat.ICEBERG);
+    assertFalse(plugin.isActionEnabled(icebergRuntime, expireDesc));
+
+    // Mismatched name / action class
+    assertFalse(
+        plugin.isActionEnabled(
+            runtime,
+            ActionDescriptor.builder(
+                    TableActionClass.EXPIRE_VERSIONS,
+                    "clean-orphans",
+                    ActionUrgency.NORMAL_MAINTENANCE)
+                .build()));
+    assertFalse(
+        plugin.isActionEnabled(
+            runtime,
+            ActionDescriptor.builder(
+                    TableActionClass.BUILD_INDEX, "build-index", ActionUrgency.REWRITE)
+                .build()));
+
+    // Eligible Paimon table: all 4 actions enabled even when Iceberg expire/clean/opt are false
+    assertTrue(plugin.isActionEnabled(runtime, rewriteDesc));
+    assertTrue(plugin.isActionEnabled(runtime, expireDesc));
+    assertTrue(plugin.isActionEnabled(runtime, cleanDesc));
+    assertTrue(plugin.isActionEnabled(runtime, syncDesc));
+
+    // write-only=false disables rewrite/expire/clean, while sync-table-meta remains enabled
+    properties.put(CoreOptions.WRITE_ONLY.key(), "false");
+    assertFalse(plugin.isActionEnabled(runtime, rewriteDesc));
+    assertFalse(plugin.isActionEnabled(runtime, expireDesc));
+    assertFalse(plugin.isActionEnabled(runtime, cleanDesc));
+    assertTrue(plugin.isActionEnabled(runtime, syncDesc));
+
+    // write-only=true, self-optimizing.enabled=false disables rewrite/expire/clean, not sync
+    properties.put(CoreOptions.WRITE_ONLY.key(), "true");
+    properties.put(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "false");
+    assertFalse(plugin.isActionEnabled(runtime, rewriteDesc));
+    assertFalse(plugin.isActionEnabled(runtime, expireDesc));
+    assertFalse(plugin.isActionEnabled(runtime, cleanDesc));
+    assertTrue(plugin.isActionEnabled(runtime, syncDesc));
+
+    // Restore table eligibility and test plugin-level switches
+    properties.put(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "true");
+    Map<String, String> pluginDisabled = new HashMap<>();
+    pluginDisabled.put("optimizing.enabled", "false");
+    pluginDisabled.put("expire-snapshots.enabled", "false");
+    pluginDisabled.put("clean-orphans.enabled", "false");
+    plugin.open(pluginDisabled);
+    assertFalse(plugin.isActionEnabled(runtime, rewriteDesc));
+    assertFalse(plugin.isActionEnabled(runtime, expireDesc));
+    assertFalse(plugin.isActionEnabled(runtime, cleanDesc));
+    assertTrue(plugin.isActionEnabled(runtime, syncDesc));
+
+    plugin.open(Collections.singletonMap("sync-table-meta.enabled", "false"));
+    assertFalse(plugin.isActionEnabled(runtime, syncDesc));
+    assertTrue(plugin.isActionEnabled(runtime, expireDesc));
+    assertTrue(plugin.isActionEnabled(runtime, cleanDesc));
+
+    // Verify default FormatLifecyclePlugin.isActionEnabled contract on a minimal SPI plugin
+    FormatLifecyclePlugin defaultSpi =
+        new FormatLifecyclePlugin() {
+          @Override
+          public java.util.Set<TableFormat> supportedFormats() {
+            return Collections.singleton(TableFormat.PAIMON);
+          }
+
+          @Override
+          public void open(Map<String, String> properties) {}
+
+          @Override
+          public void close() {}
+
+          @Override
+          public String name() {
+            return "default-spi";
+          }
+
+          @Override
+          public java.util.Set<TableActionClass> supportedActionClasses(TableFormat format) {
+            return format == TableFormat.PAIMON
+                ? EnumSet.of(TableActionClass.REWRITE_DATA, TableActionClass.SYNC_METADATA)
+                : Collections.emptySet();
+          }
+
+          @Override
+          public boolean isOptimizingEligible(TableRuntime rt) {
+            return Boolean.parseBoolean(rt.getTableConfig().get("eligible"));
+          }
+
+          @Override
+          public TableActionEvaluation evaluate(ActionEvalContext context) {
+            throw new UnsupportedOperationException();
+          }
+
+          @Override
+          public TableActionPlan plan(ActionPlanContext context) {
+            throw new UnsupportedOperationException();
+          }
+
+          @Override
+          public Optional<TableOptimizingCommitter> createCommitter(ActionCommitContext context) {
+            return Optional.empty();
+          }
+        };
+    ActionDescriptor defaultSync =
+        ActionDescriptor.builder(
+                TableActionClass.SYNC_METADATA,
+                TableActionClass.SYNC_METADATA.defaultActionName(),
+                ActionUrgency.NORMAL_MAINTENANCE)
+            .build();
+    properties.put("eligible", "false");
+    assertFalse(defaultSpi.isActionEnabled(runtime, rewriteDesc));
+    assertTrue(defaultSpi.isActionEnabled(runtime, defaultSync));
+    properties.put("eligible", "true");
+    assertTrue(defaultSpi.isActionEnabled(runtime, rewriteDesc));
+    assertFalse(defaultSpi.isActionEnabled(runtime, expireDesc));
+    assertFalse(defaultSpi.isActionEnabled(runtime, syncDesc));
+
+    verify(runtime, never()).loadTable();
+    plugin.close();
+  }
+
+  private static TableRuntime maintenanceRuntime(
+      Map<String, String> properties, TableCleanupState cleanup) {
+    TableRuntime runtime = mock(TableRuntime.class);
+    when(runtime.getFormat()).thenReturn(TableFormat.PAIMON);
+    when(runtime.getTableIdentifier())
+        .thenReturn(ServerTableIdentifier.of(23L, "cat", "db", "orders", TableFormat.PAIMON));
+    when(runtime.getTableConfig()).thenReturn(properties);
+    when(runtime.getState(TableCleanupState.KEY)).thenReturn(cleanup);
+    return runtime;
+  }
+
+  private static Map<String, String> eligibleProperties() {
+    Map<String, String> properties = new HashMap<>();
+    properties.put(CoreOptions.WRITE_ONLY.key(), "true");
+    properties.put(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "true");
+    return properties;
+  }
+
+  private static ActionEvalContext evaluation(
+      TableRuntime runtime, TableActionClass action, long now) {
+    return ActionEvalContext.builder(runtime, action).evaluateTimeMillis(now).build();
+  }
+
+  private static ActionPlanContext planning(
+      TableRuntime runtime, TableActionEvaluation evaluation, long now) {
+    assertTrue(evaluation.isNecessary());
+    return ActionPlanContext.builder(runtime, evaluation.getDescriptor())
+        .admittedRequirement(evaluation.getExecutionRequirement())
+        .processId(234L)
+        .planTimeMillis(now)
+        .build();
+  }
+
+  @Test
+  void nativeRewritePlansAndRecoversAppendAndPrimaryKeyTasks(@TempDir Path warehouse)
+      throws Exception {
+    PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
     assertTrue(plugin.supportsManagedCommitRecovery(TableFormat.PAIMON));
     assertFalse(plugin.supportsManagedCommitRecovery(TableFormat.ICEBERG));
     assertTrue(plugin.publicationProbe(TableFormat.PAIMON) instanceof PaimonCommitPublicationProbe);
@@ -523,10 +1186,14 @@ public class TestPaimonControlPlaneAdapters {
     assertFalse(appendCodec.isTolerantReadOnlyOutput());
     assertTrue(pkCodec.isTolerantReadOnlyOutput());
 
-    // Kill-switch default off -> empty optimizing formats/actions
-    plugin.open(Collections.emptyMap());
-    assertTrue(plugin.supportedFormats().isEmpty());
-    assertTrue(plugin.supportedActionClasses(TableFormat.PAIMON).isEmpty());
+    plugin.open(Collections.singletonMap("optimizing.enabled", "false"));
+    assertFalse(plugin.isOptimizingEnabled(TableFormat.PAIMON));
+    assertFalse(
+        plugin.supportedActionClasses(TableFormat.PAIMON).contains(TableActionClass.REWRITE_DATA));
+    assertTrue(
+        plugin
+            .supportedActionClasses(TableFormat.PAIMON)
+            .contains(TableActionClass.EXPIRE_VERSIONS));
 
     PaimonTable appendTable = createAppendTable(warehouse, "append_plugin");
     commitBatchAppend(appendTable.originalTable(), 1, "one");
@@ -541,6 +1208,7 @@ public class TestPaimonControlPlaneAdapters {
     TableConfiguration tableConfig = new TableConfiguration();
     OptimizingConfig optimizingConfig = new OptimizingConfig();
     optimizingConfig.setEnabled(true);
+    optimizingConfig.setMaxExecuteRetryCount(4);
     optimizingConfig.setMinorLeastInterval(0);
     optimizingConfig.setFullTriggerInterval(-1);
     optimizingConfig.setMaxTaskSize(64L * 1024L * 1024L);
@@ -555,30 +1223,40 @@ public class TestPaimonControlPlaneAdapters {
                 .build());
     assertFalse(disabledEval.isNecessary());
 
-    // Enable Paimon optimizing via paimon-optimizer.enabled=true
-    plugin.open(Collections.singletonMap(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true"));
-    assertEquals(Collections.singleton(TableFormat.PAIMON), plugin.supportedFormats());
-    assertEquals(
-        Collections.singleton(TableActionClass.REWRITE_DATA),
-        plugin.supportedActionClasses(TableFormat.PAIMON));
-
-    TableActionEvaluation enabledEval =
-        plugin.evaluate(
-            ActionEvalContext.builder(runtime, TableActionClass.REWRITE_DATA)
-                .table(appendTable)
-                .build());
+    plugin.open(Collections.emptyMap());
+    OptimizationContext optimization = mock(OptimizationContext.class);
+    when(optimization.getOptimizingConfig()).thenReturn(optimizingConfig);
+    ActionEvalContext rewrite =
+        ActionEvalContext.builder(runtime, TableActionClass.REWRITE_DATA)
+            .table(appendTable)
+            .optimizationContext(optimization)
+            .build();
+    TableActionEvaluation enabledEval = plugin.evaluate(rewrite);
+    assertNotNull(enabledEval.getReusableAnalysis());
+    assertFalse(
+        plugin
+            .evaluate(
+                rewrite.toBuilder().lastReconciledVersion(enabledEval.getObservedVersion()).build())
+            .isNecessary());
     assertTrue(enabledEval.isNecessary());
 
-    // Plan against PaimonProcessFactory and verify PaimonCompactionTask with commit identity
+    assertEquals(ExecutionMode.OPTIMIZER_TASKS, enabledEval.getExecutionRequirement().getMode());
     TableActionPlan plan =
         plugin.plan(
             ActionPlanContext.builder(runtime, enabledEval.getDescriptor())
                 .table(appendTable)
                 .processId(1000L)
+                .admittedRequirement(enabledEval.getExecutionRequirement())
+                .reusableAnalysis(enabledEval.getReusableAnalysis())
                 .expectedPinnedVersion(enabledEval.getPinVersion())
                 .build());
     assertTrue(plan.isReady());
     assertEquals(ExecutionMode.OPTIMIZER_TASKS, plan.getMode());
+    assertEquals(4, plan.getMaxTaskRetries());
+    assertTrue(plan.isRequiresCentralCommit());
+    assertEquals(
+        enabledEval.getPinVersion().getRetentionOrderMillis(),
+        plan.getPinnedVersion().getRetentionOrderMillis());
     assertFalse(plan.getTasks().isEmpty());
     assertTrue(plan.getTasks().get(0).getInput() instanceof PaimonCompactionInput);
     PaimonCompactionInput input = (PaimonCompactionInput) plan.getTasks().get(0).getInput();
@@ -708,65 +1386,48 @@ public class TestPaimonControlPlaneAdapters {
                 .build());
     assertTrue(committer.isPresent());
 
-    // Optional companion maintenance ProcessFactory routing & config isolation:
-    // open() MUST NOT clobber maintenance delegate with optimizing properties, and ONLY forwards
-    // stripped "maintain.*" entries when explicitly provided.
-    StubMaintenanceFactory maintainFactory = new StubMaintenanceFactory(runtime);
-    PaimonFormatLifecyclePlugin combined =
-        new PaimonFormatLifecyclePlugin(new PaimonProcessFactory(), maintainFactory);
-    combined.open(Collections.singletonMap(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "false"));
-    assertEquals(0, maintainFactory.openCount);
-    assertEquals("initial-maintain-value", maintainFactory.preConfiguredSetting);
-
-    Map<String, String> scopedProps = new HashMap<>();
-    scopedProps.put(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "false");
-    scopedProps.put(
-        PaimonFormatLifecyclePlugin.MAINTENANCE_CONFIG_PREFIX + "retention.hours", "48");
-    combined.open(scopedProps);
-    assertEquals(1, maintainFactory.openCount);
+    assertTrue(
+        plugin
+            .createCommitter(
+                ActionCommitContext.builder(pkTable, pkEval.getDescriptor())
+                    .processId(pkPlan.getPlannedProcessId())
+                    .successTasks(pkPlan.getTasks())
+                    .build())
+            .isPresent());
+    assertEquals(extractedPkToken, plugin.recoveryCommitToken(pkPlan.getTasks()));
+    ActionCommitContext mixed =
+        ActionCommitContext.builder(pkTable, pkEval.getDescriptor())
+            .successTasks(Arrays.asList(plan.getTasks().get(0), pkPlan.getTasks().get(0)))
+            .build();
+    assertThrows(IllegalStateException.class, () -> plugin.createCommitter(mixed));
+    PaimonCompactionTask other =
+        new PaimonCompactionTask(
+            1L,
+            "other",
+            new PaimonCompactionInput(
+                appendTable,
+                new byte[] {1},
+                2,
+                input.getCommitUser(),
+                "other",
+                2L,
+                input.getCommitIdentifier() + 1),
+            new HashMap<>());
+    ActionCommitContext inconsistent =
+        ActionCommitContext.builder(appendTable, enabledEval.getDescriptor())
+            .successTasks(Arrays.asList(plan.getTasks().get(0), other))
+            .build();
+    assertThrows(IllegalStateException.class, () -> plugin.createCommitter(inconsistent));
+    TableActionPlan drifted =
+        plugin.plan(
+            ActionPlanContext.builder(runtime, enabledEval.getDescriptor())
+                .table(appendTable)
+                .expectedPinnedVersion(TableVersionStamp.singleDomain(999L, 1L))
+                .build());
+    assertTrue(drifted.isReplanRequired());
     assertEquals(
-        Collections.singletonMap("retention.hours", "48"), maintainFactory.lastOpenedProperties);
-    assertEquals("48", maintainFactory.retentionHours);
-    assertEquals("initial-maintain-value", maintainFactory.preConfiguredSetting);
-    assertEquals(Collections.singleton(TableFormat.PAIMON), combined.supportedFormats());
-    assertEquals(
-        Collections.singleton(TableActionClass.EXPIRE_VERSIONS),
-        combined.supportedActionClasses(TableFormat.PAIMON));
-    assertFalse(
-        combined
-            .supportedActionClasses(TableFormat.PAIMON)
-            .contains(TableActionClass.REWRITE_DATA));
-
-    // Active VersionPin defers legacy maintenance expiration
-    TableActionEvaluation deferredMaint =
-        combined.evaluate(
-            ActionEvalContext.builder(runtime, TableActionClass.EXPIRE_VERSIONS)
-                .table(appendTable)
-                .activePins(
-                    Collections.singletonList(
-                        VersionPin.of(1L, TableActionClass.REWRITE_DATA, 1L, 1000L, 1000L)))
-                .build());
-    assertFalse(deferredMaint.isNecessary());
-    assertTrue(deferredMaint.isRetryable());
-    assertTrue(deferredMaint.getNextCheckDelayMillis() > 0L);
-    assertFalse(maintainFactory.triggered);
-
-    TableActionEvaluation readyMaint =
-        combined.evaluate(
-            ActionEvalContext.builder(runtime, TableActionClass.EXPIRE_VERSIONS)
-                .table(appendTable)
-                .build());
-    assertTrue(readyMaint.isNecessary());
-    TableActionPlan maintPlan =
-        combined.plan(
-            ActionPlanContext.builder(runtime, readyMaint.getDescriptor())
-                .table(appendTable)
-                .processId(2000L)
-                .build());
-    assertTrue(maintPlan.isReady());
-    assertEquals(ExecutionMode.EXTERNAL_ASYNC_ENGINE, maintPlan.getMode());
-    assertTrue(maintainFactory.triggered);
-    combined.close();
+        TableVersionStamp.UNKNOWN_ORDER, drifted.getPinnedVersion().getRetentionOrderMillis());
+    plugin.close();
   }
 
   @Test
@@ -1065,62 +1726,5 @@ public class TestPaimonControlPlaneAdapters {
       }
     }
     return null;
-  }
-
-  private static final class StubMaintenanceFactory implements ProcessFactory {
-    private final TableRuntime runtime;
-    private boolean triggered;
-    private int openCount;
-    private Map<String, String> lastOpenedProperties = Collections.emptyMap();
-    private String preConfiguredSetting = "initial-maintain-value";
-    private String retentionHours;
-
-    private StubMaintenanceFactory(TableRuntime runtime) {
-      this.runtime = runtime;
-    }
-
-    @Override
-    public String name() {
-      return "paimon-maintain";
-    }
-
-    @Override
-    public void open(Map<String, String> properties) {
-      openCount++;
-      lastOpenedProperties =
-          properties == null ? Collections.emptyMap() : new HashMap<>(properties);
-      if (properties != null && properties.containsKey("retention.hours")) {
-        retentionHours = properties.get("retention.hours");
-      }
-      if (properties != null && properties.containsKey("preConfiguredSetting")) {
-        preConfiguredSetting = properties.get("preConfiguredSetting");
-      }
-    }
-
-    @Override
-    public void close() {}
-
-    @Override
-    public Map<TableFormat, Set<Action>> supportedActions() {
-      return Collections.singletonMap(
-          TableFormat.PAIMON, Collections.singleton(PaimonActions.EXPIRE_SNAPSHOTS));
-    }
-
-    @Override
-    public Optional<TableProcess> trigger(TableRuntime tableRuntime, Action action) {
-      triggered = true;
-      TableProcess process = mock(TableProcess.class);
-      when(process.getAction()).thenReturn(PaimonActions.EXPIRE_SNAPSHOTS);
-      when(process.getExecutionEngine()).thenReturn("local");
-      when(process.getProcessParameters()).thenReturn(Collections.singletonMap("hql", "CALL"));
-      return Optional.of(process);
-    }
-
-    @Override
-    public TableProcess recover(TableRuntime tableRuntime, TableProcessStore store)
-        throws RecoverProcessFailedException {
-      return trigger(runtime, store.getAction())
-          .orElseThrow(() -> new RecoverProcessFailedException("missing"));
-    }
   }
 }

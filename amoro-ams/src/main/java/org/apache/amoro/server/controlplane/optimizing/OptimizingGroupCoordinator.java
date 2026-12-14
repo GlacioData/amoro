@@ -76,6 +76,7 @@ public final class OptimizingGroupCoordinator {
   private volatile Predicate<TableActionClass> quotaProjectionPolicy = OPTIMIZING_LANE;
   private final ConcurrentHashMap<Long, OptimizingStatus> tables = new ConcurrentHashMap<>();
   private final LongAdder[] statusCounts = new LongAdder[OptimizingStatus.values().length];
+  private volatile boolean closed;
 
   public OptimizingGroupCoordinator(
       String groupName,
@@ -119,9 +120,14 @@ public final class OptimizingGroupCoordinator {
   }
 
   public void close() {
+    closed = true;
     planning.removeGroup(groupName);
     ready.removeGroup(groupName);
     tables.clear();
+  }
+
+  public boolean isClosed() {
+    return closed;
   }
 
   public String groupName() {
@@ -221,6 +227,12 @@ public final class OptimizingGroupCoordinator {
 
   public boolean hasPlanningGrant(TableControlEnvelope envelope, long processId) {
     return groupName.equals(envelope.getGroupName()) && planning.hasGrant(envelope, processId);
+  }
+
+  public boolean hasPlanningGrantForCheckpoint(TableControlEnvelope envelope, long processId) {
+    // Pending table demand has no checkpoint PID yet. Grant ID zero is reserved for direct plans.
+    return hasPlanningGrant(
+        envelope, processId == 0L ? PlanningAdmissionCoordinator.TABLE_DEMAND : processId);
   }
 
   public boolean hasPlanningGrant(long tableId, long processId) {

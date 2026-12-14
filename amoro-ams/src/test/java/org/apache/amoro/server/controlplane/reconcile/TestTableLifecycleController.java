@@ -234,6 +234,7 @@ class TestTableLifecycleController {
         .thenReturn(Collections.singleton(TableActionClass.REWRITE_DATA));
     when(plugin.conflictPolicy(TableFormat.ICEBERG)).thenCallRealMethod();
     when(plugin.publicationProbe(TableFormat.ICEBERG)).thenCallRealMethod();
+    when(plugin.isActionEnabled(any(), any())).thenCallRealMethod();
     when(plugin.evaluateAll(any()))
         .thenReturn(
             Collections.singletonList(TableActionEvaluation.necessary(ACTION, VERSION, VERSION)));
@@ -395,6 +396,59 @@ class TestTableLifecycleController {
                 && envelope.getActiveProcessId() == 0);
     assertReleased();
     assertEquals(0, budget.getUsedBytes());
+  }
+
+  @Test
+  void tableGrantOverridesAsyncIdleDelay() throws Exception {
+    bindPullGroup(new AtomicLong(1));
+    transitions.enableUnifiedMaintenance(null, new LifecycleMetrics(), new Configurations());
+    controller.checkpoint =
+        LifecycleCheckpoint.initial(envelope)
+            .planning(0, ACTION, TableVersionStamp.empty(), false)
+            .at(ControlPhase.IDLE);
+
+    // Drive the mailbox manually so the grant and the idle completion share one wake-up.
+    assertSame(ReconcileResult.asyncPending(), controller.reconcile().getRight());
+    await(() -> !controller.isTransitionActive());
+    assertNull(pollPullGroup(0));
+    assertTrue(pullGroup.hasPlanningGrant(id.getId()));
+    assertEquals(0L, controller.reconcile().getRight().nextDelayNanos());
+  }
+
+  @Test
+  void taskCompletionBeforeAsyncExecutionResultIsConsumedWakesCommit() throws Exception {
+    bindPullGroup(new AtomicLong(1));
+    controller.checkpoint =
+        LifecycleCheckpoint.initial(envelope)
+            .planning(processId, ACTION, VERSION, false)
+            .executing(
+                processId, VERSION, ExecutionMode.OPTIMIZER_TASKS, true, OptimizingType.MAJOR);
+    envelope.setActiveProcessId(processId);
+    envelope.setInternalPhase(ControlPhase.EXECUTING, ExecutionMode.OPTIMIZER_TASKS);
+
+    controller.reconcile();
+    await(() -> !controller.isTransitionActive());
+    // The last task publishes COMMITTING after the execution check decided to park.
+    envelope.setInternalPhase(ControlPhase.COMMITTING);
+    assertEquals(0L, controller.reconcile().getRight().nextDelayNanos());
+  }
+
+  @Test
+  void retireBeforeAsyncExecutionResultIsConsumedWakesDrain() throws Exception {
+    bindPullGroup(new AtomicLong(1));
+    controller.checkpoint =
+        LifecycleCheckpoint.initial(envelope)
+            .planning(processId, ACTION, VERSION, false)
+            .executing(
+                processId, VERSION, ExecutionMode.OPTIMIZER_TASKS, true, OptimizingType.MAJOR);
+    envelope.setActiveProcessId(processId);
+    envelope.setInternalPhase(ControlPhase.EXECUTING, ExecutionMode.OPTIMIZER_TASKS);
+
+    controller.reconcile();
+    await(() -> !controller.isTransitionActive());
+    // Retiring while an async EXECUTING step is completing must wake immediately to drain.
+    controller.retire();
+    assertEquals(0L, controller.reconcile().getRight().nextDelayNanos());
   }
 
   @ParameterizedTest
@@ -2099,6 +2153,7 @@ class TestTableLifecycleController {
     when(managedPlugin.supportedActionClasses(TableFormat.PAIMON))
         .thenReturn(Collections.singleton(TableActionClass.REWRITE_DATA));
     when(managedPlugin.conflictPolicy(TableFormat.PAIMON)).thenCallRealMethod();
+    when(managedPlugin.isActionEnabled(any(), any())).thenCallRealMethod();
     when(managedPlugin.evaluateAll(any()))
         .thenAnswer(
             invocation -> {

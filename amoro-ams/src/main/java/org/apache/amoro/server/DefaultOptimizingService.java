@@ -45,8 +45,10 @@ import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
 import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcess;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingControlPlaneRuntime;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
+import org.apache.amoro.server.controlplane.reconcile.UnifiedProcessCancelService;
 import org.apache.amoro.server.controlplane.sharding.TableRemovalCause;
 import org.apache.amoro.server.ha.HighAvailabilityContainer;
+import org.apache.amoro.server.manager.FormatLifecyclePluginManager;
 import org.apache.amoro.server.manager.MetricManager;
 import org.apache.amoro.server.optimizing.OptimizerGroupMetrics;
 import org.apache.amoro.server.optimizing.OptimizingOwnership;
@@ -57,6 +59,7 @@ import org.apache.amoro.server.persistence.PersistenceFailureReporter;
 import org.apache.amoro.server.persistence.StatedPersistentBase;
 import org.apache.amoro.server.persistence.mapper.OptimizerMapper;
 import org.apache.amoro.server.persistence.mapper.ResourceMapper;
+import org.apache.amoro.server.process.ExecuteEngineManager;
 import org.apache.amoro.server.process.ProcessFactoryRouter;
 import org.apache.amoro.server.resource.OptimizerInstance;
 import org.apache.amoro.server.resource.OptimizerManager;
@@ -73,6 +76,8 @@ import org.apache.amoro.utils.CompatiblePropertyUtil;
 import org.jetbrains.annotations.NotNull;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.sql.Timestamp;
 import java.util.ArrayList;
@@ -141,7 +146,34 @@ public class DefaultOptimizingService extends StatedPersistentBase
   private final BucketAssignStore bucketAssignStore;
   private final HighAvailabilityContainer haContainer;
   private final boolean isMasterSlaveMode;
-  private final ProcessFactoryRouter router;
+  @Nullable private final ProcessFactoryRouter router;
+
+  /**
+   * Production constructor wired from {@link FormatLifecyclePluginManager} and shared cancel
+   * service.
+   */
+  public DefaultOptimizingService(
+      Configurations serviceConfig,
+      CatalogManager catalogManager,
+      OptimizerManager optimizerManager,
+      TableService tableService,
+      BucketAssignStore bucketAssignStore,
+      HighAvailabilityContainer haContainer,
+      @Nullable FormatLifecyclePluginManager pluginManager,
+      @Nullable ExecuteEngineManager engineManager,
+      @Nullable UnifiedProcessCancelService cancelService) {
+    this(
+        serviceConfig,
+        catalogManager,
+        optimizerManager,
+        tableService,
+        bucketAssignStore,
+        haContainer,
+        pluginManager,
+        engineManager,
+        cancelService,
+        null);
+  }
 
   public DefaultOptimizingService(
       Configurations serviceConfig,
@@ -151,6 +183,31 @@ public class DefaultOptimizingService extends StatedPersistentBase
       BucketAssignStore bucketAssignStore,
       HighAvailabilityContainer haContainer,
       List<ProcessFactory> processFactories) {
+    this(
+        serviceConfig,
+        catalogManager,
+        optimizerManager,
+        tableService,
+        bucketAssignStore,
+        haContainer,
+        null,
+        null,
+        null,
+        new ProcessFactoryRouter(
+            Optional.ofNullable(processFactories).orElseGet(Collections::emptyList)));
+  }
+
+  private DefaultOptimizingService(
+      Configurations serviceConfig,
+      CatalogManager catalogManager,
+      OptimizerManager optimizerManager,
+      TableService tableService,
+      BucketAssignStore bucketAssignStore,
+      HighAvailabilityContainer haContainer,
+      @Nullable FormatLifecyclePluginManager pluginManager,
+      @Nullable ExecuteEngineManager engineManager,
+      @Nullable UnifiedProcessCancelService cancelService,
+      @Nullable ProcessFactoryRouter legacyRouter) {
     this.optimizerTouchTimeout =
         serviceConfig.getDurationInMillis(AmoroManagementConf.OPTIMIZER_HB_TIMEOUT);
     this.touchFlushIntervalMs =
@@ -189,17 +246,36 @@ public class DefaultOptimizingService extends StatedPersistentBase
     this.isMasterSlaveMode =
         haContainer != null
             && serviceConfig.getBoolean(AmoroManagementConf.HA_USE_MASTER_SLAVE_MODE);
-    this.router =
-        new ProcessFactoryRouter(
-            Optional.ofNullable(processFactories).orElseGet(Collections::emptyList));
+    this.router = legacyRouter;
     this.tableHandlerChain = new TableRuntimeHandlerImpl();
-    this.controlPlane =
-        new OptimizingControlPlaneRuntime(
-            serviceConfig, router, taskTimeoutReaper, this::currentOwnership);
-    LOG.info(
-        "Optimizing router initialised: delegates={} formats={}",
-        router.delegates().stream().map(ProcessFactory::name).collect(Collectors.toList()),
-        router.supportedFormats());
+    if (legacyRouter != null) {
+      this.controlPlane =
+          new OptimizingControlPlaneRuntime(
+              serviceConfig, legacyRouter, taskTimeoutReaper, this::currentOwnership);
+      LOG.info(
+          "Optimizing router initialised: delegates={} formats={}",
+          legacyRouter.delegates().stream().map(ProcessFactory::name).collect(Collectors.toList()),
+          legacyRouter.supportedFormats());
+    } else {
+      DefaultTableService defaultTableService =
+          tableService instanceof DefaultTableService ? (DefaultTableService) tableService : null;
+      this.controlPlane =
+          new OptimizingControlPlaneRuntime(
+              serviceConfig,
+              pluginManager,
+              engineManager,
+              defaultTableService,
+              cancelService,
+              taskTimeoutReaper,
+              this::currentOwnership,
+              runtime -> true);
+      LOG.info(
+          "Unified lifecycle control plane initialised: plugins={} formats={}",
+          pluginManager == null ? Collections.emptyList() : pluginManager.pluginsByName().keySet(),
+          pluginManager == null
+              ? Collections.emptySet()
+              : pluginManager.pluginsByFormat().keySet());
+    }
   }
 
   public RuntimeHandlerChain getTableRuntimeHandler() {
@@ -208,6 +284,10 @@ public class DefaultOptimizingService extends StatedPersistentBase
 
   public OptimizingControlPlaneRuntime controlPlane() {
     return controlPlane;
+  }
+
+  public void stopAdmission() {
+    controlPlane.stopAdmission();
   }
 
   private void loadGroups(List<DefaultTableRuntime> tableRuntimeList) {
@@ -226,7 +306,7 @@ public class DefaultOptimizingService extends StatedPersistentBase
   }
 
   private void registerOptimizer(OptimizerInstance optimizer) {
-    GroupRegistration group = groups.get(optimizer.getGroupName());
+    GroupRegistration group = lookupGroup(optimizer.getGroupName());
     if (group != null) {
       group.metrics.addOptimizer(optimizer);
       authOptimizers.put(optimizer.getToken(), optimizer);
@@ -246,7 +326,7 @@ public class DefaultOptimizingService extends StatedPersistentBase
       OptimizerInstance optimizer = authOptimizers.remove(token);
       dirtyTouchTimes.remove(token);
       if (optimizer != null) {
-        group = groups.get(optimizer.getGroupName());
+        group = lookupGroup(optimizer.getGroupName());
         if (group != null) {
           group.metrics.removeOptimizer(optimizer);
           group.coordinator.coresChanged();
@@ -408,7 +488,7 @@ public class DefaultOptimizingService extends StatedPersistentBase
 
   @Override
   public boolean cancelProcess(long processId) {
-    return controlPlane.cancelProcess(processId);
+    return controlPlane.cancelProcessViaService(processId);
   }
 
   @Override
@@ -433,14 +513,19 @@ public class DefaultOptimizingService extends StatedPersistentBase
     }
   }
 
+  @Nullable
+  private GroupRegistration lookupGroup(@Nullable String name) {
+    return name == null ? null : groups.get(name);
+  }
+
   private GroupRegistration getGroup(String name) {
-    return Optional.ofNullable(groups.get(name))
+    return Optional.ofNullable(lookupGroup(name))
         .orElseThrow(() -> new ObjectNotExistsException("Optimizer group " + name));
   }
 
   private void attachTable(DefaultTableRuntime runtime) {
     runtime.setMaxInputSizePerThreadResolver(this::getMaxInputSizePerThread);
-    if (controlPlane.supports(runtime.getFormat())) {
+    if (controlPlane.shouldManageRuntime(runtime)) {
       runtime.enableManagedLifecycle();
       runtime.bindManagedRefresh(() -> refreshTable(runtime));
     }
@@ -449,7 +534,7 @@ public class DefaultOptimizingService extends StatedPersistentBase
 
   private void attachTableStartup(DefaultTableRuntime runtime) {
     runtime.setMaxInputSizePerThreadResolver(this::getMaxInputSizePerThread);
-    if (controlPlane.supports(runtime.getFormat())) {
+    if (controlPlane.shouldManageRuntime(runtime)) {
       runtime.enableManagedLifecycle();
       runtime.bindManagedRefresh(() -> refreshTable(runtime));
     }
@@ -458,9 +543,11 @@ public class DefaultOptimizingService extends StatedPersistentBase
       return;
     }
     try {
-      GroupRegistration registration = groups.get(runtime.getGroupName());
+      GroupRegistration registration = lookupGroup(runtime.getGroupName());
       if (registration != null) {
         controlPlane.attachAndRecover(runtime, registration.coordinator);
+      } else if (controlPlane.shouldManageRuntime(runtime)) {
+        controlPlane.attachAndRecover(runtime, null);
       } else if (runtime.getOptimizingStatus() != null
           && (runtime.getProcessId() != 0
               || runtime.getOptimizingStatus() != OptimizingStatus.IDLE)) {
@@ -477,11 +564,12 @@ public class DefaultOptimizingService extends StatedPersistentBase
     if (currentOwnership(runtime) != OptimizingOwnership.OWNED) {
       return;
     }
-    GroupRegistration registration = groups.get(runtime.getGroupName());
-    OptimizingGroupCoordinator next = registration == null ? null : registration.coordinator;
-    if (!controlPlane.settlePreviousConfiguration(runtime, next) && next != null) {
-      controlPlane.attach(runtime, next);
-    }
+    controlPlane.refreshGroupBinding(
+        runtime,
+        () -> {
+          GroupRegistration registration = lookupGroup(runtime.getGroupName());
+          return registration == null ? null : registration.coordinator;
+        });
   }
 
   public void deleteOptimizer(String group, String resourceId) {
@@ -495,25 +583,30 @@ public class DefaultOptimizingService extends StatedPersistentBase
   }
 
   public synchronized void createResourceGroup(ResourceGroup resource) {
-    if (shuttingDown) {
+    if (shuttingDown || resource == null || resource.getName() == null) {
       return;
     }
     String name = resource.getName();
     if (controlPlane.isRetiringGroup(name)) {
       return;
     }
-    groups.computeIfAbsent(
-        name,
-        ignored -> {
-          OptimizingGroupCoordinator coordinator =
-              controlPlane.createGroup(name, groupConfig(resource));
-          OptimizerGroupMetrics metrics =
-              new OptimizerGroupMetrics(
-                  name, MetricManager.getInstance().getGlobalRegistry(), coordinator);
-          metrics.register();
-          optimizerGroupKeeper.keepInTouch(name, 1);
-          return new GroupRegistration(resource, coordinator, metrics);
-        });
+    boolean created =
+        groups.computeIfAbsent(
+                name,
+                ignored -> {
+                  OptimizingGroupCoordinator coordinator =
+                      controlPlane.createGroup(name, groupConfig(resource));
+                  OptimizerGroupMetrics metrics =
+                      new OptimizerGroupMetrics(
+                          name, MetricManager.getInstance().getGlobalRegistry(), coordinator);
+                  metrics.register();
+                  optimizerGroupKeeper.keepInTouch(name, 1);
+                  return new GroupRegistration(resource, coordinator, metrics);
+                })
+            != null;
+    if (created) {
+      controlPlane.onResourceGroupCreated(name);
+    }
   }
 
   private OptimizingGroupCoordinator.Config groupConfig(ResourceGroup resource) {
@@ -528,7 +621,7 @@ public class DefaultOptimizingService extends StatedPersistentBase
   }
 
   public synchronized void deleteResourceGroup(String name) {
-    if (shuttingDown) {
+    if (shuttingDown || name == null) {
       return;
     }
     GroupRegistration group;
@@ -549,10 +642,10 @@ public class DefaultOptimizingService extends StatedPersistentBase
   }
 
   public synchronized void updateResourceGroup(ResourceGroup resource) {
-    if (shuttingDown) {
+    if (shuttingDown || resource == null) {
       return;
     }
-    GroupRegistration group = groups.get(resource.getName());
+    GroupRegistration group = lookupGroup(resource.getName());
     if (group != null) {
       group.coordinator.configure(groupConfig(resource));
       group.resource = resource;
@@ -560,7 +653,7 @@ public class DefaultOptimizingService extends StatedPersistentBase
   }
 
   public long getMaxInputSizePerThread(String groupName) {
-    GroupRegistration group = groupName == null ? null : groups.get(groupName);
+    GroupRegistration group = lookupGroup(groupName);
     return group == null
         ? OptimizerProperties.MAX_INPUT_FILE_SIZE_PER_THREAD_DEFAULT
         : CompatiblePropertyUtil.propertyAsLong(
@@ -640,16 +733,18 @@ public class DefaultOptimizingService extends StatedPersistentBase
     }
     controlPlane.close();
     groups.values().forEach(GroupRegistration::close);
-    router
-        .delegates()
-        .forEach(
-            factory -> {
-              try {
-                factory.close();
-              } catch (Exception e) {
-                LOG.warn("Error closing ProcessFactory '{}': {}", factory.name(), e.getMessage());
-              }
-            });
+    if (router != null) {
+      router
+          .delegates()
+          .forEach(
+              factory -> {
+                try {
+                  factory.close();
+                } catch (Exception e) {
+                  LOG.warn("Error closing ProcessFactory '{}': {}", factory.name(), e.getMessage());
+                }
+              });
+    }
     tableHandlerChain.dispose();
     groups.clear();
     authOptimizers.clear();
@@ -657,7 +752,7 @@ public class DefaultOptimizingService extends StatedPersistentBase
 
   @Override
   public int getTotalQuota(String resourceGroup) {
-    GroupRegistration group = groups.get(resourceGroup);
+    GroupRegistration group = lookupGroup(resourceGroup);
     return group == null ? 0 : group.metrics.getThreadCount();
   }
 
@@ -992,7 +1087,7 @@ public class DefaultOptimizingService extends StatedPersistentBase
               if (newGroup) {
                 createResourceGroup(resourceGroup);
               } else {
-                GroupRegistration current = groups.get(resourceGroup.getName());
+                GroupRegistration current = lookupGroup(resourceGroup.getName());
                 if (current != null && !current.resource.equals(resourceGroup)) {
                   updateResourceGroup(resourceGroup);
                 }
@@ -1050,7 +1145,7 @@ public class DefaultOptimizingService extends StatedPersistentBase
     }
 
     public ResourceGroup getResourceGroup() {
-      GroupRegistration group = groups.get(groupName);
+      GroupRegistration group = lookupGroup(groupName);
       return group == null ? null : group.resource;
     }
 

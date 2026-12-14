@@ -29,16 +29,18 @@ import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
 import org.apache.amoro.config.Configurations;
-import org.apache.amoro.formats.iceberg.process.IcebergProcessFactory;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.controlplane.spi.TableActionClass;
+import org.apache.amoro.formats.iceberg.controlplane.IcebergFormatLifecyclePlugin;
+import org.apache.amoro.formats.paimon.controlplane.PaimonFormatLifecyclePlugin;
 import org.apache.amoro.formats.paimon.optimizing.PaimonOptimizingEligibility;
-import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
 import org.apache.amoro.metrics.Gauge;
 import org.apache.amoro.metrics.MetricKey;
 import org.apache.amoro.metrics.MetricRegistry;
-import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.server.catalog.CatalogManager;
+import org.apache.amoro.server.manager.FormatLifecyclePluginManager;
 import org.apache.amoro.server.manager.MetricManager;
-import org.apache.amoro.server.process.ProcessFactoryRouter;
+import org.apache.amoro.server.manager.PluginConfiguration;
 import org.apache.amoro.table.TableProperties;
 import org.apache.amoro.table.TableRuntimeFactory;
 import org.junit.jupiter.api.Test;
@@ -112,116 +114,139 @@ class TestSelfOptimizingTableMetrics {
 
   @Test
   void countsPaimonOptInEligibilityAndIcebergDefaultFromCachedConfiguration() {
-    PaimonProcessFactory paimonFactory = new PaimonProcessFactory();
-    paimonFactory.open(
-        Collections.singletonMap(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true"));
-    ProcessFactoryRouter router =
-        new ProcessFactoryRouter(Arrays.asList(new IcebergProcessFactory(), paimonFactory));
-    MetricRegistry registry = new MetricRegistry();
-    Map<Long, TableRuntime> runtimes = new ConcurrentHashMap<>();
-    try (SelfOptimizingTableMetrics metrics =
-        new SelfOptimizingTableMetrics(registry, runtimes::values, router)) {
-      TableRuntime paimonDefault =
-          runtime(1, "paimon_cat", TableFormat.PAIMON, Collections.emptyMap());
-      TableRuntime paimonOnlySwitch =
-          runtime(
-              2,
-              "paimon_cat",
-              TableFormat.PAIMON,
-              Collections.singletonMap(
-                  PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "true"));
-      TableRuntime paimonOnlyWriteOnly =
-          runtime(
-              3, "paimon_cat", TableFormat.PAIMON, Collections.singletonMap("write-only", "true"));
-      Map<String, String> paimonEligibleProps = new HashMap<>();
-      paimonEligibleProps.put("write-only", "true");
-      paimonEligibleProps.put(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "true");
-      TableRuntime paimonEligible =
-          runtime(4, "paimon_cat", TableFormat.PAIMON, paimonEligibleProps);
+    try (FormatLifecyclePluginManager pluginManager = pluginManager(true, true)) {
+      MetricRegistry registry = new MetricRegistry();
+      Map<Long, TableRuntime> runtimes = new ConcurrentHashMap<>();
+      try (SelfOptimizingTableMetrics metrics =
+          new SelfOptimizingTableMetrics(registry, runtimes::values, pluginManager)) {
+        TableRuntime paimonDefault =
+            runtime(1, "paimon_cat", TableFormat.PAIMON, Collections.emptyMap());
+        TableRuntime paimonOnlySwitch =
+            runtime(
+                2,
+                "paimon_cat",
+                TableFormat.PAIMON,
+                Collections.singletonMap(
+                    PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "true"));
+        TableRuntime paimonOnlyWriteOnly =
+            runtime(
+                3,
+                "paimon_cat",
+                TableFormat.PAIMON,
+                Collections.singletonMap("write-only", "true"));
+        Map<String, String> paimonEligibleProps = new HashMap<>();
+        paimonEligibleProps.put("write-only", "true");
+        paimonEligibleProps.put(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "true");
+        TableRuntime paimonEligible =
+            runtime(4, "paimon_cat", TableFormat.PAIMON, paimonEligibleProps);
+        // Condition 5: groupless tables without any optimizing group / online cores remain counted.
+        when(paimonEligible.getGroupName()).thenReturn(null);
 
-      TableRuntime icebergDefault =
-          runtime(5, "iceberg_cat", TableFormat.ICEBERG, Collections.emptyMap());
-      TableRuntime icebergDisabled =
-          runtime(
-              6,
-              "iceberg_cat",
-              TableFormat.ICEBERG,
-              Collections.singletonMap(TableProperties.ENABLE_SELF_OPTIMIZING, "false"));
+        TableRuntime icebergDefault =
+            runtime(5, "iceberg_cat", TableFormat.ICEBERG, Collections.emptyMap());
+        when(icebergDefault.getGroupName()).thenReturn(null);
+        TableRuntime icebergDisabled =
+            runtime(
+                6,
+                "iceberg_cat",
+                TableFormat.ICEBERG,
+                Collections.singletonMap(TableProperties.ENABLE_SELF_OPTIMIZING, "false"));
 
-      for (TableRuntime runtime :
-          new TableRuntime[] {
-            paimonDefault,
-            paimonOnlySwitch,
-            paimonOnlyWriteOnly,
-            paimonEligible,
-            icebergDefault,
-            icebergDisabled
-          }) {
-        runtimes.put(runtime.getTableIdentifier().getId(), runtime);
-        metrics.register(runtime);
+        for (TableRuntime runtime :
+            new TableRuntime[] {
+              paimonDefault,
+              paimonOnlySwitch,
+              paimonOnlyWriteOnly,
+              paimonEligible,
+              icebergDefault,
+              icebergDisabled
+            }) {
+          runtimes.put(runtime.getTableIdentifier().getId(), runtime);
+          metrics.register(runtime);
+        }
+
+        assertCounts(registry, "paimon_cat", "PAIMON", 1, 3);
+        assertCounts(registry, "iceberg_cat", "ICEBERG", 1, 1);
+
+        when(paimonDefault.getTableConfig()).thenReturn(paimonEligibleProps);
+        assertCounts(registry, "paimon_cat", "PAIMON", 2, 2);
+
+        Map<String, String> paimonExplicitFalse = new HashMap<>(paimonEligibleProps);
+        paimonExplicitFalse.put(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "false");
+        when(paimonEligible.getTableConfig()).thenReturn(paimonExplicitFalse);
+        assertCounts(registry, "paimon_cat", "PAIMON", 1, 3);
+        verify(paimonDefault, never()).loadTable();
+        verify(paimonEligible, never()).loadTable();
       }
-
-      assertCounts(registry, "paimon_cat", "PAIMON", 1, 3);
-      assertCounts(registry, "iceberg_cat", "ICEBERG", 1, 1);
-
-      when(paimonDefault.getTableConfig()).thenReturn(paimonEligibleProps);
-      assertCounts(registry, "paimon_cat", "PAIMON", 2, 2);
-
-      Map<String, String> paimonExplicitFalse = new HashMap<>(paimonEligibleProps);
-      paimonExplicitFalse.put(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "false");
-      when(paimonEligible.getTableConfig()).thenReturn(paimonExplicitFalse);
-      assertCounts(registry, "paimon_cat", "PAIMON", 1, 3);
-      verify(paimonDefault, never()).loadTable();
-      verify(paimonEligible, never()).loadTable();
     }
   }
 
   @Test
-  void respectsProcessFactoryRouterFormatSupportAndIsolatesEvaluationFailures() {
+  void respectsPluginManagerEnablementFlagsAndIsolatesEvaluationFailures() {
     Map<String, String> paimonEligibleProps = new HashMap<>();
     paimonEligibleProps.put("write-only", "true");
     paimonEligibleProps.put(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "true");
 
-    PaimonProcessFactory disabledPaimonFactory = new PaimonProcessFactory();
-    disabledPaimonFactory.open(
-        Collections.singletonMap(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "false"));
-    ProcessFactoryRouter routerWithoutPaimon =
-        new ProcessFactoryRouter(Arrays.asList(new IcebergProcessFactory(), disabledPaimonFactory));
+    // Case A: plugin is enabled in YAML, but plugin optimizing.enabled=false (Condition 2).
+    try (FormatLifecyclePluginManager managerOptimizingDisabled = pluginManager(true, false)) {
+      MetricRegistry registry = new MetricRegistry();
+      Map<Long, TableRuntime> runtimes = new ConcurrentHashMap<>();
+      try (SelfOptimizingTableMetrics metrics =
+          new SelfOptimizingTableMetrics(registry, runtimes::values, managerOptimizingDisabled)) {
+        TableRuntime paimonRuntime = runtime(1, "lake", TableFormat.PAIMON, paimonEligibleProps);
+        TableRuntime icebergRuntime =
+            runtime(2, "lake", TableFormat.ICEBERG, Collections.emptyMap());
+        runtimes.put(1L, paimonRuntime);
+        runtimes.put(2L, icebergRuntime);
+        metrics.register(paimonRuntime);
+        metrics.register(icebergRuntime);
 
-    MetricRegistry registry = new MetricRegistry();
-    Map<Long, TableRuntime> runtimes = new ConcurrentHashMap<>();
-    try (SelfOptimizingTableMetrics metrics =
-        new SelfOptimizingTableMetrics(registry, runtimes::values, routerWithoutPaimon)) {
-      TableRuntime paimonRuntime = runtime(1, "lake", TableFormat.PAIMON, paimonEligibleProps);
-      TableRuntime icebergRuntime = runtime(2, "lake", TableFormat.ICEBERG, Collections.emptyMap());
-      runtimes.put(1L, paimonRuntime);
-      runtimes.put(2L, icebergRuntime);
-      metrics.register(paimonRuntime);
-      metrics.register(icebergRuntime);
-
-      assertCounts(registry, "lake", "PAIMON", 0, 1);
-      assertCounts(registry, "lake", "ICEBERG", 1, 0);
+        assertCounts(registry, "lake", "PAIMON", 0, 1);
+        assertCounts(registry, "lake", "ICEBERG", 1, 0);
+      }
     }
 
-    ProcessFactory throwingFactory = mock(ProcessFactory.class);
-    when(throwingFactory.name()).thenReturn("throwing");
-    when(throwingFactory.supportedFormats())
+    // Case B: Paimon plugin itself disabled in plugin manager (Condition 1).
+    try (FormatLifecyclePluginManager managerPluginDisabled = pluginManager(false, true)) {
+      MetricRegistry registry = new MetricRegistry();
+      Map<Long, TableRuntime> runtimes = new ConcurrentHashMap<>();
+      try (SelfOptimizingTableMetrics metrics =
+          new SelfOptimizingTableMetrics(registry, runtimes::values, managerPluginDisabled)) {
+        TableRuntime paimonRuntime = runtime(1, "lake", TableFormat.PAIMON, paimonEligibleProps);
+        runtimes.put(1L, paimonRuntime);
+        metrics.register(paimonRuntime);
+
+        assertCounts(registry, "lake", "PAIMON", 0, 1);
+      }
+    }
+
+    FormatLifecyclePlugin throwingPlugin = mock(FormatLifecyclePlugin.class);
+    when(throwingPlugin.name()).thenReturn("throwing");
+    when(throwingPlugin.supportedFormats())
         .thenReturn(Collections.singleton(TableFormat.MIXED_ICEBERG));
+    when(throwingPlugin.supportedActionClasses(TableFormat.MIXED_ICEBERG))
+        .thenReturn(Collections.singleton(TableActionClass.REWRITE_DATA));
+    when(throwingPlugin.isOptimizingEnabled(TableFormat.MIXED_ICEBERG)).thenReturn(true);
     TableRuntime badRuntime =
         runtime(10, "lake", TableFormat.MIXED_ICEBERG, Collections.emptyMap());
     TableRuntime goodRuntime =
         runtime(11, "lake", TableFormat.MIXED_ICEBERG, Collections.emptyMap());
-    when(throwingFactory.isOptimizingEligible(badRuntime))
+    when(throwingPlugin.isOptimizingEligible(badRuntime))
         .thenThrow(new IllegalStateException("corrupt config"));
-    when(throwingFactory.isOptimizingEligible(goodRuntime)).thenReturn(true);
+    when(throwingPlugin.isOptimizingEligible(goodRuntime)).thenReturn(true);
 
+    FormatLifecyclePluginManager throwingManager =
+        new FormatLifecyclePluginManager(
+            Collections.singletonList(throwingPlugin),
+            Collections.singletonList(
+                new PluginConfiguration("throwing", true, 100, Collections.emptyMap())));
+    throwingManager.initialize();
     MetricRegistry isolatedRegistry = new MetricRegistry();
     Map<Long, TableRuntime> isolatedRuntimes = new ConcurrentHashMap<>();
-    try (SelfOptimizingTableMetrics metrics =
-        new SelfOptimizingTableMetrics(
-            isolatedRegistry,
-            isolatedRuntimes::values,
-            new ProcessFactoryRouter(Collections.singletonList(throwingFactory)))) {
+    try (FormatLifecyclePluginManager closeManager = throwingManager;
+        SelfOptimizingTableMetrics metrics =
+            new SelfOptimizingTableMetrics(
+                isolatedRegistry, isolatedRuntimes::values, closeManager)) {
       isolatedRuntimes.put(10L, badRuntime);
       isolatedRuntimes.put(11L, goodRuntime);
       metrics.register(badRuntime);
@@ -247,37 +272,58 @@ class TestSelfOptimizingTableMetrics {
 
   @Test
   @SuppressWarnings("unchecked")
-  void defaultTableServiceWiresOptimizingRouterIntoSelfOptimizingMetrics() throws Exception {
-    PaimonProcessFactory paimonFactory = new PaimonProcessFactory();
-    paimonFactory.open(
-        Collections.singletonMap(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true"));
-    ProcessFactoryRouter router =
-        new ProcessFactoryRouter(Arrays.asList(new IcebergProcessFactory(), paimonFactory));
+  void defaultTableServiceWiresPluginManagerIntoSelfOptimizingMetrics() throws Exception {
+    try (FormatLifecyclePluginManager pluginManager = pluginManager(true, true)) {
+      DefaultTableService service =
+          new DefaultTableService(
+              new Configurations(),
+              mock(CatalogManager.class),
+              mock(TableRuntimeFactory.class),
+              null,
+              null,
+              pluginManager);
+      try {
+        Field initialized = DefaultTableService.class.getDeclaredField("initialized");
+        initialized.setAccessible(true);
+        ((CompletableFuture<Boolean>) initialized.get(service)).complete(true);
 
-    DefaultTableService service =
-        new DefaultTableService(
-            new Configurations(),
-            mock(CatalogManager.class),
-            mock(TableRuntimeFactory.class),
-            null,
-            null,
-            router);
-    try {
-      Field initialized = DefaultTableService.class.getDeclaredField("initialized");
-      initialized.setAccessible(true);
-      ((CompletableFuture<Boolean>) initialized.get(service)).complete(true);
+        Map<String, String> eligibleProps = new HashMap<>();
+        eligibleProps.put("write-only", "true");
+        eligibleProps.put(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "true");
 
-      Map<String, String> eligibleProps = new HashMap<>();
-      eligibleProps.put("write-only", "true");
-      eligibleProps.put(PaimonOptimizingEligibility.SELF_OPTIMIZING_ENABLED, "true");
+        service.setRuntime(
+            runtime(101, "svc_test_cat", TableFormat.PAIMON, Collections.emptyMap()));
+        service.setRuntime(runtime(102, "svc_test_cat", TableFormat.PAIMON, eligibleProps));
 
-      service.setRuntime(runtime(101, "svc_test_cat", TableFormat.PAIMON, Collections.emptyMap()));
-      service.setRuntime(runtime(102, "svc_test_cat", TableFormat.PAIMON, eligibleProps));
-
-      assertCounts(MetricManager.getInstance().getGlobalRegistry(), "svc_test_cat", "PAIMON", 1, 1);
-    } finally {
-      service.dispose();
+        assertCounts(
+            MetricManager.getInstance().getGlobalRegistry(), "svc_test_cat", "PAIMON", 1, 1);
+      } finally {
+        service.dispose();
+      }
     }
+  }
+
+  private static FormatLifecyclePluginManager pluginManager(
+      boolean paimonPluginEnabled, boolean paimonOptimizingEnabled) {
+    PluginConfiguration icebergCfg =
+        new PluginConfiguration(
+            IcebergFormatLifecyclePlugin.PLUGIN_NAME,
+            true,
+            100,
+            Collections.singletonMap(IcebergFormatLifecyclePlugin.OPTIMIZING_ENABLED_KEY, "true"));
+    PluginConfiguration paimonCfg =
+        new PluginConfiguration(
+            PaimonFormatLifecyclePlugin.PLUGIN_NAME,
+            paimonPluginEnabled,
+            100,
+            Collections.singletonMap(
+                "optimizing.enabled", String.valueOf(paimonOptimizingEnabled)));
+    FormatLifecyclePluginManager manager =
+        new FormatLifecyclePluginManager(
+            Arrays.asList(new IcebergFormatLifecyclePlugin(), new PaimonFormatLifecyclePlugin()),
+            Arrays.asList(icebergCfg, paimonCfg));
+    manager.initialize();
+    return manager;
   }
 
   private static TableRuntime runtime(

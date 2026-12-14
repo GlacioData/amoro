@@ -119,15 +119,14 @@ public class TableRuntimeRefreshExecutor extends PeriodicTableScheduler {
         hasOptimizingDemand =
             defaultTableRuntime.evaluatePendingInputAndTransition(
                 table, maxPendingPartitions, healthNeedsEvaluation);
-      } else if (defaultTableRuntime.hasManagedLifecycle()
-          && optimizingConfig.isEnabled()
-          && (shouldEvaluate || defaultTableRuntime.isManagedEvaluationDeadlineDue())) {
-        if (shouldEvaluate) {
+      }
+      if (defaultTableRuntime.hasManagedLifecycle()) {
+        if (optimizingConfig.isEnabled() && shouldEvaluate) {
           defaultTableRuntime.requestManagedEvaluationAndAwait(30_000L);
         } else {
           defaultTableRuntime.requestManagedEvaluation();
         }
-      } else {
+      } else if (!shouldEvaluate) {
         logger.debug(
             "{} has no new table analysis input", defaultTableRuntime.getTableIdentifier());
       }

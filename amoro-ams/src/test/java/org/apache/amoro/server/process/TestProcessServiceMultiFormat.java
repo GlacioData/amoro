@@ -24,7 +24,6 @@ import org.apache.amoro.TableRuntime;
 import org.apache.amoro.process.ActionCoordinator;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.process.TableProcessStore;
-import org.apache.amoro.server.process.ProcessService.ExecuteEngineManager;
 import org.apache.amoro.server.table.TableService;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;

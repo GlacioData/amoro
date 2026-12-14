@@ -36,9 +36,15 @@ import org.apache.amoro.controlplane.spi.ActionEvalContext;
 import org.apache.amoro.controlplane.spi.ActionPlanContext;
 import org.apache.amoro.controlplane.spi.ActionUrgency;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.controlplane.spi.CleanupTimestampField;
 import org.apache.amoro.controlplane.spi.CommitPublicationProbe;
 import org.apache.amoro.controlplane.spi.CommitReceipt;
+import org.apache.amoro.controlplane.spi.ExecutionMode;
+import org.apache.amoro.controlplane.spi.ExecutionRequirement;
 import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.controlplane.spi.LocalMaintenanceSpec;
+import org.apache.amoro.controlplane.spi.PinExclusionCapability;
+import org.apache.amoro.controlplane.spi.StandardMaintenanceOp;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.TableActionEvaluation;
 import org.apache.amoro.controlplane.spi.TableActionPlan;
@@ -70,8 +76,11 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.ServiceLoader;
 import java.util.Set;
@@ -102,9 +111,22 @@ class TestLanceFormatLifecyclePlugin {
     assertSame(table.format(), TableFormat.valueOf(FormatLifecyclePlugin.LANCE_FORMAT_NAME));
     assertEquals(Collections.singleton(table.format()), plugin.supportedFormats());
     assertTrue(plugin.supportsManagedCommitRecovery(table.format()));
+    assertTrue(plugin.isOptimizingEnabled(table.format()));
+    assertEquals(
+        EnumSet.of(TableActionClass.REWRITE_DATA, TableActionClass.BUILD_INDEX),
+        plugin.supportedActionClasses(table.format()));
+    assertTrue(
+        plugin.supportedActionNames(table.format(), TableActionClass.EXPIRE_VERSIONS).isEmpty());
+    assertTrue(
+        plugin.supportedActionNames(table.format(), TableActionClass.RECLAIM_STORAGE).isEmpty());
+
+    plugin.open(allMaintenanceEnabledProperties());
     assertEquals(
         Collections.singletonList(LanceFormatLifecyclePlugin.PRUNE_VERSIONS_ACTION_NAME),
         plugin.supportedActionNames(table.format(), TableActionClass.EXPIRE_VERSIONS));
+    assertEquals(
+        Collections.singletonList(TableActionClass.RECLAIM_STORAGE.defaultActionName()),
+        plugin.supportedActionNames(table.format(), TableActionClass.RECLAIM_STORAGE));
 
     LanceTaskRecoveryCodecProvider recoveryProvider = loadRecoveryProviderViaServiceLoader();
     assertEquals(Collections.singleton(table.format()), recoveryProvider.supportedFormats());
@@ -112,6 +134,315 @@ class TestLanceFormatLifecyclePlugin {
         recoveryProvider
             .codecsByExecutorFactory()
             .containsKey(LanceCompactionExecutorFactory.class.getName()));
+  }
+
+  @Test
+  void validatePropertiesEnforcesStrictKeysAndBooleansWithoutSideEffects() {
+    plugin.validateProperties(null);
+    plugin.validateProperties(Collections.emptyMap());
+
+    Map<String, String> valid = new HashMap<>();
+    valid.put(LanceFormatLifecyclePlugin.OPTIMIZING_ENABLED_KEY, " FALSE ");
+    valid.put(LanceFormatLifecyclePlugin.PRUNE_VERSIONS_ENABLED_KEY, "True");
+    valid.put(LanceFormatLifecyclePlugin.RECLAIM_STORAGE_ENABLED_KEY, "true");
+    valid.put(LanceFormatLifecyclePlugin.MAINTENANCE_ENABLED_KEY, "false");
+    // Side-effect-free: validating alternate values must not mutate plugin state.
+    plugin.validateProperties(valid);
+    assertTrue(plugin.isOptimizingEnabled(table.format()));
+    assertEquals(
+        EnumSet.of(TableActionClass.REWRITE_DATA, TableActionClass.BUILD_INDEX),
+        plugin.supportedActionClasses(table.format()));
+
+    // Unknown keys rejected in both validateProperties and open.
+    for (String badKey : Arrays.asList("unknown.key", "expire-snapshots.enabled", "", "   ")) {
+      Map<String, String> unknown = Collections.singletonMap(badKey, "true");
+      assertThrows(IllegalArgumentException.class, () -> plugin.validateProperties(unknown));
+      assertThrows(IllegalArgumentException.class, () -> plugin.open(unknown));
+    }
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> plugin.validateProperties(Collections.singletonMap(null, "true")));
+
+    // Invalid boolean values rejected for every known key; prior plugin state stays intact.
+    plugin.open(
+        Collections.singletonMap(LanceFormatLifecyclePlugin.PRUNE_VERSIONS_ENABLED_KEY, "true"));
+    for (String key :
+        Arrays.asList(
+            LanceFormatLifecyclePlugin.OPTIMIZING_ENABLED_KEY,
+            LanceFormatLifecyclePlugin.PRUNE_VERSIONS_ENABLED_KEY,
+            LanceFormatLifecyclePlugin.RECLAIM_STORAGE_ENABLED_KEY,
+            LanceFormatLifecyclePlugin.MAINTENANCE_ENABLED_KEY)) {
+      for (String badVal : Arrays.asList("yes", "1", "0", "", "   ", null)) {
+        Map<String, String> invalid = Collections.singletonMap(key, badVal);
+        assertThrows(IllegalArgumentException.class, () -> plugin.validateProperties(invalid));
+        assertThrows(IllegalArgumentException.class, () -> plugin.open(invalid));
+      }
+    }
+    assertTrue(plugin.isOptimizingEnabled(table.format()));
+    assertTrue(
+        plugin.supportedActionClasses(table.format()).contains(TableActionClass.EXPIRE_VERSIONS));
+  }
+
+  @Test
+  void isOptimizingEnabledGatesRewriteAndIndexEvaluationAndPlanning() {
+    assertTrue(plugin.isOptimizingEnabled(table.format()));
+    assertFalse(plugin.isOptimizingEnabled(TableFormat.ICEBERG));
+    assertFalse(plugin.isOptimizingEnabled(TableFormat.PAIMON));
+    assertFalse(plugin.isOptimizingEnabled(null));
+
+    Map<String, String> disabledOptimizing = new HashMap<>();
+    disabledOptimizing.put(LanceFormatLifecyclePlugin.OPTIMIZING_ENABLED_KEY, "false");
+    disabledOptimizing.put(LanceFormatLifecyclePlugin.PRUNE_VERSIONS_ENABLED_KEY, "true");
+    plugin.open(disabledOptimizing);
+
+    assertFalse(plugin.isOptimizingEnabled(table.format()));
+    assertEquals(
+        Collections.singleton(TableActionClass.EXPIRE_VERSIONS),
+        plugin.supportedActionClasses(table.format()));
+    assertTrue(
+        plugin.supportedActionNames(table.format(), TableActionClass.REWRITE_DATA).isEmpty());
+    assertTrue(plugin.supportedActionNames(table.format(), TableActionClass.BUILD_INDEX).isEmpty());
+
+    for (TableActionClass actionClass :
+        Arrays.asList(TableActionClass.REWRITE_DATA, TableActionClass.BUILD_INDEX)) {
+      assertTrue(
+          plugin
+              .evaluateAll(ActionEvalContext.builder(runtime, actionClass).table(table).build())
+              .isEmpty());
+      TableActionEvaluation eval =
+          plugin.evaluate(ActionEvalContext.builder(runtime, actionClass).table(table).build());
+      assertFalse(eval.isNecessary());
+      assertFalse(eval.isRetryable());
+
+      ActionDescriptor descriptor =
+          ActionDescriptor.builder(
+                  actionClass, actionClass.defaultActionName(), ActionUrgency.REWRITE)
+              .requiredCapability(
+                  actionClass == TableActionClass.BUILD_INDEX
+                      ? CapabilityTag.GPU_VECTOR
+                      : CapabilityTag.CPU_GENERAL)
+              .build();
+      TableActionPlan plan =
+          plugin.plan(
+              ActionPlanContext.builder(runtime, descriptor)
+                  .table(table)
+                  .processId(11L)
+                  .expectedPinnedVersion(table.version())
+                  .build());
+      assertTrue(plan.isEmpty());
+      assertEquals(ExecutionMode.OPTIMIZER_TASKS, plan.getMode());
+    }
+
+    plugin.open(
+        Collections.singletonMap(LanceFormatLifecyclePlugin.OPTIMIZING_ENABLED_KEY, "true"));
+    assertTrue(plugin.isOptimizingEnabled(table.format()));
+    assertEquals(
+        CapabilityTag.CPU_GENERAL, evaluate(TableActionClass.REWRITE_DATA).getRequiredCapability());
+    assertEquals(
+        CapabilityTag.GPU_VECTOR, evaluate(TableActionClass.BUILD_INDEX).getRequiredCapability());
+  }
+
+  @Test
+  void defaultDisabledMaintenanceFlagsAndLocalMaintenanceInterfaceReservations() throws Exception {
+    // Advance table to v2 (history exists) and v3 (prune v1 or keep unreferenced after
+    // rewrite+prune).
+    LanceTable.Manifest v1 = table.manifest();
+    executeAndCommit(TableActionClass.REWRITE_DATA, 51L, "amoro-lance-51");
+    assertTrue(table.hasHistory());
+
+    // Default open(emptyMap) leaves prune-versions and reclaim-storage disabled.
+    plugin.open(Collections.emptyMap());
+    assertEquals(
+        EnumSet.of(TableActionClass.REWRITE_DATA, TableActionClass.BUILD_INDEX),
+        plugin.supportedActionClasses(table.format()));
+    assertTrue(
+        plugin
+            .evaluateAll(
+                ActionEvalContext.builder(runtime, TableActionClass.EXPIRE_VERSIONS)
+                    .table(table)
+                    .build())
+            .isEmpty());
+    assertFalse(
+        plugin
+            .evaluate(
+                ActionEvalContext.builder(runtime, TableActionClass.EXPIRE_VERSIONS)
+                    .table(table)
+                    .build())
+            .isNecessary());
+    ActionDescriptor pruneStub =
+        ActionDescriptor.builder(
+                TableActionClass.EXPIRE_VERSIONS,
+                LanceFormatLifecyclePlugin.PRUNE_VERSIONS_ACTION_NAME,
+                ActionUrgency.LOW_GC)
+            .build();
+    TableActionPlan disabledPrunePlan =
+        plugin.plan(
+            ActionPlanContext.builder(runtime, pruneStub).table(table).processId(52L).build());
+    assertTrue(disabledPrunePlan.isEmpty());
+    assertEquals(ExecutionMode.LOCAL_AMS_MAINTENANCE, disabledPrunePlan.getMode());
+
+    // Enable prune-versions -> evaluates & plans LOCAL_AMS_MAINTENANCE interface reservation only.
+    plugin.open(
+        Collections.singletonMap(LanceFormatLifecyclePlugin.PRUNE_VERSIONS_ENABLED_KEY, "true"));
+    assertEquals(
+        EnumSet.of(
+            TableActionClass.REWRITE_DATA,
+            TableActionClass.BUILD_INDEX,
+            TableActionClass.EXPIRE_VERSIONS),
+        plugin.supportedActionClasses(table.format()));
+
+    List<TableActionEvaluation> pruneEvals =
+        plugin.evaluateAll(
+            ActionEvalContext.builder(runtime, TableActionClass.EXPIRE_VERSIONS)
+                .table(table)
+                .build());
+    assertEquals(1, pruneEvals.size());
+    TableActionEvaluation pruneEval = pruneEvals.get(0);
+    assertTrue(pruneEval.isNecessary());
+    assertEquals(
+        LanceFormatLifecyclePlugin.PRUNE_VERSIONS_ACTION_NAME,
+        pruneEval.getDescriptor().getActionName());
+    assertEquals(
+        ExecutionRequirement.localMaintenance(0, PinExclusionCapability.NONE),
+        pruneEval.getExecutionRequirement());
+
+    TableActionPlan prunePlan =
+        plugin.plan(
+            ActionPlanContext.builder(runtime, pruneEval.getDescriptor())
+                .table(table)
+                .processId(53L)
+                .admittedRequirement(pruneEval.getExecutionRequirement())
+                .build());
+    assertTrue(prunePlan.isReady());
+    assertEquals(ExecutionMode.LOCAL_AMS_MAINTENANCE, prunePlan.getMode());
+    assertFalse(prunePlan.isRequiresCentralCommit());
+    assertTrue(prunePlan.getTasks().isEmpty());
+    assertEquals(
+        LocalMaintenanceSpec.standard(
+            StandardMaintenanceOp.EXPIRE_SNAPSHOTS,
+            CleanupTimestampField.LAST_SNAPSHOTS_EXPIRING_TIME),
+        prunePlan.getLocalMaintenanceSpec());
+    // Interface reservation only: evaluation & planning never mutate dataset manifests on disk.
+    assertTrue(Files.exists(v1.manifestFile()));
+    assertTrue(table.hasHistory());
+
+    // Mode drift triggers REPLAN_REQUIRED in LOCAL_AMS_MAINTENANCE.
+    TableActionPlan modeDriftPlan =
+        plugin.plan(
+            ActionPlanContext.builder(runtime, pruneEval.getDescriptor())
+                .table(table)
+                .processId(54L)
+                .admittedRequirement(ExecutionRequirement.optimizerTasks(CapabilityTag.CPU_GENERAL))
+                .build());
+    assertTrue(modeDriftPlan.isReplanRequired());
+    assertEquals(ExecutionMode.LOCAL_AMS_MAINTENANCE, modeDriftPlan.getMode());
+
+    // Pin-capability drift triggers REPLAN_REQUIRED in LOCAL_AMS_MAINTENANCE.
+    TableActionPlan pinCapDriftPlan =
+        plugin.plan(
+            ActionPlanContext.builder(runtime, pruneEval.getDescriptor())
+                .table(table)
+                .processId(58L)
+                .admittedRequirement(
+                    ExecutionRequirement.localMaintenance(
+                        0, PinExclusionCapability.FINE_GRAINED_LOCAL_MAINTAINER))
+                .build());
+    assertTrue(pinCapDriftPlan.isReplanRequired());
+    assertEquals(ExecutionMode.LOCAL_AMS_MAINTENANCE, pinCapDriftPlan.getMode());
+
+    // Capability drift triggers REPLAN_REQUIRED in OPTIMIZER_TASKS (REWRITE_DATA / BUILD_INDEX).
+    LanceTable uncompacted =
+        new LanceTable(
+            TableIdentifier.of("catalog", "db", "vectors_drift"),
+            directory.resolve("rewrite-cap-drift"),
+            2,
+            4);
+    ActionDescriptor rewriteDesc =
+        plugin
+            .evaluate(
+                ActionEvalContext.builder(runtime, TableActionClass.REWRITE_DATA)
+                    .table(uncompacted)
+                    .build())
+            .getDescriptor();
+    assertNotNull(rewriteDesc);
+    TableActionPlan rewriteCapDrift =
+        plugin.plan(
+            ActionPlanContext.builder(runtime, rewriteDesc)
+                .table(uncompacted)
+                .processId(59L)
+                .expectedPinnedVersion(uncompacted.version())
+                .admittedRequirement(ExecutionRequirement.optimizerTasks(CapabilityTag.GPU_VECTOR))
+                .build());
+    assertTrue(rewriteCapDrift.isReplanRequired());
+    assertEquals(ExecutionMode.OPTIMIZER_TASKS, rewriteCapDrift.getMode());
+
+    ActionDescriptor indexDesc = evaluate(TableActionClass.BUILD_INDEX);
+    TableActionPlan indexCapDrift =
+        plugin.plan(
+            ActionPlanContext.builder(runtime, indexDesc)
+                .table(table)
+                .processId(60L)
+                .expectedPinnedVersion(table.version())
+                .admittedRequirement(ExecutionRequirement.optimizerTasks(CapabilityTag.CPU_GENERAL))
+                .build());
+    assertTrue(indexCapDrift.isReplanRequired());
+    assertEquals(ExecutionMode.OPTIMIZER_TASKS, indexCapDrift.getMode());
+
+    // Execute prune on LanceTable to produce unreferenced fragments, then test reclaim-storage.
+    table.expireBefore(Long.MAX_VALUE, LanceFormatLifecyclePlugin.transactionId("amoro-lance-55"));
+    assertTrue(table.hasUnreferencedFragments());
+    assertFalse(
+        plugin
+            .evaluate(
+                ActionEvalContext.builder(runtime, TableActionClass.RECLAIM_STORAGE)
+                    .table(table)
+                    .build())
+            .isNecessary());
+
+    plugin.open(
+        Collections.singletonMap(LanceFormatLifecyclePlugin.RECLAIM_STORAGE_ENABLED_KEY, "true"));
+    List<TableActionEvaluation> reclaimEvals =
+        plugin.evaluateAll(
+            ActionEvalContext.builder(runtime, TableActionClass.RECLAIM_STORAGE)
+                .table(table)
+                .build());
+    assertEquals(1, reclaimEvals.size());
+    TableActionEvaluation reclaimEval = reclaimEvals.get(0);
+    assertTrue(reclaimEval.isNecessary());
+    assertEquals(
+        ExecutionRequirement.localMaintenance(0, PinExclusionCapability.NONE),
+        reclaimEval.getExecutionRequirement());
+
+    TableActionPlan reclaimPlan =
+        plugin.plan(
+            ActionPlanContext.builder(runtime, reclaimEval.getDescriptor())
+                .table(table)
+                .processId(56L)
+                .admittedRequirement(reclaimEval.getExecutionRequirement())
+                .build());
+    assertTrue(reclaimPlan.isReady());
+    assertEquals(ExecutionMode.LOCAL_AMS_MAINTENANCE, reclaimPlan.getMode());
+    assertFalse(reclaimPlan.isRequiresCentralCommit());
+    assertTrue(reclaimPlan.getTasks().isEmpty());
+    assertEquals(
+        LocalMaintenanceSpec.standard(
+            StandardMaintenanceOp.CLEAN_ORPHAN_FILES,
+            CleanupTimestampField.LAST_ORPHAN_FILES_CLEAN_TIME),
+        reclaimPlan.getLocalMaintenanceSpec());
+    // Interface reservation only: unreferenced fragments remain intact on disk.
+    assertTrue(table.hasUnreferencedFragments());
+
+    // Legacy lance.maintenance.enabled enables both unless explicitly overridden.
+    Map<String, String> legacyWithOverride = new HashMap<>();
+    legacyWithOverride.put(LanceFormatLifecyclePlugin.MAINTENANCE_ENABLED_KEY, "true");
+    legacyWithOverride.put(LanceFormatLifecyclePlugin.RECLAIM_STORAGE_ENABLED_KEY, "false");
+    plugin.open(legacyWithOverride);
+    assertEquals(
+        EnumSet.of(
+            TableActionClass.REWRITE_DATA,
+            TableActionClass.BUILD_INDEX,
+            TableActionClass.EXPIRE_VERSIONS),
+        plugin.supportedActionClasses(table.format()));
   }
 
   @Test
@@ -230,6 +561,7 @@ class TestLanceFormatLifecyclePlugin {
   @Test
   void allFourLanceActionsPersistCommitTokensAcrossRestartsAndPlanPreventsToctou()
       throws Exception {
+    plugin.open(allMaintenanceEnabledProperties());
     // Stale expected pin triggers REPLAN_REQUIRED atomically in plan()
     ActionDescriptor rewriteDesc = evaluate(TableActionClass.REWRITE_DATA);
     TableActionPlan stalePlan =
@@ -361,6 +693,7 @@ class TestLanceFormatLifecyclePlugin {
 
   @Test
   void activeVersionPinBlocksPruneVersionsAndStorageReclaim() throws Exception {
+    plugin.open(allMaintenanceEnabledProperties());
     LanceTable.Manifest original = table.manifest();
     executeAndCommit(TableActionClass.REWRITE_DATA, 31L, "amoro-lance-31");
 
@@ -546,6 +879,14 @@ class TestLanceFormatLifecyclePlugin {
         .get()
         .commit();
     return task;
+  }
+
+  private static Map<String, String> allMaintenanceEnabledProperties() {
+    Map<String, String> props = new HashMap<>();
+    props.put(LanceFormatLifecyclePlugin.OPTIMIZING_ENABLED_KEY, "true");
+    props.put(LanceFormatLifecyclePlugin.PRUNE_VERSIONS_ENABLED_KEY, "true");
+    props.put(LanceFormatLifecyclePlugin.RECLAIM_STORAGE_ENABLED_KEY, "true");
+    return props;
   }
 
   private static LanceFormatLifecyclePlugin loadPluginViaServiceLoader() {

@@ -42,6 +42,9 @@ import static org.apache.amoro.server.controlplane.optimizing.OptimizingRecovery
 import static org.apache.amoro.server.controlplane.optimizing.OptimizingRecoveryCoordinator.taskRuntimes;
 import static org.apache.amoro.server.controlplane.optimizing.OptimizingRecoveryCoordinator.updateCheckpoint;
 import static org.apache.amoro.server.controlplane.optimizing.OptimizingRecoveryCoordinator.updateEvaluatedSchedule;
+import static org.apache.amoro.server.controlplane.reconcile.TableTransitionCheckpoints.cancelCheckpoint;
+import static org.apache.amoro.server.controlplane.reconcile.TableTransitionCheckpoints.readCheckpoint;
+import static org.apache.amoro.server.controlplane.reconcile.TableTransitionCheckpoints.recordCommitStage;
 
 import org.apache.amoro.AmoroTable;
 import org.apache.amoro.TableRuntime;
@@ -131,11 +134,14 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.LongPredicate;
@@ -145,7 +151,7 @@ import java.util.stream.Collectors;
 
 /** Seven-state lifecycle. Each durable transition publishes its envelope only after commit. */
 public final class TableTransitions extends PersistentBase {
-  private static final Logger LOG = LoggerFactory.getLogger(TableTransitions.class);
+  static final Logger LOG = LoggerFactory.getLogger(TableTransitions.class);
   public static final String STATE_KEY = "table_lifecycle";
   private static final String OPTIMIZER_ENGINE = "AMORO";
   private static final ReconcileResult NEXT = ReconcileResult.of(TransitionResult.UNCOMPLETED);
@@ -162,14 +168,16 @@ public final class TableTransitions extends PersistentBase {
   private final BoundedAsyncStagePools pools;
   private final LongSupplier processIds;
   private final long coldPatrolNanos;
-  // PR3: ProcessService remains the sole production maintenance owner. Opt in before attaching
-  // tables.
   private boolean unifiedMaintenanceEnabled = false;
   private LocalMaintenanceExecutor local;
   private LifecycleMetrics metrics;
   private Configurations config = new Configurations();
   private LongPredicate dropping = id -> false;
+  private BooleanSupplier admissionStopped = () -> false;
+  @Nullable private BiConsumer<Long, Long> dynamicCancelRouter;
   private final Map<String, Integer> localAdmissions = new HashMap<>();
+  private final Set<Long> admittedProcessIds = ConcurrentHashMap.newKeySet();
+  private final Set<Long> pendingIdleOptimizingProjectionClear = ConcurrentHashMap.newKeySet();
 
   public TableTransitions enableUnifiedMaintenance(
       LocalMaintenanceExecutor executor,
@@ -190,6 +198,53 @@ public final class TableTransitions extends PersistentBase {
     dropping = Objects.requireNonNull(tableDropping, "tableDropping");
     unifiedMaintenanceEnabled = true;
     return this;
+  }
+
+  public void setDynamicCancelRouter(@Nullable BiConsumer<Long, Long> router) {
+    dynamicCancelRouter = router;
+  }
+
+  public TableTransitions setAdmissionStopped(BooleanSupplier admissionStopped) {
+    this.admissionStopped = Objects.requireNonNull(admissionStopped, "admissionStopped");
+    return this;
+  }
+
+  private boolean isAdmissionStopped() {
+    return admissionStopped.getAsBoolean();
+  }
+
+  public boolean hasPendingIdleOptimizingProjectionClear(long tableId) {
+    return pendingIdleOptimizingProjectionClear.contains(tableId);
+  }
+
+  public void clearPendingIdleOptimizingProjectionClear(long tableId) {
+    pendingIdleOptimizingProjectionClear.remove(tableId);
+  }
+
+  /** Unbinds the optimizing group in-place without interrupting active maintenance transitions. */
+  public void unbindOptimizingGroup(TableLifecycleController controller) {
+    if (controller != null) {
+      controller.withdrawPendingPlanning();
+      controller.group = null;
+      controller.optimizingAllowed = () -> false;
+      controller.commitReadiness = () -> ManagedOptimizingProcess.CommitReadiness.INELIGIBLE;
+      controller.envelope.setGroupName(null);
+      pendingIdleOptimizingProjectionClear.add(controller.envelope.getTableId());
+    }
+  }
+
+  /** Marks stale idle optimizing projection for offloaded clearing on the next IDLE transition. */
+  public void clearIdleOptimizingProjectionAfterGroupUnbind(TableLifecycleController controller) {
+    if (controller != null) {
+      pendingIdleOptimizingProjectionClear.add(controller.envelope.getTableId());
+    }
+  }
+
+  @Nullable
+  public static ActionDescriptor activeAction(@Nullable TableLifecycleController controller) {
+    return controller == null || controller.checkpoint == null
+        ? null
+        : controller.checkpoint.action;
   }
 
   public boolean isUnifiedMaintenanceEnabled() {
@@ -313,6 +368,15 @@ public final class TableTransitions extends PersistentBase {
     this.recovery = new ProcessRecovery(pins, lanes, receipts, external, engines, () -> config);
   }
 
+  Executor stageExecutor(TableLifecycleController table, ControlPhase phase) {
+    if (phase == ControlPhase.IDLE
+        && table != null
+        && hasPendingIdleOptimizingProjectionClear(table.envelope.getTableId())) {
+      return pools.evalPlanExecutor();
+    }
+    return stageExecutor(phase);
+  }
+
   Executor stageExecutor(ControlPhase phase) {
     switch (phase) {
       case EVALUATING:
@@ -340,12 +404,13 @@ public final class TableTransitions extends PersistentBase {
     LifecycleCheckpoint checkpoint;
     if (unifiedMaintenanceEnabled) {
       checkpoint = recovery.restore(new RecoveryContext(table));
-      long nextDue =
-          nextScheduleWakeupAtMs(
-              true, table.plugin, table.runtime, checkpoint.getActionSchedules());
-      if (nextDue > 0L) {
-        table.evaluateAfterMs = Math.min(table.evaluateAfterMs, nextDue);
+      if (checkpoint.processId > 0L
+          && !checkpoint.isLegacyRecoveryBarrierActive()
+          && OptimizingControlPlaneRuntime.supportsAction(
+              table.plugin, table.runtime.getFormat(), checkpoint.action)) {
+        admittedProcessIds.add(checkpoint.processId);
       }
+      scheduleWakeupIfDue(table, checkpoint);
     } else {
       pins.evictCache(id);
       lanes.evictCache(id);
@@ -437,13 +502,23 @@ public final class TableTransitions extends PersistentBase {
     }
 
     public boolean enabled(TableProcessMeta row) {
-      TableActionClass action = row.resolveActionClassOptional().orElse(null);
-      if (action == null
-          || !controller.plugin.supportedActionClasses(runtime().getFormat()).contains(action)) {
+      if (isAdmissionStopped()) {
         return false;
       }
-      List<String> names = controller.plugin.supportedActionNames(runtime().getFormat(), action);
-      return names.isEmpty() || names.contains(row.getProcessType());
+      TableActionClass action = row.resolveActionClassOptional().orElse(null);
+      if (action == null) {
+        return false;
+      }
+      String processType = row.getProcessType();
+      String actionName =
+          processType != null && !processType.trim().isEmpty()
+              ? processType
+              : action.defaultActionName();
+      ActionDescriptor descriptor =
+          ActionDescriptor.builder(action, actionName, ActionUrgency.NORMAL_MAINTENANCE).build();
+      return OptimizingControlPlaneRuntime.supportsAction(
+              controller.plugin, runtime().getFormat(), descriptor)
+          && controller.plugin.isActionEnabled(runtime(), descriptor);
     }
 
     public <T> T owned(Function<NestedSqlSession, T> work) {
@@ -513,10 +588,7 @@ public final class TableTransitions extends PersistentBase {
             return false;
           }
           if (!current.discardsCommit()) {
-            LifecycleCheckpoint canceled = current.at(current.phase);
-            canceled.cancelRequested = true;
-            canceled.commitOnCancel = false;
-            updateCheckpoint(mapper, id, saved, canceled);
+            updateCheckpoint(mapper, id, saved, cancelCheckpoint(current, current.phase, true));
           }
           session.afterCommit(() -> table.requestCancel(id, pid));
           return true;
@@ -595,20 +667,15 @@ public final class TableTransitions extends PersistentBase {
               active.requestCancel(false);
             }
           }
-          LifecycleCheckpoint draining = current.at(ControlPhase.DRAINING);
-          if (current.phase == ControlPhase.EXECUTING) {
-            draining.cancelRequested = true;
-          }
-          draining.commitOnCancel = false;
-          advance(table, draining);
+          advance(
+              table,
+              cancelCheckpoint(
+                  current, ControlPhase.DRAINING, current.phase == ControlPhase.EXECUTING));
           return NEXT;
         }
       }
       if (table.cancelRequested(current.processId) && !current.discardsCommit()) {
-        LifecycleCheckpoint requested = current.at(current.phase);
-        requested.cancelRequested = true;
-        requested.commitOnCancel = false;
-        advance(table, requested);
+        advance(table, cancelCheckpoint(current, current.phase, true));
         return NEXT;
       }
       if (current.cancelRequested
@@ -623,9 +690,29 @@ public final class TableTransitions extends PersistentBase {
       }
       switch (current.phase) {
         case IDLE:
-          if (unifiedMaintenanceEnabled && dropping.test(table.envelope.getTableId())) {
+          long id = table.envelope.getTableId();
+          if ((unifiedMaintenanceEnabled && dropping.test(id)) || isAdmissionStopped()) {
             table.withdrawPendingPlanning();
             return activePatrol();
+          }
+          if (pendingIdleOptimizingProjectionClear.contains(id)) {
+            if (table.group != null) {
+              pendingIdleOptimizingProjectionClear.remove(id);
+            } else if (current.phase == ControlPhase.IDLE && current.processId == 0L) {
+              if (hasNonIdleOptimizingState(table.envelope, table.runtime, current)) {
+                clearIdleOptimizingDemand(
+                    table,
+                    current,
+                    TableActionClass.REWRITE_DATA,
+                    () -> pendingIdleOptimizingProjectionClear.remove(id));
+                current = table.checkpoint;
+              } else {
+                pendingIdleOptimizingProjectionClear.remove(id);
+                if (table.runtime instanceof DefaultTableRuntime) {
+                  ((DefaultTableRuntime) table.runtime).setLatestEvaluatedNeedOptimizing(false);
+                }
+              }
+            }
           }
           if (!unifiedMaintenanceEnabled
               && table.group != null
@@ -638,18 +725,8 @@ public final class TableTransitions extends PersistentBase {
           if (table.group != null && !table.optimizingAllowed.getAsBoolean()) {
             table.withdrawPendingPlanning();
             DefaultTableRuntime runtime = (DefaultTableRuntime) table.runtime;
-            boolean optimizingAction =
-                current.action != null && current.action.getActionClass().isOptimizingLane();
             if (hasNonIdleOptimizingState(table.envelope, runtime, current)) {
-              long expectedVersion = current.version;
-              LifecycleCheckpoint cleared = optimizingAction ? current.idle(false) : current;
-              executeOwned(
-                  table,
-                  session -> {
-                    write(table, session, expectedVersion, cleared, TableActionClass.REWRITE_DATA);
-                    NestedSqlSession.registerAfterCommit(() -> clearOptimizingDemandState(runtime));
-                    return null;
-                  });
+              clearIdleOptimizingDemand(table, current, TableActionClass.REWRITE_DATA);
               current = table.checkpoint;
             } else {
               runtime.setLatestEvaluatedNeedOptimizing(false);
@@ -678,12 +755,10 @@ public final class TableTransitions extends PersistentBase {
           }
           table.evaluateAfterMs = Long.MAX_VALUE;
           LifecycleCheckpoint evaluating = current.evaluating(table.envelope);
-          evaluating.forceEvaluation = table.group != null && due;
+          evaluating.forceEvaluation = due;
           evaluating.evaluationRequestVersion = observedEvalRequest;
           if (table.group != null || unifiedMaintenanceEnabled) {
-            evaluating.version = current.version;
-            evaluating.persistedEvaluating = false;
-            project(table, evaluating);
+            settleIdleInMemory(table, evaluating, current.version);
           } else {
             advance(table, evaluating);
           }
@@ -722,6 +797,13 @@ public final class TableTransitions extends PersistentBase {
     LifecycleCheckpoint current = table.checkpoint;
     try (Admission admission = new Admission()) {
       long id = table.envelope.getTableId();
+      if (isAdmissionStopped()
+          && !table.retiring
+          && !dropping.test(id)
+          && !current.persistedEvaluating) {
+        settleIdleInMemory(table, current.idle(false), current.version);
+        return activePatrol();
+      }
       long now = System.currentTimeMillis();
       List<VersionPin> activePins = pins.loadOrGetActivePins(id);
       Map<ActionDescriptor, TableActionEvaluation> evaluations = new LinkedHashMap<>();
@@ -798,14 +880,13 @@ public final class TableTransitions extends PersistentBase {
               }
               ActionScheduleState old = schedules.get(actionKey);
               if (descriptor != null && classOnly) {
-                long descriptorWaitUntil =
+                long dWait =
                     scheduleWaitUntilMs(
                         table.plugin, table.runtime, descriptor.getActionName(), old);
-                if (ActionArbiter.shouldSkipDueToBackoff(old, now) || descriptorWaitUntil > now) {
-                  if (descriptorWaitUntil > now) {
-                    delay =
-                        Math.min(delay, TimeUnit.MILLISECONDS.toNanos(descriptorWaitUntil - now));
-                    table.evaluateAfterMs = Math.min(table.evaluateAfterMs, descriptorWaitUntil);
+                if (ActionArbiter.shouldSkipDueToBackoff(old, now) || dWait > now) {
+                  if (dWait > now) {
+                    delay = Math.min(delay, TimeUnit.MILLISECONDS.toNanos(dWait - now));
+                    table.evaluateAfterMs = Math.min(table.evaluateAfterMs, dWait);
                   }
                   continue;
                 }
@@ -909,6 +990,7 @@ public final class TableTransitions extends PersistentBase {
         candidates.add(
             ActionArbiter.ActionCandidate.of(key, evaluation, schedules.get(key), available));
       }
+      boolean[] settleIdleAfterEvaluate = new boolean[] {false};
       ReconcileResult result =
           executeOwned(
               table,
@@ -918,17 +1000,27 @@ public final class TableTransitions extends PersistentBase {
                   boolean clearOptimizing =
                       table.group != null
                           && hasNonIdleOptimizingState(table.envelope, table.runtime, evaluated);
-                  write(
-                      table,
-                      session,
-                      current.version,
-                      evaluated.idle(false),
+                  TableActionClass lane =
                       clearOptimizing
                           ? TableActionClass.REWRITE_DATA
-                          : actionClass(evaluated, null));
+                          : actionClass(evaluated, null);
+                  write(table, session, current.version, evaluated.idle(false), lane);
                   if (clearOptimizing) {
                     NestedSqlSession.registerAfterCommit(
                         () -> clearOptimizingDemandState(table.runtime));
+                  }
+                  return activePatrol();
+                }
+                if (isAdmissionStopped()) {
+                  if (current.persistedEvaluating) {
+                    write(
+                        table,
+                        session,
+                        current.version,
+                        current.idle(false),
+                        actionClass(current, null));
+                  } else {
+                    settleIdleAfterEvaluate[0] = true;
                   }
                   return activePatrol();
                 }
@@ -1046,6 +1138,9 @@ public final class TableTransitions extends PersistentBase {
                 }
                 return null;
               });
+      if (settleIdleAfterEvaluate[0]) {
+        settleIdleInMemory(table, current.idle(false), current.version);
+      }
       if (admission.maintenance() && table.checkpoint.phase == ControlPhase.PLANNING) {
         // Keep the permit on this stack across the two short transactions. Never park a permit
         // on an envelope that could be detached before its next mailbox invocation.
@@ -1144,6 +1239,17 @@ public final class TableTransitions extends PersistentBase {
     long epoch = table.shardEpoch();
     long configVersion = table.envelope.getConfigVersion();
     try {
+      if (isAdmissionStopped()) {
+        executeOwned(
+            table,
+            target.id(),
+            session -> {
+              releasePlanning(table, current);
+              write(table, session, current.idle(false));
+              return false;
+            });
+        return activePatrol();
+      }
       ActionPlanContext context = planContext(table, target, admission.requirement).build();
       TableActionPlan plan = table.plugin.plan(context);
       if (!plan.isReady()) {
@@ -1172,6 +1278,7 @@ public final class TableTransitions extends PersistentBase {
                 if (!validation.isAdmitted()
                     || table.retiring
                     || dropping.test(id)
+                    || isAdmissionStopped()
                     || table.cancelRequested(current.processId)
                     || locked.cancelRequested
                     || (admission.timer != null && engine == null)
@@ -1181,13 +1288,19 @@ public final class TableTransitions extends PersistentBase {
                     || arbiter.isBlockedByPins(
                         current.action, admission.requirement, otherPins(id, current.processId))) {
                   releasePlanning(table, current);
-                  write(table, session, current.evaluating(table.envelope));
+                  write(
+                      table,
+                      session,
+                      isAdmissionStopped()
+                          ? current.idle(false)
+                          : current.evaluating(table.envelope));
                   return false;
                 }
                 if (admission.reservation != null) {
                   // Register projection before admit registers its post-commit worker dispatch.
                   session.afterCommit(
                       () -> {
+                        admittedProcessIds.add(validation.getTargetProcessId());
                         admission.transferred = true;
                         project(table, admission.localCheckpoint);
                       });
@@ -1239,6 +1352,7 @@ public final class TableTransitions extends PersistentBase {
                       getMapper(session, TableProcessMapper.class).getProcessMeta(pid);
                   session.afterCommit(
                       () -> {
+                        admittedProcessIds.add(pid);
                         // The tracker acquires its own timer on registration. A lost handoff
                         // remains PREPARED.
                         admission.timer.close();
@@ -1287,13 +1401,17 @@ public final class TableTransitions extends PersistentBase {
     return table.envelope.isDispatchBlocked() || table.optimizingBlocked.getAsBoolean();
   }
 
-  private static void registerPending(TableLifecycleController table, LifecycleCheckpoint current) {
+  private void registerPending(TableLifecycleController table, LifecycleCheckpoint current) {
     table.group.registerPending(
         table.envelope,
         (DefaultTableRuntime) table.runtime,
         current.action.getRequiredCapability(),
         current.action.getUrgency().weight(),
-        () -> !table.retiring && optimizerAllowed(table, current) && !isPlanningBlocked(table),
+        () ->
+            !isAdmissionStopped()
+                && !table.retiring
+                && optimizerAllowed(table, current)
+                && !isPlanningBlocked(table),
         table::wakeUp);
   }
 
@@ -1323,7 +1441,15 @@ public final class TableTransitions extends PersistentBase {
   }
 
   private ReconcileResult plan(TableLifecycleController table) {
+    if (isAdmissionStopped()) {
+      table.withdrawPendingPlanning();
+      return discardPlan(table, false);
+    }
     if (table.group == null) {
+      if (ready == null) {
+        table.withdrawPendingPlanning();
+        return discardPlan(table, false);
+      }
       PlanningAdmissionCoordinator.PlannedWork work = preparePlan(table);
       if (work != null) {
         AmoroTable<?> target = table.table.get();
@@ -1485,6 +1611,7 @@ public final class TableTransitions extends PersistentBase {
           if (!publication.isAdmitted()
               || table.retiring
               || dropping.test(id)
+              || isAdmissionStopped()
               || blocked
               || table.cancelRequested(current.processId)
               || !optimizerAllowed(table, current)
@@ -1499,15 +1626,21 @@ public final class TableTransitions extends PersistentBase {
                           .selectRuntime(id)
                           .getTableConfig()))) {
             releasePlanning(table, current);
-            write(
-                table,
-                session,
-                blocked && table.group != null
-                    ? current
-                        .planning(
-                            0, current.action, TableVersionStamp.empty(), current.pendingSiblings)
-                        .at(ControlPhase.IDLE)
-                    : current.evaluating(table.envelope));
+            LifecycleCheckpoint nextCheckpoint;
+            if (isAdmissionStopped()) {
+              nextCheckpoint = current.idle(false);
+            } else if (blocked) {
+              nextCheckpoint =
+                  table.group != null
+                      ? current
+                          .planning(
+                              0, current.action, TableVersionStamp.empty(), current.pendingSiblings)
+                          .at(ControlPhase.IDLE)
+                      : current.afterAction(false);
+            } else {
+              nextCheckpoint = current.evaluating(table.envelope);
+            }
+            write(table, session, nextCheckpoint);
             return false;
           }
           if (!current.pin.getDomainVersions().isEmpty()) {
@@ -1535,6 +1668,7 @@ public final class TableTransitions extends PersistentBase {
           write(table, session, executing);
           NestedSqlSession.registerAfterCommit(
               () -> {
+                admittedProcessIds.add(processId);
                 table.requireOwnership();
                 if (table.group == null) {
                   registerReady(table, tasks);
@@ -1578,12 +1712,14 @@ public final class TableTransitions extends PersistentBase {
           releasePlanning(table, current);
           boolean optimizingAction =
               current.action == null || current.action.getActionClass().isOptimizingLane();
+          boolean admissionStopped = isAdmissionStopped();
           LifecycleCheckpoint next =
               retry
                   ? current.evaluating(table.envelope)
-                  : (optimizingAction
-                          && table.group != null
-                          && !table.optimizingAllowed.getAsBoolean()
+                  : (admissionStopped
+                          || (optimizingAction
+                              && table.group != null
+                              && !table.optimizingAllowed.getAsBoolean())
                       ? current.idle(false)
                       : current.afterAction(true));
           if (!retry
@@ -1606,17 +1742,11 @@ public final class TableTransitions extends PersistentBase {
           write(table, session, version, committed);
           NestedSqlSession.registerAfterCommit(
               () -> {
+                admittedProcessIds.remove(current.processId);
                 table.clearCancel(current.processId);
-                long wakeupAt =
-                    nextScheduleWakeupAtMs(
-                        unifiedMaintenanceEnabled,
-                        table.plugin,
-                        table.runtime,
-                        committed.getActionSchedules());
-                if (wakeupAt > 0L) {
-                  table.evaluateAfterMs = Math.min(table.evaluateAfterMs, wakeupAt);
-                }
+                scheduleWakeupIfDue(table, committed);
                 if (!retry
+                    && !admissionStopped
                     && table.group != null
                     && current.action != null
                     && current.action.getActionClass().isOptimizingLane()) {
@@ -1641,6 +1771,10 @@ public final class TableTransitions extends PersistentBase {
       return table.group.reconcileExecution(current.processId)
           ? NEXT
           : ReconcileResult.of(TransitionResult.COMPLETED);
+    }
+    if (ready == null) {
+      advance(table, cancelCheckpoint(current, ControlPhase.DRAINING, true));
+      return NEXT;
     }
     CommitReceipt receipt = receipts.loadOrGetReceipt(id);
     if (receipt.isInFlight()) {
@@ -1723,19 +1857,6 @@ public final class TableTransitions extends PersistentBase {
     return finish(table, ProcessStatus.FAILED, ExceptionUtil.getErrorMessage(failure));
   }
 
-  private void bindCommitToken(TableLifecycleController table, long processId, String token) {
-    long id = table.envelope.getTableId();
-    long epoch = table.shardEpoch();
-    CommitReceipt intent = CommitReceipt.empty(processId, epoch, token, System.currentTimeMillis());
-    executeOwned(
-        table,
-        session -> {
-          receipts.evictCache(id);
-          receipts.bindRecoveryIdentity(id, intent, epoch);
-          return null;
-        });
-  }
-
   private static CommitOutcome withCommitOwnership(
       TableLifecycleController table, Supplier<CommitOutcome> publication) {
     return FencedTableTransaction.withPublicationGuard(
@@ -1756,17 +1877,8 @@ public final class TableTransitions extends PersistentBase {
     long id = table.envelope.getTableId();
     long epoch = table.shardEpoch();
     long committingSince = committingStartTime(table.runtime);
-    long entryMillis = System.currentTimeMillis();
-    long invocationStart = System.nanoTime();
     recordCommitStage(
-        table,
-        current,
-        "process_lock_wait",
-        invocationStart,
-        "acquired",
-        committingSince,
-        false,
-        entryMillis);
+        table, current, "process_lock_wait", System.nanoTime(), "acquired", committingSince, false);
     TableProcessMeta process = loadProcess(current.processId);
     CommitReceipt receipt = adoptEmptyReceipt(table, receipts.loadOrGetReceipt(id));
     if (!receipt.isInFlight() && process != null && isTerminal(process.getStatus())) {
@@ -1776,8 +1888,7 @@ public final class TableTransitions extends PersistentBase {
     CommitPublicationProbe probe = table.plugin.publicationProbe(table.runtime.getFormat());
     AtomicReference<ProcessStatus> completed = new AtomicReference<>();
     AtomicLong terminalWriteStart = new AtomicLong();
-    java.util.concurrent.atomic.AtomicBoolean probeRecorded =
-        new java.util.concurrent.atomic.AtomicBoolean();
+    AtomicBoolean probeRecorded = new AtomicBoolean();
     FencedCommitCoordinator.TerminalWriter finishPublication =
         (session, status, reason) -> {
           terminalWriteStart.set(System.nanoTime());
@@ -1785,14 +1896,13 @@ public final class TableTransitions extends PersistentBase {
         };
     FencedCommitCoordinator.TerminalWriter finishProbe =
         (session, status, reason) -> {
-          terminalWriteStart.set(System.nanoTime());
           NestedSqlSession.registerAfterCommit(
               () -> {
                 if (probeRecorded.compareAndSet(false, true)) {
                   table.recordProbeResolution();
                 }
               });
-          completed.set(finish(table, session, status, reason));
+          finishPublication.write(session, status, reason);
         };
     CommitOutcome outcome;
     boolean outcomeCommitted = false;
@@ -1886,7 +1996,16 @@ public final class TableTransitions extends PersistentBase {
         }
         String commitToken = nativeToken.orElse(currentToken);
         if (resolveNativeToken && (current.recoveryReplay || nativeToken.isPresent())) {
-          bindCommitToken(table, current.processId, commitToken);
+          CommitReceipt intent =
+              CommitReceipt.empty(
+                  current.processId, epoch, commitToken, System.currentTimeMillis());
+          executeOwned(
+              table,
+              session -> {
+                receipts.evictCache(id);
+                receipts.bindRecoveryIdentity(id, intent, epoch);
+                return null;
+              });
         }
 
         Optional<TableOptimizingCommitter> committer;
@@ -1906,8 +2025,7 @@ public final class TableTransitions extends PersistentBase {
                 buildStart,
                 built ? "returned" : "failed",
                 committingSince,
-                false,
-                -1L);
+                false);
           }
         } catch (RuntimeException | Error failure) {
           return failCommitPreparation(table, failure);
@@ -1954,8 +2072,7 @@ public final class TableTransitions extends PersistentBase {
             terminalWriteStart.get(),
             finishedStatus == null ? "persistence_failed" : finishedStatus.name(),
             committingSince,
-            finishedStatus == ProcessStatus.SUCCESS,
-            -1L);
+            finishedStatus == ProcessStatus.SUCCESS);
       }
     }
     if (completed.get() != null) {
@@ -1970,17 +2087,17 @@ public final class TableTransitions extends PersistentBase {
           ? settled(table)
           : patrol(table);
     }
+    if (outcome == CommitOutcome.RECONCILED_PUBLISHED
+        || outcome == CommitOutcome.RECONCILED_NOT_PUBLISHED) {
+      table.recordProbeResolution();
+    }
     ProcessStatus terminalStatus =
         current.commitStatus != null ? current.commitStatus : ProcessStatus.SUCCESS;
     switch (outcome) {
       case COMMITTED:
-        return finish(table, terminalStatus, null);
       case RECONCILED_PUBLISHED:
-        table.recordProbeResolution();
         return finish(table, terminalStatus, null);
       case RECONCILED_NOT_PUBLISHED:
-        table.recordProbeResolution();
-        return finish(table, ProcessStatus.FAILED, "Commit publication ruled out");
       case DEFINITELY_NOT_PUBLISHED:
         return finish(table, ProcessStatus.FAILED, "Commit publication ruled out");
       case STALE_FULL_SKIPPED:
@@ -1998,7 +2115,13 @@ public final class TableTransitions extends PersistentBase {
       case RECONCILE_REQUIRED:
       case INDETERMINATE_RETRY:
         if (current.phase != ControlPhase.RECONCILING_COMMIT) {
-          advanceToCommitReconciliation(table);
+          executeOwned(
+              table,
+              session -> {
+                LifecycleCheckpoint latest = commitCheckpointWithCancellation(table, session, id);
+                write(table, session, latest.version, latest.at(ControlPhase.RECONCILING_COMMIT));
+                return null;
+              });
           if (table.checkpoint.discardsCommit()) {
             return NEXT;
           }
@@ -2064,8 +2187,7 @@ public final class TableTransitions extends PersistentBase {
               start,
               outcomeRef.get(),
               committingSince,
-              false,
-              -1L);
+              false);
         }
       }
       return reconcileCommit ? NEXT : settled(table);
@@ -2118,8 +2240,7 @@ public final class TableTransitions extends PersistentBase {
           start,
           outcomeRef.get(),
           committingSince,
-          succeededRef.get(),
-          -1L);
+          succeededRef.get());
     }
     return resolved ? settled(table) : patrol(table);
   }
@@ -2167,18 +2288,22 @@ public final class TableTransitions extends PersistentBase {
       }
     }
     if (OptimizingProjectionPolicy.allowOptimizingWatermarkUpdate(transitionActionClass)
-        && table.group != null
+        && table.runtime instanceof DefaultTableRuntime
         && process != null
         && current.mode == ExecutionMode.OPTIMIZER_TASKS) {
       DefaultTableRuntime runtime = (DefaultTableRuntime) table.runtime;
       OptimizingProcessState optimized =
           getMapper(session, OptimizingProcessMapper.class).getProcessState(current.processId);
-      if (optimized != null && current.optimizingType != null) {
+      OptimizingType optimizingType =
+          current.optimizingType != null
+              ? current.optimizingType
+              : OptimizingRecoveryCoordinator.optimizingType(process);
+      if (optimized != null && optimizingType != null) {
         runtime.persistManagedCompletion(
             session,
             current.processId,
             transitionActionClass,
-            current.optimizingType,
+            optimizingType,
             process.getCreateTime(),
             optimized.getTargetSnapshotId(),
             optimized.getTargetChangeSnapshotId(),
@@ -2234,15 +2359,7 @@ public final class TableTransitions extends PersistentBase {
     write(table, session, current.version, committed, transitionActionClass);
     NestedSqlSession.registerAfterCommit(
         () -> {
-          long wakeupAt =
-              nextScheduleWakeupAtMs(
-                  unifiedMaintenanceEnabled,
-                  table.plugin,
-                  table.runtime,
-                  committed.getActionSchedules());
-          if (wakeupAt > 0L) {
-            table.evaluateAfterMs = Math.min(table.evaluateAfterMs, wakeupAt);
-          }
+          scheduleWakeupIfDue(table, committed);
           if (table.group == null) {
             if (ready != null) {
               ready.removeProcess(current.processId, table.shardEpoch());
@@ -2257,6 +2374,7 @@ public final class TableTransitions extends PersistentBase {
               runtime.refreshManagedLifecycle();
             }
           }
+          admittedProcessIds.remove(current.processId);
           table.clearCancel(current.processId);
         });
     return terminalStatus;
@@ -2356,16 +2474,25 @@ public final class TableTransitions extends PersistentBase {
       throw new RuntimeStateConflictException(id, "table_process");
     }
     if (meta != null && isTerminal(meta.getStatus())) {
+      admittedProcessIds.remove(pid);
       table.clearCancel(pid);
       restore(table);
       return table.checkpoint.processId == pid ? activePatrol() : NEXT;
+    }
+    boolean dynamicPluginDisabled = isDynamicPluginActionDisabled(table, current);
+    if (dynamicPluginDisabled) {
+      table.requestCancel(id, pid);
+      if (dynamicCancelRouter != null && !current.cancelRequested) {
+        dynamicCancelRouter.accept(id, pid);
+      }
     }
     boolean cancel =
         table.retiring
             || table.cancelRequested(pid)
             || current.cancelRequested
             || dropping.test(id)
-            || current.phase == ControlPhase.DRAINING;
+            || current.phase == ControlPhase.DRAINING
+            || dynamicPluginDisabled;
     if (current.mode == ExecutionMode.EXTERNAL_ASYNC_ENGINE) {
       if (meta != null) {
         recovery.recoverExternal(new RecoveryContext(table), current, meta);
@@ -2399,6 +2526,17 @@ public final class TableTransitions extends PersistentBase {
     return activePatrol();
   }
 
+  private boolean isDynamicPluginActionDisabled(
+      TableLifecycleController table, LifecycleCheckpoint current) {
+    return !current.isLegacyRecoveryBarrierActive()
+        && current.action != null
+        && !current.phase.isCommitPhase()
+        && admittedProcessIds.contains(current.processId)
+        && (!OptimizingControlPlaneRuntime.supportsAction(
+                table.plugin, table.runtime.getFormat(), current.action)
+            || !table.plugin.isActionEnabled(table.runtime, current.action));
+  }
+
   private TableProcessMeta loadProcess(long processId) {
     return processId == 0
         ? null
@@ -2412,32 +2550,7 @@ public final class TableTransitions extends PersistentBase {
   }
 
   public static boolean requestPlanningCancellation(TableControlEnvelope envelope, long processId) {
-    long tableId = envelope.getTableId();
-    long epoch = envelope.getShardEpoch();
-    return new FencedTableTransaction()
-        .execute(
-            tableId,
-            epoch,
-            session -> {
-              if (envelope.isDetached() || envelope.getShardEpoch() != epoch) {
-                return false;
-              }
-              TableRuntimeMapper mapper = getMapper(session, TableRuntimeMapper.class);
-              TableRuntimeState state = mapper.getCurrentState(tableId, STATE_KEY);
-              if (state == null) {
-                return false;
-              }
-              LifecycleCheckpoint current = LifecycleCheckpoint.decode(state);
-              if (current.processId != processId || current.phase != ControlPhase.PLANNING) {
-                return false;
-              }
-              if (!current.cancelRequested) {
-                LifecycleCheckpoint requested = current.at(current.phase);
-                requested.cancelRequested = true;
-                updateCheckpoint(mapper, tableId, state, requested);
-              }
-              return true;
-            });
+    return TableTransitionCheckpoints.requestPlanningCancellation(envelope, processId);
   }
 
   /** Persists task-derived phase and external status under the caller's table epoch fence. */
@@ -2447,7 +2560,7 @@ public final class TableTransitions extends PersistentBase {
       ControlPhase phase,
       boolean cancelRequested,
       ProcessStatus outcome) {
-    writeManagedPhase(session, process, phase, cancelRequested, outcome, false);
+    TableTransitionCheckpoints.writeManagedPhase(session, process, phase, cancelRequested, outcome);
   }
 
   public static void writeManagedPhase(
@@ -2457,86 +2570,13 @@ public final class TableTransitions extends PersistentBase {
       boolean cancelRequested,
       ProcessStatus outcome,
       boolean recoveryReplay) {
-    writeManagedPhase(
-        session,
-        process,
-        phase,
-        cancelRequested,
-        outcome,
-        recoveryReplay,
-        process.canCommitCanceled());
+    TableTransitionCheckpoints.writeManagedPhase(
+        session, process, phase, cancelRequested, outcome, recoveryReplay);
   }
 
   public static void writeManagedCancellation(
       NestedSqlSession session, ManagedOptimizingProcess process, boolean commitPartial) {
-    writeManagedPhase(session, process, process.getPhase(), true, null, false, commitPartial);
-  }
-
-  private static void writeManagedPhase(
-      NestedSqlSession session,
-      ManagedOptimizingProcess process,
-      ControlPhase phase,
-      boolean cancelRequested,
-      ProcessStatus outcome,
-      boolean recoveryReplay,
-      boolean commitPartial) {
-    TableControlEnvelope envelope = process.getEnvelope();
-    long id = envelope.getTableId();
-    long pid = process.getProcessId();
-    TableRuntimeMapper mapper = getMapper(session, TableRuntimeMapper.class);
-    TableRuntimeState saved = mapper.getCurrentState(id, STATE_KEY);
-    LifecycleCheckpoint current =
-        saved == null ? LifecycleCheckpoint.initial(envelope) : LifecycleCheckpoint.decode(saved);
-    if (current.processId != pid && current.phase.isBusy()) {
-      throw new RuntimeStateConflictException(id, STATE_KEY);
-    }
-    TableActionClass transitionActionClass = process.getActionClass();
-    boolean optimizing = OptimizingProjectionPolicy.allowStatusProjection(transitionActionClass);
-    LifecycleCheckpoint next =
-        current.processId == pid
-            ? current.at(phase)
-            : current.recovered(
-                phase,
-                pid,
-                ActionDescriptor.builder(
-                        process.getActionClass(),
-                        optimizing
-                            ? process.getOptimizingType().name()
-                            : transitionActionClass.defaultActionName(),
-                        ActionUrgency.REWRITE)
-                    .requiredCapability(process.getCapabilityTag())
-                    .build(),
-                TableVersionStamp.empty(),
-                ExecutionMode.OPTIMIZER_TASKS);
-    next.cancelRequested = cancelRequested;
-    next.commitOnCancel = commitPartial;
-    next.recoveryReplay |= recoveryReplay;
-    next.optimizingType = optimizing ? process.getOptimizingType() : null;
-    if (outcome != null) {
-      next.commitStatus = outcome;
-    }
-    updateCheckpoint(mapper, id, saved, next);
-    if (!optimizing) {
-      session.afterCommit(
-          () ->
-              envelope.projectManagedNonOptimizingProcess(
-                  process.getSpecGeneration(),
-                  process.getShardEpoch(),
-                  pid,
-                  phase,
-                  ExecutionMode.OPTIMIZER_TASKS));
-      return;
-    }
-    projectStatusCode(
-        session, mapper, id, process.getShardEpoch(), phase, next.optimizingType, 0, envelope);
-    NestedSqlSession.registerAfterCommit(
-        () ->
-            envelope.projectManagedProcess(
-                process.getSpecGeneration(),
-                process.getShardEpoch(),
-                pid,
-                phase,
-                next.optimizingType));
+    TableTransitionCheckpoints.writeManagedCancellation(session, process, commitPartial);
   }
 
   /** Checkpoints a failover drain without loading any task descriptors or payloads. */
@@ -2547,50 +2587,8 @@ public final class TableTransitions extends PersistentBase {
       long epoch,
       OptimizingType type,
       ProcessStatus outcome) {
-    long tableId = envelope.getTableId();
-    TableRuntimeMapper mapper = getMapper(session, TableRuntimeMapper.class);
-    TableRuntimeState saved = mapper.getCurrentState(tableId, STATE_KEY);
-    LifecycleCheckpoint next;
-    if (saved == null) {
-      next =
-          LifecycleCheckpoint.initial(envelope)
-              .recovered(
-                  ControlPhase.DRAINING,
-                  pid,
-                  null,
-                  TableVersionStamp.empty(),
-                  ExecutionMode.OPTIMIZER_TASKS);
-    } else {
-      LifecycleCheckpoint current = LifecycleCheckpoint.decode(saved);
-      if (current.processId != pid) {
-        throw new RuntimeStateConflictException(tableId, STATE_KEY);
-      }
-      next = current.at(ControlPhase.DRAINING);
-    }
-    TableActionClass transitionActionClass =
-        actionClass(
-            next,
-            next.action == null
-                ? getMapper(session, TableProcessMapper.class).getProcessMeta(pid)
-                : null);
-    boolean optimizing = OptimizingProjectionPolicy.allowStatusProjection(transitionActionClass);
-    next.optimizingType = optimizing ? type : null;
-    next.commitStatus = outcome;
-    updateCheckpoint(mapper, tableId, saved, next);
-    if (!optimizing) {
-      long generation = envelope.getSpecGeneration();
-      session.afterCommit(
-          () ->
-              envelope.projectManagedNonOptimizingProcess(
-                  generation, epoch, pid, ControlPhase.DRAINING, ExecutionMode.OPTIMIZER_TASKS));
-      return;
-    }
-    projectStatusCode(session, mapper, tableId, epoch, ControlPhase.DRAINING, type, 0, envelope);
-    NestedSqlSession.registerAfterCommit(
-        () -> {
-          envelope.setActiveProcessId(pid);
-          envelope.projectOptimizingState(ControlPhase.DRAINING, type, 0);
-        });
+    TableTransitionCheckpoints.checkpointRecoveredDrain(
+        session, envelope, pid, epoch, type, outcome);
   }
 
   public static void projectManagedIdle(
@@ -2600,42 +2598,7 @@ public final class TableTransitions extends PersistentBase {
       long epoch,
       int urgency,
       TableControlEnvelope envelope) {
-    TableRuntimeMapper mapper = getMapper(session, TableRuntimeMapper.class);
-    TableRuntimeState saved = mapper.getCurrentState(tableId, STATE_KEY);
-    LifecycleCheckpoint current = saved == null ? null : LifecycleCheckpoint.decode(saved);
-    TableActionClass transitionActionClass =
-        pid == 0 && (current == null || current.action == null)
-            ? TableActionClass.REWRITE_DATA
-            : actionClass(
-                current,
-                pid > 0 && (current == null || current.action == null)
-                    ? getMapper(session, TableProcessMapper.class).getProcessMeta(pid)
-                    : null);
-    if (current != null) {
-      if (current.phase.isBusy() && current.processId != pid) {
-        throw new RuntimeStateConflictException(tableId, STATE_KEY);
-      }
-      updateCheckpoint(mapper, tableId, saved, current.idle(false));
-    }
-    if (!OptimizingProjectionPolicy.allowStatusProjection(transitionActionClass)) {
-      if (envelope != null) {
-        long generation = envelope.getSpecGeneration();
-        session.afterCommit(
-            () ->
-                envelope.projectManagedNonOptimizingProcess(
-                    generation, epoch, 0, ControlPhase.IDLE, null));
-      }
-      return;
-    }
-    projectStatusCode(session, mapper, tableId, epoch, ControlPhase.IDLE, null, urgency, envelope);
-    if (envelope != null) {
-      NestedSqlSession.registerAfterCommit(
-          () -> {
-            envelope.setActiveProcessId(0);
-            envelope.setActiveExecutionMode(null);
-            envelope.projectOptimizingState(ControlPhase.IDLE, null, urgency);
-          });
-    }
+    TableTransitionCheckpoints.projectManagedIdle(session, tableId, pid, epoch, urgency, envelope);
   }
 
   public static ControlPhase persistedPhase(TableRuntimeState state) {
@@ -2667,45 +2630,24 @@ public final class TableTransitions extends PersistentBase {
   }
 
   public static boolean blocksManagedCommit(NestedSqlSession session, long tableId, long pid) {
-    LifecycleCheckpoint current = readCheckpoint(session, tableId);
-    return current != null
-        && current.processId == pid
-        && (current.phase == ControlPhase.DRAINING || current.discardsCommit());
+    return TableTransitionCheckpoints.blocksManagedCommit(session, tableId, pid);
   }
 
   public static boolean hasManagedCheckpoint(NestedSqlSession session, long tableId, long pid) {
-    LifecycleCheckpoint current = readCheckpoint(session, tableId);
-    return current != null && current.processId == pid && current.optimizingType != null;
+    return TableTransitionCheckpoints.hasManagedCheckpoint(session, tableId, pid);
   }
 
   public static boolean hasManagedCancellation(NestedSqlSession session, long tableId, long pid) {
-    LifecycleCheckpoint current = readCheckpoint(session, tableId);
-    return current != null && current.processId == pid && current.discardsCommit();
+    return TableTransitionCheckpoints.hasManagedCancellation(session, tableId, pid);
   }
 
   public static ProcessStatus committedStatus(NestedSqlSession session, long tableId, long pid) {
-    LifecycleCheckpoint current = readCheckpoint(session, tableId);
-    return current != null && current.processId == pid
-        ? current.commitStatus
-        : ProcessStatus.SUCCESS;
+    return TableTransitionCheckpoints.committedStatus(session, tableId, pid);
   }
 
   public static ProcessStatus unpublishedStatus(
       NestedSqlSession session, long tableId, long pid, ProcessStatus fallback) {
-    LifecycleCheckpoint current = readCheckpoint(session, tableId);
-    if (current == null || current.processId != pid) {
-      return fallback;
-    }
-    if (current.cancelRequested) {
-      return ProcessStatus.CLOSED;
-    }
-    return current.commitStatus == ProcessStatus.SUCCESS ? fallback : current.commitStatus;
-  }
-
-  private static LifecycleCheckpoint readCheckpoint(NestedSqlSession session, long tableId) {
-    TableRuntimeState state =
-        getMapper(session, TableRuntimeMapper.class).getCurrentState(tableId, STATE_KEY);
-    return state == null ? null : LifecycleCheckpoint.decode(state);
+    return TableTransitionCheckpoints.unpublishedStatus(session, tableId, pid, fallback);
   }
 
   private void advance(TableLifecycleController table, LifecycleCheckpoint next) {
@@ -2713,17 +2655,6 @@ public final class TableTransitions extends PersistentBase {
         table,
         session -> {
           write(table, session, next);
-          return null;
-        });
-  }
-
-  private void advanceToCommitReconciliation(TableLifecycleController table) {
-    long tableId = table.envelope.getTableId();
-    executeOwned(
-        table,
-        session -> {
-          LifecycleCheckpoint current = commitCheckpointWithCancellation(table, session, tableId);
-          write(table, session, current.version, current.at(ControlPhase.RECONCILING_COMMIT));
           return null;
         });
   }
@@ -2788,15 +2719,14 @@ public final class TableTransitions extends PersistentBase {
     return coldPatrolNanos;
   }
 
-  private static void settleIdleInMemory(
+  private void settleIdleInMemory(
       TableLifecycleController table, LifecycleCheckpoint settled, long preservedVersion) {
     settled.version = preservedVersion;
     settled.persistedEvaluating = false;
     project(table, settled);
   }
 
-  private static TableActionClass actionClass(
-      LifecycleCheckpoint checkpoint, TableProcessMeta process) {
+  static TableActionClass actionClass(LifecycleCheckpoint checkpoint, TableProcessMeta process) {
     if (checkpoint != null && checkpoint.action != null) {
       return checkpoint.action.getActionClass();
     }
@@ -2827,11 +2757,11 @@ public final class TableTransitions extends PersistentBase {
     return current;
   }
 
-  private static void project(TableLifecycleController table, LifecycleCheckpoint checkpoint) {
+  private void project(TableLifecycleController table, LifecycleCheckpoint checkpoint) {
     project(table, checkpoint, actionClass(checkpoint, null));
   }
 
-  private static void project(
+  private void project(
       TableLifecycleController table,
       LifecycleCheckpoint checkpoint,
       TableActionClass transitionActionClass) {
@@ -2859,7 +2789,8 @@ public final class TableTransitions extends PersistentBase {
           && !checkpoint.isLegacyRecoveryBarrierActive()
           && checkpoint.action != null
           && !checkpoint.cancelRequested
-          && !table.retiring) {
+          && !table.retiring
+          && !isAdmissionStopped()) {
         registerPending(table, checkpoint);
       }
     }
@@ -2911,28 +2842,48 @@ public final class TableTransitions extends PersistentBase {
         : TableOptimizingCommitter.CommitMode.NORMAL;
   }
 
-  private static void recordCommitStage(
+  private void clearIdleOptimizingDemand(
       TableLifecycleController table,
       LifecycleCheckpoint current,
-      String stage,
-      long startNanos,
-      String outcome,
-      long committingSince,
-      boolean completed,
-      long entryMillis) {
-    OptimizingRecoveryCoordinator.recordCommitStage(
-        LOG,
-        table.runtime,
-        current.processId,
-        current.optimizingType,
-        current.recoveryReplay,
-        actionClass(current, null),
-        stage,
-        startNanos,
-        outcome,
-        committingSince,
-        completed,
-        entryMillis);
+      @Nullable TableActionClass forcedLane) {
+    clearIdleOptimizingDemand(table, current, forcedLane, null);
+  }
+
+  private void clearIdleOptimizingDemand(
+      TableLifecycleController table,
+      LifecycleCheckpoint current,
+      @Nullable TableActionClass forcedLane,
+      @Nullable Runnable afterCommit) {
+    boolean optimizing =
+        current.action != null && current.action.getActionClass().isOptimizingLane();
+    LifecycleCheckpoint cleared = optimizing ? current.idle(false) : current;
+    TableActionClass lane = forcedLane != null ? forcedLane : actionClass(current, null);
+    long expectedVersion = current.version;
+    executeOwned(
+        table,
+        session -> {
+          write(table, session, expectedVersion, cleared, lane);
+          NestedSqlSession.registerAfterCommit(
+              () -> {
+                if (afterCommit != null) {
+                  afterCommit.run();
+                }
+                clearOptimizingDemandState(table.runtime);
+              });
+          return null;
+        });
+  }
+
+  private void scheduleWakeupIfDue(TableLifecycleController table, LifecycleCheckpoint checkpoint) {
+    long nextDue =
+        nextScheduleWakeupAtMs(
+            unifiedMaintenanceEnabled,
+            table.plugin,
+            table.runtime,
+            checkpoint.getActionSchedules());
+    if (nextDue > 0L) {
+      table.evaluateAfterMs = Math.min(table.evaluateAfterMs, nextDue);
+    }
   }
 
   static final class RetryCommitProbe extends RuntimeException {

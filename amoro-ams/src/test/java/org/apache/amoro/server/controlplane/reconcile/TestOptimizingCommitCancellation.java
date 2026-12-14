@@ -71,7 +71,6 @@ import org.apache.amoro.server.persistence.TableRuntimeState;
 import org.apache.amoro.server.persistence.TaskFilesPersistence;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
-import org.apache.amoro.server.process.ProcessFactoryRouter;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.server.table.DefaultTableRuntimeStore;
 import org.apache.amoro.table.StateKey;
@@ -329,29 +328,17 @@ class TestOptimizingCommitCancellation {
 
       Configurations config = new Configurations();
       config.set(AmoroManagementConf.OPTIMIZING_COMMIT_RECONCILE_TIMEOUT, Duration.ofMinutes(1));
+      when(plugin.isOptimizingEligible(any())).thenReturn(true);
+      when(plugin.createCommitter(any())).thenReturn(Optional.of(committer));
       runtime =
           new OptimizingControlPlaneRuntime(
               config,
-              new ProcessFactoryRouter(Collections.emptyList()),
+              Collections.singletonMap(TableFormat.PAIMON, plugin),
               unused -> true,
               new TaskTimeoutReaper(60000L, 60000L));
-      installPlugin(runtime, plugin);
-      when(plugin.isOptimizingEligible(any())).thenReturn(true);
-      when(plugin.createCommitter(any())).thenReturn(Optional.of(committer));
       group =
           runtime.createGroup(
               GROUP, new OptimizingGroupCoordinator.Config(1, 1, 1, 1, false, null));
-    }
-
-    // Replace the format boundary while retaining production recovery, dispatch, mailbox and SQL.
-    @SuppressWarnings("unchecked")
-    private static void installPlugin(
-        OptimizingControlPlaneRuntime runtime, FormatLifecyclePlugin plugin)
-        throws ReflectiveOperationException {
-      Field field = OptimizingControlPlaneRuntime.class.getDeclaredField("plugins");
-      field.setAccessible(true);
-      ((Map<TableFormat, FormatLifecyclePlugin>) field.get(runtime))
-          .put(TableFormat.PAIMON, plugin);
     }
 
     void seed(ControlPhase phase, boolean partial, ProcessStatus outcome, boolean inFlight) {

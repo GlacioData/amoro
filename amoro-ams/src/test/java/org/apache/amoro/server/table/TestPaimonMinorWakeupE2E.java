@@ -35,17 +35,19 @@ import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.api.OptimizingTaskResult;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.controlplane.PaimonFormatLifecyclePlugin;
 import org.apache.amoro.formats.paimon.optimizing.PaimonPendingInput;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionExecutor;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionInput;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyIntervalTestSupport;
-import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.server.AmoroManagementConf;
 import org.apache.amoro.server.DefaultOptimizingService;
 import org.apache.amoro.server.catalog.CatalogManager;
+import org.apache.amoro.server.manager.FormatLifecyclePluginManager;
+import org.apache.amoro.server.manager.PluginConfiguration;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.optimizing.SchedulingPolicy;
 import org.apache.amoro.server.persistence.PersistentBase;
@@ -56,6 +58,7 @@ import org.apache.amoro.server.persistence.mapper.ResourceMapper;
 import org.apache.amoro.server.persistence.mapper.TableMetaMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
+import org.apache.amoro.server.process.ExecuteEngineManager;
 import org.apache.amoro.server.resource.OptimizerManager;
 import org.apache.amoro.server.scheduler.inline.TableRuntimeRefreshExecutor;
 import org.apache.amoro.table.TableRuntimeFactory.TableRuntimeCreator;
@@ -84,6 +87,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -113,6 +117,8 @@ class TestPaimonMinorWakeupE2E extends PersistentBase {
         ServerTableIdentifier.of("minor-e2e", "db", "table", TableFormat.PAIMON);
     DefaultOptimizingService service = null;
     DefaultTableService liveTables = null;
+    FormatLifecyclePluginManager pluginManager = null;
+    ExecuteEngineManager engineManager = null;
     String token = null;
     boolean groupCreated = false;
     try (Catalog catalog = PaimonPrimaryKeyIntervalTestSupport.catalog(warehouse)) {
@@ -144,10 +150,25 @@ class TestPaimonMinorWakeupE2E extends PersistentBase {
       meta.setStatusCode(OptimizingStatus.IDLE.getCode());
       meta.setTableConfig(options);
       doAs(TableRuntimeMapper.class, m -> m.insertRuntime(meta));
-      PaimonProcessFactory factory = new PaimonProcessFactory();
-      factory.open(Collections.singletonMap(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true"));
+      Configurations config = new Configurations();
+      config.set(AmoroManagementConf.OPTIMIZER_POLLING_TIMEOUT, Duration.ofMillis(100));
+      Map<String, String> pluginProps = new HashMap<>();
+      pluginProps.put("optimizing.enabled", "true");
+      pluginProps.put("sync-table-meta.enabled", "false");
+      pluginProps.put("expire-snapshots.enabled", "false");
+      pluginProps.put("clean-orphans.enabled", "false");
+      PaimonFormatLifecyclePlugin plugin = new PaimonFormatLifecyclePlugin();
+      pluginManager =
+          new FormatLifecyclePluginManager(
+              Collections.singletonList(plugin),
+              Collections.singletonList(
+                  new PluginConfiguration(
+                      PaimonFormatLifecyclePlugin.PLUGIN_NAME, true, 0, pluginProps)));
+      engineManager = new ExecuteEngineManager();
+      engineManager.initialize();
+      pluginManager.initialize(config, engineManager);
       DefaultTableRuntimeFactory runtimeFactory = new DefaultTableRuntimeFactory();
-      runtimeFactory.initialize(Collections.singletonList(factory));
+      runtimeFactory.initializeLifecyclePlugins(pluginManager.listEnabledPlugins());
       runtimeFactory.withTableLoader(ignored -> table);
       TableRuntimeCreator creator = runtimeFactory.accept(id, options).get();
       DefaultTableRuntimeStore store =
@@ -218,9 +239,8 @@ class TestPaimonMinorWakeupE2E extends PersistentBase {
       doReturn(table).when(catalogs).loadTable(any());
       OptimizerManager manager = mock(OptimizerManager.class);
       when(manager.listResourceGroups()).thenReturn(Collections.singletonList(group));
-      Configurations config = new Configurations();
-      config.set(AmoroManagementConf.OPTIMIZER_POLLING_TIMEOUT, Duration.ofMillis(100));
-      liveTables = new DefaultTableService(config, catalogs, runtimeFactory);
+      liveTables =
+          new DefaultTableService(config, catalogs, runtimeFactory, null, null, pluginManager);
       service =
           new DefaultOptimizingService(
               config,
@@ -229,7 +249,9 @@ class TestPaimonMinorWakeupE2E extends PersistentBase {
               liveTables,
               null,
               null,
-              Collections.singletonList(factory));
+              pluginManager,
+              engineManager,
+              null);
       liveTables.addHandlerChain(service.getTableRuntimeHandler());
       liveTables.initialize();
       scheduler.removeTable(runtime);
@@ -272,6 +294,12 @@ class TestPaimonMinorWakeupE2E extends PersistentBase {
       }
       if (liveTables != null) {
         liveTables.dispose();
+      }
+      if (pluginManager != null) {
+        pluginManager.close();
+      }
+      if (engineManager != null) {
+        engineManager.close();
       }
       if (token != null) {
         String currentToken = token;

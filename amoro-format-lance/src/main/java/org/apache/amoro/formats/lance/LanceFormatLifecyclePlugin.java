@@ -27,9 +27,14 @@ import org.apache.amoro.controlplane.spi.ActionEvalContext;
 import org.apache.amoro.controlplane.spi.ActionPlanContext;
 import org.apache.amoro.controlplane.spi.ActionUrgency;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.controlplane.spi.CleanupTimestampField;
 import org.apache.amoro.controlplane.spi.CommitPublicationProbe;
 import org.apache.amoro.controlplane.spi.ExecutionMode;
+import org.apache.amoro.controlplane.spi.ExecutionRequirement;
 import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.controlplane.spi.LocalMaintenanceSpec;
+import org.apache.amoro.controlplane.spi.PinExclusionCapability;
+import org.apache.amoro.controlplane.spi.StandardMaintenanceOp;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.TableActionEvaluation;
 import org.apache.amoro.controlplane.spi.TableActionPlan;
@@ -43,10 +48,13 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -61,9 +69,13 @@ import java.util.stream.Collectors;
  *
  * <ul>
  *   <li>Dynamically registers {@link FormatLifecyclePlugin#LANCE_FORMAT_NAME};
- *   <li>Exposes {@code REWRITE_DATA}, {@code BUILD_INDEX} (with {@link CapabilityTag#GPU_VECTOR}),
- *       {@code EXPIRE_VERSIONS} (mapped to {@value #PRUNE_VERSIONS_ACTION_NAME}), and {@code
- *       RECLAIM_STORAGE};
+ *   <li>Validates unified {@code lifecycle-plugins.yaml} properties ({@value
+ *       #OPTIMIZING_ENABLED_KEY} default {@code true}, {@value #PRUNE_VERSIONS_ENABLED_KEY} default
+ *       {@code false}, {@value #RECLAIM_STORAGE_ENABLED_KEY} default {@code false});
+ *   <li>Exposes {@code REWRITE_DATA} and {@code BUILD_INDEX} (with {@link
+ *       CapabilityTag#GPU_VECTOR}) on {@link ExecutionMode#OPTIMIZER_TASKS}, and reserves {@link
+ *       ExecutionMode#LOCAL_AMS_MAINTENANCE} interfaces for {@code EXPIRE_VERSIONS} (mapped to
+ *       {@value #PRUNE_VERSIONS_ACTION_NAME}) and {@code RECLAIM_STORAGE};
  *   <li>Enforces {@link ActionConflictPolicy#lanceVectorIndexSafe()} mutual exclusion between data
  *       fragment rewrite and vector index builds;
  *   <li>Stamps deterministic transaction UUIDs and exposes fail-closed {@link
@@ -73,20 +85,41 @@ import java.util.stream.Collectors;
 public final class LanceFormatLifecyclePlugin implements FormatLifecyclePlugin {
 
   public static final String PLUGIN_NAME = "lance";
+  public static final String OPTIMIZING_ENABLED_KEY = "optimizing.enabled";
+  public static final String PRUNE_VERSIONS_ENABLED_KEY = "prune-versions.enabled";
+  public static final String RECLAIM_STORAGE_ENABLED_KEY = "reclaim-storage.enabled";
   public static final String MAINTENANCE_ENABLED_KEY = "lance.maintenance.enabled";
   public static final String PRUNE_VERSIONS_ACTION_NAME = "PRUNE_VERSIONS";
+
+  private static final Set<String> VALID_PROPERTY_KEYS =
+      Collections.unmodifiableSet(
+          new HashSet<>(
+              Arrays.asList(
+                  OPTIMIZING_ENABLED_KEY,
+                  PRUNE_VERSIONS_ENABLED_KEY,
+                  RECLAIM_STORAGE_ENABLED_KEY,
+                  MAINTENANCE_ENABLED_KEY)));
 
   private static final Set<TableFormat> SUPPORTED_FORMATS =
       Collections.singleton(LanceTable.LANCE_FORMAT);
 
-  private volatile boolean maintenanceEnabled;
+  private volatile boolean optimizingEnabled;
+  private volatile boolean pruneVersionsEnabled;
+  private volatile boolean reclaimStorageEnabled;
 
   public LanceFormatLifecyclePlugin() {
-    this(true);
+    this(true, false, false);
   }
 
   public LanceFormatLifecyclePlugin(boolean maintenanceEnabled) {
-    this.maintenanceEnabled = maintenanceEnabled;
+    this(true, maintenanceEnabled, maintenanceEnabled);
+  }
+
+  public LanceFormatLifecyclePlugin(
+      boolean optimizingEnabled, boolean pruneVersionsEnabled, boolean reclaimStorageEnabled) {
+    this.optimizingEnabled = optimizingEnabled;
+    this.pruneVersionsEnabled = pruneVersionsEnabled;
+    this.reclaimStorageEnabled = reclaimStorageEnabled;
   }
 
   @Override
@@ -95,10 +128,53 @@ public final class LanceFormatLifecyclePlugin implements FormatLifecyclePlugin {
   }
 
   @Override
-  public void open(Map<String, String> properties) {
-    if (properties != null && properties.containsKey(MAINTENANCE_ENABLED_KEY)) {
-      this.maintenanceEnabled = Boolean.parseBoolean(properties.get(MAINTENANCE_ENABLED_KEY));
+  public void validateProperties(Map<String, String> properties) {
+    if (properties == null || properties.isEmpty()) {
+      return;
     }
+    for (Map.Entry<String, String> entry : properties.entrySet()) {
+      String key = entry.getKey();
+      if (key == null || key.trim().isEmpty()) {
+        throw new IllegalArgumentException("Lance plugin property key must not be null or blank");
+      }
+      if (!VALID_PROPERTY_KEYS.contains(key)) {
+        throw new IllegalArgumentException("Unknown Lance plugin property: '" + key + "'");
+      }
+      parseStrictBoolean(key, entry.getValue());
+    }
+  }
+
+  @Override
+  public void open(Map<String, String> properties) {
+    validateProperties(properties);
+    boolean nextOptimizing = true;
+    boolean nextPruneVersions = false;
+    boolean nextReclaimStorage = false;
+    if (properties != null && !properties.isEmpty()) {
+      if (properties.containsKey(MAINTENANCE_ENABLED_KEY)) {
+        boolean legacyMaintenance =
+            parseStrictBoolean(MAINTENANCE_ENABLED_KEY, properties.get(MAINTENANCE_ENABLED_KEY));
+        nextPruneVersions = legacyMaintenance;
+        nextReclaimStorage = legacyMaintenance;
+      }
+      if (properties.containsKey(OPTIMIZING_ENABLED_KEY)) {
+        nextOptimizing =
+            parseStrictBoolean(OPTIMIZING_ENABLED_KEY, properties.get(OPTIMIZING_ENABLED_KEY));
+      }
+      if (properties.containsKey(PRUNE_VERSIONS_ENABLED_KEY)) {
+        nextPruneVersions =
+            parseStrictBoolean(
+                PRUNE_VERSIONS_ENABLED_KEY, properties.get(PRUNE_VERSIONS_ENABLED_KEY));
+      }
+      if (properties.containsKey(RECLAIM_STORAGE_ENABLED_KEY)) {
+        nextReclaimStorage =
+            parseStrictBoolean(
+                RECLAIM_STORAGE_ENABLED_KEY, properties.get(RECLAIM_STORAGE_ENABLED_KEY));
+      }
+    }
+    this.optimizingEnabled = nextOptimizing;
+    this.pruneVersionsEnabled = nextPruneVersions;
+    this.reclaimStorageEnabled = nextReclaimStorage;
   }
 
   @Override
@@ -110,17 +186,27 @@ public final class LanceFormatLifecyclePlugin implements FormatLifecyclePlugin {
   }
 
   @Override
+  public boolean isOptimizingEnabled(TableFormat format) {
+    return optimizingEnabled && LanceTable.LANCE_FORMAT.equals(format);
+  }
+
+  @Override
   public Set<TableActionClass> supportedActionClasses(TableFormat format) {
     if (!LanceTable.LANCE_FORMAT.equals(format)) {
       return Collections.emptySet();
     }
-    EnumSet<TableActionClass> actions =
-        EnumSet.of(TableActionClass.REWRITE_DATA, TableActionClass.BUILD_INDEX);
-    if (maintenanceEnabled) {
+    EnumSet<TableActionClass> actions = EnumSet.noneOf(TableActionClass.class);
+    if (optimizingEnabled) {
+      actions.add(TableActionClass.REWRITE_DATA);
+      actions.add(TableActionClass.BUILD_INDEX);
+    }
+    if (pruneVersionsEnabled) {
       actions.add(TableActionClass.EXPIRE_VERSIONS);
+    }
+    if (reclaimStorageEnabled) {
       actions.add(TableActionClass.RECLAIM_STORAGE);
     }
-    return Collections.unmodifiableSet(actions);
+    return actions.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(actions);
   }
 
   @Override
@@ -143,51 +229,77 @@ public final class LanceFormatLifecyclePlugin implements FormatLifecyclePlugin {
   }
 
   @Override
+  public List<TableActionEvaluation> evaluateAll(ActionEvalContext context) {
+    Objects.requireNonNull(context, "ActionEvalContext must not be null");
+    TableFormat format = context.getTableRuntime().getFormat();
+    if ((format != null && !LanceTable.LANCE_FORMAT.equals(format))
+        || !isActionEnabled(context.getActionClass())) {
+      if (context.getActionName() != null || context.getLegacyAction() != null) {
+        return Collections.singletonList(evaluate(context));
+      }
+      return Collections.emptyList();
+    }
+    return FormatLifecyclePlugin.super.evaluateAll(context);
+  }
+
+  @Override
   public TableActionEvaluation evaluate(ActionEvalContext context) {
     Objects.requireNonNull(context, "ActionEvalContext must not be null");
+    TableActionClass actionClass = context.getActionClass();
     AmoroTable<?> amoroTable = context.getTable();
+    TableVersionStamp observed =
+        amoroTable instanceof LanceTable
+            ? ((LanceTable) amoroTable).version()
+            : context.getObservedVersion();
+    TableFormat runtimeFormat = context.getTableRuntime().getFormat();
+    if ((runtimeFormat != null && !LanceTable.LANCE_FORMAT.equals(runtimeFormat))
+        || !isActionEnabled(actionClass)) {
+      return TableActionEvaluation.notNecessary(observed);
+    }
     if (!(amoroTable instanceof LanceTable)) {
-      return TableActionEvaluation.retryAfter(context.getObservedVersion(), 1000L);
+      return TableActionEvaluation.retryAfter(observed, 1000L);
     }
     LanceTable table = (LanceTable) amoroTable;
     TableVersionStamp version = table.version();
-    TableActionClass actionClass = context.getActionClass();
     switch (actionClass) {
       case REWRITE_DATA:
         return table.manifest().fragments().size() > 1
-            ? TableActionEvaluation.necessary(
+            ? TableActionEvaluation.necessaryWithRequirement(
                 descriptor(
                     actionClass,
                     actionClass.defaultActionName(),
                     ActionUrgency.REWRITE,
-                    CapabilityTag.CPU_GENERAL),
+                    expectedCapability(actionClass)),
                 version,
-                version)
+                version,
+                expectedExecutionRequirement(actionClass))
             : TableActionEvaluation.notNecessary(version);
       case BUILD_INDEX:
         return table.manifest().indexPath() == null
-            ? TableActionEvaluation.necessary(
+            ? TableActionEvaluation.necessaryWithRequirement(
                 descriptor(
                     actionClass,
                     actionClass.defaultActionName(),
                     ActionUrgency.INDEX,
-                    CapabilityTag.GPU_VECTOR),
+                    expectedCapability(actionClass)),
                 version,
-                version)
+                version,
+                expectedExecutionRequirement(actionClass))
             : TableActionEvaluation.notNecessary(version);
       case EXPIRE_VERSIONS:
         if (context.hasActivePins()) {
           return TableActionEvaluation.retryAfter(version, 100L);
         }
         return table.hasHistory()
-            ? TableActionEvaluation.necessary(
+            ? TableActionEvaluation.necessaryWithRequirement(
                 descriptor(
                     actionClass,
                     PRUNE_VERSIONS_ACTION_NAME,
                     ActionUrgency.LOW_GC,
-                    CapabilityTag.CPU_GENERAL),
+                    expectedCapability(actionClass)),
                 version,
-                TableVersionStamp.empty())
+                TableVersionStamp.empty(),
+                expectedExecutionRequirement(actionClass))
             : TableActionEvaluation.notNecessary(version);
       case RECLAIM_STORAGE:
         if (context.hasActivePins()) {
@@ -195,14 +307,15 @@ public final class LanceFormatLifecyclePlugin implements FormatLifecyclePlugin {
         }
         try {
           return table.hasUnreferencedFragments()
-              ? TableActionEvaluation.necessary(
+              ? TableActionEvaluation.necessaryWithRequirement(
                   descriptor(
                       actionClass,
                       actionClass.defaultActionName(),
                       ActionUrgency.LOW_GC,
-                      CapabilityTag.CPU_GENERAL),
+                      expectedCapability(actionClass)),
                   version,
-                  TableVersionStamp.empty())
+                  TableVersionStamp.empty(),
+                  expectedExecutionRequirement(actionClass))
               : TableActionEvaluation.notNecessary(version);
         } catch (IOException e) {
           return TableActionEvaluation.retryAfter(version, 1000L);
@@ -215,28 +328,34 @@ public final class LanceFormatLifecyclePlugin implements FormatLifecyclePlugin {
   @Override
   public TableActionPlan plan(ActionPlanContext context) {
     Objects.requireNonNull(context, "ActionPlanContext must not be null");
+    ActionDescriptor action = context.getDescriptor();
+    TableActionClass actionClass = action.getActionClass();
+    ExecutionRequirement expectedRequirement = expectedExecutionRequirement(actionClass);
+    ExecutionMode expectedMode = expectedRequirement.getMode();
+    TableVersionStamp pinned = context.getExpectedPinnedVersion();
     AmoroTable<?> amoroTable = context.getTable();
-    if (!(amoroTable instanceof LanceTable)) {
-      return TableActionPlan.empty(
-          context.getDescriptor(),
-          ExecutionMode.OPTIMIZER_TASKS,
-          context.getExpectedPinnedVersion(),
-          context.getProcessId());
+    if (!(amoroTable instanceof LanceTable) || !isActionEnabled(actionClass)) {
+      return TableActionPlan.empty(action, expectedMode, pinned, context.getProcessId());
     }
     LanceTable table = (LanceTable) amoroTable;
-    ActionDescriptor action = context.getDescriptor();
-    TableVersionStamp pinned = context.getExpectedPinnedVersion();
     // Capture a single manifest snapshot atomically for pin verification and task creation.
     LanceTable.Manifest manifest = table.manifest();
     TableVersionStamp observed =
         TableVersionStamp.singleDomain(manifest.version(), manifest.commitTime());
-    if (!pinned.isEmpty() && !pinned.agreesWith(observed)) {
-      return TableActionPlan.replanRequired(
-          action, ExecutionMode.OPTIMIZER_TASKS, observed, context.getProcessId());
+    ExecutionRequirement admitted = context.getAdmittedRequirement();
+    if (admitted != null && !expectedRequirement.equals(admitted)) {
+      return TableActionPlan.replanRequired(action, expectedMode, observed, context.getProcessId());
     }
-    if (!action.getActionClass().isOptimizingLane() && context.hasActivePins()) {
-      return TableActionPlan.empty(
-          action, ExecutionMode.OPTIMIZER_TASKS, pinned, context.getProcessId());
+    if (!pinned.isEmpty() && !pinned.agreesWith(observed)) {
+      return TableActionPlan.replanRequired(action, expectedMode, observed, context.getProcessId());
+    }
+    if (!actionClass.isOptimizingLane()) {
+      if (context.hasActivePins()) {
+        return TableActionPlan.empty(
+            action, ExecutionMode.LOCAL_AMS_MAINTENANCE, pinned, context.getProcessId());
+      }
+      return planLocalMaintenanceReservation(
+          action, table, pinned, observed, context.getProcessId());
     }
 
     List<String> fragmentPaths =
@@ -252,11 +371,11 @@ public final class LanceFormatLifecyclePlugin implements FormatLifecyclePlugin {
     }
 
     String outputTarget =
-        resolveOutputTarget(table.directory(), action.getActionClass(), context.getProcessId());
+        resolveOutputTarget(table.directory(), actionClass, context.getProcessId());
     LanceCompactionInput input =
         new LanceCompactionInput(
             manifest.version(),
-            action.getActionClass(),
+            actionClass,
             fragmentPaths,
             outputTarget,
             fragmentPaths.size(),
@@ -274,6 +393,94 @@ public final class LanceFormatLifecyclePlugin implements FormatLifecyclePlugin {
         null,
         null,
         0);
+  }
+
+  private boolean isActionEnabled(TableActionClass actionClass) {
+    if (actionClass == null) {
+      return false;
+    }
+    switch (actionClass) {
+      case REWRITE_DATA:
+      case BUILD_INDEX:
+        return optimizingEnabled;
+      case EXPIRE_VERSIONS:
+        return pruneVersionsEnabled;
+      case RECLAIM_STORAGE:
+        return reclaimStorageEnabled;
+      default:
+        return false;
+    }
+  }
+
+  private static CapabilityTag expectedCapability(TableActionClass actionClass) {
+    return actionClass == TableActionClass.BUILD_INDEX
+        ? CapabilityTag.GPU_VECTOR
+        : CapabilityTag.CPU_GENERAL;
+  }
+
+  private static ExecutionRequirement expectedExecutionRequirement(TableActionClass actionClass) {
+    if (actionClass != null && actionClass.isOptimizingLane()) {
+      return ExecutionRequirement.optimizerTasks(expectedCapability(actionClass));
+    }
+    return ExecutionRequirement.localMaintenance(0, PinExclusionCapability.NONE);
+  }
+
+  private static TableActionPlan planLocalMaintenanceReservation(
+      ActionDescriptor action,
+      LanceTable table,
+      TableVersionStamp pinned,
+      TableVersionStamp observed,
+      long processId) {
+    switch (action.getActionClass()) {
+      case EXPIRE_VERSIONS:
+        if (!table.hasHistory()) {
+          return TableActionPlan.empty(
+              action, ExecutionMode.LOCAL_AMS_MAINTENANCE, pinned, processId);
+        }
+        return TableActionPlan.localMaintenance(
+            action,
+            pinned,
+            processId,
+            LocalMaintenanceSpec.standard(
+                StandardMaintenanceOp.EXPIRE_SNAPSHOTS,
+                CleanupTimestampField.LAST_SNAPSHOTS_EXPIRING_TIME));
+      case RECLAIM_STORAGE:
+        try {
+          if (!table.hasUnreferencedFragments()) {
+            return TableActionPlan.empty(
+                action, ExecutionMode.LOCAL_AMS_MAINTENANCE, pinned, processId);
+          }
+        } catch (IOException e) {
+          return TableActionPlan.replanRequired(
+              action, ExecutionMode.LOCAL_AMS_MAINTENANCE, observed, processId);
+        }
+        return TableActionPlan.localMaintenance(
+            action,
+            pinned,
+            processId,
+            LocalMaintenanceSpec.standard(
+                StandardMaintenanceOp.CLEAN_ORPHAN_FILES,
+                CleanupTimestampField.LAST_ORPHAN_FILES_CLEAN_TIME));
+      default:
+        return TableActionPlan.empty(
+            action, ExecutionMode.LOCAL_AMS_MAINTENANCE, pinned, processId);
+    }
+  }
+
+  private static boolean parseStrictBoolean(String key, String value) {
+    if (value == null) {
+      throw new IllegalArgumentException(
+          "Lance plugin property '" + key + "' must be a boolean ('true' or 'false'), got null");
+    }
+    String normalized = value.trim().toLowerCase(Locale.ROOT);
+    if ("true".equals(normalized)) {
+      return true;
+    }
+    if ("false".equals(normalized)) {
+      return false;
+    }
+    throw new IllegalArgumentException(
+        "Invalid boolean value for Lance plugin property '" + key + "': '" + value + "'");
   }
 
   @Override

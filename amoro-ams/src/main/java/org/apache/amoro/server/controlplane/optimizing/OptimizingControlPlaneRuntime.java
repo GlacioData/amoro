@@ -25,10 +25,18 @@ import org.apache.amoro.config.Configurations;
 import org.apache.amoro.controlplane.ControlFailure;
 import org.apache.amoro.controlplane.Either;
 import org.apache.amoro.controlplane.TerminalState;
+import org.apache.amoro.controlplane.spi.ActionCommitContext;
+import org.apache.amoro.controlplane.spi.ActionDescriptor;
+import org.apache.amoro.controlplane.spi.ActionEvalContext;
+import org.apache.amoro.controlplane.spi.ActionPlanContext;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
 import org.apache.amoro.controlplane.spi.ExecutionMode;
 import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
 import org.apache.amoro.controlplane.spi.LegacyProcessFactoryBridge;
+import org.apache.amoro.controlplane.spi.TableActionClass;
+import org.apache.amoro.controlplane.spi.TableActionEvaluation;
+import org.apache.amoro.controlplane.spi.TableActionPlan;
+import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.process.ExecuteEngine;
 import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.server.AmoroManagementConf;
@@ -40,22 +48,33 @@ import org.apache.amoro.server.controlplane.envelope.FormatCodeRegistry;
 import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
 import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
+import org.apache.amoro.server.controlplane.persistence.ProcessChannelResolver;
+import org.apache.amoro.server.controlplane.persistence.ProcessRecoveryEvidence;
 import org.apache.amoro.server.controlplane.persistence.VersionPinStore;
+import org.apache.amoro.server.controlplane.reconcile.LifecycleCheckpoint;
 import org.apache.amoro.server.controlplane.reconcile.LifecycleMetrics;
 import org.apache.amoro.server.controlplane.reconcile.TableLifecycleController;
 import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
+import org.apache.amoro.server.controlplane.reconcile.UnifiedProcessCancelService;
 import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker;
 import org.apache.amoro.server.controlplane.scheduler.BoundedAsyncStagePools;
+import org.apache.amoro.server.controlplane.scheduler.LocalMaintenanceExecutor;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler.ReconcileResult;
+import org.apache.amoro.server.manager.FormatLifecyclePluginManager;
 import org.apache.amoro.server.manager.MetricManager;
 import org.apache.amoro.server.optimizing.OptimizingOwnership;
-import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.persistence.OptimizingPayloadCodec;
 import org.apache.amoro.server.persistence.PersistentBase;
+import org.apache.amoro.server.persistence.TableRuntimeState;
+import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
+import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
+import org.apache.amoro.server.process.ExecuteEngineManager;
 import org.apache.amoro.server.process.ProcessFactoryRouter;
+import org.apache.amoro.server.process.TableProcessMeta;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.server.table.DefaultTableRuntimeStore;
+import org.apache.amoro.server.table.DefaultTableService;
 import org.apache.amoro.server.table.blocker.ActiveBlockerCache;
 import org.apache.amoro.server.table.blocker.ActiveBlockerCache.BlockerLookupResult;
 import org.apache.amoro.table.TableIdentifier;
@@ -65,13 +84,14 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.ServiceLoader;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -80,10 +100,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /** Shared optimizing services and the mailbox registrations for locally owned tables. */
 public final class OptimizingControlPlaneRuntime extends PersistentBase implements AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(OptimizingControlPlaneRuntime.class);
+  private static final int EXTERNAL_PROCESS_SCAN_PAGE_SIZE = 64;
 
   private final Map<TableFormat, FormatLifecyclePlugin> plugins = new HashMap<>();
   private final Map<Long, Registration> tables = new ConcurrentHashMap<>();
@@ -106,6 +128,9 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
   private final BoundedAsyncStagePools.TimerSlot retirementRetryTimer;
   private final LifecycleMetrics lifecycleMetrics = new LifecycleMetrics();
   private final AsyncExternalActionTracker external;
+  @Nullable private final LocalMaintenanceExecutor localMaintenanceExecutor;
+  @Nullable private final DefaultTableService defaultTableService;
+  private final UnifiedProcessCancelService cancelService;
   private final TableTransitions transitions;
   private final SingleFlightMailBoxScheduler mailbox;
   private final Function<DefaultTableRuntime, OptimizingOwnership> ownership;
@@ -116,9 +141,76 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
   private final AtomicBoolean retirementRetryScheduled = new AtomicBoolean();
   private final Runnable blockerRefreshListener = this::onBlockerRefreshCompleted;
   private volatile Function<String, ExecuteEngine> engines = name -> null;
+  private volatile boolean admissionStopped;
   private volatile boolean closed;
   private OptimizingGroupCoordinator unassignedGroup;
   private final Set<OptimizingGroupCoordinator> retiringGroups = ConcurrentHashMap.newKeySet();
+
+  /** Production constructor wired from {@link FormatLifecyclePluginManager} without SPI rescans. */
+  public OptimizingControlPlaneRuntime(
+      Configurations config,
+      FormatLifecyclePluginManager pluginManager,
+      @Nullable ExecuteEngineManager engineManager,
+      @Nullable DefaultTableService tableService,
+      @Nullable UnifiedProcessCancelService cancelService,
+      TaskTimeoutReaper timeouts,
+      Function<DefaultTableRuntime, OptimizingOwnership> ownership,
+      Predicate<DefaultTableRuntime> localOwnership) {
+    this(
+        config,
+        pluginManager == null ? Collections.emptyMap() : pluginManager.pluginsByFormat(),
+        engineManager == null ? name -> null : engineManager.engineResolver(),
+        tableService,
+        cancelService,
+        timeouts,
+        ownership,
+        localOwnership);
+  }
+
+  /** Production constructor accepting an immutable plugin registry and engine resolver. */
+  public OptimizingControlPlaneRuntime(
+      Configurations config,
+      Map<TableFormat, FormatLifecyclePlugin> pluginsByFormat,
+      Function<String, ExecuteEngine> engineResolver,
+      @Nullable DefaultTableService tableService,
+      @Nullable UnifiedProcessCancelService cancelService,
+      TaskTimeoutReaper timeouts,
+      Function<DefaultTableRuntime, OptimizingOwnership> ownership,
+      Predicate<DefaultTableRuntime> localOwnership) {
+    this(
+        config,
+        pluginsByFormat == null ? Collections.emptyMap() : pluginsByFormat,
+        engineResolver == null ? name -> null : engineResolver,
+        tableService,
+        cancelService,
+        timeouts,
+        ownership,
+        localOwnership,
+        true);
+  }
+
+  /**
+   * Convenience constructor for isolated tests using an immutable {@link FormatLifecyclePlugin}
+   * map.
+   */
+  public OptimizingControlPlaneRuntime(
+      Configurations config,
+      Map<TableFormat, FormatLifecyclePlugin> pluginsByFormat,
+      Predicate<DefaultTableRuntime> localOwnership,
+      TaskTimeoutReaper timeouts) {
+    this(
+        config,
+        pluginsByFormat,
+        name -> null,
+        null,
+        null,
+        timeouts,
+        runtime ->
+            localOwnership.test(runtime)
+                ? OptimizingOwnership.OWNED
+                : OptimizingOwnership.NOT_OWNED,
+        localOwnership);
+  }
 
   /** For standalone coordinators with an in-memory ownership predicate that performs no I/O. */
   public OptimizingControlPlaneRuntime(
@@ -152,9 +244,33 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
       TaskTimeoutReaper timeouts,
       Function<DefaultTableRuntime, OptimizingOwnership> ownership,
       Predicate<DefaultTableRuntime> localOwnership) {
-    this.ownership = ownership;
-    this.localOwnership = localOwnership;
+    this(
+        config,
+        adaptRouterPlugins(router),
+        name -> null,
+        null,
+        null,
+        timeouts,
+        ownership,
+        localOwnership,
+        false);
+  }
+
+  private OptimizingControlPlaneRuntime(
+      Configurations config,
+      Map<TableFormat, FormatLifecyclePlugin> initialPlugins,
+      Function<String, ExecuteEngine> engineResolver,
+      @Nullable DefaultTableService tableService,
+      @Nullable UnifiedProcessCancelService cancelService,
+      TaskTimeoutReaper timeouts,
+      Function<DefaultTableRuntime, OptimizingOwnership> ownership,
+      Predicate<DefaultTableRuntime> localOwnership,
+      boolean enableUnifiedMaintenance) {
+    this.ownership = Objects.requireNonNull(ownership, "ownership");
+    this.localOwnership = Objects.requireNonNull(localOwnership, "localOwnership");
     this.timeouts = timeouts;
+    this.defaultTableService = tableService;
+    this.engines = Objects.requireNonNull(engineResolver, "engineResolver");
     this.commits =
         new FencedCommitCoordinator(
             receipts,
@@ -165,27 +281,13 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     this.maxPayloadBytes =
         config.get(AmoroManagementConf.SELF_OPTIMIZING_MAX_PAYLOAD_UNCOMPRESSED_BYTES);
     OptimizingPayloadCodec.configureDefaultMaxUncompressedBytes(maxPayloadBytes);
-    Set<String> factoryProviders = new HashSet<>();
-    ServiceLoader.load(ProcessFactory.class)
-        .forEach(factory -> factoryProviders.add(factory.name()));
-    Map<String, FormatLifecyclePlugin> providers = new HashMap<>();
-    for (FormatLifecyclePlugin provider : ServiceLoader.load(FormatLifecyclePlugin.class)) {
-      providers.put(provider.name(), provider);
-      for (TableFormat format : provider.supportedFormats()) {
-        if (!factoryProviders.contains(provider.name())
-            && !router.supportedFormats().contains(format)) {
-          plugins.put(format, provider);
-        }
-      }
-    }
-    for (TableFormat format : router.supportedFormats()) {
-      ProcessFactory factory = router.forFormat(format);
-      FormatLifecyclePlugin provider = providers.get(factory.name());
-      plugins.put(
-          format,
-          provider == null
-              ? new LegacyProcessFactoryBridge(factory)
-              : provider.bindProcessFactory(factory));
+    if (initialPlugins != null) {
+      initialPlugins.forEach(
+          (format, plugin) -> {
+            if (format != null && plugin != null) {
+              plugins.put(format, plugin);
+            }
+          });
     }
     long bytes =
         (long)
@@ -240,6 +342,38 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
               name -> engines.apply(name),
               TimeUnit.SECONDS.toNanos(
                   config.get(AmoroManagementConf.OPTIMIZING_COLD_PATROL_SECONDS)));
+      this.localMaintenanceExecutor =
+          canWireLocalMaintenanceExecutor(tableService)
+              ? new LocalMaintenanceExecutor(
+                  pools,
+                  lifecycleMetrics,
+                  lanes,
+                  pins,
+                  TableTransitions.localCheckpointTransitions(),
+                  tableService)
+              : null;
+      this.cancelService =
+          cancelService != null ? cancelService : createDefaultCancelService(config, tableService);
+      this.transitions.setAdmissionStopped(
+          () -> isAdmissionStopped() || (tableService != null && tableService.isClosing()));
+      if (enableUnifiedMaintenance) {
+        this.transitions.enableUnifiedMaintenance(
+            this.localMaintenanceExecutor,
+            this.lifecycleMetrics,
+            config,
+            tableService != null ? tableService::isTableDropping : id -> false);
+        this.transitions.setDynamicCancelRouter(this::routeDynamicCancel);
+      }
+      if (tableService != null) {
+        tableService.setDropCancelHook(
+            (tableId, processes) -> {
+              for (TableProcessMeta process : processes) {
+                if (process != null && process.getProcessId() > 0L) {
+                  this.cancelService.cancel(tableId, process.getProcessId());
+                }
+              }
+            });
+      }
       allocatedMailbox =
           new SingleFlightMailBoxScheduler(
               Math.max(4, Math.min(16, Runtime.getRuntime().availableProcessors())),
@@ -248,13 +382,17 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
                 if (registration == null || registration.envelope != envelope) {
                   throw TerminalState.INSTANCE;
                 }
+                if (!registration.controller.isTransitionActive()) {
+                  applyPendingGroupTransition(registration);
+                }
                 if (registration.envelope.getActiveProcessId() > 0
                     || registration.envelope.isDispatchBlocked()) {
                   try {
                     refreshDispatchBlockerNonBlocking(registration);
                   } catch (RuntimeException failure) {
-                    if (registration.group != null) {
-                      registration.group.withdrawPending(envelope);
+                    OptimizingGroupCoordinator currentGroup = registration.group;
+                    if (currentGroup != null) {
+                      currentGroup.withdrawPending(envelope);
                     }
                     throw failure;
                   }
@@ -275,6 +413,70 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
           failure, allocatedTimer, allocatedRetirementTimer, allocatedExternal, allocatedMailbox);
       throw failure;
     }
+  }
+
+  private static Map<TableFormat, FormatLifecyclePlugin> adaptRouterPlugins(
+      @Nullable ProcessFactoryRouter router) {
+    if (router == null) {
+      return Collections.emptyMap();
+    }
+    Map<TableFormat, FormatLifecyclePlugin> adapted = new HashMap<>();
+    for (TableFormat format : router.supportedFormats()) {
+      ProcessFactory factory = router.forFormat(format);
+      if (format != null && factory != null) {
+        adapted.put(format, new LegacyProcessFactoryBridge(factory));
+      }
+    }
+    return adapted;
+  }
+
+  private static boolean canWireLocalMaintenanceExecutor(
+      @Nullable DefaultTableService tableService) {
+    if (tableService == null) {
+      return false;
+    }
+    String nodeKey = tableService.localOwnerNodeKey();
+    String incarnationId = tableService.localOwnerIncarnationId();
+    return nodeKey != null
+        && !nodeKey.trim().isEmpty()
+        && incarnationId != null
+        && !incarnationId.trim().isEmpty()
+        && tableService.ownerLivenessProbe() != null;
+  }
+
+  private UnifiedProcessCancelService createDefaultCancelService(
+      Configurations config, @Nullable DefaultTableService tableService) {
+    int maxRetries =
+        Math.max(0, config.get(AmoroManagementConf.LIFECYCLE_REMOTE_MAINTENANCE_MAX_RETRY_COUNT));
+    return UnifiedProcessCancelService.builder()
+        .maxRetryCount(maxRetries)
+        .actionLaneStore(lanes)
+        .versionPinStore(pins)
+        .shardOwnershipVerifier(tableId -> isLocalShardOwnedForCancel(tableService, tableId))
+        .optimizingCanceller(this::cancelOptimizingProcess)
+        .localMaintenanceCanceller(
+            (tableId, processId, reason) -> cancelLocalMaintenance(tableId, processId))
+        .remoteProcessCanceller(this::cancelExternalProcess)
+        .planningProcessMatcher(this::ownsPlanningProcess)
+        .processTableLocator(this::findTableIdByPlanningProcess)
+        .tableMailboxWaker(this::wakeUp)
+        .build();
+  }
+
+  private boolean isLocalShardOwnedForCancel(
+      @Nullable DefaultTableService tableService, long tableId) {
+    Registration registration = tables.get(tableId);
+    if (registration != null) {
+      return ownership.apply(registration.runtime) == OptimizingOwnership.OWNED;
+    }
+    if (tableService == null || !tableService.isInitialized()) {
+      return false;
+    }
+    org.apache.amoro.TableRuntime runtime = tableService.getRuntime(tableId);
+    if (!(runtime instanceof DefaultTableRuntime)) {
+      return false;
+    }
+    return ownership.apply((DefaultTableRuntime) runtime) == OptimizingOwnership.OWNED;
   }
 
   private void cleanupPartialConstruction(
@@ -310,6 +512,14 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     }
   }
 
+  public void stopAdmission() {
+    admissionStopped = true;
+  }
+
+  public boolean isAdmissionStopped() {
+    return admissionStopped || closed;
+  }
+
   public void bindEngines(Function<String, ExecuteEngine> resolver) {
     engines = resolver;
   }
@@ -340,11 +550,67 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
         new OptimizingGroupCoordinator(
             name, config, planning, ready, owners, recovery, timeouts, commits, finalizer);
     group.bindOutputDecoder(bytes -> TaskCompletion.decodeOutput(bytes, maxPayloadBytes));
+    group.bindQuotaProjectionPolicy(OptimizingProjectionPolicy.quotaPolicy());
     return group;
   }
 
   public boolean supports(TableFormat format) {
     return plugins.containsKey(format);
+  }
+
+  /**
+   * Returns whether {@code runtime} requires managed lifecycle attachment, either because its
+   * format has an active plugin or because persisted external work needs legacy tracking fallback.
+   */
+  public boolean shouldManageRuntime(@Nullable DefaultTableRuntime runtime) {
+    if (runtime == null || runtime.getTableIdentifier() == null) {
+      return false;
+    }
+    return supports(runtime.getFormat()) || hasNonTerminalExternalProcesses(runtime);
+  }
+
+  private boolean hasNonTerminalExternalProcesses(DefaultTableRuntime runtime) {
+    ServerTableIdentifier identifier = runtime.getTableIdentifier();
+    if (identifier == null || identifier.getId() == null || identifier.getId() <= 0L) {
+      return false;
+    }
+    long tableId = identifier.getId();
+    long afterProcessId = Long.MIN_VALUE;
+    while (true) {
+      long cursor = afterProcessId;
+      List<TableProcessMeta> page =
+          getAs(
+              TableProcessMapper.class,
+              mapper ->
+                  mapper.selectNonTerminalProcesses(
+                      Collections.singletonList(tableId),
+                      tableId,
+                      cursor,
+                      EXTERNAL_PROCESS_SCAN_PAGE_SIZE));
+      if (page == null || page.isEmpty()) {
+        return false;
+      }
+      long nextAfter = afterProcessId;
+      for (TableProcessMeta meta : page) {
+        if (meta == null) {
+          continue;
+        }
+        if (meta.getProcessId() > nextAfter) {
+          nextAfter = meta.getProcessId();
+        }
+        ProcessChannelResolver.Resolution resolution =
+            ProcessChannelResolver.resolve(
+                meta, runtime.getFormat(), ProcessRecoveryEvidence.none());
+        if (resolution.getOutcome() != ProcessChannelResolver.Outcome.UNRESOLVED
+            && resolution.getExecutionMode() == ExecutionMode.EXTERNAL_ASYNC_ENGINE) {
+          return true;
+        }
+      }
+      if (page.size() < EXTERNAL_PROCESS_SCAN_PAGE_SIZE || nextAfter <= afterProcessId) {
+        return false;
+      }
+      afterProcessId = nextAfter;
+    }
   }
 
   public synchronized void attach(
@@ -357,44 +623,103 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     attachInternal(runtime, group, true);
   }
 
+  public synchronized void refreshGroupBinding(
+      DefaultTableRuntime runtime, Supplier<OptimizingGroupCoordinator> groupResolver) {
+    OptimizingGroupCoordinator next = groupResolver == null ? null : groupResolver.get();
+    if (!settlePreviousConfiguration(runtime, next)
+        && (next != null || shouldManageRuntime(runtime))) {
+      attach(runtime, next);
+    }
+  }
+
   private void attachInternal(
       DefaultTableRuntime runtime,
       @Nullable OptimizingGroupCoordinator group,
       boolean recoverSynchronously) {
     OptimizingOwnership initialOwnership = ownership.apply(runtime);
-    if (closed
+    if (isAdmissionStopped()
         || !(runtime.store() instanceof DefaultTableRuntimeStore)
         || initialOwnership == OptimizingOwnership.NOT_OWNED) {
       return;
     }
-    FormatLifecyclePlugin plugin = plugins.get(runtime.getFormat());
-    if (plugin == null) {
-      return;
+    FormatLifecyclePlugin configuredPlugin = plugins.get(runtime.getFormat());
+    boolean trackingOnly = false;
+    OptimizingGroupCoordinator effectiveGroup = group;
+    if (configuredPlugin == null) {
+      if (!hasNonTerminalExternalProcesses(runtime)) {
+        return;
+      }
+      configuredPlugin = new DisabledFormatTrackingPlugin(runtime.getFormat());
+      trackingOnly = true;
+      effectiveGroup = null;
     }
+    final FormatLifecyclePlugin plugin = configuredPlugin;
     ServerTableIdentifier identifier = runtime.getTableIdentifier();
     Registration previous = tables.get(identifier.getId());
     if (previous != null
+        && previous.group != null
+        && previous.group == effectiveGroup
+        && retiringGroups.contains(previous.group)
+        && previous.controller.isRetiring()) {
+      return;
+    }
+    if (effectiveGroup != null
+        && effectiveGroup != unassignedGroup
+        && (retiringGroups.contains(effectiveGroup) || effectiveGroup.isClosed())) {
+      effectiveGroup = null;
+    }
+    if (previous != null
         && previous.runtime == runtime
-        && previous.group == group
         && !previous.envelope.isDetached()
-        && previous.envelope.getShardEpoch() == runtime.shardEpoch()) {
-      if (!recoverSynchronously) {
-        refresh(runtime);
+        && previous.envelope.getShardEpoch() == runtime.shardEpoch()
+        && previous.trackingOnly == trackingOnly) {
+      boolean activeEffectiveGroup =
+          effectiveGroup == null
+              || (!retiringGroups.contains(effectiveGroup) && !effectiveGroup.isClosed());
+      if (previous.group == effectiveGroup && activeEffectiveGroup) {
+        GroupTransition canceled = previous.clearPendingGroupTransition(effectiveGroup);
+        if (canceled != null && canceled.kind == GroupTransitionKind.BIND) {
+          closeRetiredGroupIfUnused(canceled.group);
+        }
+        if (!recoverSynchronously) {
+          refresh(runtime);
+          return;
+        }
+        if (isActivelyManaged(previous)) {
+          settlePreviousConfiguration(runtime, effectiveGroup);
+          refresh(runtime);
+          return;
+        }
+      } else if (previous.group == null
+          && effectiveGroup != null
+          && !trackingOnly
+          && !previous.controller.isRetiring()
+          && !retiringGroups.contains(effectiveGroup)
+          && !effectiveGroup.isClosed()) {
+        previous.scheduleGroupBind(effectiveGroup);
+        previous.reevaluate.set(true);
+        mailbox.wakeUp(previous.envelope, 0);
+        runtime.requestManagedEvaluation();
         return;
-      }
-      if (isActivelyManaged(previous)) {
-        settlePreviousConfiguration(runtime, group);
-        refresh(runtime);
+      } else if (previous.group != null
+          && effectiveGroup == null
+          && previous.envelope.getActiveExecutionMode() != ExecutionMode.OPTIMIZER_TASKS) {
+        GroupTransition canceled = previous.pendingTransition;
+        previous.scheduleGroupUnbind(previous.group);
+        if (canceled != null && canceled.kind == GroupTransitionKind.BIND) {
+          closeRetiredGroupIfUnused(canceled.group);
+        }
+        mailbox.wakeUp(previous.envelope, 0);
         return;
       }
     }
     TableControlEnvelope envelope =
         new TableControlEnvelope(identifier.getId(), formats.register(runtime.getFormat().name()));
     envelope.setShardEpoch(runtime.shardEpoch());
-    envelope.setGroupName(group != null ? group.groupName() : null);
+    envelope.setGroupName(effectiveGroup != null ? effectiveGroup.groupName() : null);
     envelope.setConfigProfileId(profiles.intern(runtime.getTableConfig()));
     envelope.observeVersions(runtime.getCurrentSnapshotId(), runtime.getCurrentChangeSnapshotId());
-    syncDispatchPriority(runtime, envelope, group);
+    syncDispatchPriority(runtime, envelope, effectiveGroup);
     envelope.bindRuntimeProjection(
         ((DefaultTableRuntimeStore) runtime.store())::publishControlProjection);
     envelope.bindRuntimeProcessProjection(runtime::publishManagedProcessId);
@@ -416,15 +741,17 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     controller.bindAsyncOffloadExecutors(pools.evalPlanExecutor(), pools.commitProbeExecutor());
     controller.bindOptimizingBlocker(
         () -> isOptimizingBlockedForController(identifier.getIdentifier(), identifier.getId()));
-    if (group != null) {
+    if (effectiveGroup != null) {
+      transitions.clearPendingIdleOptimizingProjectionClear(identifier.getId());
+      OptimizingGroupCoordinator boundGroup = effectiveGroup;
       controller.bindOptimizingGroup(
-          group,
-          () -> recover(runtime, envelope, group, plugin),
+          boundGroup,
+          () -> recover(runtime, envelope, boundGroup, plugin),
           () ->
               runtime.getOptimizingConfig().isEnabled()
-                  && Objects.equals(group.groupName(), runtime.getGroupName())
+                  && Objects.equals(boundGroup.groupName(), runtime.getGroupName())
                   && optimizingEligibility(plugin, runtime) == Eligibility.ELIGIBLE,
-          () -> commitReadiness(runtime, group, plugin));
+          () -> commitReadiness(runtime, boundGroup, plugin));
     }
     if (previous != null) {
       detach(previous.runtime, false);
@@ -444,13 +771,15 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
           }
           return controller.awaitEvaluationRequest(targetVersion, timeoutMillis);
         });
-    Registration registration = new Registration(runtime, envelope, controller, group);
+    Registration registration =
+        new Registration(
+            runtime, envelope, controller, plugin, reevaluate, trackingOnly, effectiveGroup);
     tables.put(identifier.getId(), registration);
     try {
       refreshDispatchBlocker(registration);
-      if (group != null) {
-        group.onTableChanged(envelope);
-        if (group == unassignedGroup || retiringGroups.contains(group)) {
+      if (effectiveGroup != null) {
+        effectiveGroup.onTableChanged(envelope);
+        if (effectiveGroup == unassignedGroup || retiringGroups.contains(effectiveGroup)) {
           controller.retire();
         }
       }
@@ -576,37 +905,68 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
       }
       return currentOwnership == OptimizingOwnership.UNKNOWN;
     }
+    if (registration.trackingOnly) {
+      return false;
+    }
+    OptimizingGroupCoordinator currentGroup = registration.group;
+    OptimizingGroupCoordinator targetGroup = nextGroup;
+    if (targetGroup != null
+        && targetGroup != unassignedGroup
+        && (retiringGroups.contains(targetGroup) || targetGroup.isClosed())) {
+      targetGroup = null;
+    }
     FormatLifecyclePlugin plugin = plugins.get(runtime.getFormat());
     Eligibility eligibility =
         plugin == null ? Eligibility.ELIGIBLE : optimizingEligibility(plugin, runtime);
     if (registration.controller.isRetiring()) {
       return true;
     }
-    if (registration.group == null && nextGroup == null) {
-      return false;
-    }
-    if (registration.group == nextGroup && eligibility != Eligibility.INELIGIBLE) {
-      return false;
-    }
-    long activeId = registration.envelope.getActiveProcessId();
-    if (activeId == 0) {
-      if (nextGroup == null) {
-        if (registration.controller.isIdleAndSettled()) {
-          detach(runtime, false);
-          if (runtime.getOptimizingStatus() != OptimizingStatus.IDLE
-              || runtime.getProcessId() != 0) {
-            runtime.completeEmptyProcess();
-          }
-          return false;
-        }
-        mailbox.wakeUp(registration.envelope, 0);
-        return true;
+    if (currentGroup == null && targetGroup == null) {
+      GroupTransition canceled = registration.clearPendingGroupTransition(null);
+      if (canceled != null && canceled.kind == GroupTransitionKind.BIND) {
+        closeRetiredGroupIfUnused(canceled.group);
       }
       return false;
     }
-    ManagedOptimizingProcess process =
-        registration.group == null ? null : registration.group.process(activeId);
-    if (registration.group == nextGroup) {
+    if (currentGroup != null && currentGroup == targetGroup) {
+      GroupTransition canceled = registration.clearPendingGroupTransition(currentGroup);
+      if (canceled != null && canceled.kind == GroupTransitionKind.BIND) {
+        closeRetiredGroupIfUnused(canceled.group);
+      }
+      if (eligibility != Eligibility.INELIGIBLE) {
+        return false;
+      }
+    }
+    long activeId = registration.envelope.getActiveProcessId();
+    ExecutionMode activeMode = registration.envelope.getActiveExecutionMode();
+    if (activeId == 0) {
+      if (targetGroup == null) {
+        GroupTransition canceled = registration.pendingTransition;
+        registration.scheduleGroupUnbind(currentGroup);
+        if (canceled != null && canceled.kind == GroupTransitionKind.BIND) {
+          closeRetiredGroupIfUnused(canceled.group);
+        }
+        mailbox.wakeUp(registration.envelope, 0);
+        return false;
+      }
+      return false;
+    }
+    if (activeMode != null && activeMode != ExecutionMode.OPTIMIZER_TASKS) {
+      // Maintenance continues uninterrupted when optimizing group disappears or changes; only
+      // revoke
+      // optimizing group binding in-place.
+      if (targetGroup == null && currentGroup != null) {
+        GroupTransition canceled = registration.pendingTransition;
+        registration.scheduleGroupUnbind(currentGroup);
+        if (canceled != null && canceled.kind == GroupTransitionKind.BIND) {
+          closeRetiredGroupIfUnused(canceled.group);
+        }
+        mailbox.wakeUp(registration.envelope, 0);
+      }
+      return false;
+    }
+    ManagedOptimizingProcess process = currentGroup == null ? null : currentGroup.process(activeId);
+    if (currentGroup == targetGroup) {
       ControlPhase phase = registration.envelope.getPhase();
       if (phase == ControlPhase.COMMITTING || phase == ControlPhase.RECONCILING_COMMIT) {
         return false;
@@ -670,7 +1030,229 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
       int updated = profiles.intern(runtime.getTableConfig());
       registration.envelope.setConfigProfileId(updated);
       profiles.release(previous);
+      maybeCancelDisabledActiveAction(registration);
       runtime.requestManagedEvaluation();
+    }
+  }
+
+  private void maybeCancelDisabledActiveAction(Registration registration) {
+    if (closed || registration.trackingOnly) {
+      return;
+    }
+    long tableId = registration.runtime.getTableIdentifier().getId();
+    long activeId = registration.envelope.getActiveProcessId();
+    ActionDescriptor activeAction = TableTransitions.activeAction(registration.controller);
+    ControlPhase activePhase = registration.envelope.getPhase();
+    if (activeId <= 0L || activeAction == null) {
+      return;
+    }
+    boolean optimizing = activeAction.getActionClass().isOptimizingLane();
+    if (optimizing
+        && (activePhase == ControlPhase.COMMITTING
+            || activePhase == ControlPhase.RECONCILING_COMMIT)) {
+      return;
+    }
+    if (!isActiveActionDynamicallyDisabled(
+        registration.runtime, registration.plugin, activeAction)) {
+      return;
+    }
+    if (ownership.apply(registration.runtime) != OptimizingOwnership.OWNED) {
+      return;
+    }
+    if (optimizing && registration.group != null) {
+      ManagedOptimizingProcess process = registration.group.process(activeId);
+      if (process != null) {
+        // Persist the configuration revocation under the commit fence. A controller cancel
+        // would mark this as an operator cancellation and override the CLOSED outcome.
+        process.cancelBeforeCommit();
+        return;
+      }
+    }
+    routeDynamicCancel(tableId, activeId);
+  }
+
+  public static boolean supportsAction(
+      @Nullable FormatLifecyclePlugin plugin,
+      @Nullable TableFormat format,
+      @Nullable ActionDescriptor action) {
+    if (plugin == null || format == null || action == null) {
+      return false;
+    }
+    Set<TableActionClass> supported = plugin.supportedActionClasses(format);
+    if (supported == null || !supported.contains(action.getActionClass())) {
+      return false;
+    }
+    List<String> names = plugin.supportedActionNames(format, action.getActionClass());
+    return names == null || names.isEmpty() || names.contains(action.getActionName());
+  }
+
+  private boolean isActiveActionDynamicallyDisabled(
+      DefaultTableRuntime runtime, FormatLifecyclePlugin plugin, ActionDescriptor action) {
+    if (!supportsAction(plugin, runtime.getFormat(), action)) {
+      return true;
+    }
+    if (action.getActionClass().isOptimizingLane()) {
+      Eligibility eligibility = optimizingEligibility(plugin, runtime);
+      if (eligibility == Eligibility.INELIGIBLE) {
+        return true;
+      }
+      if (eligibility == Eligibility.UNKNOWN) {
+        return false;
+      }
+    }
+    try {
+      return !plugin.isActionEnabled(runtime, action);
+    } catch (RuntimeException unavailable) {
+      return false;
+    }
+  }
+
+  private void routeDynamicCancel(long tableId, long processId) {
+    if (closed || tableId <= 0L || processId <= 0L) {
+      return;
+    }
+    Registration registration = tables.get(tableId);
+    if (registration != null) {
+      registration.controller.requestCancel(tableId, processId);
+    }
+    ExecutorService evalPool = pools == null ? null : pools.maintenanceEvalExecutor();
+    Runnable cancelTask = () -> cancelService.cancel(tableId, processId);
+    if (evalPool != null && !evalPool.isShutdown()) {
+      try {
+        evalPool.execute(
+            () -> {
+              try {
+                cancelTask.run();
+              } catch (RuntimeException failure) {
+                LOG.warn(
+                    "Async dynamic action-disable cancellation failed for table {} process {}",
+                    tableId,
+                    processId,
+                    failure);
+              }
+            });
+        return;
+      } catch (RejectedExecutionException rejected) {
+        // Fallback synchronously outside mailbox below when shutdown races.
+      }
+    }
+    if (!mailbox.isCurrentWorkerThread()) {
+      try {
+        cancelTask.run();
+      } catch (RuntimeException failure) {
+        LOG.warn(
+            "Dynamic action-disable cancellation failed for table {} process {}",
+            tableId,
+            processId,
+            failure);
+      }
+    }
+  }
+
+  public UnifiedProcessCancelService cancelService() {
+    return cancelService;
+  }
+
+  /** Routes cancellation through the shared {@link UnifiedProcessCancelService}. */
+  public boolean cancelProcessViaService(long processId) {
+    return cancelService != null && cancelService.cancelByProcessId(processId);
+  }
+
+  public boolean cancelOptimizingProcess(long tableId, long processId) {
+    ManagedOptimizingProcess process = ready.get(processId);
+    if (process != null) {
+      return process.requestCancel();
+    }
+    Registration registration = tables.get(tableId);
+    if (registration == null
+        || ownership.apply(registration.runtime) != OptimizingOwnership.OWNED) {
+      return false;
+    }
+    OptimizingGroupCoordinator currentGroup = registration.group;
+    ManagedOptimizingProcess groupProcess =
+        currentGroup == null ? null : currentGroup.process(processId);
+    if (groupProcess != null) {
+      return groupProcess.requestCancel();
+    }
+    if (registration.envelope.getActiveProcessId() == processId) {
+      return registration.controller.cancelUnmanagedProcess(processId);
+    }
+    return false;
+  }
+
+  public void cancelLocalMaintenance(long tableId, long processId) {
+    if (localMaintenanceExecutor != null) {
+      localMaintenanceExecutor.cancelLocalExecution(tableId, processId);
+    }
+  }
+
+  public void cancelExternalProcess(long tableId, long processId, String reason) {
+    external.cancelProcess(tableId, processId, reason);
+  }
+
+  public boolean ownsPlanningProcess(long tableId, long processId) {
+    if (processId <= 0L) {
+      return false;
+    }
+    Registration registration = tables.get(tableId);
+    if (registration == null
+        || ownership.apply(registration.runtime) != OptimizingOwnership.OWNED) {
+      return false;
+    }
+    return registration.envelope.getActiveProcessId() == processId
+        && registration.envelope.getPhase() == ControlPhase.PLANNING;
+  }
+
+  @Nullable
+  public Long findTableIdByPlanningProcess(long processId) {
+    if (processId <= 0L) {
+      return null;
+    }
+    for (Registration registration : tables.values()) {
+      TableControlEnvelope envelope = registration.envelope;
+      if (envelope.getActiveProcessId() == processId
+          && envelope.getPhase() == ControlPhase.PLANNING) {
+        return envelope.getTableId();
+      }
+    }
+    List<TableRuntimeState> states =
+        getAs(TableRuntimeMapper.class, TableRuntimeMapper::selectAllStates);
+    if (states != null) {
+      for (TableRuntimeState state : states) {
+        if (TableTransitions.STATE_KEY.equals(state.getStateKey())) {
+          LifecycleCheckpoint checkpoint = LifecycleCheckpoint.decode(state);
+          if (checkpoint.getProcessId() == processId
+              && (checkpoint.getPhase() == ControlPhase.PLANNING
+                  || (checkpoint.getPhase() == ControlPhase.IDLE
+                      && checkpoint.getMode() == null))) {
+            return state.getTableId();
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  public void wakeUp(long tableId) {
+    Registration registration = tables.get(tableId);
+    if (registration != null) {
+      mailbox.wakeUp(registration.envelope, 0);
+    }
+  }
+
+  /** Re-triggers evaluation on locally managed tables configured for {@code groupName}. */
+  public void onResourceGroupCreated(@Nullable String groupName) {
+    if (closed || groupName == null) {
+      return;
+    }
+    List<DefaultTableRuntime> matches = new ArrayList<>();
+    for (Registration registration : tables.values()) {
+      if (Objects.equals(groupName, registration.runtime.getGroupName())) {
+        matches.add(registration.runtime);
+      }
+    }
+    for (DefaultTableRuntime runtime : matches) {
+      runtime.refreshManagedLifecycle();
     }
   }
 
@@ -705,10 +1287,88 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
       return;
     }
     retiringGroups.add(group);
-    tables.values().stream()
-        .filter(registration -> registration.group == group)
-        .forEach(registration -> registration.controller.retire());
+    for (Registration registration : tables.values()) {
+      GroupTransition pending = registration.pendingTransition;
+      if (pending != null && pending.kind == GroupTransitionKind.BIND && pending.group == group) {
+        registration.clearPendingGroupTransition(registration.group);
+      }
+      if (registration.group == group) {
+        if (group == unassignedGroup
+            || registration.envelope.getActiveExecutionMode() == ExecutionMode.OPTIMIZER_TASKS) {
+          registration.clearPendingGroupTransition(null);
+          registration.controller.retire();
+        } else {
+          registration.scheduleGroupUnbind(group);
+          mailbox.wakeUp(registration.envelope, 0);
+        }
+      }
+    }
     closeRetiredGroupIfUnused(group);
+  }
+
+  private void applyPendingGroupTransition(Registration registration) {
+    GroupTransition pending = registration.pendingTransition;
+    if (pending == null) {
+      return;
+    }
+    boolean wakeMailbox = false;
+    synchronized (this) {
+      if (tables.get(registration.envelope.getTableId()) != registration
+          || registration.pendingTransition != pending) {
+        return;
+      }
+      registration.pendingTransition = null;
+      if (pending.version != registration.desiredGroupVersion) {
+        closeRetiredGroupIfUnused(pending.group);
+        return;
+      }
+      if (pending.kind == GroupTransitionKind.UNBIND) {
+        OptimizingGroupCoordinator oldGroup = registration.group;
+        if (oldGroup != null && oldGroup == pending.group && registration.desiredGroup == null) {
+          if (registration.envelope.getActiveExecutionMode() == ExecutionMode.OPTIMIZER_TASKS) {
+            registration.controller.retire();
+          } else {
+            transitions.unbindOptimizingGroup(registration.controller);
+            oldGroup.detach(registration.envelope);
+            registration.group = null;
+            closeRetiredGroupIfUnused(oldGroup);
+            wakeMailbox = true;
+          }
+        }
+      } else if (pending.kind == GroupTransitionKind.BIND) {
+        OptimizingGroupCoordinator nextGroup = pending.group;
+        if (nextGroup != null
+            && registration.desiredGroup == nextGroup
+            && registration.group == null
+            && !registration.trackingOnly
+            && !registration.controller.isRetiring()
+            && !retiringGroups.contains(nextGroup)
+            && !nextGroup.isClosed()) {
+          FormatLifecyclePlugin plugin = registration.plugin;
+          DefaultTableRuntime runtime = registration.runtime;
+          TableControlEnvelope envelope = registration.envelope;
+          transitions.clearPendingIdleOptimizingProjectionClear(envelope.getTableId());
+          registration.controller.bindOptimizingGroup(
+              nextGroup,
+              () -> recover(runtime, envelope, nextGroup, plugin),
+              () ->
+                  runtime.getOptimizingConfig().isEnabled()
+                      && Objects.equals(nextGroup.groupName(), runtime.getGroupName())
+                      && optimizingEligibility(plugin, runtime) == Eligibility.ELIGIBLE,
+              () -> commitReadiness(runtime, nextGroup, plugin));
+          envelope.setGroupName(nextGroup.groupName());
+          registration.group = nextGroup;
+          syncDispatchPriority(runtime, envelope, nextGroup);
+          nextGroup.onTableChanged(envelope);
+          registration.reevaluate.set(true);
+        } else {
+          closeRetiredGroupIfUnused(nextGroup);
+        }
+      }
+    }
+    if (wakeMailbox) {
+      mailbox.wakeUp(registration.envelope, 0);
+    }
   }
 
   private void finishRetirement(Registration registration) {
@@ -793,9 +1453,22 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
   }
 
   private void closeRetiredGroupIfUnused(@Nullable OptimizingGroupCoordinator group) {
-    if (group != null
-        && retiringGroups.contains(group)
-        && tables.values().stream().noneMatch(registration -> registration.group == group)) {
+    if (group == null || !retiringGroups.contains(group)) {
+      return;
+    }
+    boolean inUse =
+        tables.values().stream()
+            .anyMatch(
+                registration -> {
+                  if (registration.group == group) {
+                    return true;
+                  }
+                  GroupTransition pending = registration.pendingTransition;
+                  return pending != null
+                      && pending.kind == GroupTransitionKind.BIND
+                      && pending.group == group;
+                });
+    if (!inUse) {
       group.close();
       retiringGroups.remove(group);
     }
@@ -931,6 +1604,8 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     if (registration != null
         && registration.runtime == runtime
         && tables.remove(id, registration)) {
+      GroupTransition canceled = registration.clearPendingGroupTransition(null);
+      transitions.clearPendingIdleOptimizingProjectionClear(id);
       blockerRefreshWaiters.remove(id);
       mailbox.detach(id);
       registration.controller.settleAllEvaluationRequests();
@@ -946,6 +1621,11 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
         external.detachTableWithoutCancel(id);
       }
       closeRetiredGroupIfUnused(registration.group);
+      if (canceled != null
+          && canceled.kind == GroupTransitionKind.BIND
+          && canceled.group != registration.group) {
+        closeRetiredGroupIfUnused(canceled.group);
+      }
       runtime.publishManagedProcess(null);
     }
   }
@@ -953,6 +1633,7 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
   @Override
   public void close() {
     synchronized (this) {
+      admissionStopped = true;
       closed = true;
     }
     blockers.removeRefreshListener(blockerRefreshListener);
@@ -961,6 +1642,9 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     retiredRefreshPending.clear();
     mailbox.close();
     tables.values().forEach(registration -> detach(registration.runtime));
+    if (defaultTableService != null) {
+      defaultTableService.setDropCancelHook(null);
+    }
     blockerRefreshWaiters.clear();
     if (unassignedGroup != null) {
       unassignedGroup.close();
@@ -970,21 +1654,128 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     pools.close();
   }
 
+  private enum GroupTransitionKind {
+    UNBIND,
+    BIND
+  }
+
+  private static final class GroupTransition {
+    private final GroupTransitionKind kind;
+    private final OptimizingGroupCoordinator group;
+    private final long version;
+
+    private GroupTransition(
+        GroupTransitionKind kind, OptimizingGroupCoordinator group, long version) {
+      this.kind = kind;
+      this.group = group;
+      this.version = version;
+    }
+  }
+
+  /** Pure-tracking plugin fallback when the format plugin is disabled and external jobs remain. */
+  private static final class DisabledFormatTrackingPlugin implements FormatLifecyclePlugin {
+    private final Set<TableFormat> formats;
+    private final String pluginName;
+
+    private DisabledFormatTrackingPlugin(TableFormat format) {
+      this.formats = Collections.singleton(Objects.requireNonNull(format, "format"));
+      this.pluginName = "disabled-" + format.name().toLowerCase(Locale.ROOT);
+    }
+
+    @Override
+    public String name() {
+      return pluginName;
+    }
+
+    @Override
+    public Set<TableFormat> supportedFormats() {
+      return formats;
+    }
+
+    @Override
+    public Set<TableActionClass> supportedActionClasses(TableFormat format) {
+      return Collections.emptySet();
+    }
+
+    @Override
+    public TableActionEvaluation evaluate(ActionEvalContext context) {
+      return TableActionEvaluation.notNecessary(context.getObservedVersion());
+    }
+
+    @Override
+    public TableActionPlan plan(ActionPlanContext context) {
+      return TableActionPlan.empty(
+          context.getDescriptor(),
+          ExecutionMode.EXTERNAL_ASYNC_ENGINE,
+          context.getExpectedPinnedVersion(),
+          context.getProcessId());
+    }
+
+    @Override
+    public Optional<TableOptimizingCommitter> createCommitter(ActionCommitContext context) {
+      return Optional.empty();
+    }
+
+    @Override
+    public void open(Map<String, String> properties) {
+      throw new UnsupportedOperationException("Disabled plugin must never be opened");
+    }
+
+    @Override
+    public void close() {}
+  }
+
   private static final class Registration {
     private final DefaultTableRuntime runtime;
     private final TableControlEnvelope envelope;
     private final TableLifecycleController controller;
-    @Nullable private final OptimizingGroupCoordinator group;
+    private final FormatLifecyclePlugin plugin;
+    private final AtomicBoolean reevaluate;
+    private final boolean trackingOnly;
+    @Nullable private volatile OptimizingGroupCoordinator group;
+    @Nullable private OptimizingGroupCoordinator desiredGroup;
+    private long desiredGroupVersion;
+    @Nullable private volatile GroupTransition pendingTransition;
 
     private Registration(
         DefaultTableRuntime runtime,
         TableControlEnvelope envelope,
         TableLifecycleController controller,
+        FormatLifecyclePlugin plugin,
+        AtomicBoolean reevaluate,
+        boolean trackingOnly,
         @Nullable OptimizingGroupCoordinator group) {
       this.runtime = runtime;
       this.envelope = envelope;
       this.controller = controller;
+      this.plugin = plugin;
+      this.reevaluate = reevaluate;
+      this.trackingOnly = trackingOnly;
       this.group = group;
+      this.desiredGroup = group;
+    }
+
+    @Nullable
+    private GroupTransition clearPendingGroupTransition(
+        @Nullable OptimizingGroupCoordinator nextDesiredGroup) {
+      GroupTransition previous = this.pendingTransition;
+      this.pendingTransition = null;
+      this.desiredGroup = nextDesiredGroup;
+      this.desiredGroupVersion++;
+      return previous;
+    }
+
+    private void scheduleGroupUnbind(OptimizingGroupCoordinator expectedOldGroup) {
+      this.desiredGroup = null;
+      long version = ++this.desiredGroupVersion;
+      this.pendingTransition =
+          new GroupTransition(GroupTransitionKind.UNBIND, expectedOldGroup, version);
+    }
+
+    private void scheduleGroupBind(OptimizingGroupCoordinator nextGroup) {
+      this.desiredGroup = nextGroup;
+      long version = ++this.desiredGroupVersion;
+      this.pendingTransition = new GroupTransition(GroupTransitionKind.BIND, nextGroup, version);
     }
   }
 }

@@ -23,28 +23,40 @@ import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
 import org.apache.amoro.TableTestHelper;
+import org.apache.amoro.api.CatalogMeta;
 import org.apache.amoro.catalog.BasicCatalogTestHelper;
 import org.apache.amoro.catalog.CatalogTestHelper;
+import org.apache.amoro.config.Configurations;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.process.TableProcessStore;
+import org.apache.amoro.server.catalog.ExternalCatalog;
+import org.apache.amoro.server.controlplane.sharding.TableRemovalCause;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
+import org.apache.amoro.server.process.ActionCoordinatorScheduler;
 import org.apache.amoro.server.process.MockActionCoordinator;
 import org.apache.amoro.server.process.MockExecuteEngine;
 import org.apache.amoro.server.process.ProcessService;
 import org.apache.amoro.server.process.TableProcessMeta;
 import org.apache.amoro.server.process.ThrowingRecoverActionCoordinator;
-import org.apache.amoro.server.table.AMSTableTestBase;
+import org.apache.amoro.server.table.DefaultTableRuntimeFactory;
+import org.apache.amoro.server.table.DefaultTableService;
+import org.apache.iceberg.catalog.Catalog;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
@@ -60,11 +72,26 @@ import java.util.function.BooleanSupplier;
  * service.
  */
 @RunWith(Parameterized.class)
-public class TestDefaultProcessService extends AMSTableTestBase {
+public class TestDefaultProcessService extends AMSManagerTestBase {
 
   private static final long WAIT_TIMEOUT_MS = 60_000L;
-  private static final long POLL_INTERVAL_MS = 3_000L;
+  private static final long POLL_INTERVAL_MS = 100L;
   private static final Persistence PERSISTENCE = new Persistence();
+  private static final TableIdentifier TABLE_ID =
+      TableIdentifier.of(TableTestHelper.TEST_DB_NAME, TableTestHelper.TEST_TABLE_NAME);
+
+  @Rule public TemporaryFolder warehouse = new TemporaryFolder();
+
+  private final CatalogTestHelper catalogTestHelper;
+  private final TableTestHelper tableTestHelper;
+  private final DefaultTableService tableService =
+      new DefaultTableService(
+          new Configurations(), CATALOG_MANAGER, new DefaultTableRuntimeFactory());
+  private final ProcessService processService = new ProcessService(tableService);
+  private final MockExecuteEngine mockExecuteEngine = new MockExecuteEngine();
+  private Catalog catalog;
+  private ExternalCatalog externalCatalog;
+  private TableRuntime runtime;
 
   /**
    * Parameterization for catalog and table helpers.
@@ -80,36 +107,82 @@ public class TestDefaultProcessService extends AMSTableTestBase {
 
   public TestDefaultProcessService(
       CatalogTestHelper catalogTestHelper, TableTestHelper tableTestHelper) {
-    super(catalogTestHelper, tableTestHelper, false);
+    this.catalogTestHelper = catalogTestHelper;
+    this.tableTestHelper = tableTestHelper;
   }
 
-  /** Prepare the database before tests. */
   @Before
   public void prepare() {
-    createDatabase();
+    // The shared AMS fixture no longer starts the legacy process handler.
+    processService.installExecuteEngine(mockExecuteEngine);
+    processService.installActionCoordinator(new TestActionCoordinator(mockExecuteEngine));
+    tableService.addHandlerChain(processService.getTableHandlerChain());
+    tableService.initialize();
 
-    MockExecuteEngine mockExecuteEngine = new MockExecuteEngine();
-    processServiceService().installExecuteEngine(mockExecuteEngine);
-
-    MockActionCoordinator mockActionCoordinator = new MockActionCoordinator(mockExecuteEngine);
-    processServiceService().installActionCoordinator(mockActionCoordinator);
+    CatalogMeta meta = catalogTestHelper.buildCatalogMeta(warehouse.getRoot().getAbsolutePath());
+    catalogManager().createCatalog(meta);
+    externalCatalog = (ExternalCatalog) catalogManager().getServerCatalog(meta.getCatalogName());
+    catalog = catalogTestHelper.buildIcebergCatalog(meta);
   }
 
-  /** Clear resources after tests. */
+  private void createTable() {
+    catalog.createTable(
+        TABLE_ID,
+        tableTestHelper.tableSchema(),
+        tableTestHelper.partitionSpec(),
+        tableTestHelper.tableProperties());
+    tableService.exploreExternalCatalog(externalCatalog);
+    ServerTableIdentifier id =
+        externalCatalog.getServerTableIdentifier(
+            TableTestHelper.TEST_DB_NAME, TableTestHelper.TEST_TABLE_NAME);
+    Assert.assertNotNull(id);
+    runtime = tableService.getRuntime(id.getId());
+    Assert.assertNotNull(runtime);
+  }
+
+  private void dropTable() {
+    // The catalog drop guard requires non-optimizing processes to have finished first.
+    processService
+        .getTableHandlerChain()
+        .fireTableRemoved(runtime, TableRemovalCause.TABLE_DROPPED);
+    catalog.dropTable(TABLE_ID, true);
+    tableService.exploreExternalCatalog(externalCatalog);
+    Assert.assertFalse(tableService.isCurrentRuntime(runtime));
+    runtime = null;
+  }
+
+  private ProcessService processServiceService() {
+    return processService;
+  }
+
+  private void uninstallCoordinators() {
+    // Uninstall alone clears the registry without stopping the periodic schedulers.
+    for (List<ActionCoordinatorScheduler> schedulers :
+        processService.getActionCoordinators().values()) {
+      for (ActionCoordinatorScheduler scheduler : schedulers) {
+        if (runtime != null) {
+          scheduler.handleTableRemoved(runtime);
+        }
+        scheduler.dispose();
+      }
+    }
+    processService.unInstallAllActionCoordinators();
+  }
+
   @After
   public void clear() {
     try {
-      optimizerManager()
-          .listOptimizers()
-          .forEach(
-              optimizer ->
-                  optimizingService()
-                      .deleteOptimizer(optimizer.getGroupName(), optimizer.getResourceId()));
-      processServiceService().unInstallAllActionCoordinators();
-      processServiceService().unInstallAllExecuteEngines();
-      dropDatabase();
-    } catch (Exception e) {
-      // ignore
+      if (runtime != null) {
+        dropTable();
+      }
+    } finally {
+      uninstallCoordinators();
+      processService.dispose();
+      mockExecuteEngine.getActiveInstances().values().forEach(future -> future.cancel(true));
+      tableService.dispose();
+      if (externalCatalog != null) {
+        catalogManager().dropCatalog(externalCatalog.name());
+      }
     }
   }
 
@@ -126,9 +199,6 @@ public class TestDefaultProcessService extends AMSTableTestBase {
 
       // Get the current active TableProcess
       TableProcessStore store = getAnyActiveTableProcess();
-
-      // Wait again for active instances to preserve the original semantics
-      awaitActiveInstances(executeEngine);
 
       // Assert status and engine instance
       Assert.assertEquals(ProcessStatus.RUNNING, store.getStatus());
@@ -156,7 +226,9 @@ public class TestDefaultProcessService extends AMSTableTestBase {
       TableProcessStore store = holder.getStore();
       dropTable();
 
-      // Wait until both active and canceling queues are empty
+      // The mock retires a canceled future when its status is read.
+      Assert.assertEquals(
+          ProcessStatus.CANCELED, executeEngine.getStatus(store.getExternalProcessIdentifier()));
       awaitEngineDrained(executeEngine);
 
       Assert.assertTrue(
@@ -207,6 +279,8 @@ public class TestDefaultProcessService extends AMSTableTestBase {
           POLL_INTERVAL_MS);
 
       holder = getAnyActiveTableProcessHolder();
+      Assert.assertNotSame(store, holder.getStore());
+      Assert.assertEquals(store.getProcessId(), holder.getStore().getProcessId());
       store = holder.getStore();
 
       awaitEngineStatus(executeEngine, store.getExternalProcessIdentifier(), ProcessStatus.RUNNING);
@@ -271,7 +345,7 @@ public class TestDefaultProcessService extends AMSTableTestBase {
       // Recreate the database state observed after an abrupt owner loss. The process remains
       // RUNNING, but its external identifier is unavailable to the new owner.
       markProcessRunningWithoutExternalIdentifier(processId);
-      processServiceService().unInstallAllActionCoordinators();
+      uninstallCoordinators();
       processServiceService().installActionCoordinator(coordinator);
 
       // Hold the first table-added recovery inside the coordinator, then deliver the same event
@@ -283,14 +357,12 @@ public class TestDefaultProcessService extends AMSTableTestBase {
                   processServiceService()
                       .getTableHandlerChain()
                       .fireTableAdded(
-                          tableService().loadTable(tableRuntime.getTableIdentifier()),
-                          tableRuntime));
+                          tableService.loadTable(tableRuntime.getTableIdentifier()), tableRuntime));
       coordinator.awaitRecoveryStarted();
 
       processServiceService()
           .getTableHandlerChain()
-          .fireTableAdded(
-              tableService().loadTable(tableRuntime.getTableIdentifier()), tableRuntime);
+          .fireTableAdded(tableService.loadTable(tableRuntime.getTableIdentifier()), tableRuntime);
       Assert.assertEquals(1, coordinator.getRecoveryCount());
 
       coordinator.releaseRecovery();
@@ -313,7 +385,9 @@ public class TestDefaultProcessService extends AMSTableTestBase {
       awaitCondition(
           () ->
               recoveredHolder.getStore().getStatus() == ProcessStatus.RUNNING
-                  && !recoveredHolder.getStore().getExternalProcessIdentifier().isEmpty(),
+                  && executeEngine.getStatus(
+                          recoveredHolder.getStore().getExternalProcessIdentifier())
+                      == ProcessStatus.RUNNING,
           WAIT_TIMEOUT_MS,
           POLL_INTERVAL_MS);
 
@@ -330,6 +404,8 @@ public class TestDefaultProcessService extends AMSTableTestBase {
       // handleTableAdded also starts the periodic scheduler. Wait until it actually triggers and
       // verify that the recovered RUNNING process prevents a second process from being submitted.
       coordinator.awaitSchedulerTriggered();
+      // trigger() returns before register() runs. Join this scheduling pass before asserting.
+      uninstallCoordinators();
       Assert.assertEquals(1, executeEngine.getActiveInstances().size());
       Assert.assertEquals(
           1,
@@ -371,7 +447,7 @@ public class TestDefaultProcessService extends AMSTableTestBase {
       // swap in a coordinator whose recover() always fails.
       processServiceService()
           .untrackTableProcessInstance(tableRuntime.getTableIdentifier(), store.getProcessId());
-      processServiceService().unInstallAllActionCoordinators();
+      uninstallCoordinators();
       processServiceService()
           .installActionCoordinator(new ThrowingRecoverActionCoordinator(executeEngine));
 
@@ -379,6 +455,8 @@ public class TestDefaultProcessService extends AMSTableTestBase {
       processServiceService()
           .recoverProcesses(new ArrayList<>(Collections.singletonList(tableRuntime)));
       Assert.assertTrue(processServiceService().getActiveTableProcess().isEmpty());
+
+      Assert.assertEquals(ProcessStatus.FAILED, PERSISTENCE.getStatus(store.getProcessId()));
 
       // The bad record is now persisted as FAILED, so it is no longer "active": a subsequent
       // restart neither throws nor re-picks it.
@@ -422,7 +500,13 @@ public class TestDefaultProcessService extends AMSTableTestBase {
 
   /** Wait until the engine has active instances. */
   private void awaitActiveInstances(MockExecuteEngine engine) throws InterruptedException {
-    awaitCondition(() -> !engine.getActiveInstances().isEmpty(), WAIT_TIMEOUT_MS, POLL_INTERVAL_MS);
+    // Submission makes the engine visible before the next poll persists RUNNING.
+    awaitCondition(
+        () ->
+            !engine.getActiveInstances().isEmpty()
+                && getAnyActiveTableProcess().getStatus() == ProcessStatus.RUNNING,
+        WAIT_TIMEOUT_MS,
+        POLL_INTERVAL_MS);
   }
 
   /** Wait until both the active and canceling queues are empty. */
@@ -461,6 +545,11 @@ public class TestDefaultProcessService extends AMSTableTestBase {
   }
 
   private static class Persistence extends PersistentBase {
+    private ProcessStatus getStatus(long processId) {
+      return getAs(
+          TableProcessMapper.class, mapper -> mapper.getProcessMeta(processId).getStatus());
+    }
+
     private void markProcessRunningWithoutExternalIdentifier(long processId) {
       doAs(
           TableProcessMapper.class,
@@ -481,7 +570,19 @@ public class TestDefaultProcessService extends AMSTableTestBase {
     }
   }
 
-  private static class BlockingRecoverActionCoordinator extends MockActionCoordinator {
+  private static class TestActionCoordinator extends MockActionCoordinator {
+    private TestActionCoordinator(MockExecuteEngine executeEngine) {
+      super(executeEngine);
+    }
+
+    @Override
+    public Duration getInitialDelay() {
+      // Keep the daily repeat interval without waiting a day for the first trigger.
+      return Duration.ZERO;
+    }
+  }
+
+  private static class BlockingRecoverActionCoordinator extends TestActionCoordinator {
     private final CountDownLatch recoveryStarted = new CountDownLatch(1);
     private final CountDownLatch releaseRecovery = new CountDownLatch(1);
     private final CountDownLatch schedulerTriggered = new CountDownLatch(1);

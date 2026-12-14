@@ -148,58 +148,50 @@ public final class VersionPinRetentionGuard {
     if (table == null) {
       return false;
     }
-    try {
-      Map<String, SnapshotRef> refs = table.refs();
-      if (refs == null || refs.isEmpty()) {
-        return false;
-      }
-      Map<String, String> properties = table.properties();
-      long defaultMaxRefAgeMs =
-          properties == null
-              ? TableProperties.MAX_REF_AGE_MS_DEFAULT
-              : PropertyUtil.propertyAsLong(
-                  properties,
-                  TableProperties.MAX_REF_AGE_MS,
-                  TableProperties.MAX_REF_AGE_MS_DEFAULT);
-
-      List<Set<Long>> safeBranchChains = new ArrayList<>();
-      Set<Long> safeTaggedSnapshots = new HashSet<>();
-      for (Map.Entry<String, SnapshotRef> entry : refs.entrySet()) {
-        String refName = entry.getKey();
-        SnapshotRef ref = entry.getValue();
-        if (ref == null) {
-          continue;
-        }
-        if (ref.isBranch()) {
-          // Iceberg RemoveSnapshots overrides defaultExpireOlderThan whenever branch
-          // maxSnapshotAgeMs() != null (even on main). Fail closed on any branch-level age limit.
-          if (ref.maxSnapshotAgeMs() != null) {
-            return false;
-          }
-          if (!SnapshotRef.MAIN_BRANCH.equals(refName)
-              && isRefAgeBounded(ref, defaultMaxRefAgeMs)) {
-            continue;
-          }
-          Set<Long> retainedChain =
-              collectRetainableBranchChain(table, ref.snapshotId(), protectedExpireOlderThan);
-          if (retainedChain != null) {
-            safeBranchChains.add(retainedChain);
-          }
-        } else if (ref.isTag() && !isRefAgeBounded(ref, defaultMaxRefAgeMs)) {
-          safeTaggedSnapshots.add(ref.snapshotId());
-        }
-      }
-
-      for (Long pinnedId : pinnedIds) {
-        if (!isCoveredBySafeRetention(
-            pinnedId.longValue(), safeBranchChains, safeTaggedSnapshots)) {
-          return false;
-        }
-      }
-      return true;
-    } catch (Exception ex) {
+    Map<String, SnapshotRef> refs = table.refs();
+    if (refs == null || refs.isEmpty()) {
       return false;
     }
+    Map<String, String> properties = table.properties();
+    long defaultMaxRefAgeMs =
+        properties == null
+            ? TableProperties.MAX_REF_AGE_MS_DEFAULT
+            : PropertyUtil.propertyAsLong(
+                properties, TableProperties.MAX_REF_AGE_MS, TableProperties.MAX_REF_AGE_MS_DEFAULT);
+
+    List<Set<Long>> safeBranchChains = new ArrayList<>();
+    Set<Long> safeTaggedSnapshots = new HashSet<>();
+    for (Map.Entry<String, SnapshotRef> entry : refs.entrySet()) {
+      String refName = entry.getKey();
+      SnapshotRef ref = entry.getValue();
+      if (ref == null) {
+        continue;
+      }
+      if (ref.isBranch()) {
+        // Iceberg RemoveSnapshots overrides defaultExpireOlderThan whenever branch
+        // maxSnapshotAgeMs() != null (even on main). Fail closed on any branch-level age limit.
+        if (ref.maxSnapshotAgeMs() != null) {
+          return false;
+        }
+        if (!SnapshotRef.MAIN_BRANCH.equals(refName) && isRefAgeBounded(ref, defaultMaxRefAgeMs)) {
+          continue;
+        }
+        Set<Long> retainedChain =
+            collectRetainableBranchChain(table, ref.snapshotId(), protectedExpireOlderThan);
+        if (retainedChain != null) {
+          safeBranchChains.add(retainedChain);
+        }
+      } else if (ref.isTag() && !isRefAgeBounded(ref, defaultMaxRefAgeMs)) {
+        safeTaggedSnapshots.add(ref.snapshotId());
+      }
+    }
+
+    for (Long pinnedId : pinnedIds) {
+      if (!isCoveredBySafeRetention(pinnedId.longValue(), safeBranchChains, safeTaggedSnapshots)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /**

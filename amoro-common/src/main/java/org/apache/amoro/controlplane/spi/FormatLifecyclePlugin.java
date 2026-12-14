@@ -92,6 +92,38 @@ public interface FormatLifecyclePlugin extends ActivePlugin {
     return true;
   }
 
+  /**
+   * Returns whether {@code action} is currently enabled for {@code runtime} under both this
+   * plugin's configuration and the table's persisted configuration.
+   *
+   * <p>Implementations MUST be zero-I/O, side-effect-free, and consistent with the plugin and
+   * table-config gates enforced by {@link #evaluate(ActionEvalContext)} so schedulers can detect
+   * dynamically disabled active or retrying actions without performing table I/O or triggering
+   * process creation.
+   */
+  default boolean isActionEnabled(TableRuntime runtime, ActionDescriptor action) {
+    if (runtime == null || action == null || runtime.getFormat() == null) {
+      return false;
+    }
+    TableFormat format = runtime.getFormat();
+    TableActionClass actionClass = action.getActionClass();
+    Set<TableActionClass> actionClasses = supportedActionClasses(format);
+    if (actionClass == null || actionClasses == null || !actionClasses.contains(actionClass)) {
+      return false;
+    }
+    List<String> names = supportedActionNames(format, actionClass);
+    if (names != null && !names.isEmpty()) {
+      String actionName = action.getActionName();
+      if (actionName == null || names.stream().noneMatch(n -> actionName.equalsIgnoreCase(n))) {
+        return false;
+      }
+    }
+    if (actionClass.isOptimizingLane()) {
+      return isOptimizingEnabled(format) && isOptimizingEligible(runtime);
+    }
+    return true;
+  }
+
   /** Uses the configured process factory when the format supplies an adapter for it. */
   default FormatLifecyclePlugin bindProcessFactory(ProcessFactory factory) {
     return new LegacyProcessFactoryBridge(factory);

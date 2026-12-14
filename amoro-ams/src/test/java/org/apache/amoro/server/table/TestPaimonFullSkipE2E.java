@@ -30,7 +30,6 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 
-import org.apache.amoro.Action;
 import org.apache.amoro.AmoroTable;
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
@@ -39,22 +38,32 @@ import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.api.OptimizingTaskId;
 import org.apache.amoro.api.OptimizingTaskResult;
 import org.apache.amoro.config.Configurations;
+import org.apache.amoro.controlplane.spi.ActionCommitContext;
+import org.apache.amoro.controlplane.spi.ActionConflictPolicy;
+import org.apache.amoro.controlplane.spi.ActionDescriptor;
+import org.apache.amoro.controlplane.spi.ActionEvalContext;
+import org.apache.amoro.controlplane.spi.ActionPlanContext;
+import org.apache.amoro.controlplane.spi.ActionUrgency;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.controlplane.spi.CommitPublicationProbe;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.controlplane.spi.TableActionClass;
+import org.apache.amoro.controlplane.spi.TableActionEvaluation;
+import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.exception.OptimizingCommitException;
 import org.apache.amoro.exception.PersistenceException;
 import org.apache.amoro.formats.paimon.PaimonCatalogFactory;
 import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.controlplane.PaimonFormatLifecyclePlugin;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionExecutor;
 import org.apache.amoro.formats.paimon.optimizing.primary.PaimonPrimaryKeyCompactionInput;
-import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableOptimizingCommitter;
-import org.apache.amoro.optimizing.TableOptimizingPlanner;
 import org.apache.amoro.optimizing.TableRuntimeOptimizingState;
 import org.apache.amoro.optimizing.TaskProperties;
 import org.apache.amoro.process.ExecuteEngine;
-import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.process.ProcessStatus;
+import org.apache.amoro.process.RecoverProcessFailedException;
 import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.process.TableProcessStore;
@@ -73,8 +82,8 @@ import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableMetaMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
-import org.apache.amoro.server.process.ProcessFactoryRouter;
 import org.apache.amoro.server.scheduler.inline.TableRuntimeRefreshExecutor;
+import org.apache.amoro.table.StateKey;
 import org.apache.amoro.table.TableIdentifier;
 import org.apache.amoro.table.TableRuntimeFactory.TableRuntimeCreator;
 import org.apache.amoro.table.health.TableAnalysisKey;
@@ -112,6 +121,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.sql.PreparedStatement;
 import java.sql.Types;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -253,11 +263,10 @@ class TestPaimonFullSkipE2E extends PersistentBase {
       meta.setStatusCode(OptimizingStatus.IDLE.getCode());
       meta.setTableConfig(options);
       doAs(TableRuntimeMapper.class, m -> m.insertRuntime(meta));
-      PaimonProcessFactory realFactory = new PaimonProcessFactory();
-      realFactory.open(
-          Collections.singletonMap(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true"));
+      PaimonFormatLifecyclePlugin realPlugin = new PaimonFormatLifecyclePlugin();
+      realPlugin.open(paimonOptimizingProperties());
       DefaultTableRuntimeFactory runtimeFactory = new DefaultTableRuntimeFactory();
-      runtimeFactory.initialize(Collections.singletonList(realFactory));
+      runtimeFactory.initializeLifecyclePlugins(Collections.singletonList(realPlugin));
       runtimeFactory.withTableLoader(ignored -> tableLoader.get());
       TableRuntimeCreator creator = runtimeFactory.accept(id, options).get();
       DefaultTableRuntimeStore store =
@@ -269,9 +278,9 @@ class TestPaimonFullSkipE2E extends PersistentBase {
       AtomicInteger commitInvocations = new AtomicInteger();
       AtomicBoolean injectLostPublishResponse = new AtomicBoolean(false);
       AtomicBoolean failProbeOnPublishLoss = new AtomicBoolean(false);
-      ProcessFactory observedFactory =
-          new ObservedCommitPaimonFactory(
-              realFactory,
+      FormatLifecyclePlugin observedPlugin =
+          new ObservedCommitPaimonPlugin(
+              realPlugin,
               table,
               commitInvocations,
               injectLostPublishResponse,
@@ -293,7 +302,7 @@ class TestPaimonFullSkipE2E extends PersistentBase {
             .commit();
         refresh(table, runtime);
         assertEquals(OptimizingStatus.PENDING, runtime.getOptimizingStatus());
-        controlPlane = createControlPlane(observedFactory);
+        controlPlane = createControlPlane(observedPlugin);
         OptimizingGroupCoordinator group = createGroup(controlPlane);
         controlPlane.attach(runtime, group);
         runtime.requestManagedEvaluation();
@@ -322,7 +331,7 @@ class TestPaimonFullSkipE2E extends PersistentBase {
             creator,
             tableLoader,
             persistedOutput,
-            observedFactory,
+            observedPlugin,
             failSnapshotRead,
             snapshotReadFailures,
             readFailures > 0);
@@ -384,7 +393,7 @@ class TestPaimonFullSkipE2E extends PersistentBase {
                 any(), anyLong(), any(), anyLong(), anyLong(), anyLong(), anyBoolean(), anyLong());
       }
 
-      controlPlane = createControlPlane(observedFactory);
+      controlPlane = createControlPlane(observedPlugin);
       OptimizingGroupCoordinator group = createGroup(controlPlane);
       controlPlane.attach(runtime, group);
       runtime.requestManagedEvaluation();
@@ -470,7 +479,7 @@ class TestPaimonFullSkipE2E extends PersistentBase {
                   .collect(Collectors.toList()));
       runtime = (DefaultTableRuntime) creator.create(restored);
       assertEquals(deadline, runtime.getFullRetryNotBefore());
-      assertFalse(realFactory.createPlanner(runtime, table, 1, 64L * 1024 * 1024).isNecessary());
+      assertFalse(planRewrite(realPlugin, runtime, table).isReady());
       runtime.refresh(table);
       assertFalse(runtime.evaluatePendingInputAndTransition(table, 20, false));
       assertEquals(runtime.getCurrentSnapshotId(), runtime.getLastOptimizedSnapshotId());
@@ -491,7 +500,7 @@ class TestPaimonFullSkipE2E extends PersistentBase {
           .commit();
       refresh(table, runtime);
       assertEquals(OptimizingStatus.PENDING, runtime.getOptimizingStatus());
-      controlPlane = createControlPlane(observedFactory);
+      controlPlane = createControlPlane(observedPlugin);
       OptimizingGroupCoordinator secondGroup = createGroup(controlPlane);
       controlPlane.attach(runtime, secondGroup);
       runtime.requestManagedEvaluation();
@@ -512,8 +521,7 @@ class TestPaimonFullSkipE2E extends PersistentBase {
         assertEquals(OptimizingStatus.IDLE, secondRuntime.getOptimizingStatus());
         assertEquals(0L, secondRuntime.getProcessId());
         assertTrue(secondRuntime.getFullRetryNotBefore() > System.currentTimeMillis());
-        assertFalse(
-            realFactory.createPlanner(secondRuntime, table, 1, 64L * 1024 * 1024).isNecessary());
+        assertFalse(planRewrite(realPlugin, secondRuntime, table).isReady());
         restored
             .begin()
             .updateState(
@@ -523,8 +531,7 @@ class TestPaimonFullSkipE2E extends PersistentBase {
                   return current;
                 })
             .commit();
-        assertTrue(
-            realFactory.createPlanner(secondRuntime, table, 1, 64L * 1024 * 1024).isNecessary());
+        assertTrue(planRewrite(realPlugin, secondRuntime, table).isReady());
         refresh(table, secondRuntime);
         secondRuntime.requestManagedEvaluation();
       } else {
@@ -593,7 +600,7 @@ class TestPaimonFullSkipE2E extends PersistentBase {
       TableRuntimeCreator creator,
       Supplier<PaimonTable> tableLoader,
       PersistedOutput persistedOutput,
-      ProcessFactory observedFactory,
+      FormatLifecyclePlugin observedPlugin,
       AtomicBoolean failSnapshotRead,
       AtomicInteger snapshotReadFailures,
       boolean retrySnapshotRead)
@@ -619,7 +626,7 @@ class TestPaimonFullSkipE2E extends PersistentBase {
                 .collect(Collectors.toList()));
     DefaultTableRuntime recoveryRuntime = (DefaultTableRuntime) creator.create(restored);
     recoveryRuntime.refresh(tableLoader.get());
-    OptimizingControlPlaneRuntime recoveryPlane = createControlPlane(observedFactory);
+    OptimizingControlPlaneRuntime recoveryPlane = createControlPlane(observedPlugin);
     try {
       OptimizingGroupCoordinator recoveryGroup = createGroup(recoveryPlane);
       if (retrySnapshotRead) {
@@ -656,10 +663,36 @@ class TestPaimonFullSkipE2E extends PersistentBase {
     }
   }
 
-  private OptimizingControlPlaneRuntime createControlPlane(ProcessFactory factory) {
+  private static Map<String, String> paimonOptimizingProperties() {
+    Map<String, String> props = new HashMap<>();
+    props.put("optimizing.enabled", "true");
+    props.put("sync-table-meta.enabled", "false");
+    props.put("expire-snapshots.enabled", "false");
+    props.put("clean-orphans.enabled", "false");
+    return props;
+  }
+
+  private static TableActionPlan planRewrite(
+      FormatLifecyclePlugin plugin, DefaultTableRuntime runtime, PaimonTable table) {
+    ActionDescriptor descriptor =
+        ActionDescriptor.builder(
+                TableActionClass.REWRITE_DATA,
+                TableActionClass.REWRITE_DATA.defaultActionName(),
+                ActionUrgency.REWRITE)
+            .createdAtMillis(System.currentTimeMillis())
+            .build();
+    return plugin.plan(
+        ActionPlanContext.builder(runtime, descriptor)
+            .table(table)
+            .availableCores(1.0)
+            .maxInputSizePerThread(64L * 1024 * 1024)
+            .build());
+  }
+
+  private OptimizingControlPlaneRuntime createControlPlane(FormatLifecyclePlugin plugin) {
     return new OptimizingControlPlaneRuntime(
         new Configurations(),
-        new ProcessFactoryRouter(Collections.singletonList(factory)),
+        Collections.singletonMap(TableFormat.PAIMON, plugin),
         ignored -> true,
         new TaskTimeoutReaper(60_000L, 60_000L));
   }
@@ -799,16 +832,16 @@ class TestPaimonFullSkipE2E extends PersistentBase {
     LEGACY
   }
 
-  private static final class ObservedCommitPaimonFactory implements ProcessFactory {
-    private final PaimonProcessFactory delegate;
+  private static final class ObservedCommitPaimonPlugin implements FormatLifecyclePlugin {
+    private final PaimonFormatLifecyclePlugin delegate;
     private final AmoroTable<?> plannerTable;
     private final AtomicInteger commitInvocations;
     private final AtomicBoolean injectLostPublishResponse;
     private final AtomicBoolean failProbeOnPublishLoss;
     private final AtomicBoolean failSnapshotRead;
 
-    private ObservedCommitPaimonFactory(
-        PaimonProcessFactory delegate,
+    private ObservedCommitPaimonPlugin(
+        PaimonFormatLifecyclePlugin delegate,
         AmoroTable<?> plannerTable,
         AtomicInteger commitInvocations,
         AtomicBoolean injectLostPublishResponse,
@@ -825,6 +858,11 @@ class TestPaimonFullSkipE2E extends PersistentBase {
     @Override
     public String name() {
       return delegate.name();
+    }
+
+    @Override
+    public void validateProperties(Map<String, String> properties) {
+      delegate.validateProperties(properties);
     }
 
     @Override
@@ -848,81 +886,127 @@ class TestPaimonFullSkipE2E extends PersistentBase {
     }
 
     @Override
+    public boolean isOptimizingEnabled(TableFormat format) {
+      return delegate.isOptimizingEnabled(format);
+    }
+
+    @Override
     public boolean isOptimizingEligible(TableRuntime runtime) {
       return delegate.isOptimizingEligible(runtime);
     }
 
     @Override
-    public boolean replanOnRecovery(Supplier<AmoroTable<?>> table, OptimizingType type) {
-      return delegate.replanOnRecovery(table, type);
+    public Set<TableActionClass> supportedActionClasses(TableFormat format) {
+      return delegate.supportedActionClasses(format);
     }
 
     @Override
-    public TableOptimizingPlanner createPlanner(
-        TableRuntime tableRuntime,
-        AmoroTable<?> table,
-        double availableCores,
-        long maxInputSizePerThread) {
-      return delegate.createPlanner(
-          tableRuntime, plannerTable, availableCores, maxInputSizePerThread);
+    public List<String> supportedActionNames(TableFormat format, TableActionClass actionClass) {
+      return delegate.supportedActionNames(format, actionClass);
     }
 
     @Override
-    public TableOptimizingPlanner createPlanner(
-        TableRuntime tableRuntime,
-        AmoroTable<?> table,
-        double availableCores,
-        long maxInputSizePerThread,
-        Optional<org.apache.amoro.optimizing.FormatTableAnalysis> tableAnalysis) {
-      return delegate.createPlanner(
-          tableRuntime, plannerTable, availableCores, maxInputSizePerThread, tableAnalysis);
+    public List<StateKey<?>> requiredStates(TableFormat format) {
+      return delegate.requiredStates(format);
     }
 
     @Override
-    public TableOptimizingCommitter createCommitter(
-        AmoroTable<?> table,
-        long targetSnapshotId,
-        long targetChangeSnapshotId,
-        Collection<? extends StagedTaskDescriptor<?, ?, ?>> tasks,
-        Map<String, Long> fromSequence,
-        Map<String, Long> toSequence) {
-      TableOptimizingCommitter real =
-          delegate.createCommitter(
-              table, targetSnapshotId, targetChangeSnapshotId, tasks, fromSequence, toSequence);
-      return new TableOptimizingCommitter() {
-        @Override
-        public void commit() throws OptimizingCommitException {
-          commit(CommitMode.NORMAL);
-        }
-
-        @Override
-        public void commit(CommitMode mode) throws OptimizingCommitException {
-          commitInvocations.incrementAndGet();
-          real.commit(mode);
-          if (injectLostPublishResponse.compareAndSet(true, false)) {
-            if (failProbeOnPublishLoss.compareAndSet(true, false)) {
-              failSnapshotRead.set(true);
-            }
-            throw new OptimizingCommitException(
-                "injected lost commit response after publication", true);
-          }
-        }
-      };
+    public Optional<Duration> initialDelay(TableFormat format, String actionName) {
+      return delegate.initialDelay(format, actionName);
     }
 
     @Override
-    public Map<TableFormat, Set<Action>> supportedActions() {
-      return delegate.supportedActions();
+    public Optional<Duration> scheduleInterval(
+        TableFormat format, TableRuntime runtime, String actionName) {
+      return delegate.scheduleInterval(format, runtime, actionName);
     }
 
     @Override
-    public Optional<TableProcess> trigger(TableRuntime tableRuntime, Action action) {
-      return delegate.trigger(tableRuntime, action);
+    public ActionConflictPolicy conflictPolicy(TableFormat format) {
+      return delegate.conflictPolicy(format);
     }
 
     @Override
-    public TableProcess recover(TableRuntime tableRuntime, TableProcessStore store) {
-      return delegate.recover(tableRuntime, store);
+    public TableActionEvaluation evaluate(ActionEvalContext context) {
+      return delegate.evaluate(context);
+    }
+
+    @Override
+    public TableActionPlan plan(ActionPlanContext context) {
+      return delegate.plan(context.toBuilder().table(plannerTable).build());
+    }
+
+    @Override
+    public Optional<String> recoveryCommitToken(List<StagedTaskDescriptor<?, ?, ?>> tasks) {
+      return delegate.recoveryCommitToken(tasks);
+    }
+
+    @Override
+    public Optional<String> extractCommitToken(TableActionPlan plan) {
+      return delegate.extractCommitToken(plan);
+    }
+
+    @Override
+    public Optional<TableOptimizingCommitter> createCommitter(ActionCommitContext context) {
+      return delegate
+          .createCommitter(context)
+          .map(
+              real ->
+                  new TableOptimizingCommitter() {
+                    @Override
+                    public void commit() throws OptimizingCommitException {
+                      commit(CommitMode.NORMAL);
+                    }
+
+                    @Override
+                    public void commit(CommitMode mode) throws OptimizingCommitException {
+                      commitInvocations.incrementAndGet();
+                      real.commit(mode);
+                      if (injectLostPublishResponse.compareAndSet(true, false)) {
+                        if (failProbeOnPublishLoss.compareAndSet(true, false)) {
+                          failSnapshotRead.set(true);
+                        }
+                        throw new OptimizingCommitException(
+                            "injected lost commit response after publication", true);
+                      }
+                    }
+                  });
+    }
+
+    @Override
+    public boolean supportsManagedCommitRecovery(TableFormat format) {
+      return delegate.supportsManagedCommitRecovery(format);
+    }
+
+    @Override
+    public CommitPublicationProbe publicationProbe(TableFormat format) {
+      return delegate.publicationProbe(format);
+    }
+
+    @Override
+    public Optional<TableProcess> recoverExternalAction(
+        TableRuntime runtime, TableProcessStore store) throws RecoverProcessFailedException {
+      return delegate.recoverExternalAction(runtime, store);
+    }
+
+    @Override
+    public boolean supportsRecoveryCommitReplay() {
+      return delegate.supportsRecoveryCommitReplay();
+    }
+
+    @Override
+    public boolean supportsReplanOnRecovery(Supplier<AmoroTable<?>> table, OptimizingType type) {
+      return delegate.supportsReplanOnRecovery(table, type);
+    }
+
+    @Override
+    public boolean supportsReplanOnRecovery(OptimizingType type) {
+      return delegate.supportsReplanOnRecovery(type);
+    }
+
+    @Override
+    public boolean supportsReadOnlyFullReconciliation() {
+      return delegate.supportsReadOnlyFullReconciliation();
     }
   }
 

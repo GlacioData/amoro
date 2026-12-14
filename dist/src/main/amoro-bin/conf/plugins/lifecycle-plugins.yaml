@@ -15,31 +15,16 @@
 # limitations under the License.
 #
 
-process-factories:
-  - name: paimon-maintain
-    enabled: true
-    priority: 100
-    properties:
-      sync-table-meta.enabled: true
-      # Additional delay after the scheduler's 10-second startup grace period.
-      sync-table-meta.initial-delay: 0s
-      sync-table-meta.interval: 48h
-      sync-table-meta.trigger-parallelism: 2
-      expire-snapshots.enabled: true
-      expire-snapshots.interval: 24h
-      clean-orphans.enabled: true
-      clean-orphans.interval: 48h
-      clean-orphans.static-table-threshold: 6d
-      spark-version: 354
-  - name: paimon
-    enabled: true
-    priority: 100
-    properties:
-      paimon-optimizer.enabled: true
+lifecycle-plugins:
   - name: iceberg
     enabled: true
     priority: 100
     properties:
+      optimizing.enabled: "true"
+      # Optional per-format overrides (strictly validated; unknown keys fail fast):
+      # iceberg.optimizing.enabled: "true"
+      # mixed-iceberg.optimizing.enabled: "true"
+      # mixed-hive.optimizing.enabled: "true"
       expire-snapshots.enabled: "true"
       expire-snapshots.interval: "1h"
       clean-orphan-files.enabled: "true"
@@ -52,3 +37,31 @@ process-factories:
       auto-create-tags.interval: "1min"
       sync-hive-tables.enabled: "false"
       sync-hive-tables.interval: "10min"
+
+  - name: paimon
+    enabled: true
+    priority: 100
+    properties:
+      optimizing.enabled: "true"
+      sync-table-meta.enabled: "true"
+      sync-table-meta.initial-delay: "0s"
+      sync-table-meta.interval: "48h"
+      sync-table-meta.trigger-parallelism: "2"
+      expire-snapshots.enabled: "true"
+      expire-snapshots.interval: "24h"
+      expire-snapshots.engine: "sl-spark-http"
+      clean-orphans.enabled: "true"
+      clean-orphans.interval: "48h"
+      clean-orphans.static-table-threshold: "6d"
+      clean-orphans.engine: "sl-spark-http"
+      spark-version: "354"
+
+  # Optional Lance contract plugin (enable only when amoro-format-lance JAR is installed on classpath;
+  # kept commented out in default dist YAML so strict unknown-plugin validation passes cleanly, B-07):
+  # - name: lance
+  #   enabled: false
+  #   priority: 100
+  #   properties:
+  #     optimizing.enabled: "true"
+  #     prune-versions.enabled: "false"
+  #     reclaim-storage.enabled: "false"

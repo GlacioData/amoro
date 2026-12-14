@@ -23,6 +23,7 @@ import org.apache.amoro.AmoroTable;
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
 import org.apache.amoro.process.ActionCoordinator;
 import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Lists;
@@ -32,6 +33,7 @@ import org.apache.amoro.table.TableRuntimeFactory;
 import org.apache.amoro.table.TableRuntimeStore;
 import org.apache.amoro.table.TableRuntimeSupport;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -52,6 +54,10 @@ public class DefaultTableRuntimeFactory implements TableRuntimeFactory {
 
   /** Mapping from table format to its supported actions and corresponding process factory. */
   private final Map<TableFormat, Map<Action, ProcessFactory>> factoriesByFormat = new HashMap<>();
+
+  /** Mapping from table format to registered unified lifecycle plugins. */
+  private final Map<TableFormat, List<FormatLifecyclePlugin>> lifecyclePluginsByFormat =
+      new HashMap<>();
 
   /** Coordinators derived from all installed process factories. */
   private final List<ActionCoordinator> supportedCoordinators = Lists.newArrayList();
@@ -99,6 +105,28 @@ public class DefaultTableRuntimeFactory implements TableRuntimeFactory {
           }
           byAction.put(action, factory);
           supportedCoordinators.add(new DefaultActionCoordinator(format, action, factory));
+        }
+      }
+    }
+  }
+
+  @Override
+  public void initializeLifecyclePlugins(List<FormatLifecyclePlugin> plugins) {
+    lifecyclePluginsByFormat.clear();
+    if (plugins == null || plugins.isEmpty()) {
+      return;
+    }
+    for (FormatLifecyclePlugin plugin : plugins) {
+      if (plugin == null) {
+        continue;
+      }
+      Set<TableFormat> supported = plugin.supportedFormats();
+      if (supported == null || supported.isEmpty()) {
+        continue;
+      }
+      for (TableFormat format : supported) {
+        if (format != null) {
+          lifecyclePluginsByFormat.computeIfAbsent(format, k -> new ArrayList<>()).add(plugin);
         }
       }
     }
@@ -159,6 +187,18 @@ public class DefaultTableRuntimeFactory implements TableRuntimeFactory {
                         .forEach(
                             stateKey ->
                                 addState(merged, stateKey, "process-factory " + factory.name())));
+      }
+
+      List<FormatLifecyclePlugin> registeredPlugins = lifecyclePluginsByFormat.get(format);
+      if (registeredPlugins != null) {
+        for (FormatLifecyclePlugin plugin : registeredPlugins) {
+          List<StateKey<?>> pluginStates = plugin.requiredStates(format);
+          if (pluginStates != null) {
+            for (StateKey<?> stateKey : pluginStates) {
+              addState(merged, stateKey, "lifecycle-plugin " + plugin.name());
+            }
+          }
+        }
       }
 
       return Lists.newArrayList(merged.values());

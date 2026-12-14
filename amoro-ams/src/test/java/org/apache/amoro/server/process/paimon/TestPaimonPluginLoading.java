@@ -21,7 +21,10 @@ package org.apache.amoro.server.process.paimon;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import org.apache.amoro.process.ProcessFactory;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.formats.iceberg.controlplane.IcebergFormatLifecyclePlugin;
+import org.apache.amoro.formats.paimon.controlplane.PaimonFormatLifecyclePlugin;
+import org.apache.amoro.server.manager.FormatLifecyclePluginManager;
 import org.apache.amoro.server.manager.PluginConfiguration;
 import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
 import org.apache.amoro.utils.JacksonUtil;
@@ -43,91 +46,88 @@ import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 
 /**
- * Pins the naming contract between the two Paimon {@link ProcessFactory} SPI implementations:
- *
- * <ul>
- *   <li>{@code amoro-format-paimon}'s {@code PaimonProcessFactory} (optimizing) — name {@code
- *       "paimon"}.
- *   <li>{@code amoro-format-paimon}'s {@code PaimonMaintainProcessFactory} (sync-meta /
- *       maintenance) — name {@code "paimon-maintain"}.
- * </ul>
- *
- * <p>Both factories are registered in {@code amoro-format-paimon}'s {@code META-INF/services},
- * which lands on AMS's runtime classpath (the AMS pom depends on {@code amoro-format-paimon} in
- * compile scope), so a single {@link ServiceLoader#load(Class)} call will discover <em>both</em>
- * implementations. {@code AbstractPluginManager.addToFoundedPlugin(...)} then rejects two plugins
- * reporting the same {@code name()} but different classes with an {@link IllegalStateException}. If
- * anyone reverts {@code PaimonMaintainProcessFactory#PLUGIN_NAME} back to {@code "paimon"} the
- * {@code distinctPluginNames()} assertion below will fail fast at build time — well before AMS
- * startup would blow up.
+ * Verifies {@code lifecycle-plugins.yaml} defaults and SPI discovery for {@link
+ * FormatLifecyclePlugin} implementations on the AMS classpath.
  */
 public class TestPaimonPluginLoading {
 
   @Test
-  public void yamlInstallsPaimonOptimizerFactoryDisabledByDefault() throws Exception {
-    List<PluginConfiguration> configs = loadProcessFactoryConfigurationsForTest();
-    PluginConfiguration paimon =
-        configs.stream()
-            .filter(c -> "paimon".equals(c.getName()))
-            .findFirst()
-            .orElseThrow(
-                () -> new AssertionError("process-factories.yaml must contain name: paimon"));
+  public void yamlInstallsIcebergAndPaimonLifecyclePlugins() throws Exception {
+    List<PluginConfiguration> configs = loadLifecyclePluginConfigurationsForTest();
+    PluginConfiguration iceberg =
+        findPluginConfig(configs, IcebergFormatLifecyclePlugin.PLUGIN_NAME);
+    PluginConfiguration paimon = findPluginConfig(configs, PaimonFormatLifecyclePlugin.PLUGIN_NAME);
 
-    assertTrue(
-        paimon.isEnabled(), "paimon plugin should be installed so the flag can control routing");
+    assertTrue(iceberg.isEnabled(), "iceberg lifecycle plugin must be enabled in default YAML");
+    assertTrue(paimon.isEnabled(), "paimon lifecycle plugin must be enabled in default YAML");
     assertEquals(
-        "false",
-        paimon.getProperties().get("paimon-optimizer.enabled"),
-        "default config must not enable Paimon optimizing");
+        "true",
+        paimon.getProperties().get("optimizing.enabled"),
+        "default config must configure Paimon optimizing.enabled");
+    assertEquals(
+        "true",
+        paimon.getProperties().get("sync-table-meta.enabled"),
+        "default config must configure Paimon sync-table-meta.enabled");
   }
 
   @Test
   public void distinctPluginNames() {
-    List<ProcessFactory> filtered = loadPaimonFactories();
-    Set<String> nameSet = filtered.stream().map(ProcessFactory::name).collect(Collectors.toSet());
+    List<FormatLifecyclePlugin> plugins = loadLifecyclePlugins();
+    Set<String> nameSet =
+        plugins.stream().map(FormatLifecyclePlugin::name).collect(Collectors.toSet());
 
     assertEquals(
-        filtered.size(),
+        plugins.size(),
         nameSet.size(),
-        "Paimon ProcessFactory implementations must have distinct plugin names to survive "
-            + "AbstractPluginManager.addToFoundedPlugin(); found duplicates: "
-            + findDuplicateNames(filtered));
+        "FormatLifecyclePlugin implementations must have distinct plugin names; found duplicates: "
+            + findDuplicateNames(plugins));
   }
 
   @Test
-  public void paimonFactoriesRegisteredUnderExpectedNames() {
+  public void lifecyclePluginsRegisteredUnderExpectedNames() {
     Set<String> names =
-        loadPaimonFactories().stream().map(ProcessFactory::name).collect(Collectors.toSet());
+        loadLifecyclePlugins().stream()
+            .map(FormatLifecyclePlugin::name)
+            .collect(Collectors.toSet());
 
     assertTrue(
-        names.contains("paimon"),
-        "Expected optimizing factory PaimonProcessFactory to register under 'paimon', "
-            + "but discovered Paimon factory names are: "
-            + names);
+        names.contains(IcebergFormatLifecyclePlugin.PLUGIN_NAME),
+        "Expected Iceberg plugin 'iceberg', but discovered names are: " + names);
     assertTrue(
-        names.contains("paimon-maintain"),
-        "Expected maintain factory PaimonMaintainProcessFactory to register under 'paimon-maintain', "
-            + "but discovered Paimon factory names are: "
-            + names);
+        names.contains(PaimonFormatLifecyclePlugin.PLUGIN_NAME),
+        "Expected Paimon plugin 'paimon', but discovered names are: " + names);
   }
 
-  private static List<ProcessFactory> loadPaimonFactories() {
-    ServiceLoader<ProcessFactory> loader = ServiceLoader.load(ProcessFactory.class);
-    return StreamSupport.stream(loader.spliterator(), false)
-        .filter(factory -> factory.getClass().getSimpleName().contains("Paimon"))
-        .collect(Collectors.toList());
+  private static PluginConfiguration findPluginConfig(
+      List<PluginConfiguration> configs, String name) {
+    return configs.stream()
+        .filter(c -> name.equals(c.getName()))
+        .findFirst()
+        .orElseThrow(
+            () ->
+                new AssertionError(
+                    FormatLifecyclePluginManager.CONFIG_FILE_NAME + " must contain name: " + name));
+  }
+
+  private static List<FormatLifecyclePlugin> loadLifecyclePlugins() {
+    ServiceLoader<FormatLifecyclePlugin> loader = ServiceLoader.load(FormatLifecyclePlugin.class);
+    return StreamSupport.stream(loader.spliterator(), false).collect(Collectors.toList());
   }
 
   @SuppressWarnings("unchecked")
-  private static List<PluginConfiguration> loadProcessFactoryConfigurationsForTest()
+  private static List<PluginConfiguration> loadLifecyclePluginConfigurationsForTest()
       throws Exception {
     Path yamlPath =
-        findProjectRoot().resolve("dist/src/main/amoro-bin/conf/plugins/process-factories.yaml");
+        findProjectRoot()
+            .resolve(
+                "dist/src/main/amoro-bin/conf/plugins/"
+                    + FormatLifecyclePluginManager.CONFIG_FILE_NAME);
     Map<String, Object> yamlObj;
     try (InputStream input = Files.newInputStream(yamlPath)) {
       yamlObj = new Yaml().loadAs(input, Map.class);
     }
-    JsonNode pluginList = JacksonUtil.fromObjects(yamlObj).get("process-factories");
+    JsonNode pluginList =
+        JacksonUtil.fromObjects(yamlObj).get(FormatLifecyclePluginManager.TOP_LEVEL_KEY);
 
     List<PluginConfiguration> configs = new ArrayList<>();
     for (int i = 0; i < pluginList.size(); i++) {
@@ -147,12 +147,12 @@ public class TestPaimonPluginLoading {
     return current;
   }
 
-  private static Map<String, List<String>> findDuplicateNames(List<ProcessFactory> factories) {
+  private static Map<String, List<String>> findDuplicateNames(List<FormatLifecyclePlugin> plugins) {
     Map<String, List<String>> byName = new HashMap<>();
-    for (ProcessFactory factory : factories) {
+    for (FormatLifecyclePlugin plugin : plugins) {
       byName
-          .computeIfAbsent(factory.name(), key -> new ArrayList<>())
-          .add(factory.getClass().getName());
+          .computeIfAbsent(plugin.name(), key -> new ArrayList<>())
+          .add(plugin.getClass().getName());
     }
     Map<String, List<String>> duplicates = new HashMap<>();
     for (Map.Entry<String, List<String>> entry : byName.entrySet()) {

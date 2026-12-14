@@ -32,7 +32,6 @@ import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.process.TableProcessStore;
 import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker;
 import org.apache.amoro.server.controlplane.sharding.TableRemovalCause;
-import org.apache.amoro.server.manager.AbstractPluginManager;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.persistence.PersistenceFailureReporter;
 import org.apache.amoro.server.persistence.PersistentBase;
@@ -67,14 +66,13 @@ import java.util.stream.Collectors;
  */
 public class ProcessService extends PersistentBase {
   private static final Logger LOG = LoggerFactory.getLogger(ProcessService.class);
-  private static final long RETRY_DELAY_SECONDS = 30L;
   private final TableService tableService;
 
   private final Map<String, List<ActionCoordinatorScheduler>> actionCoordinators =
       new ConcurrentHashMap<>();
   private final Map<String, ExecuteEngine> executeEngines = new ConcurrentHashMap<>();
 
-  private final ExecuteEngineManager executeEngineManager;
+  private final org.apache.amoro.server.process.ExecuteEngineManager executeEngineManager;
   private final List<ActionCoordinator> actionCoordinatorList;
   private final ProcessRuntimeHandler tableRuntimeHandler = new ProcessRuntimeHandler();
   private final ScheduledThreadPoolExecutor processExecutionPool =
@@ -95,13 +93,16 @@ public class ProcessService extends PersistentBase {
   }
 
   public ProcessService(TableService tableService) {
-    this(tableService, Collections.emptyList(), new ExecuteEngineManager());
+    this(
+        tableService,
+        Collections.emptyList(),
+        new org.apache.amoro.server.process.ExecuteEngineManager());
   }
 
   public ProcessService(
       TableService tableService,
       List<ActionCoordinator> actionCoordinators,
-      ExecuteEngineManager executeEngineManager) {
+      org.apache.amoro.server.process.ExecuteEngineManager executeEngineManager) {
     this.tableService = tableService;
     this.actionCoordinatorList = actionCoordinators;
     this.executeEngineManager = executeEngineManager;
@@ -413,7 +414,8 @@ public class ProcessService extends PersistentBase {
           }
           if (scheduler != null
               && store.getStatus() == ProcessStatus.FAILED
-              && store.getRetryNumber() < ActionCoordinatorScheduler.PROCESS_MAX_RETRY_NUMBER
+              && store.getRetryNumber()
+                  < org.apache.amoro.server.process.ExecuteEngineManager.PROCESS_MAX_RETRY_NUMBER
               && process.getTableRuntime() != null) {
 
             // Delegate summary update to engine (e.g. archive qid history)
@@ -453,7 +455,7 @@ public class ProcessService extends PersistentBase {
                   store.getProcessId(),
                   scheduler != null ? "found" : "not found",
                   store.getRetryNumber(),
-                  ActionCoordinatorScheduler.PROCESS_MAX_RETRY_NUMBER);
+                  org.apache.amoro.server.process.ExecuteEngineManager.PROCESS_MAX_RETRY_NUMBER);
             }
             untrackTableProcessInstance(
                 process.getTableRuntime().getTableIdentifier(), store.getProcessId());
@@ -521,7 +523,7 @@ public class ProcessService extends PersistentBase {
                     refreshStoreFromPersistence(store);
                     executeOrTraceProcess(store, process);
                   },
-                  RETRY_DELAY_SECONDS,
+                  org.apache.amoro.server.process.ExecuteEngineManager.RETRY_DELAY_SECONDS,
                   TimeUnit.SECONDS);
         }
       }
@@ -953,10 +955,17 @@ public class ProcessService extends PersistentBase {
     }
   }
 
-  /** Manager for {@link ExecuteEngine} plugins. */
-  public static class ExecuteEngineManager extends AbstractPluginManager<ExecuteEngine> {
+  /**
+   * Backward-compatible forwarding wrapper for {@link
+   * org.apache.amoro.server.process.ExecuteEngineManager}.
+   *
+   * @deprecated Use {@link org.apache.amoro.server.process.ExecuteEngineManager} directly.
+   */
+  @Deprecated
+  public static class ExecuteEngineManager
+      extends org.apache.amoro.server.process.ExecuteEngineManager {
     public ExecuteEngineManager() {
-      super("execute-engines");
+      super();
     }
   }
 }

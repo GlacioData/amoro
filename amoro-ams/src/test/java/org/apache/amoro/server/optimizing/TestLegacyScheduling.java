@@ -48,19 +48,19 @@ import org.apache.amoro.controlplane.spi.ActionEvalContext;
 import org.apache.amoro.controlplane.spi.ActionPlanContext;
 import org.apache.amoro.controlplane.spi.ActionUrgency;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
 import org.apache.amoro.controlplane.spi.LegacyProcessFactoryBridge;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.TableActionEvaluation;
 import org.apache.amoro.controlplane.spi.TableActionPlan;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
-import org.apache.amoro.formats.iceberg.process.IcebergProcessFactory;
+import org.apache.amoro.formats.iceberg.controlplane.IcebergFormatLifecyclePlugin;
 import org.apache.amoro.formats.paimon.PaimonTable;
 import org.apache.amoro.formats.paimon.controlplane.PaimonFormatLifecyclePlugin;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutorFactory;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionInput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionOutput;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionTask;
-import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
 import org.apache.amoro.io.MixedDataTestHelpers;
 import org.apache.amoro.metrics.Gauge;
 import org.apache.amoro.metrics.MetricKey;
@@ -94,7 +94,6 @@ import org.apache.amoro.server.persistence.TaskFilesPersistence;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
-import org.apache.amoro.server.process.ProcessFactoryRouter;
 import org.apache.amoro.server.process.TableProcessMeta;
 import org.apache.amoro.server.resource.OptimizerInstance;
 import org.apache.amoro.server.table.AMSTableTestBase;
@@ -143,11 +142,28 @@ public class TestLegacyScheduling extends AMSTableTestBase {
   private static final String TEST_GROUP = "test";
   private static final String TOKEN = "aah";
 
-  private final ProcessFactoryRouter router =
-      new ProcessFactoryRouter(Collections.singletonList(new IcebergProcessFactory()));
+  private final Map<TableFormat, FormatLifecyclePlugin> plugins = icebergPlugins();
 
   private OptimizingControlPlaneRuntime controlPlane;
   private OptimizerGroupMetrics metrics;
+
+  private static Map<TableFormat, FormatLifecyclePlugin> icebergPlugins() {
+    IcebergFormatLifecyclePlugin plugin = new IcebergFormatLifecyclePlugin();
+    Map<String, String> props = new HashMap<>();
+    props.put(IcebergFormatLifecyclePlugin.OPTIMIZING_ENABLED_KEY, "true");
+    props.put(IcebergFormatLifecyclePlugin.EXPIRE_SNAPSHOTS_ENABLED_KEY, "false");
+    props.put(IcebergFormatLifecyclePlugin.CLEAN_ORPHAN_FILES_ENABLED_KEY, "false");
+    props.put(IcebergFormatLifecyclePlugin.CLEAN_DANGLING_DELETE_FILES_ENABLED_KEY, "false");
+    props.put(IcebergFormatLifecyclePlugin.EXPIRE_DATA_ENABLED_KEY, "false");
+    props.put(IcebergFormatLifecyclePlugin.AUTO_CREATE_TAGS_ENABLED_KEY, "false");
+    props.put(IcebergFormatLifecyclePlugin.SYNC_HIVE_TABLES_ENABLED_KEY, "false");
+    plugin.open(props);
+    Map<TableFormat, FormatLifecyclePlugin> map = new HashMap<>();
+    for (TableFormat format : plugin.supportedFormats()) {
+      map.put(format, plugin);
+    }
+    return map;
+  }
 
   public TestLegacyScheduling(
       CatalogTestHelper catalogTestHelper, TableTestHelper tableTestHelper) {
@@ -197,11 +213,11 @@ public class TestLegacyScheduling extends AMSTableTestBase {
   }
 
   private OptimizingGroupCoordinator buildControlPlane(DefaultTableRuntime... runtimes) {
-    return buildControlPlane(router, 1, false, runtimes);
+    return buildControlPlane(plugins, 1, false, runtimes);
   }
 
   private OptimizingGroupCoordinator buildControlPlane(
-      ProcessFactoryRouter activeRouter,
+      Map<TableFormat, FormatLifecyclePlugin> activePlugins,
       int taskQuota,
       boolean breakQuotaLimit,
       DefaultTableRuntime... runtimes) {
@@ -211,7 +227,7 @@ public class TestLegacyScheduling extends AMSTableTestBase {
     controlPlane =
         new OptimizingControlPlaneRuntime(
             new Configurations(),
-            activeRouter,
+            activePlugins,
             ignored -> true,
             new TaskTimeoutReaper(60_000L, 60_000L));
     OptimizingGroupCoordinator group =
@@ -225,15 +241,18 @@ public class TestLegacyScheduling extends AMSTableTestBase {
                 breakQuotaLimit,
                 SchedulingPolicy.sorterFor(testResourceGroup())));
     for (DefaultTableRuntime runtime : runtimes) {
-      detachFromDefaultService(runtime);
+      bindToTestControlPlane(runtime);
       controlPlane.attach(runtime, group);
       runtime.requestManagedEvaluation();
     }
     return group;
   }
 
-  private void detachFromDefaultService(DefaultTableRuntime runtime) {
+  private void bindToTestControlPlane(DefaultTableRuntime runtime) {
     optimizingService().controlPlane().detach(runtime);
+    // Completion refreshes the runtime. Keep it from reattaching to the default service.
+    OptimizingControlPlaneRuntime testPlane = controlPlane;
+    runtime.bindManagedRefresh(() -> testPlane.refresh(runtime));
     if (runtime.store() instanceof DefaultTableRuntimeStore) {
       ((DefaultTableRuntimeStore) runtime.store()).setRuntimeHandler(null);
     }
@@ -251,13 +270,16 @@ public class TestLegacyScheduling extends AMSTableTestBase {
     DefaultTableRuntime runtime = buildIdleRuntime();
     controlPlane =
         new OptimizingControlPlaneRuntime(
-            new Configurations(), router, ignored -> true, new TaskTimeoutReaper(60_000L, 60_000L));
+            new Configurations(),
+            plugins,
+            ignored -> true,
+            new TaskTimeoutReaper(60_000L, 60_000L));
     OptimizingGroupCoordinator group =
         controlPlane.createGroup(
             TEST_GROUP, new OptimizingGroupCoordinator.Config(1, 1, 0, 0, false, null));
     Assert.assertEquals(0, group.tableCount(OptimizingStatus.IDLE));
 
-    detachFromDefaultService(runtime);
+    bindToTestControlPlane(runtime);
     controlPlane.attach(runtime, group);
     Assert.assertEquals(1, group.tableCount(OptimizingStatus.IDLE));
 
@@ -281,7 +303,7 @@ public class TestLegacyScheduling extends AMSTableTestBase {
   @Test
   public void testPollTaskWithOverQuotaDisabled() throws Exception {
     DefaultTableRuntime tableRuntime = initTableWithPartitionedFiles();
-    OptimizingGroupCoordinator group = buildControlPlane(router, 1, false, tableRuntime);
+    OptimizingGroupCoordinator group = buildControlPlane(plugins, 1, false, tableRuntime);
 
     OptimizingTask task = pollUntilTask(group, 1);
     Assert.assertNotNull(task);
@@ -299,7 +321,7 @@ public class TestLegacyScheduling extends AMSTableTestBase {
   @Test
   public void testPollTaskWithOverQuotaEnabled() throws Exception {
     DefaultTableRuntime tableRuntime = initTableWithPartitionedFiles();
-    OptimizingGroupCoordinator group = buildControlPlane(router, 1, true, tableRuntime);
+    OptimizingGroupCoordinator group = buildControlPlane(plugins, 1, true, tableRuntime);
 
     OptimizingTask task = pollUntilTask(group, 1);
     Assert.assertNotNull(task);
@@ -323,7 +345,7 @@ public class TestLegacyScheduling extends AMSTableTestBase {
   @Test
   public void testQuotaSchedulePolicy() throws Exception {
     DefaultTableRuntime tableRuntime = initTableWithFiles();
-    OptimizingGroupCoordinator group = buildControlPlane(router, 1, false, tableRuntime);
+    OptimizingGroupCoordinator group = buildControlPlane(plugins, 1, false, tableRuntime);
 
     OptimizingTask task = pollUntilTask(group, 1);
     Assert.assertEquals(
@@ -347,7 +369,7 @@ public class TestLegacyScheduling extends AMSTableTestBase {
     DefaultTableRuntime tableRuntime2 = createTable(secondId);
 
     OptimizingGroupCoordinator fairGroup =
-        buildControlPlane(router, 1, false, tableRuntime1, tableRuntime2);
+        buildControlPlane(plugins, 1, false, tableRuntime1, tableRuntime2);
     Assert.assertTrue(tableRuntime1.requestManagedEvaluationAndAwait(10_000L));
     Assert.assertTrue(tableRuntime2.requestManagedEvaluationAndAwait(10_000L));
     OptimizingTask task2 = pollUntilTask(fairGroup, 1);
@@ -506,7 +528,7 @@ public class TestLegacyScheduling extends AMSTableTestBase {
   @Test
   public void testStaleAckAfterRepollIsRejected() throws Exception {
     DefaultTableRuntime tableRuntime = initTableWithPartitionedFiles();
-    OptimizingGroupCoordinator group = buildControlPlane(router, 2, false, tableRuntime);
+    OptimizingGroupCoordinator group = buildControlPlane(plugins, 2, false, tableRuntime);
 
     OptimizingTask taskA = pollUntilTask(group, 1);
     long processId = taskA.getTaskId().getProcessId();
@@ -613,7 +635,7 @@ public class TestLegacyScheduling extends AMSTableTestBase {
   @Test
   public void testCommitTaskWithFailed() throws Exception {
     DefaultTableRuntime tableRuntime = initTableWithPartitionedFiles();
-    OptimizingGroupCoordinator group = buildControlPlane(router, 2, false, tableRuntime);
+    OptimizingGroupCoordinator group = buildControlPlane(plugins, 2, false, tableRuntime);
 
     OptimizingTask firstTask = pollUntilTask(group, 1);
     long processId = firstTask.getTaskId().getProcessId();
@@ -651,7 +673,10 @@ public class TestLegacyScheduling extends AMSTableTestBase {
     DefaultTableRuntime tableRuntime = initTableWithFiles();
     controlPlane =
         new OptimizingControlPlaneRuntime(
-            new Configurations(), router, ignored -> true, new TaskTimeoutReaper(60_000L, 60_000L));
+            new Configurations(),
+            plugins,
+            ignored -> true,
+            new TaskTimeoutReaper(60_000L, 60_000L));
     OptimizingGroupCoordinator group =
         controlPlane.createGroup(
             TEST_GROUP, new OptimizingGroupCoordinator.Config(2, 1, 3, 2, false, null));
@@ -659,7 +684,7 @@ public class TestLegacyScheduling extends AMSTableTestBase {
     metrics = new OptimizerGroupMetrics(TEST_GROUP, registry, group);
     metrics.register();
 
-    detachFromDefaultService(tableRuntime);
+    bindToTestControlPlane(tableRuntime);
     controlPlane.attach(tableRuntime, group);
     tableRuntime.requestManagedEvaluation();
 
@@ -861,29 +886,20 @@ public class TestLegacyScheduling extends AMSTableTestBase {
     Mockito.doReturn(new OptimizingConfig().setEnabled(true).setAllowPartialCommit(false))
         .when(paimonRuntime)
         .getOptimizingConfig();
-    ProcessFactory factory = Mockito.mock(ProcessFactory.class);
-    Mockito.when(factory.name()).thenReturn(PaimonProcessFactory.PLUGIN_NAME);
-    Mockito.when(factory.supportedFormats()).thenReturn(Collections.singleton(TableFormat.PAIMON));
-    Mockito.when(factory.isOptimizingEligible(Mockito.any())).thenReturn(false);
-    Mockito.when(
-            factory.createCommitter(
-                Mockito.any(),
-                Mockito.anyLong(),
-                Mockito.anyLong(),
-                Mockito.anyCollection(),
-                Mockito.anyMap(),
-                Mockito.anyMap()))
-        .thenReturn(recordingCommitter);
+    FormatLifecyclePlugin plugin = Mockito.spy(new PaimonFormatLifecyclePlugin());
+    Assert.assertFalse(plugin.isOptimizingEligible(paimonRuntime));
+    Mockito.doReturn(Optional.of(recordingCommitter)).when(plugin).createCommitter(Mockito.any());
 
     controlPlane =
         new OptimizingControlPlaneRuntime(
             new Configurations(),
-            new ProcessFactoryRouter(Collections.singletonList(factory)),
+            Collections.singletonMap(TableFormat.PAIMON, plugin),
             ignored -> true,
             new TaskTimeoutReaper(60_000L, 60_000L));
     OptimizingGroupCoordinator recoveryGroup =
         controlPlane.createGroup(
             TEST_GROUP, new OptimizingGroupCoordinator.Config(1, 1, 0, 0, false, null));
+    bindToTestControlPlane(paimonRuntime);
     controlPlane.attachAndRecover(paimonRuntime, recoveryGroup);
     await(
         () ->
@@ -909,7 +925,10 @@ public class TestLegacyScheduling extends AMSTableTestBase {
 
     OptimizingControlPlaneRuntime plane =
         new OptimizingControlPlaneRuntime(
-            new Configurations(), router, ignored -> true, new TaskTimeoutReaper(60_000L, 60_000L));
+            new Configurations(),
+            plugins,
+            ignored -> true,
+            new TaskTimeoutReaper(60_000L, 60_000L));
     try {
       Assert.assertFalse(plane.supports(unsupportedFormat));
       OptimizingGroupCoordinator group =
@@ -946,7 +965,7 @@ public class TestLegacyScheduling extends AMSTableTestBase {
     TableAnalysisKey key = analysisKey(TableFormat.PAIMON, 11L);
     FormatTableAnalysis analysis = analysis(key);
     ProcessFactory mockFactory = Mockito.mock(ProcessFactory.class);
-    Mockito.when(mockFactory.name()).thenReturn(PaimonProcessFactory.PLUGIN_NAME);
+    Mockito.when(mockFactory.name()).thenReturn(PaimonFormatLifecyclePlugin.PLUGIN_NAME);
     Mockito.when(mockFactory.supportedFormats())
         .thenReturn(Collections.singleton(TableFormat.PAIMON));
     Mockito.when(mockFactory.isOptimizingEligible(Mockito.any())).thenReturn(true);
@@ -960,11 +979,14 @@ public class TestLegacyScheduling extends AMSTableTestBase {
                 Mockito.anyLong(),
                 Mockito.any()))
         .thenReturn(mockPlanner);
-    PaimonFormatLifecyclePlugin paimonPlugin = new PaimonFormatLifecyclePlugin(mockFactory);
+    PaimonFormatLifecyclePlugin paimonPlugin = new PaimonFormatLifecyclePlugin();
+    LegacyProcessFactoryBridge bridge = new LegacyProcessFactoryBridge(mockFactory);
 
     DefaultTableRuntime runtime = Mockito.mock(DefaultTableRuntime.class);
     Mockito.when(runtime.getFormat()).thenReturn(TableFormat.PAIMON);
-    Mockito.when(runtime.getOptimizingConfig()).thenReturn(new OptimizingConfig());
+    Mockito.when(runtime.getTableConfig())
+        .thenReturn(
+            ImmutableMap.of("write-only", "true", TableProperties.ENABLE_SELF_OPTIMIZING, "true"));
     ServerTableIdentifier paimonId = ServerTableIdentifier.of("c", "d", "t", TableFormat.PAIMON);
     paimonId.setId(555L);
     Mockito.when(runtime.getTableIdentifier()).thenReturn(paimonId);
@@ -988,7 +1010,7 @@ public class TestLegacyScheduling extends AMSTableTestBase {
     Assert.assertTrue(evaluation.isNecessary());
     Assert.assertEquals(analysis, evaluation.getReusableAnalysis());
 
-    paimonPlugin.plan(
+    bridge.plan(
         ActionPlanContext.builder(runtime, evaluation.getDescriptor())
             .table(table)
             .processId(1001L)

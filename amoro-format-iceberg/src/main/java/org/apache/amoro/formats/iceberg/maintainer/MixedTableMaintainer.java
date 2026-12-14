@@ -33,9 +33,7 @@ import org.apache.amoro.maintainer.TableMaintainer;
 import org.apache.amoro.maintainer.TableMaintainerContext;
 import org.apache.amoro.scan.TableEntriesScan;
 import org.apache.amoro.shade.guava32.com.google.common.annotations.VisibleForTesting;
-import org.apache.amoro.shade.guava32.com.google.common.collect.ImmutableMap;
 import org.apache.amoro.shade.guava32.com.google.common.collect.ImmutableSet;
-import org.apache.amoro.shade.guava32.com.google.common.collect.Iterables;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Maps;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Sets;
 import org.apache.amoro.table.BaseTable;
@@ -71,6 +69,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
@@ -108,16 +107,24 @@ public class MixedTableMaintainer implements TableMaintainer {
 
   @Override
   public Map<String, String> cleanOrphanFiles() {
-    Map<String, String> result = Maps.newHashMap();
+    Map<String, String> result = Maps.newLinkedHashMap();
+    boolean anyDeferred = false;
     if (changeMaintainer != null) {
-      result.putAll(changeMaintainer.cleanOrphanFiles());
+      Map<String, String> changeResult = changeMaintainer.cleanOrphanFiles();
+      anyDeferred |=
+          IcebergTableMaintainer.OUTCOME_SKIPPED_DEFERRED.equals(
+              changeResult.get(IcebergTableMaintainer.OUTCOME_KEY));
+      mergeNumericCounts(result, changeResult);
     }
-    baseMaintainer
-        .cleanOrphanFiles()
-        .forEach(
-            (k, v) ->
-                result.merge(
-                    k, v, (a, b) -> String.valueOf(Long.parseLong(a) + Long.parseLong(b))));
+    Map<String, String> baseResult = baseMaintainer.cleanOrphanFiles();
+    anyDeferred |=
+        IcebergTableMaintainer.OUTCOME_SKIPPED_DEFERRED.equals(
+            baseResult.get(IcebergTableMaintainer.OUTCOME_KEY));
+    mergeNumericCounts(result, baseResult);
+    if (anyDeferred) {
+      result.put(
+          IcebergTableMaintainer.OUTCOME_KEY, IcebergTableMaintainer.OUTCOME_SKIPPED_DEFERRED);
+    }
     return result;
   }
 
@@ -137,19 +144,35 @@ public class MixedTableMaintainer implements TableMaintainer {
    * snapshot or retention boundary protected by active {@link VersionPin}s ({@code TLA-15}).
    */
   public Map<String, String> expireSnapshots(@Nullable Collection<VersionPin> activePins) {
-    Map<String, String> result = Maps.newHashMap();
+    Map<String, String> result = Maps.newLinkedHashMap();
+    boolean anyDeferred = false;
     if (changeMaintainer != null) {
-      result.putAll(changeMaintainer.expireSnapshots(activePins));
+      Map<String, String> changeResult = changeMaintainer.expireSnapshots(activePins);
+      anyDeferred |=
+          IcebergTableMaintainer.OUTCOME_SKIPPED_DEFERRED.equals(
+              changeResult.get(IcebergTableMaintainer.OUTCOME_KEY));
+      mergeNumericCounts(result, changeResult);
     }
-    mergeExpirationCounts(result, baseMaintainer.expireSnapshots(activePins));
+    Map<String, String> baseResult = baseMaintainer.expireSnapshots(activePins);
+    anyDeferred |=
+        IcebergTableMaintainer.OUTCOME_SKIPPED_DEFERRED.equals(
+            baseResult.get(IcebergTableMaintainer.OUTCOME_KEY));
+    mergeNumericCounts(result, baseResult);
+    if (anyDeferred) {
+      result.put(
+          IcebergTableMaintainer.OUTCOME_KEY, IcebergTableMaintainer.OUTCOME_SKIPPED_DEFERRED);
+    }
     return result;
   }
 
-  private static void mergeExpirationCounts(
-      Map<String, String> target, Map<String, String> addition) {
+  private static void mergeNumericCounts(Map<String, String> target, Map<String, String> addition) {
     addition.forEach(
-        (k, v) ->
-            target.merge(k, v, (a, b) -> String.valueOf(Long.parseLong(a) + Long.parseLong(b))));
+        (k, v) -> {
+          if (IcebergTableMaintainer.OUTCOME_KEY.equals(k)) {
+            return;
+          }
+          target.merge(k, v, (a, b) -> String.valueOf(Long.parseLong(a) + Long.parseLong(b)));
+        });
   }
 
   @VisibleForTesting
@@ -173,18 +196,12 @@ public class MixedTableMaintainer implements TableMaintainer {
   @Override
   public Map<String, String> expireData() {
     DataExpirationConfig expirationConfig = context.getTableConfiguration().getExpiringDataConfig();
-    try {
-      Types.NestedField field =
-          mixedTable.schema().findField(expirationConfig.getExpirationField());
-      if (!isValidDataExpirationField(expirationConfig, field, mixedTable.name())) {
-        return Maps.newHashMap();
-      }
-
-      return expireDataFrom(expirationConfig, expireMixedBaseOnRule(expirationConfig, field));
-    } catch (Throwable t) {
-      LOG.error("Unexpected purge error for table {} ", mixedTable.id(), t);
+    Types.NestedField field = mixedTable.schema().findField(expirationConfig.getExpirationField());
+    if (!isValidDataExpirationField(expirationConfig, field, mixedTable.name())) {
       return Maps.newHashMap();
     }
+
+    return expireDataFrom(expirationConfig, expireMixedBaseOnRule(expirationConfig, field));
   }
 
   public Instant expireMixedBaseOnRule(
@@ -267,20 +284,21 @@ public class MixedTableMaintainer implements TableMaintainer {
     ChangeTable changeTable = keyedTable.changeTable();
     BaseTable baseTable = keyedTable.baseTable();
 
-    CloseableIterable<MixedFileEntry> changeEntries =
-        CloseableIterable.transform(
-            changeMaintainer.fileScan(changeTable, dataFilter, expirationConfig, expireTimestamp),
-            e -> new MixedFileEntry(e.getFile(), e.getTsBound(), true));
-    CloseableIterable<MixedFileEntry> baseEntries =
-        CloseableIterable.transform(
-            baseMaintainer.fileScan(baseTable, dataFilter, expirationConfig, expireTimestamp),
-            e -> new MixedFileEntry(e.getFile(), e.getTsBound(), false));
     IcebergTableMaintainer.ExpireFiles changeExpiredFiles =
         new IcebergTableMaintainer.ExpireFiles();
     IcebergTableMaintainer.ExpireFiles baseExpiredFiles = new IcebergTableMaintainer.ExpireFiles();
 
-    try (CloseableIterable<MixedFileEntry> entries =
-        CloseableIterable.withNoopClose(Iterables.concat(changeEntries, baseEntries))) {
+    try (CloseableIterable<MixedFileEntry> changeEntries =
+            CloseableIterable.transform(
+                changeMaintainer.fileScan(
+                    changeTable, dataFilter, expirationConfig, expireTimestamp),
+                e -> new MixedFileEntry(e.getFile(), e.getTsBound(), true));
+        CloseableIterable<MixedFileEntry> baseEntries =
+            CloseableIterable.transform(
+                baseMaintainer.fileScan(baseTable, dataFilter, expirationConfig, expireTimestamp),
+                e -> new MixedFileEntry(e.getFile(), e.getTsBound(), false));
+        CloseableIterable<MixedFileEntry> entries =
+            CloseableIterable.concat(Arrays.asList(changeEntries, baseEntries))) {
       Queue<MixedFileEntry> fileEntries = new LinkedTransferQueue<>();
       entries.forEach(
           e -> {
@@ -417,32 +435,50 @@ public class MixedTableMaintainer implements TableMaintainer {
       }
       Collection<VersionPin> effectivePins = resolveActivePins(activePins);
       long now = System.currentTimeMillis();
+      long unpinnedTtlCutoff = now - getSnapshotsKeepTime();
       long ttlCutoff =
           VersionPinRetentionGuard.effectiveExpireOlderThan(
-              table, now - getSnapshotsKeepTime(), effectivePins, protectedVersionDomains());
+              table, unpinnedTtlCutoff, effectivePins, protectedVersionDomains());
+      long unpinnedMustOlder = getMustOlderThan(now);
       long mustOlderCutoff = mustOlderThan(now, effectivePins);
       long safetyCutoff = Math.min(ttlCutoff, mustOlderCutoff);
+      long unpinnedCutoff = Math.min(unpinnedTtlCutoff, unpinnedMustOlder);
       if (!VersionPinRetentionGuard.canSafelyExpireSnapshots(
           table, safetyCutoff, effectivePins, protectedVersionDomains())) {
         LOG.info(
             "Defer change-table snapshot expiration for table {} because active VersionPins cannot be proven safe against branch/ref retention policies",
             table.name());
-        return Maps.newHashMap();
+        Map<String, String> deferred = Maps.newLinkedHashMap();
+        deferred.put("snapshot-files-cleaned", "0");
+        deferred.put(OUTCOME_KEY, OUTCOME_SKIPPED_DEFERRED);
+        return deferred;
       }
-      expireFiles(ttlCutoff, effectivePins);
-      int cleaned =
-          expireSnapshots(
-              mustOlderCutoff,
+      int deletedChangeFiles = expireFilesAndCount(ttlCutoff, effectivePins);
+      ExpirationResult result =
+          expireSnapshotsWithOutcome(
+              unpinnedMustOlder,
               context.getTableConfiguration().getSnapshotMinCount(),
               expireSnapshotNeedToExcludeFiles(),
               effectivePins);
-      return ImmutableMap.of("snapshot-files-cleaned", String.valueOf(cleaned));
+      boolean deferredByPins =
+          result.deferredByPins
+              || (hasMatchingPins(effectivePins, protectedVersionDomains())
+                  && safetyCutoff < unpinnedCutoff
+                  && deletedChangeFiles == 0
+                  && result.cleanedFiles == 0);
+      Map<String, String> summary = Maps.newLinkedHashMap();
+      summary.put("snapshot-files-cleaned", String.valueOf(result.cleanedFiles));
+      if (deferredByPins) {
+        summary.put(OUTCOME_KEY, OUTCOME_SKIPPED_DEFERRED);
+      }
+      return summary;
     }
 
     @Override
     public long mustOlderThan(long now, @Nullable Collection<VersionPin> activePins) {
+      Collection<VersionPin> effectivePins = resolveActivePins(activePins);
       return VersionPinRetentionGuard.effectiveExpireOlderThan(
-          table, getMustOlderThan(now), activePins, protectedVersionDomains());
+          table, getMustOlderThan(now), effectivePins, protectedVersionDomains());
     }
 
     private long getSnapshotsKeepTime() {
@@ -462,6 +498,10 @@ public class MixedTableMaintainer implements TableMaintainer {
     }
 
     public void expireFiles(long ttlPoint, @Nullable Collection<VersionPin> activePins) {
+      expireFilesAndCount(ttlPoint, activePins);
+    }
+
+    private int expireFilesAndCount(long ttlPoint, @Nullable Collection<VersionPin> activePins) {
       Collection<VersionPin> effectivePins = resolveActivePins(activePins);
       long protectedTtl =
           VersionPinRetentionGuard.effectiveExpireOlderThan(
@@ -471,7 +511,7 @@ public class MixedTableMaintainer implements TableMaintainer {
       Set<String> protectedFilePaths = collectProtectedFilePaths(protectedSnapshotIds);
       List<IcebergFileEntry> expiredDataFileEntries =
           getExpiredDataFileEntries(protectedTtl, protectedSnapshotIds, protectedFilePaths);
-      deleteChangeFile(expiredDataFileEntries);
+      return deleteChangeFile(expiredDataFileEntries);
     }
 
     private Set<Long> collectProtectedSnapshotIds(
@@ -539,16 +579,16 @@ public class MixedTableMaintainer implements TableMaintainer {
       return changeTTLFileEntries;
     }
 
-    private void deleteChangeFile(List<IcebergFileEntry> expiredDataFileEntries) {
+    private int deleteChangeFile(List<IcebergFileEntry> expiredDataFileEntries) {
       KeyedTable keyedTable = mixedTable.asKeyedTable();
       if (CollectionUtils.isEmpty(expiredDataFileEntries)) {
-        return;
+        return 0;
       }
 
       StructLikeMap<Long> optimizedSequences = MixedTableUtil.readOptimizedSequence(keyedTable);
       if (MapUtils.isEmpty(optimizedSequences)) {
         LOG.info("table {} not contains max transaction id", keyedTable.id());
-        return;
+        return 0;
       }
 
       Map<String, List<IcebergFileEntry>> partitionDataFileMap =
@@ -598,35 +638,32 @@ public class MixedTableMaintainer implements TableMaintainer {
               }
             });
       }
-      tryClearChangeFiles(changeDeleteFiles);
+      return clearChangeFiles(changeDeleteFiles);
     }
 
-    private void tryClearChangeFiles(List<DataFile> changeFiles) {
+    private int clearChangeFiles(List<DataFile> changeFiles) {
       if (CollectionUtils.isEmpty(changeFiles)) {
-        return;
+        return 0;
       }
-      try {
-        for (int startIndex = 0;
-            startIndex < changeFiles.size();
-            startIndex += DATA_FILE_LIST_SPLIT) {
-          int end = Math.min(startIndex + DATA_FILE_LIST_SPLIT, changeFiles.size());
-          List<DataFile> tableFiles = changeFiles.subList(startIndex, end);
-          LOG.info("{} delete {} change files", unkeyedTable.name(), tableFiles.size());
-          if (!tableFiles.isEmpty()) {
-            DeleteFiles changeDelete = unkeyedTable.newDelete();
-            tableFiles.forEach(changeDelete::deleteFile);
-            changeDelete.commit();
-          }
-          LOG.info(
-              "{} change committed, delete {} files, complete {}/{}",
-              unkeyedTable.name(),
-              tableFiles.size(),
-              end,
-              changeFiles.size());
+      for (int startIndex = 0;
+          startIndex < changeFiles.size();
+          startIndex += DATA_FILE_LIST_SPLIT) {
+        int end = Math.min(startIndex + DATA_FILE_LIST_SPLIT, changeFiles.size());
+        List<DataFile> tableFiles = changeFiles.subList(startIndex, end);
+        LOG.info("{} delete {} change files", unkeyedTable.name(), tableFiles.size());
+        if (!tableFiles.isEmpty()) {
+          DeleteFiles changeDelete = unkeyedTable.newDelete();
+          tableFiles.forEach(changeDelete::deleteFile);
+          changeDelete.commit();
         }
-      } catch (Throwable t) {
-        LOG.error("{} failed to delete change files, ignore", unkeyedTable.name(), t);
+        LOG.info(
+            "{} change committed, delete {} files, complete {}/{}",
+            unkeyedTable.name(),
+            tableFiles.size(),
+            end,
+            changeFiles.size());
       }
+      return changeFiles.size();
     }
   }
 
@@ -637,10 +674,11 @@ public class MixedTableMaintainer implements TableMaintainer {
     public BaseTableMaintainer(UnkeyedTable unkeyedTable, TableMaintainerContext context) {
       super(unkeyedTable, mixedTable.id(), context);
       Set<String> contextHivePaths = context.getHiveLocationPaths();
-      this.hiveFiles =
+      Set<String> rawHivePaths =
           (contextHivePaths != null && !contextHivePaths.isEmpty())
               ? contextHivePaths
               : MixedHiveExtensionLoader.getHiveLocations(mixedTable);
+      this.hiveFiles = Collections.unmodifiableSet(normalizeExcludePaths(rawHivePaths));
     }
 
     @Override

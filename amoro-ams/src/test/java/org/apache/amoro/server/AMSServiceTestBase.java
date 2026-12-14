@@ -19,12 +19,14 @@
 package org.apache.amoro.server;
 
 import org.apache.amoro.config.Configurations;
-import org.apache.amoro.formats.iceberg.process.IcebergProcessFactory;
-import org.apache.amoro.process.ProcessFactory;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.formats.iceberg.controlplane.IcebergFormatLifecyclePlugin;
 import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.server.manager.EventsManager;
+import org.apache.amoro.server.manager.FormatLifecyclePluginManager;
 import org.apache.amoro.server.manager.MetricManager;
-import org.apache.amoro.server.process.ProcessService;
+import org.apache.amoro.server.manager.PluginConfiguration;
+import org.apache.amoro.server.process.ExecuteEngineManager;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.server.table.DefaultTableRuntimeFactory;
 import org.apache.amoro.server.table.DefaultTableService;
@@ -35,6 +37,8 @@ import org.junit.BeforeClass;
 
 import java.time.Duration;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 
 public abstract class AMSServiceTestBase extends AMSManagerTestBase {
   // Normal optimizer tests may block in pollTask for 3 seconds. Keep the heartbeat timeout well
@@ -43,7 +47,8 @@ public abstract class AMSServiceTestBase extends AMSManagerTestBase {
 
   private static DefaultTableService TABLE_SERVICE = null;
   private static DefaultOptimizingService OPTIMIZING_SERVICE = null;
-  private static ProcessService PROCESS_SERVICE = null;
+  private static FormatLifecyclePluginManager PLUGIN_MANAGER = null;
+  private static ExecuteEngineManager ENGINE_MANAGER = null;
 
   @BeforeClass
   public static void initTableService() {
@@ -67,9 +72,27 @@ public abstract class AMSServiceTestBase extends AMSManagerTestBase {
       configurations.set(
           AmoroManagementConf.OPTIMIZER_GROUP_MIN_PARALLELISM_CHECK_INTERVAL,
           Duration.ofMillis(10L));
+      ENGINE_MANAGER = new ExecuteEngineManager();
+      Map<String, String> icebergProps = new HashMap<>();
+      icebergProps.put(IcebergFormatLifecyclePlugin.OPTIMIZING_ENABLED_KEY, "true");
+      icebergProps.put(IcebergFormatLifecyclePlugin.EXPIRE_SNAPSHOTS_ENABLED_KEY, "false");
+      icebergProps.put(IcebergFormatLifecyclePlugin.CLEAN_ORPHAN_FILES_ENABLED_KEY, "false");
+      icebergProps.put(
+          IcebergFormatLifecyclePlugin.CLEAN_DANGLING_DELETE_FILES_ENABLED_KEY, "false");
+      icebergProps.put(IcebergFormatLifecyclePlugin.EXPIRE_DATA_ENABLED_KEY, "false");
+      icebergProps.put(IcebergFormatLifecyclePlugin.AUTO_CREATE_TAGS_ENABLED_KEY, "false");
+      icebergProps.put(IcebergFormatLifecyclePlugin.SYNC_HIVE_TABLES_ENABLED_KEY, "false");
+      PLUGIN_MANAGER =
+          new FormatLifecyclePluginManager(
+              Collections.<FormatLifecyclePlugin>singletonList(new IcebergFormatLifecyclePlugin()),
+              Collections.singletonList(
+                  new PluginConfiguration(
+                      IcebergFormatLifecyclePlugin.PLUGIN_NAME, true, 100, icebergProps)));
+      PLUGIN_MANAGER.initialize(configurations, ENGINE_MANAGER);
+      runtimeFactory.initializeLifecyclePlugins(PLUGIN_MANAGER.listEnabledPlugins());
       TABLE_SERVICE =
-          new DefaultTableService(new Configurations(), CATALOG_MANAGER, runtimeFactory);
-      ProcessFactory processFactory = new IcebergProcessFactory();
+          new DefaultTableService(
+              new Configurations(), CATALOG_MANAGER, runtimeFactory, null, null, PLUGIN_MANAGER);
       OPTIMIZING_SERVICE =
           new DefaultOptimizingService(
               configurations,
@@ -78,11 +101,11 @@ public abstract class AMSServiceTestBase extends AMSManagerTestBase {
               TABLE_SERVICE,
               null,
               null,
-              Collections.singletonList(processFactory));
-      PROCESS_SERVICE = new ProcessService(TABLE_SERVICE);
+              PLUGIN_MANAGER,
+              ENGINE_MANAGER,
+              null);
 
       TABLE_SERVICE.addHandlerChain(OPTIMIZING_SERVICE.getTableRuntimeHandler());
-      TABLE_SERVICE.addHandlerChain(PROCESS_SERVICE.getTableHandlerChain());
       TABLE_SERVICE.initialize();
       ResourceGroup group = defaultResourceGroup();
       try {
@@ -100,9 +123,20 @@ public abstract class AMSServiceTestBase extends AMSManagerTestBase {
 
   @AfterClass
   public static void disposeTableService() {
-    TABLE_SERVICE.dispose();
-    OPTIMIZING_SERVICE.dispose();
-    PROCESS_SERVICE.dispose();
+    if (TABLE_SERVICE != null) {
+      TABLE_SERVICE.dispose();
+    }
+    if (OPTIMIZING_SERVICE != null) {
+      OPTIMIZING_SERVICE.dispose();
+    }
+    if (PLUGIN_MANAGER != null) {
+      PLUGIN_MANAGER.close();
+      PLUGIN_MANAGER = null;
+    }
+    if (ENGINE_MANAGER != null) {
+      ENGINE_MANAGER.close();
+      ENGINE_MANAGER = null;
+    }
     MetricManager.dispose();
     EventsManager.dispose();
   }
@@ -117,10 +151,6 @@ public abstract class AMSServiceTestBase extends AMSManagerTestBase {
 
   protected DefaultOptimizingService optimizingService() {
     return OPTIMIZING_SERVICE;
-  }
-
-  protected ProcessService processServiceService() {
-    return PROCESS_SERVICE;
   }
 
   protected static ResourceGroup defaultResourceGroup() {

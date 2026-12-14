@@ -25,19 +25,17 @@ import io.javalin.http.Context;
 import io.javalin.http.HttpStatus;
 import org.apache.amoro.Constants;
 import org.apache.amoro.OptimizerProperties;
+import org.apache.amoro.TableRuntime;
 import org.apache.amoro.api.AmoroTableMetastore;
 import org.apache.amoro.api.OptimizingService;
 import org.apache.amoro.config.ConfigHelpers;
 import org.apache.amoro.config.ConfigurationException;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.config.shade.utils.ConfigShadeUtils;
-import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
 import org.apache.amoro.exception.AmoroRuntimeException;
-import org.apache.amoro.process.ActionCoordinator;
-import org.apache.amoro.process.ExecuteEngine;
-import org.apache.amoro.process.ProcessFactory;
 import org.apache.amoro.server.catalog.CatalogManager;
 import org.apache.amoro.server.catalog.DefaultCatalogManager;
+import org.apache.amoro.server.controlplane.reconcile.UnifiedProcessCancelService;
 import org.apache.amoro.server.dashboard.DashboardServer;
 import org.apache.amoro.server.dashboard.JavalinJsonMapper;
 import org.apache.amoro.server.dashboard.auth.CorsBeforeHandler;
@@ -45,22 +43,23 @@ import org.apache.amoro.server.dashboard.utils.AmsUtil;
 import org.apache.amoro.server.ha.HighAvailabilityContainer;
 import org.apache.amoro.server.ha.HighAvailabilityContainerFactory;
 import org.apache.amoro.server.manager.EventsManager;
+import org.apache.amoro.server.manager.FormatLifecyclePluginManager;
 import org.apache.amoro.server.manager.MetricManager;
 import org.apache.amoro.server.persistence.DataSourceFactory;
 import org.apache.amoro.server.persistence.HttpSessionHandlerFactory;
 import org.apache.amoro.server.persistence.PersistenceFailureReporter;
 import org.apache.amoro.server.persistence.PersistenceUnavailableDuringStartupException;
 import org.apache.amoro.server.persistence.SqlSessionFactoryProvider;
-import org.apache.amoro.server.process.ProcessFactoryRouter;
-import org.apache.amoro.server.process.ProcessService;
-import org.apache.amoro.server.process.ProcessService.ExecuteEngineManager;
-import org.apache.amoro.server.process.TableProcessFactoryManager;
+import org.apache.amoro.server.persistence.TableRuntimeMeta;
+import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
+import org.apache.amoro.server.process.ExecuteEngineManager;
 import org.apache.amoro.server.resource.ContainerMetadata;
 import org.apache.amoro.server.resource.Containers;
 import org.apache.amoro.server.resource.DefaultOptimizerManager;
 import org.apache.amoro.server.resource.OptimizerManager;
 import org.apache.amoro.server.scheduler.inline.InlineTableExecutors;
 import org.apache.amoro.server.table.DefaultTableManager;
+import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.server.table.DefaultTableRuntimeFactory;
 import org.apache.amoro.server.table.DefaultTableService;
 import org.apache.amoro.server.table.RuntimeHandlerChain;
@@ -85,6 +84,7 @@ import org.apache.amoro.shade.thrift.org.apache.thrift.transport.TTransportFacto
 import org.apache.amoro.shade.thrift.org.apache.thrift.transport.layered.TFramedTransport;
 import org.apache.amoro.utils.JacksonUtil;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.ibatis.session.SqlSession;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yaml.snakeyaml.Yaml;
@@ -100,7 +100,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
-import java.util.ServiceLoader;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
@@ -121,8 +120,10 @@ public class AmoroServiceContainer {
   // Published via volatile write only after initialize() completes (JLS SE 8 §17.4.5).
   // Source: https://docs.oracle.com/javase/specs/jls/se8/html/jls-17.html#jls-17.4.5
   private volatile TableService tableService;
-  private DefaultOptimizingService optimizingService;
-  private ProcessService processService;
+  private volatile DefaultOptimizingService optimizingService;
+  private ExecuteEngineManager executeEngineManager;
+  private FormatLifecyclePluginManager formatLifecyclePluginManager;
+  private volatile UnifiedProcessCancelService processCancelService;
   private Configurations serviceConfig;
   private TServer tableManagementServer;
   private TServer optimizingServiceServer;
@@ -258,38 +259,36 @@ public class AmoroServiceContainer {
   }
 
   void initializeOptimizingService() throws Exception {
-    // Load process factories and build action coordinators from default table runtime factory.
-    TableProcessFactoryManager tableProcessFactoryManager = new TableProcessFactoryManager();
-    tableProcessFactoryManager.initialize();
-    List<ProcessFactory> processFactories = tableProcessFactoryManager.installedPlugins();
-    ExecuteEngineManager executeEngineManager = new ExecuteEngineManager();
-    executeEngineManager.initialize();
-    List<ExecuteEngine> executeEngines = executeEngineManager.installedPlugins();
-    processFactories.forEach(c -> c.availableExecuteEngines(executeEngines));
-
-    DefaultTableRuntimeFactory defaultRuntimeFactory = new DefaultTableRuntimeFactory();
-    defaultRuntimeFactory.initialize(processFactories);
-
-    BucketAssignStore bucketAssignStore = null;
-    if (IS_MASTER_SLAVE_MODE && haContainer != null) {
-      bucketAssignStore = BucketAssignStoreFactory.create(haContainer, serviceConfig);
-    }
-
-    List<ActionCoordinator> actionCoordinators = defaultRuntimeFactory.supportedCoordinators();
-
-    ProcessFactoryRouter optimizingRouter = new ProcessFactoryRouter(processFactories);
-    TableService candidateTableService =
-        new DefaultTableService(
-            serviceConfig,
-            catalogManager,
-            defaultRuntimeFactory,
-            haContainer,
-            bucketAssignStore,
-            optimizingRouter);
+    ExecuteEngineManager localEngineManager = new ExecuteEngineManager();
+    FormatLifecyclePluginManager localPluginManager = null;
+    DefaultTableService candidateTableService = null;
     try {
-      processService =
-          new ProcessService(candidateTableService, actionCoordinators, executeEngineManager);
-      optimizingService =
+      localEngineManager.initialize();
+      this.executeEngineManager = localEngineManager;
+
+      localPluginManager = new FormatLifecyclePluginManager();
+      localPluginManager.initialize(serviceConfig, localEngineManager);
+      this.formatLifecyclePluginManager = localPluginManager;
+
+      DefaultTableRuntimeFactory defaultRuntimeFactory = new DefaultTableRuntimeFactory();
+      defaultRuntimeFactory.initializeLifecyclePlugins(localPluginManager.listEnabledPlugins());
+
+      BucketAssignStore bucketAssignStore = null;
+      if (IS_MASTER_SLAVE_MODE && haContainer != null) {
+        bucketAssignStore = BucketAssignStoreFactory.create(haContainer, serviceConfig);
+      }
+
+      candidateTableService =
+          new DefaultTableService(
+              serviceConfig,
+              catalogManager,
+              defaultRuntimeFactory,
+              haContainer,
+              bucketAssignStore,
+              localPluginManager);
+
+      UnifiedProcessCancelService sharedCancelService = getOrCreateProcessCancelService();
+      DefaultOptimizingService localOptimizingService =
           new DefaultOptimizingService(
               serviceConfig,
               catalogManager,
@@ -297,23 +296,21 @@ public class AmoroServiceContainer {
               candidateTableService,
               bucketAssignStore,
               haContainer,
-              processFactories);
+              localPluginManager,
+              localEngineManager,
+              sharedCancelService);
+      this.optimizingService = localOptimizingService;
       defaultRuntimeFactory.withMaxInputSizePerThreadResolver(
-          optimizingService::getMaxInputSizePerThread);
+          localOptimizingService::getMaxInputSizePerThread);
 
       LOG.info("Setting up AMS table executors...");
       InlineTableExecutors.getInstance().setup(candidateTableService, serviceConfig);
-      addHandlerChain(candidateTableService, optimizingService.getTableRuntimeHandler());
-      addHandlerChain(candidateTableService, processService.getTableHandlerChain());
-      optimizingService
-          .controlPlane()
-          .bindEngines(name -> processService.getExecuteEngines().get(name));
-      processService.bindExternalActionTracker(optimizingService.controlPlane().externalTracker());
+      addHandlerChain(candidateTableService, localOptimizingService.getTableRuntimeHandler());
       if (tableManager instanceof DefaultTableManager) {
         ((DefaultTableManager) tableManager)
             .bindBlockerChanges(
                 identifier ->
-                    optimizingService
+                    localOptimizingService
                         .controlPlane()
                         .blockerChanged(org.apache.amoro.table.TableIdentifier.of(identifier)));
       }
@@ -326,7 +323,7 @@ public class AmoroServiceContainer {
           candidateTableService, InlineTableExecutors.getInstance().getTableRefreshingExecutor());
       initializeTableService(candidateTableService);
     } catch (Throwable failure) {
-      if (this.tableService == null) {
+      if (candidateTableService != null && this.tableService == null) {
         try {
           candidateTableService.dispose();
         } catch (Throwable disposeFailure) {
@@ -442,37 +439,118 @@ public class AmoroServiceContainer {
   }
 
   public void disposeOptimizingService() {
-    if (tableManagementServer != null) {
-      LOG.info(
-          "Stopping table management server[serving:{}] ...", tableManagementServer.isServing());
-      tableManagementServer.stop();
+    Throwable primaryFailure = null;
+    TServer currentTableManagementServer = this.tableManagementServer;
+    this.tableManagementServer = null;
+    if (currentTableManagementServer != null) {
+      primaryFailure =
+          runCleanupStage(
+              primaryFailure,
+              "stopping table management server",
+              () -> {
+                LOG.info(
+                    "Stopping table management server[serving:{}] ...",
+                    currentTableManagementServer.isServing());
+                currentTableManagementServer.stop();
+              });
     }
-    if (optimizingServiceServer != null) {
-      LOG.info("Stopping optimizing server[serving:{}] ...", optimizingServiceServer.isServing());
-      optimizingServiceServer.stop();
+    TServer currentOptimizingServiceServer = this.optimizingServiceServer;
+    this.optimizingServiceServer = null;
+    if (currentOptimizingServiceServer != null) {
+      primaryFailure =
+          runCleanupStage(
+              primaryFailure,
+              "stopping optimizing server",
+              () -> {
+                LOG.info(
+                    "Stopping optimizing server[serving:{}] ...",
+                    currentOptimizingServiceServer.isServing());
+                currentOptimizingServiceServer.stop();
+              });
     }
     if (tableManager != null) {
-      tableManager.setTableService(null);
+      primaryFailure =
+          runCleanupStage(
+              primaryFailure,
+              "clearing table manager table service",
+              () -> tableManager.setTableService(null));
+    }
+    DefaultOptimizingService currentOptimizingService = this.optimizingService;
+    if (currentOptimizingService != null) {
+      primaryFailure =
+          runCleanupStage(
+              primaryFailure,
+              "stopping optimizing service admission",
+              currentOptimizingService::stopAdmission);
     }
     TableService currentTableService = this.tableService;
+    this.tableService = null;
     if (currentTableService != null) {
       LOG.info("Stopping table service...");
-      this.tableService = null;
-      currentTableService.dispose();
+      primaryFailure =
+          runCleanupStage(primaryFailure, "stopping table service", currentTableService::dispose);
     }
-    disposeRuntimeServices();
+    primaryFailure = disposeRuntimeServices(primaryFailure);
+    rethrowIfFatalOrRuntime(primaryFailure);
   }
 
   private void disposeRuntimeServices() {
-    if (optimizingService != null) {
+    rethrowIfFatalOrRuntime(disposeRuntimeServices(null));
+  }
+
+  private Throwable disposeRuntimeServices(Throwable primaryFailure) {
+    DefaultOptimizingService currentOptimizingService = this.optimizingService;
+    this.optimizingService = null;
+    if (currentOptimizingService != null) {
       LOG.info("Stopping optimizing service...");
-      optimizingService.dispose();
-      optimizingService = null;
+      primaryFailure =
+          runCleanupStage(
+              primaryFailure, "stopping optimizing service", currentOptimizingService::dispose);
     }
-    if (processService != null) {
-      LOG.info("Stopping process server...");
-      processService.dispose();
-      processService = null;
+    FormatLifecyclePluginManager currentPluginManager = this.formatLifecyclePluginManager;
+    this.formatLifecyclePluginManager = null;
+    if (currentPluginManager != null) {
+      LOG.info("Stopping lifecycle plugin manager...");
+      primaryFailure =
+          runCleanupStage(
+              primaryFailure, "stopping lifecycle plugin manager", currentPluginManager::close);
+    }
+    ExecuteEngineManager currentEngineManager = this.executeEngineManager;
+    this.executeEngineManager = null;
+    if (currentEngineManager != null) {
+      LOG.info("Stopping execute engine manager...");
+      primaryFailure =
+          runCleanupStage(
+              primaryFailure, "stopping execute engine manager", currentEngineManager::close);
+    }
+    return primaryFailure;
+  }
+
+  private Throwable runCleanupStage(Throwable primaryFailure, String description, Runnable action) {
+    try {
+      action.run();
+      return primaryFailure;
+    } catch (Throwable failure) {
+      LOG.error("Error {}", description, failure);
+      if (primaryFailure == null) {
+        return failure;
+      }
+      if (failure != primaryFailure) {
+        primaryFailure.addSuppressed(failure);
+      }
+      return primaryFailure;
+    }
+  }
+
+  private static void rethrowIfFatalOrRuntime(Throwable primaryFailure) {
+    if (primaryFailure instanceof RuntimeException) {
+      throw (RuntimeException) primaryFailure;
+    }
+    if (primaryFailure instanceof Error) {
+      throw (Error) primaryFailure;
+    }
+    if (primaryFailure != null) {
+      throw new IllegalStateException("Unexpected cleanup failure", primaryFailure);
     }
   }
 
@@ -521,9 +599,138 @@ public class AmoroServiceContainer {
     LOG.info("{} has been started", threadName);
   }
 
+  private UnifiedProcessCancelService getOrCreateProcessCancelService() {
+    UnifiedProcessCancelService existing = this.processCancelService;
+    if (existing != null) {
+      return existing;
+    }
+    Configurations config = this.serviceConfig != null ? this.serviceConfig : new Configurations();
+    UnifiedProcessCancelService created =
+        UnifiedProcessCancelService.builder()
+            .maxRetryCount(
+                Math.max(
+                    0,
+                    config.get(AmoroManagementConf.LIFECYCLE_REMOTE_MAINTENANCE_MAX_RETRY_COUNT)))
+            .shardOwnershipVerifier(tableId -> isLocalShardOwnedForCancel(config, tableId))
+            .optimizingCanceller(
+                (tableId, processId) -> {
+                  DefaultOptimizingService currentOptimizingService = this.optimizingService;
+                  return currentOptimizingService != null
+                      && currentOptimizingService
+                          .controlPlane()
+                          .cancelOptimizingProcess(tableId, processId);
+                })
+            .localMaintenanceCanceller(
+                (tableId, processId, reason) -> {
+                  DefaultOptimizingService currentOptimizingService = this.optimizingService;
+                  if (currentOptimizingService != null) {
+                    currentOptimizingService
+                        .controlPlane()
+                        .cancelLocalMaintenance(tableId, processId);
+                  }
+                })
+            .remoteProcessCanceller(
+                (tableId, processId, reason) -> {
+                  DefaultOptimizingService currentOptimizingService = this.optimizingService;
+                  if (currentOptimizingService != null) {
+                    currentOptimizingService
+                        .controlPlane()
+                        .cancelExternalProcess(tableId, processId, reason);
+                  }
+                })
+            .planningProcessMatcher(
+                (tableId, processId) -> {
+                  DefaultOptimizingService currentOptimizingService = this.optimizingService;
+                  return currentOptimizingService != null
+                      && currentOptimizingService
+                          .controlPlane()
+                          .ownsPlanningProcess(tableId, processId);
+                })
+            .processTableLocator(
+                processId -> {
+                  DefaultOptimizingService currentOptimizingService = this.optimizingService;
+                  return currentOptimizingService == null
+                      ? null
+                      : currentOptimizingService
+                          .controlPlane()
+                          .findTableIdByPlanningProcess(processId);
+                })
+            .tableMailboxWaker(
+                tableId -> {
+                  DefaultOptimizingService currentOptimizingService = this.optimizingService;
+                  if (currentOptimizingService != null) {
+                    currentOptimizingService.controlPlane().wakeUp(tableId);
+                    return;
+                  }
+                  TableRuntime runtime = TableService.getRuntimeIfReady(this.tableService, tableId);
+                  if (runtime instanceof DefaultTableRuntime) {
+                    ((DefaultTableRuntime) runtime).requestManagedEvaluation();
+                  }
+                })
+            .build();
+    this.processCancelService = created;
+    return created;
+  }
+
+  private boolean isLocalShardOwnedForCancel(Configurations config, long tableId) {
+    TableService currentTableService = this.tableService;
+    if (currentTableService == null) {
+      return false;
+    }
+    if (currentTableService instanceof DefaultTableService) {
+      DefaultTableService defaultTableService = (DefaultTableService) currentTableService;
+      if (!defaultTableService.isInitialized()) {
+        return false;
+      }
+      if (!config.getBoolean(AmoroManagementConf.HA_USE_MASTER_SLAVE_MODE)) {
+        return true;
+      }
+      TableRuntime runtime = defaultTableService.getRuntime(tableId);
+      if (runtime == null || !defaultTableService.isCurrentRuntime(runtime)) {
+        return false;
+      }
+      try {
+        if (defaultTableService.ownsCurrentShard(runtime)) {
+          return true;
+        }
+      } catch (RuntimeException unavailable) {
+        LOG.warn("Failed to verify local shard ownership for table {}", tableId, unavailable);
+        return false;
+      }
+      if (this.haState != HAState.LEADER || !defaultTableService.isCurrentRuntime(runtime)) {
+        return false;
+      }
+      try {
+        if (defaultTableService.getCurrentRuntimeBucketId(runtime).isPresent()
+            || !defaultTableService.isCurrentRuntime(runtime)) {
+          return false;
+        }
+        return isUnbucketedRuntimePresentInDb(tableId);
+      } catch (RuntimeException unavailable) {
+        LOG.warn("Failed to verify unbucketed runtime state for table {}", tableId, unavailable);
+        return false;
+      }
+    }
+    return !config.getBoolean(AmoroManagementConf.HA_USE_MASTER_SLAVE_MODE)
+        && currentTableService.getRuntime(tableId) != null;
+  }
+
+  private static boolean isUnbucketedRuntimePresentInDb(long tableId) {
+    try (SqlSession session = SqlSessionFactoryProvider.getInstance().get().openSession(true)) {
+      TableRuntimeMeta meta = session.getMapper(TableRuntimeMapper.class).selectRuntime(tableId);
+      return meta != null && (meta.getBucketId() == null || meta.getBucketId().trim().isEmpty());
+    }
+  }
+
   private void initHttpService() {
     DashboardServer dashboardServer =
-        new DashboardServer(serviceConfig, catalogManager, tableManager, optimizerManager, this);
+        new DashboardServer(
+            serviceConfig,
+            catalogManager,
+            tableManager,
+            optimizerManager,
+            this,
+            getOrCreateProcessCancelService());
     RestExtensionManager restExtensionManager = new RestExtensionManager();
     restExtensionManager.initialize();
     List<RestExtension> restExtensions =
@@ -763,7 +970,6 @@ public class AmoroServiceContainer {
     public void init() throws Exception {
       Map<String, Object> envConfig = initEnvConfig();
       initServiceConfig(envConfig);
-      initializeFormatRuntimes();
       initContainerConfig();
     }
 
@@ -798,15 +1004,6 @@ public class AmoroServiceContainer {
       envs.forEach((k, v) -> LOG.info("export {}={}", k, v));
       String prefix = AmoroManagementConf.SYSTEM_CONFIG.toUpperCase();
       return ConfigHelpers.convertConfigurationKeys(prefix, System.getenv());
-    }
-
-    /**
-     * Initializes format-specific server runtime settings through {@link FormatLifecyclePlugin}.
-     */
-    private void initializeFormatRuntimes() {
-      for (FormatLifecyclePlugin plugin : ServiceLoader.load(FormatLifecyclePlugin.class)) {
-        plugin.initializeServerRuntime(serviceConfig);
-      }
     }
 
     private void initContainerConfig() {

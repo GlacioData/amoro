@@ -22,49 +22,75 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import org.apache.amoro.AmoroTable;
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
+import org.apache.amoro.TableRuntime;
 import org.apache.amoro.api.CatalogMeta;
 import org.apache.amoro.api.OptimizerRegisterInfo;
 import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.api.OptimizingTaskResult;
 import org.apache.amoro.config.Configurations;
+import org.apache.amoro.controlplane.spi.ActionCommitContext;
+import org.apache.amoro.controlplane.spi.ActionDescriptor;
+import org.apache.amoro.controlplane.spi.ActionEvalContext;
+import org.apache.amoro.controlplane.spi.ActionPlanContext;
+import org.apache.amoro.controlplane.spi.ActionUrgency;
+import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.controlplane.spi.ExecutionMode;
+import org.apache.amoro.controlplane.spi.ExecutionRequirement;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.controlplane.spi.LocalMaintenanceSpec;
+import org.apache.amoro.controlplane.spi.PinExclusionCapability;
+import org.apache.amoro.controlplane.spi.TableActionClass;
+import org.apache.amoro.controlplane.spi.TableActionEvaluation;
+import org.apache.amoro.controlplane.spi.TableActionPlan;
+import org.apache.amoro.controlplane.spi.TableVersionStamp;
 import org.apache.amoro.formats.iceberg.IcebergTable;
-import org.apache.amoro.formats.iceberg.process.IcebergProcessFactory;
+import org.apache.amoro.formats.iceberg.controlplane.IcebergFormatLifecyclePlugin;
 import org.apache.amoro.formats.paimon.PaimonTable;
+import org.apache.amoro.formats.paimon.controlplane.PaimonFormatLifecyclePlugin;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutor;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutorFactory;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionInput;
-import org.apache.amoro.formats.paimon.process.PaimonProcessFactory;
+import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionTask;
 import org.apache.amoro.metrics.Gauge;
 import org.apache.amoro.metrics.MetricKey;
 import org.apache.amoro.optimizing.OptimizingExecutorFactory;
 import org.apache.amoro.optimizing.TableOptimizing;
+import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.optimizing.TaskProperties;
+import org.apache.amoro.process.ExecuteEngine;
 import org.apache.amoro.process.ProcessStatus;
+import org.apache.amoro.process.ProcessStatusInfo;
 import org.apache.amoro.resource.ResourceGroup;
 import org.apache.amoro.server.AmoroManagementConf;
 import org.apache.amoro.server.AmoroServiceContainer;
 import org.apache.amoro.server.DefaultOptimizingService;
 import org.apache.amoro.server.catalog.CatalogManager;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingControlPlaneRuntime;
 import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
 import org.apache.amoro.server.controlplane.persistence.VersionPinStore;
 import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
+import org.apache.amoro.server.manager.FormatLifecyclePluginManager;
 import org.apache.amoro.server.manager.MetricManager;
+import org.apache.amoro.server.manager.PluginConfiguration;
 import org.apache.amoro.server.optimizing.OptimizerGroupMetrics;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.optimizing.TestPaimonOptimizingE2E;
 import org.apache.amoro.server.persistence.SqlSessionFactoryProvider;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.ResourceMapper;
+import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
-import org.apache.amoro.server.process.ProcessService.ExecuteEngineManager;
-import org.apache.amoro.server.process.TableProcessFactoryManager;
+import org.apache.amoro.server.process.ExecuteEngineManager;
+import org.apache.amoro.server.process.TableProcessMeta;
 import org.apache.amoro.server.resource.OptimizerManager;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.server.table.DefaultTableRuntimeFactory;
@@ -87,6 +113,7 @@ import org.apache.ibatis.session.RowBounds;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.common.DynFields;
 import org.apache.iceberg.data.GenericAppenderFactory;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
@@ -111,6 +138,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.MockedConstruction;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Arrays;
@@ -118,9 +147,12 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
@@ -188,10 +220,25 @@ class TestControlPlaneProductionCutover {
                 TableRuntimeMapper.class,
                 mapper -> mapper.updateRuntimeIfVersion(meta, 0, meta.getStateVersion()));
           });
-      PaimonProcessFactory factory = new PaimonProcessFactory();
-      factory.open(Collections.singletonMap(PaimonProcessFactory.OPTIMIZER_ENABLED.key(), "true"));
+      Configurations config = new Configurations();
+      config.set(AmoroManagementConf.OPTIMIZER_POLLING_TIMEOUT, Duration.ofMillis(100));
+      Map<String, String> pluginProps = new HashMap<>();
+      pluginProps.put("optimizing.enabled", "true");
+      pluginProps.put("sync-table-meta.enabled", "false");
+      pluginProps.put("expire-snapshots.enabled", "false");
+      pluginProps.put("clean-orphans.enabled", "false");
+      PaimonFormatLifecyclePlugin paimonPlugin = new PaimonFormatLifecyclePlugin();
+      ExecuteEngineManager engineManager = new ExecuteEngineManager();
+      engineManager.initialize();
+      FormatLifecyclePluginManager pluginManager =
+          new FormatLifecyclePluginManager(
+              Collections.singletonList(paimonPlugin),
+              Collections.singletonList(
+                  new PluginConfiguration(
+                      PaimonFormatLifecyclePlugin.PLUGIN_NAME, true, 0, pluginProps)));
+      pluginManager.initialize(config, engineManager);
       DefaultTableRuntimeFactory runtimeFactory = new DefaultTableRuntimeFactory();
-      runtimeFactory.initialize(Collections.singletonList(factory));
+      runtimeFactory.initializeLifecyclePlugins(pluginManager.listEnabledPlugins());
       CatalogManager catalogs = mock(CatalogManager.class);
       CatalogMeta catalogMeta = new CatalogMeta();
       catalogMeta.setCatalogName(tableId.getCatalog());
@@ -201,12 +248,11 @@ class TestControlPlaneProductionCutover {
               ignored -> new PaimonTable(tableId.getIdentifier(), catalog.getTable(nativeId)));
       OptimizerManager manager = mock(OptimizerManager.class);
       when(manager.listResourceGroups()).thenReturn(Arrays.asList(group, movedGroup));
-      Configurations config = new Configurations();
-      config.set(AmoroManagementConf.OPTIMIZER_POLLING_TIMEOUT, Duration.ofMillis(100));
-      DefaultTableService tables = new DefaultTableService(config, catalogs, runtimeFactory);
+      DefaultTableService tables =
+          new DefaultTableService(config, catalogs, runtimeFactory, null, null, pluginManager);
       DefaultOptimizingService service =
           new DefaultOptimizingService(
-              config, catalogs, manager, tables, null, null, Collections.singletonList(factory));
+              config, catalogs, manager, tables, null, null, pluginManager, engineManager, null);
       try {
         derby.write(ResourceMapper.class, mapper -> mapper.insertResourceGroup(group));
         derby.write(ResourceMapper.class, mapper -> mapper.insertResourceGroup(movedGroup));
@@ -439,6 +485,8 @@ class TestControlPlaneProductionCutover {
         probe.allowCommit.countDown();
         service.dispose();
         tables.dispose();
+        pluginManager.close();
+        engineManager.close();
       }
     } finally {
       probe.active = false;
@@ -485,7 +533,52 @@ class TestControlPlaneProductionCutover {
           runtime.setTableConfig(raw.properties());
           derby.write(TableRuntimeMapper.class, mapper -> mapper.updateRuntime(runtime));
         });
-    IcebergProcessFactory factory = new IcebergProcessFactory();
+    Path pluginYaml = warehouse.resolve("lifecycle-plugins.yaml");
+    String yamlContent =
+        "lifecycle-plugins:\n"
+            + "  - name: "
+            + IcebergFormatLifecyclePlugin.PLUGIN_NAME
+            + "\n"
+            + "    enabled: true\n"
+            + "    priority: 1\n"
+            + "    properties:\n"
+            + "      "
+            + IcebergFormatLifecyclePlugin.OPTIMIZING_ENABLED_KEY
+            + ": \"true\"\n"
+            + "      "
+            + IcebergFormatLifecyclePlugin.EXPIRE_SNAPSHOTS_ENABLED_KEY
+            + ": \"false\"\n"
+            + "      "
+            + IcebergFormatLifecyclePlugin.CLEAN_ORPHAN_FILES_ENABLED_KEY
+            + ": \"false\"\n"
+            + "      "
+            + IcebergFormatLifecyclePlugin.CLEAN_DANGLING_DELETE_FILES_ENABLED_KEY
+            + ": \"false\"\n"
+            + "      "
+            + IcebergFormatLifecyclePlugin.EXPIRE_DATA_ENABLED_KEY
+            + ": \"false\"\n"
+            + "      "
+            + IcebergFormatLifecyclePlugin.AUTO_CREATE_TAGS_ENABLED_KEY
+            + ": \"false\"\n"
+            + "      "
+            + IcebergFormatLifecyclePlugin.SYNC_HIVE_TABLES_ENABLED_KEY
+            + ": \"false\"\n"
+            + "  - name: "
+            + PaimonFormatLifecyclePlugin.PLUGIN_NAME
+            + "\n"
+            + "    enabled: false\n";
+    Files.write(pluginYaml, yamlContent.getBytes(StandardCharsets.UTF_8));
+    AtomicBoolean disabledPaimonOpened = new AtomicBoolean();
+    FormatLifecyclePlugin disabledPaimonSpy =
+        org.mockito.Mockito.spy(new PaimonFormatLifecyclePlugin());
+    org.mockito.Mockito.doAnswer(
+            inv -> {
+              disabledPaimonOpened.set(true);
+              return inv.callRealMethod();
+            })
+        .when(disabledPaimonSpy)
+        .open(any());
+    IcebergFormatLifecyclePlugin realIcebergPlugin = new IcebergFormatLifecyclePlugin();
     CatalogManager catalogs = mock(CatalogManager.class);
     CatalogMeta catalogMeta = new CatalogMeta();
     catalogMeta.setCatalogName(id.getCatalog());
@@ -511,27 +604,101 @@ class TestControlPlaneProductionCutover {
         container,
         "tableManager",
         new org.apache.amoro.server.table.DefaultTableManager(config, catalogs));
-    try (MockedConstruction<TableProcessFactoryManager> ignoredFactories =
+    FormatLifecyclePluginManager realPluginManager =
+        new FormatLifecyclePluginManager(
+            pluginYaml, Arrays.asList(realIcebergPlugin, disabledPaimonSpy));
+    ExecuteEngineManager realEngineManager = new ExecuteEngineManager();
+    try (MockedConstruction<FormatLifecyclePluginManager> ignoredPlugins =
             org.mockito.Mockito.mockConstruction(
-                TableProcessFactoryManager.class,
-                (plugins, context) ->
-                    when(plugins.installedPlugins())
-                        .thenReturn(Collections.singletonList(factory)));
+                FormatLifecyclePluginManager.class,
+                (mocked, context) -> {
+                  org.mockito.Mockito.doAnswer(
+                          inv -> {
+                            realPluginManager.initialize(config, realEngineManager);
+                            return null;
+                          })
+                      .when(mocked)
+                      .initialize(any(Configurations.class), any(ExecuteEngineManager.class));
+                  org.mockito.Mockito.doAnswer(inv -> realPluginManager.listEnabledPlugins())
+                      .when(mocked)
+                      .listEnabledPlugins();
+                  org.mockito.Mockito.doAnswer(inv -> realPluginManager.pluginsByFormat())
+                      .when(mocked)
+                      .pluginsByFormat();
+                  org.mockito.Mockito.doAnswer(inv -> realPluginManager.pluginsByName())
+                      .when(mocked)
+                      .pluginsByName();
+                  org.mockito.Mockito.doAnswer(
+                          inv -> realPluginManager.isFormatEnabled(inv.getArgument(0)))
+                      .when(mocked)
+                      .isFormatEnabled(any());
+                  org.mockito.Mockito.doAnswer(
+                          inv -> realPluginManager.isPluginEnabled(inv.getArgument(0)))
+                      .when(mocked)
+                      .isPluginEnabled(any());
+                  org.mockito.Mockito.doAnswer(
+                          inv -> realPluginManager.isOptimizingEnabled(inv.getArgument(0)))
+                      .when(mocked)
+                      .isOptimizingEnabled(any());
+                  org.mockito.Mockito.doAnswer(
+                          inv -> realPluginManager.isOptimizingEligible(inv.getArgument(0)))
+                      .when(mocked)
+                      .isOptimizingEligible(any());
+                  org.mockito.Mockito.doAnswer(
+                          inv -> {
+                            realPluginManager.close();
+                            return null;
+                          })
+                      .when(mocked)
+                      .close();
+                });
         MockedConstruction<ExecuteEngineManager> ignoredEngines =
             org.mockito.Mockito.mockConstruction(
                 ExecuteEngineManager.class,
-                (plugins, context) ->
-                    when(plugins.installedPlugins()).thenReturn(Collections.emptyList()))) {
+                (engines, context) -> {
+                  org.mockito.Mockito.doAnswer(
+                          inv -> {
+                            realEngineManager.initialize();
+                            return null;
+                          })
+                      .when(engines)
+                      .initialize();
+                  org.mockito.Mockito.doAnswer(inv -> realEngineManager.engineResolver())
+                      .when(engines)
+                      .engineResolver();
+                  org.mockito.Mockito.doAnswer(
+                          inv -> {
+                            realEngineManager.close();
+                            return null;
+                          })
+                      .when(engines)
+                      .close();
+                })) {
       java.lang.reflect.Method initialize =
           AmoroServiceContainer.class.getDeclaredMethod("initializeOptimizingService");
       initialize.setAccessible(true);
       derby.write(ResourceMapper.class, mapper -> mapper.insertResourceGroup(group));
       initialize.invoke(container);
+      assertFalse(disabledPaimonOpened.get(), "Disabled plugin open() must never be invoked");
+      assertFalse(realPluginManager.isFormatEnabled(TableFormat.PAIMON));
       DefaultTableService tables = (DefaultTableService) container.getTableService();
       java.lang.reflect.Field optimizing =
           AmoroServiceContainer.class.getDeclaredField("optimizingService");
       optimizing.setAccessible(true);
       DefaultOptimizingService service = (DefaultOptimizingService) optimizing.get(container);
+      // Single-instance plugin identity: container pluginManager == controlPlane registry (no
+      // duplicate scan).
+      assertSame(realIcebergPlugin, realPluginManager.pluginsByFormat().get(TableFormat.ICEBERG));
+      assertSame(
+          realIcebergPlugin, controlPlanePlugins(service.controlPlane()).get(TableFormat.ICEBERG));
+      assertFalse(controlPlanePlugins(service.controlPlane()).containsKey(TableFormat.PAIMON));
+      // Verify 5-condition metric counts 1 even before any optimizer is registered (0 online
+      // cores).
+      Map<String, String> enabledTag = new HashMap<>();
+      enabledTag.put("catalog", id.getCatalog());
+      enabledTag.put("format", TableFormat.ICEBERG.name());
+      enabledTag.put("enabled", "true");
+      assertEquals(1L, gauge("ams_self_optimizing_tables", enabledTag));
       DefaultTableRuntime runtime = (DefaultTableRuntime) tables.getRuntime(id.getId());
       runtime.refresh(runtime.loadTable());
       String token = authenticate(service, group.getName());
@@ -555,6 +722,290 @@ class TestControlPlaneProductionCutover {
       tables.disposeTable(id);
     } finally {
       container.disposeOptimizingService();
+      realPluginManager.close();
+      realEngineManager.close();
+      ControlPlaneDerbyFixture.clearAll();
+    }
+  }
+
+  @Test
+  void disabledPluginNeverOpensAndStillTracksPersistedExternalProcess() throws Exception {
+    ControlPlaneDerbyFixture.clearAll();
+    ControlPlaneDerbyFixture derby = new ControlPlaneDerbyFixture();
+    ServerTableIdentifier id = derby.createTable("disabled_paimon_tracking", TableFormat.PAIMON, 0);
+    long processId = 9091L;
+    String engineName = "mock-spark";
+    String externalJobId = "spark-job-9091";
+    derby.write(
+        TableProcessMapper.class,
+        mapper ->
+            mapper.insertProcessWithActionClass(
+                id.getId(),
+                processId,
+                externalJobId,
+                ProcessStatus.RUNNING,
+                "EXPIRE_SNAPSHOTS",
+                "running",
+                engineName,
+                0,
+                System.currentTimeMillis(),
+                Collections.singletonMap("actionName", "expire-snapshots"),
+                Collections.emptyMap(),
+                TableActionClass.EXPIRE_VERSIONS.name()));
+    AtomicBoolean disabledOpened = new AtomicBoolean();
+    FormatLifecyclePlugin disabledPaimon =
+        new DisabledFailOpenPlugin(TableFormat.PAIMON, disabledOpened);
+    ExecuteEngine mockEngine = mock(ExecuteEngine.class);
+    when(mockEngine.name()).thenReturn(engineName);
+    when(mockEngine.getStatusInfo(externalJobId))
+        .thenReturn(ProcessStatusInfo.of(ProcessStatus.SUCCESS));
+    ExecuteEngineManager engineManager = mock(ExecuteEngineManager.class);
+    when(engineManager.listExecuteEngines()).thenReturn(Collections.singletonList(mockEngine));
+    when(engineManager.engineResolver())
+        .thenReturn(name -> engineName.equals(name) ? mockEngine : null);
+    FormatLifecyclePluginManager pluginManager =
+        new FormatLifecyclePluginManager(
+            Collections.singletonList(disabledPaimon),
+            Collections.singletonList(
+                new PluginConfiguration(disabledPaimon.name(), false, 0, Collections.emptyMap())));
+    Configurations config = new Configurations();
+    pluginManager.initialize(config, engineManager);
+    assertFalse(disabledOpened.get(), "validateProperties must not call open() on disabled plugin");
+    DefaultTableRuntimeFactory runtimeFactory = new DefaultTableRuntimeFactory();
+    runtimeFactory.initializeLifecyclePlugins(pluginManager.listEnabledPlugins());
+    CatalogManager catalogs = mock(CatalogManager.class);
+    CatalogMeta catalogMeta = new CatalogMeta();
+    catalogMeta.setCatalogName(id.getCatalog());
+    when(catalogs.listCatalogMetas()).thenReturn(Collections.singletonList(catalogMeta));
+    OptimizerManager optimizerManager = mock(OptimizerManager.class);
+    when(optimizerManager.listResourceGroups()).thenReturn(Collections.emptyList());
+    DefaultTableService tables =
+        new DefaultTableService(config, catalogs, runtimeFactory, null, null, pluginManager);
+    DefaultOptimizingService service =
+        new DefaultOptimizingService(
+            config,
+            catalogs,
+            optimizerManager,
+            tables,
+            null,
+            null,
+            pluginManager,
+            engineManager,
+            null);
+    try {
+      tables.addHandlerChain(service.getTableRuntimeHandler());
+      tables.initialize();
+      await(() -> derby.process(processId).getStatus() == ProcessStatus.SUCCESS);
+      assertFalse(
+          disabledOpened.get(), "Disabled plugin must never have open() invoked during tracking");
+    } finally {
+      service.dispose();
+      tables.dispose();
+      pluginManager.close();
+      engineManager.close();
+      ControlPlaneDerbyFixture.clearAll();
+    }
+  }
+
+  @Test
+  void groupDisappearsDuringMaintenanceAndReattachesOptimizingOnRecovery() throws Exception {
+    ControlPlaneDerbyFixture.clearAll();
+    ControlPlaneDerbyFixture derby = new ControlPlaneDerbyFixture();
+    ServerTableIdentifier id = derby.createTable("groupless_recovery", TableFormat.ICEBERG, 0);
+    ResourceGroup group =
+        new ResourceGroup.Builder("cutover-maint-" + RUN_SEQ.incrementAndGet(), "local").build();
+    derby.write(ResourceMapper.class, mapper -> mapper.insertResourceGroup(group));
+    derby.transaction(
+        () -> {
+          org.apache.amoro.server.persistence.TableRuntimeMeta meta =
+              derby.read(TableRuntimeMapper.class, mapper -> mapper.selectRuntime(id.getId()));
+          meta.setGroupName(group.getName());
+          Map<String, String> tableCfg = new HashMap<>();
+          tableCfg.put(TableProperties.ENABLE_SELF_OPTIMIZING, "true");
+          tableCfg.put(TableProperties.SELF_OPTIMIZING_GROUP, group.getName());
+          tableCfg.put(TableProperties.SELF_OPTIMIZING_MIN_PLAN_INTERVAL, "0");
+          meta.setTableConfig(tableCfg);
+          derby.write(TableRuntimeMapper.class, mapper -> mapper.updateRuntime(meta));
+        });
+    CountDownLatch maintenanceStarted = new CountDownLatch(1);
+    CountDownLatch allowMaintenanceFinish = new CountDownLatch(1);
+    AtomicInteger maintenanceRuns = new AtomicInteger();
+    AtomicInteger optimizingPlans = new AtomicInteger();
+    AtomicBoolean enableCompaction = new AtomicBoolean(false);
+    AtomicBoolean dynamicCancelWait = new AtomicBoolean(false);
+    AtomicInteger dynamicCancelInterrupted = new AtomicInteger();
+    FormatLifecyclePlugin plugin =
+        new CutoverMaintenanceAndOptimizingPlugin(
+            maintenanceStarted,
+            allowMaintenanceFinish,
+            maintenanceRuns,
+            optimizingPlans,
+            enableCompaction,
+            dynamicCancelWait,
+            dynamicCancelInterrupted);
+    Configurations config = new Configurations();
+    config.set(AmoroManagementConf.OPTIMIZER_POLLING_TIMEOUT, Duration.ofMillis(100));
+    config.set(AmoroManagementConf.OPTIMIZING_REFRESH_GROUP_INTERVAL, Duration.ofMillis(60000));
+    ExecuteEngineManager engineManager = new ExecuteEngineManager();
+    engineManager.initialize();
+    FormatLifecyclePluginManager pluginManager =
+        new FormatLifecyclePluginManager(
+            Collections.singletonList(plugin),
+            Collections.singletonList(
+                new PluginConfiguration(plugin.name(), true, 0, Collections.emptyMap())));
+    pluginManager.initialize(config, engineManager);
+    DefaultTableRuntimeFactory runtimeFactory = new DefaultTableRuntimeFactory();
+    runtimeFactory.initializeLifecyclePlugins(pluginManager.listEnabledPlugins());
+    CatalogManager catalogs = mock(CatalogManager.class);
+    CatalogMeta catalogMeta = new CatalogMeta();
+    catalogMeta.setCatalogName(id.getCatalog());
+    when(catalogs.listCatalogMetas()).thenReturn(Collections.singletonList(catalogMeta));
+    AmoroTable<?> mockTable = mock(AmoroTable.class);
+    when(mockTable.id()).thenReturn(id.getIdentifier());
+    when(mockTable.format()).thenReturn(TableFormat.ICEBERG);
+    when(mockTable.properties()).thenReturn(Collections.emptyMap());
+    when(catalogs.loadTable(any())).thenAnswer(ignored -> mockTable);
+    OptimizerManager manager = mock(OptimizerManager.class);
+    when(manager.listResourceGroups()).thenReturn(Collections.singletonList(group));
+    DefaultTableService tables =
+        new DefaultTableService(config, catalogs, runtimeFactory, null, null, pluginManager);
+    DefaultOptimizingService service =
+        new DefaultOptimizingService(
+            config, catalogs, manager, tables, null, null, pluginManager, engineManager, null);
+    try {
+      tables.addHandlerChain(service.getTableRuntimeHandler());
+      tables.initialize();
+      DefaultTableRuntime runtime = (DefaultTableRuntime) tables.getRuntime(id.getId());
+      runtime.requestManagedEvaluation();
+      assertTrue(
+          maintenanceStarted.await(10, TimeUnit.SECONDS),
+          "Local maintenance must start under initial group");
+      Map<String, String> enabledTag = new HashMap<>();
+      enabledTag.put("catalog", id.getCatalog());
+      enabledTag.put("format", TableFormat.ICEBERG.name());
+      enabledTag.put("enabled", "true");
+      assertEquals(1L, gauge("ams_self_optimizing_tables", enabledTag));
+
+      // Existing group disappears while maintenance is actively running: maintenance continues.
+      service.deleteResourceGroup(group.getName());
+      assertEquals(1L, gauge("ams_self_optimizing_tables", enabledTag));
+      allowMaintenanceFinish.countDown();
+      await(
+          () -> {
+            List<TableProcessMeta> procs =
+                derby.read(
+                    TableProcessMapper.class,
+                    m -> m.listProcessMeta(id.getId(), null, ProcessStatus.SUCCESS));
+            return procs != null && !procs.isEmpty();
+          });
+      assertEquals(1, maintenanceRuns.get());
+
+      // Group recovers: optimizing re-attaches without detaching or interrupting table lifecycle.
+      await(() -> !service.controlPlane().isRetiringGroup(group.getName()));
+      enableCompaction.set(true);
+      service.createResourceGroup(group);
+      String token = authenticate(service, group.getName());
+      runtime.refreshManagedLifecycle();
+      OptimizingTask task = poll(service, token);
+      assertEquals(1, optimizingPlans.get(), "Single owner must plan each optimizing demand once");
+      assertTrue(service.cancelProcess(task.getTaskId().getProcessId()));
+      await(() -> runtime.getProcessId() == 0L);
+      assertEquals(
+          ProcessStatus.CLOSED, derby.process(task.getTaskId().getProcessId()).getStatus());
+    } finally {
+      allowMaintenanceFinish.countDown();
+      service.dispose();
+      tables.dispose();
+      pluginManager.close();
+      engineManager.close();
+      ControlPlaneDerbyFixture.clearAll();
+    }
+  }
+
+  @Test
+  void dynamicActionDisableCancelsActiveMaintenanceViaUnifiedCancelService() throws Exception {
+    ControlPlaneDerbyFixture.clearAll();
+    ControlPlaneDerbyFixture derby = new ControlPlaneDerbyFixture();
+    ServerTableIdentifier id = derby.createTable("dynamic_cancel", TableFormat.ICEBERG, 0);
+    CountDownLatch maintenanceStarted = new CountDownLatch(1);
+    CountDownLatch allowMaintenanceFinish = new CountDownLatch(1);
+    AtomicInteger maintenanceRuns = new AtomicInteger();
+    AtomicInteger optimizingPlans = new AtomicInteger();
+    AtomicBoolean enableCompaction = new AtomicBoolean(false);
+    AtomicBoolean dynamicCancelWait = new AtomicBoolean(true);
+    AtomicInteger dynamicCancelInterrupted = new AtomicInteger();
+    FormatLifecyclePlugin plugin =
+        new CutoverMaintenanceAndOptimizingPlugin(
+            maintenanceStarted,
+            allowMaintenanceFinish,
+            maintenanceRuns,
+            optimizingPlans,
+            enableCompaction,
+            dynamicCancelWait,
+            dynamicCancelInterrupted);
+    Configurations config = new Configurations();
+    config.set(AmoroManagementConf.OPTIMIZER_POLLING_TIMEOUT, Duration.ofMillis(100));
+    ExecuteEngineManager engineManager = new ExecuteEngineManager();
+    engineManager.initialize();
+    FormatLifecyclePluginManager pluginManager =
+        new FormatLifecyclePluginManager(
+            Collections.singletonList(plugin),
+            Collections.singletonList(
+                new PluginConfiguration(plugin.name(), true, 0, Collections.emptyMap())));
+    pluginManager.initialize(config, engineManager);
+    DefaultTableRuntimeFactory runtimeFactory = new DefaultTableRuntimeFactory();
+    runtimeFactory.initializeLifecyclePlugins(pluginManager.listEnabledPlugins());
+    CatalogManager catalogs = mock(CatalogManager.class);
+    CatalogMeta catalogMeta = new CatalogMeta();
+    catalogMeta.setCatalogName(id.getCatalog());
+    when(catalogs.listCatalogMetas()).thenReturn(Collections.singletonList(catalogMeta));
+    AmoroTable<?> mockTable = mock(AmoroTable.class);
+    when(mockTable.id()).thenReturn(id.getIdentifier());
+    when(mockTable.format()).thenReturn(TableFormat.ICEBERG);
+    Map<String, String> dynamicProps = new java.util.concurrent.ConcurrentHashMap<>();
+    when(mockTable.properties()).thenReturn(dynamicProps);
+    when(catalogs.loadTable(any())).thenAnswer(ignored -> mockTable);
+    OptimizerManager manager = mock(OptimizerManager.class);
+    when(manager.listResourceGroups()).thenReturn(Collections.emptyList());
+    DefaultTableService tables =
+        new DefaultTableService(config, catalogs, runtimeFactory, null, null, pluginManager);
+    DefaultOptimizingService service =
+        new DefaultOptimizingService(
+            config, catalogs, manager, tables, null, null, pluginManager, engineManager, null);
+    try {
+      tables.addHandlerChain(service.getTableRuntimeHandler());
+      tables.initialize();
+      DefaultTableRuntime runtime = (DefaultTableRuntime) tables.getRuntime(id.getId());
+      runtime.requestManagedEvaluation();
+      assertTrue(
+          maintenanceStarted.await(10, TimeUnit.SECONDS),
+          "Groupless table must execute local maintenance once");
+      assertEquals(1, maintenanceRuns.get());
+
+      // Dynamically disable GC on the table while EXPIRE_VERSIONS is executing locally.
+      dynamicProps.put("gc.enabled", "false");
+      runtime.refresh(mockTable);
+
+      await(() -> dynamicCancelInterrupted.get() == 1);
+      await(
+          () -> {
+            List<TableProcessMeta> procs =
+                derby.read(
+                    TableProcessMapper.class, m -> m.listProcessMeta(id.getId(), null, null));
+            return procs != null
+                && procs.stream()
+                    .anyMatch(
+                        p ->
+                            p.getStatus() == ProcessStatus.CANCELED
+                                || p.getStatus() == ProcessStatus.CLOSED);
+          });
+      assertEquals(1, maintenanceRuns.get(), "No legacy ProcessService double execution allowed");
+    } finally {
+      allowMaintenanceFinish.countDown();
+      service.dispose();
+      tables.dispose();
+      pluginManager.close();
+      engineManager.close();
       ControlPlaneDerbyFixture.clearAll();
     }
   }
@@ -703,7 +1154,11 @@ class TestControlPlaneProductionCutover {
       }
       JsonNode checkpoint = json.readTree((String) args.get("stateValue"));
       String phase = checkpoint.get("phase").asText();
-      if ("IDLE".equals(phase) && checkpoint.get("processId").asLong() != 0) {
+      boolean pendingDemand =
+          checkpoint.get("processId").asLong() != 0
+              || (checkpoint.hasNonNull("actionClass")
+                  && "REWRITE_DATA".equals(checkpoint.get("actionClass").asText()));
+      if ("IDLE".equals(phase) && pendingDemand) {
         phase = "PENDING";
       }
       if (phases.isEmpty() || !phases.get(phases.size() - 1).equals(phase)) {
@@ -715,6 +1170,267 @@ class TestControlPlaneProductionCutover {
         assertTrue(allowCommit.await(10, TimeUnit.SECONDS));
       }
       return result;
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<TableFormat, FormatLifecyclePlugin> controlPlanePlugins(
+      OptimizingControlPlaneRuntime controlPlane) {
+    return (Map<TableFormat, FormatLifecyclePlugin>)
+        DynFields.builder()
+            .hiddenImpl(OptimizingControlPlaneRuntime.class, "plugins")
+            .build()
+            .bind(controlPlane)
+            .get();
+  }
+
+  private static final class DisabledFailOpenPlugin implements FormatLifecyclePlugin {
+    private final TableFormat format;
+    private final AtomicBoolean opened;
+
+    private DisabledFailOpenPlugin(TableFormat format, AtomicBoolean opened) {
+      this.format = format;
+      this.opened = opened;
+    }
+
+    @Override
+    public String name() {
+      return "disabled-" + format.name().toLowerCase();
+    }
+
+    @Override
+    public void open(Map<String, String> properties) {
+      opened.set(true);
+      throw new AssertionError("Disabled plugin open() must never be called");
+    }
+
+    @Override
+    public void close() {}
+
+    @Override
+    public Set<TableFormat> supportedFormats() {
+      return Collections.singleton(format);
+    }
+
+    @Override
+    public Set<TableActionClass> supportedActionClasses(TableFormat tableFormat) {
+      return Collections.emptySet();
+    }
+
+    @Override
+    public TableActionEvaluation evaluate(ActionEvalContext context) {
+      return TableActionEvaluation.notNecessary(context.getObservedVersion());
+    }
+
+    @Override
+    public TableActionPlan plan(ActionPlanContext context) {
+      return TableActionPlan.empty(
+          context.getDescriptor(),
+          ExecutionMode.OPTIMIZER_TASKS,
+          context.getExpectedPinnedVersion(),
+          context.getProcessId());
+    }
+
+    @Override
+    public Optional<TableOptimizingCommitter> createCommitter(ActionCommitContext context) {
+      return Optional.empty();
+    }
+  }
+
+  private static final class CutoverMaintenanceAndOptimizingPlugin
+      implements FormatLifecyclePlugin {
+    private final CountDownLatch maintenanceStarted;
+    private final CountDownLatch allowMaintenanceFinish;
+    private final AtomicInteger maintenanceRuns;
+    private final AtomicInteger optimizingPlans;
+    private final AtomicBoolean enableCompaction;
+    private final AtomicBoolean dynamicCancelWait;
+    private final AtomicInteger dynamicCancelInterrupted;
+    private final AtomicBoolean maintenanceDone = new AtomicBoolean(false);
+    private final AtomicBoolean compactionDone = new AtomicBoolean(false);
+
+    private CutoverMaintenanceAndOptimizingPlugin(
+        CountDownLatch maintenanceStarted,
+        CountDownLatch allowMaintenanceFinish,
+        AtomicInteger maintenanceRuns,
+        AtomicInteger optimizingPlans,
+        AtomicBoolean enableCompaction,
+        AtomicBoolean dynamicCancelWait,
+        AtomicInteger dynamicCancelInterrupted) {
+      this.maintenanceStarted = maintenanceStarted;
+      this.allowMaintenanceFinish = allowMaintenanceFinish;
+      this.maintenanceRuns = maintenanceRuns;
+      this.optimizingPlans = optimizingPlans;
+      this.enableCompaction = enableCompaction;
+      this.dynamicCancelWait = dynamicCancelWait;
+      this.dynamicCancelInterrupted = dynamicCancelInterrupted;
+    }
+
+    @Override
+    public String name() {
+      return "cutover-synthetic";
+    }
+
+    @Override
+    public void open(Map<String, String> properties) {}
+
+    @Override
+    public void close() {}
+
+    @Override
+    public Set<TableFormat> supportedFormats() {
+      return Collections.singleton(TableFormat.ICEBERG);
+    }
+
+    @Override
+    public Set<TableActionClass> supportedActionClasses(TableFormat format) {
+      if (format != TableFormat.ICEBERG) {
+        return Collections.emptySet();
+      }
+      return new java.util.LinkedHashSet<>(
+          Arrays.asList(TableActionClass.EXPIRE_VERSIONS, TableActionClass.REWRITE_DATA));
+    }
+
+    @Override
+    public List<String> supportedActionNames(TableFormat format, TableActionClass actionClass) {
+      if (actionClass == TableActionClass.EXPIRE_VERSIONS) {
+        return Collections.singletonList("expire-snapshots");
+      }
+      if (actionClass == TableActionClass.REWRITE_DATA) {
+        return Collections.singletonList(TableActionClass.REWRITE_DATA.defaultActionName());
+      }
+      return Collections.emptyList();
+    }
+
+    @Override
+    public boolean isOptimizingEnabled(TableFormat format) {
+      return format == TableFormat.ICEBERG;
+    }
+
+    @Override
+    public boolean isOptimizingEligible(TableRuntime runtime) {
+      return true;
+    }
+
+    @Override
+    public boolean isActionEnabled(TableRuntime runtime, ActionDescriptor action) {
+      return FormatLifecyclePlugin.super.isActionEnabled(runtime, action)
+          && (action.getActionClass() != TableActionClass.EXPIRE_VERSIONS || gcEnabled(runtime));
+    }
+
+    private static boolean gcEnabled(TableRuntime runtime) {
+      Map<String, String> tableCfg = runtime.getTableConfig();
+      return tableCfg == null || !"false".equalsIgnoreCase(tableCfg.get("gc.enabled"));
+    }
+
+    @Override
+    public TableActionEvaluation evaluate(ActionEvalContext context) {
+      if (context.getActionClass() == TableActionClass.EXPIRE_VERSIONS) {
+        if (!gcEnabled(context.getTableRuntime()) || maintenanceDone.get()) {
+          return TableActionEvaluation.notNecessary(context.getObservedVersion());
+        }
+        ActionDescriptor descriptor =
+            ActionDescriptor.builder(
+                    TableActionClass.EXPIRE_VERSIONS,
+                    "expire-snapshots",
+                    ActionUrgency.NORMAL_MAINTENANCE)
+                .createdAtMillis(context.getEvaluateTimeMillis())
+                .build();
+        return TableActionEvaluation.necessaryWithRequirement(
+            descriptor,
+            context.getObservedVersion(),
+            TableVersionStamp.empty(),
+            ExecutionRequirement.localMaintenance(0, PinExclusionCapability.NONE));
+      }
+      if (context.getActionClass() == TableActionClass.REWRITE_DATA
+          && enableCompaction.get()
+          && !compactionDone.get()) {
+        ActionDescriptor descriptor =
+            ActionDescriptor.builder(
+                    TableActionClass.REWRITE_DATA,
+                    TableActionClass.REWRITE_DATA.defaultActionName(),
+                    ActionUrgency.REWRITE)
+                .createdAtMillis(context.getEvaluateTimeMillis())
+                .build();
+        return TableActionEvaluation.necessaryWithRequirement(
+            descriptor,
+            context.getObservedVersion(),
+            TableVersionStamp.singleDomain(1L, 1L),
+            ExecutionRequirement.optimizerTasks(CapabilityTag.CPU_GENERAL));
+      }
+      return TableActionEvaluation.notNecessary(context.getObservedVersion());
+    }
+
+    @Override
+    public TableActionPlan plan(ActionPlanContext context) {
+      ActionDescriptor descriptor = context.getDescriptor();
+      if (descriptor.getActionClass() == TableActionClass.EXPIRE_VERSIONS) {
+        return TableActionPlan.localMaintenance(
+            descriptor,
+            context.getExpectedPinnedVersion(),
+            context.getProcessId(),
+            LocalMaintenanceSpec.custom(
+                execContext -> {
+                  maintenanceRuns.incrementAndGet();
+                  maintenanceStarted.countDown();
+                  if (dynamicCancelWait.get()) {
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                    while (!execContext.isCancelled() && System.nanoTime() < deadline) {
+                      try {
+                        Thread.sleep(10);
+                      } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                      }
+                    }
+                    if (execContext.isCancelled()) {
+                      dynamicCancelInterrupted.incrementAndGet();
+                      throw new java.util.concurrent.CancellationException("dynamically disabled");
+                    }
+                  } else {
+                    try {
+                      allowMaintenanceFinish.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                      Thread.currentThread().interrupt();
+                    }
+                  }
+                  maintenanceDone.set(true);
+                  return Collections.emptyMap();
+                }));
+      }
+      if (descriptor.getActionClass() == TableActionClass.REWRITE_DATA && !compactionDone.get()) {
+        optimizingPlans.incrementAndGet();
+        compactionDone.set(true);
+        PaimonCompactionTask task =
+            new PaimonCompactionTask(
+                context.getTableRuntime().getTableIdentifier().getId(),
+                "p=0",
+                new PaimonCompactionInput(
+                    null, new byte[] {1}, 1, "cutover-user", "p=0", 1L, context.getProcessId()),
+                Collections.singletonMap(
+                    TaskProperties.TASK_EXECUTOR_FACTORY_IMPL,
+                    PaimonCompactionExecutorFactory.class.getName()));
+        return TableActionPlan.optimizerTasks(
+            descriptor,
+            context.getExpectedPinnedVersion(),
+            context.getProcessId(),
+            true,
+            Collections.singletonList(task),
+            Collections.emptyMap(),
+            Collections.emptyMap(),
+            0,
+            org.apache.amoro.optimizing.OptimizingType.MINOR);
+      }
+      return TableActionPlan.empty(
+          descriptor,
+          ExecutionMode.OPTIMIZER_TASKS,
+          context.getExpectedPinnedVersion(),
+          context.getProcessId());
+    }
+
+    @Override
+    public Optional<TableOptimizingCommitter> createCommitter(ActionCommitContext context) {
+      return Optional.empty();
     }
   }
 

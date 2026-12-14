@@ -47,7 +47,6 @@ import org.apache.amoro.shade.guava32.com.google.common.collect.Sets;
 import org.apache.amoro.table.TableIdentifier;
 import org.apache.amoro.utils.TableFileUtil;
 import org.apache.iceberg.ContentFile;
-import org.apache.iceberg.ContentScanTask;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.DeleteFiles;
@@ -65,11 +64,11 @@ import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableScan;
-import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.CloseableIterator;
 import org.apache.iceberg.io.FileInfo;
 import org.apache.iceberg.io.SupportsPrefixOperations;
 import org.apache.iceberg.types.Conversions;
@@ -83,6 +82,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -93,9 +93,11 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -103,10 +105,10 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.LinkedTransferQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
-import java.util.stream.StreamSupport;
 
 /** Table maintainer for Iceberg tables. */
 public class IcebergTableMaintainer implements TableMaintainer {
@@ -123,6 +125,15 @@ public class IcebergTableMaintainer implements TableMaintainer {
 
   public static final String EXPIRE_TIMESTAMP_MS = "TIMESTAMP_MS";
   public static final String EXPIRE_TIMESTAMP_S = "TIMESTAMP_S";
+
+  /**
+   * Outcome summary key honored by {@code LocalMaintenanceExecutor} to avoid advancing watermarks
+   * on deferral.
+   */
+  public static final String OUTCOME_KEY = "outcome";
+
+  /** Summary value signaling snapshot expiration was conservatively deferred due to active pins. */
+  public static final String OUTCOME_SKIPPED_DEFERRED = "SKIPPED_DEFERRED";
 
   public static final Set<String> AMORO_MAINTAIN_COMMITS =
       Sets.newHashSet(
@@ -150,6 +161,10 @@ public class IcebergTableMaintainer implements TableMaintainer {
       return Maps.newHashMap();
     }
 
+    if (!hasResolvableActivePinsForOrphanClean()) {
+      return deferredOrphanCleanSummary(0, 0);
+    }
+
     long keepTime = tableConfiguration.getOrphanExistingMinutes() * 60 * 1000;
 
     int dataDeleted = cleanContentFiles(System.currentTimeMillis() - keepTime, metrics);
@@ -157,12 +172,25 @@ public class IcebergTableMaintainer implements TableMaintainer {
     // refresh
     table.refresh();
 
+    if (!hasResolvableActivePinsForOrphanClean()) {
+      return deferredOrphanCleanSummary(dataDeleted, 0);
+    }
+
     // clear metadata files
     int metadataDeleted = cleanMetadata(System.currentTimeMillis() - keepTime, metrics);
 
     Map<String, String> summary = Maps.newLinkedHashMap();
     summary.put("orphan-data-files-cleaned", String.valueOf(dataDeleted));
     summary.put("orphan-metadata-files-cleaned", String.valueOf(metadataDeleted));
+    return summary;
+  }
+
+  private static Map<String, String> deferredOrphanCleanSummary(
+      int dataDeleted, int metadataDeleted) {
+    Map<String, String> summary = Maps.newLinkedHashMap();
+    summary.put("orphan-data-files-cleaned", String.valueOf(dataDeleted));
+    summary.put("orphan-metadata-files-cleaned", String.valueOf(metadataDeleted));
+    summary.put(OUTCOME_KEY, OUTCOME_SKIPPED_DEFERRED);
     return summary;
   }
 
@@ -206,14 +234,20 @@ public class IcebergTableMaintainer implements TableMaintainer {
       return Maps.newHashMap();
     }
     Collection<VersionPin> effectivePins = resolveActivePins(activePins);
-    int cleaned =
-        expireSnapshots(
-            mustOlderThan(System.currentTimeMillis(), effectivePins),
+    long unpinnedOlderThan = mustOlderThan(System.currentTimeMillis());
+    ExpirationResult result =
+        expireSnapshotsWithOutcome(
+            unpinnedOlderThan,
             context.getTableConfiguration().getSnapshotMinCount(),
             expireSnapshotNeedToExcludeFiles(),
             effectivePins);
 
-    return ImmutableMap.of("snapshot-files-cleaned", String.valueOf(cleaned));
+    Map<String, String> summary = Maps.newLinkedHashMap();
+    summary.put("snapshot-files-cleaned", String.valueOf(result.cleanedFiles));
+    if (result.deferredByPins) {
+      summary.put(OUTCOME_KEY, OUTCOME_SKIPPED_DEFERRED);
+    }
+    return summary;
   }
 
   public boolean expireSnapshotEnabled() {
@@ -238,7 +272,8 @@ public class IcebergTableMaintainer implements TableMaintainer {
   @VisibleForTesting
   public void expireSnapshots(
       long mustOlderThan, int minCount, @Nullable Collection<VersionPin> activePins) {
-    expireSnapshots(mustOlderThan, minCount, expireSnapshotNeedToExcludeFiles(), activePins);
+    Collection<VersionPin> effectivePins = resolveActivePins(activePins);
+    expireSnapshots(mustOlderThan, minCount, expireSnapshotNeedToExcludeFiles(), effectivePins);
   }
 
   /** Protected pin-aware expiration entry point honoring {@link #protectedVersionDomains()}. */
@@ -247,17 +282,46 @@ public class IcebergTableMaintainer implements TableMaintainer {
       int minCount,
       Set<String> exclude,
       @Nullable Collection<VersionPin> activePins) {
+    return expireSnapshotsWithOutcome(olderThan, minCount, exclude, activePins).cleanedFiles;
+  }
+
+  /**
+   * Expires snapshots and tracks whether active {@link VersionPin}s conservatively deferred
+   * cleanup.
+   */
+  protected ExpirationResult expireSnapshotsWithOutcome(
+      long unpinnedOlderThan,
+      int minCount,
+      Set<String> exclude,
+      @Nullable Collection<VersionPin> activePins) {
+    Set<String> domains = protectedVersionDomains();
     long protectedOlderThan =
         VersionPinRetentionGuard.effectiveExpireOlderThan(
-            table, olderThan, activePins, protectedVersionDomains());
+            table, unpinnedOlderThan, activePins, domains);
+    boolean hasMatchingPins = hasMatchingPins(activePins, domains);
     if (!VersionPinRetentionGuard.canSafelyExpireSnapshots(
-        table, protectedOlderThan, activePins, protectedVersionDomains())) {
+        table, protectedOlderThan, activePins, domains)) {
       LOG.info(
           "Defer snapshot expiration for table {} because active VersionPins cannot be proven safe against branch/ref retention policies",
           table.name());
-      return 0;
+      return new ExpirationResult(0, true);
     }
-    return expireSnapshots(protectedOlderThan, minCount, exclude);
+    int snapshotsBefore = countSnapshots(table);
+    int cleanedFiles = expireSnapshots(protectedOlderThan, minCount, exclude);
+    int snapshotsAfter = countSnapshots(table);
+    boolean deferredByPins =
+        hasMatchingPins
+            && protectedOlderThan < unpinnedOlderThan
+            && cleanedFiles == 0
+            && snapshotsAfter >= snapshotsBefore;
+    if (deferredByPins) {
+      LOG.info(
+          "Defer snapshot expiration completion for table {} because active VersionPins clamped expireOlderThan from {} to {} with 0 snapshots expired",
+          table.name(),
+          unpinnedOlderThan,
+          protectedOlderThan);
+    }
+    return new ExpirationResult(cleanedFiles, deferredByPins);
   }
 
   protected int expireSnapshots(long olderThan, int minCount, Set<String> exclude) {
@@ -331,17 +395,12 @@ public class IcebergTableMaintainer implements TableMaintainer {
   @Override
   public Map<String, String> expireData() {
     DataExpirationConfig expirationConfig = context.getTableConfiguration().getExpiringDataConfig();
-    try {
-      Types.NestedField field = table.schema().findField(expirationConfig.getExpirationField());
-      if (!isValidDataExpirationField(expirationConfig, field, table.name())) {
-        return Maps.newHashMap();
-      }
-
-      return expireDataFrom(expirationConfig, expireBaseOnRule(expirationConfig, field));
-    } catch (Throwable t) {
-      LOG.error("Unexpected purge error for table {} ", tableIdentifier, t);
+    Types.NestedField field = table.schema().findField(expirationConfig.getExpirationField());
+    if (!isValidDataExpirationField(expirationConfig, field, table.name())) {
       return Maps.newHashMap();
     }
+
+    return expireDataFrom(expirationConfig, expireBaseOnRule(expirationConfig, field));
   }
 
   public Instant expireBaseOnRule(DataExpirationConfig expirationConfig, Types.NestedField field) {
@@ -411,6 +470,9 @@ public class IcebergTableMaintainer implements TableMaintainer {
   }
 
   public int cleanContentFiles(long lastTime, MaintainerMetrics metrics) {
+    if (!hasResolvableActivePinsForOrphanClean()) {
+      return 0;
+    }
     // For clean data files, should getRuntime valid files in the base store and the change store,
     // so acquire in advance
     // to prevent repeated acquisition
@@ -423,6 +485,9 @@ public class IcebergTableMaintainer implements TableMaintainer {
   }
 
   public int cleanMetadata(long lastTime, MaintainerMetrics metrics) {
+    if (!hasResolvableActivePinsForOrphanClean()) {
+      return 0;
+    }
     LOG.info(
         "Starting cleaning metadata files for table {} before {}",
         table.name(),
@@ -476,8 +541,9 @@ public class IcebergTableMaintainer implements TableMaintainer {
    * protection floors for {@link #protectedVersionDomains()}.
    */
   public long mustOlderThan(long now, @Nullable Collection<VersionPin> activePins) {
+    Collection<VersionPin> effectivePins = resolveActivePins(activePins);
     return VersionPinRetentionGuard.effectiveExpireOlderThan(
-        table, mustOlderThan(now), activePins, protectedVersionDomains());
+        table, mustOlderThan(now), effectivePins, protectedVersionDomains());
   }
 
   /** Returns the primary {@link VersionPin} domain key corresponding to this maintainer. */
@@ -511,6 +577,7 @@ public class IcebergTableMaintainer implements TableMaintainer {
   private int clearInternalTableContentsFiles(
       long lastTime, Set<String> exclude, MaintainerMetrics metrics) {
     String dataLocation = table.location() + File.separator + DATA_FOLDER_NAME;
+    Set<String> normalizedExcludes = normalizeExcludePaths(exclude);
     int expected = 0, deleted = 0;
 
     AuthenticatedFileIO io = fileIO();
@@ -520,14 +587,15 @@ public class IcebergTableMaintainer implements TableMaintainer {
       SupportsFileSystemOperations fio = io.asFileSystemIO();
       Set<PathInfo> directories = new HashSet<>();
       Set<String> filesToDelete =
-          deleteInvalidFilesInFs(fio, dataLocation, lastTime, exclude, directories);
+          deleteInvalidFilesInFs(fio, dataLocation, lastTime, normalizedExcludes, directories);
       expected = filesToDelete.size();
       deleted = TableFileUtil.deleteFiles(io, filesToDelete);
       /* delete empty directories */
-      deleteEmptyDirectories(fio, directories, lastTime, exclude);
+      deleteEmptyDirectories(fio, directories, lastTime, normalizedExcludes);
     } else if (io.supportPrefixOperations()) {
       SupportsPrefixOperations pio = io.asPrefixFileIO();
-      Set<String> filesToDelete = deleteInvalidFilesByPrefix(pio, dataLocation, lastTime, exclude);
+      Set<String> filesToDelete =
+          deleteInvalidFilesByPrefix(pio, dataLocation, lastTime, normalizedExcludes);
       expected = filesToDelete.size();
       deleted = TableFileUtil.deleteFiles(io, filesToDelete);
     } else {
@@ -549,6 +617,12 @@ public class IcebergTableMaintainer implements TableMaintainer {
               table.name());
           metrics.recordOrphanDataFilesCleaned(finalExpected, finalDeleted);
         });
+    if (finalExpected > 0 && finalDeleted < finalExpected) {
+      throw new IllegalStateException(
+          String.format(
+              "Failed to delete all orphan content files for table %s: deleted %d of %d expected files",
+              table.name(), finalDeleted, finalExpected));
+    }
     return finalDeleted;
   }
 
@@ -564,30 +638,39 @@ public class IcebergTableMaintainer implements TableMaintainer {
     LOG.info("start orphan files clean in {}", metadataLocation);
 
     AuthenticatedFileIO io = fileIO();
-    int deleted;
+    int expected = 0;
+    int deleted = 0;
     if (io.supportPrefixOperations()) {
       SupportsPrefixOperations pio = io.asPrefixFileIO();
       Set<String> filesToDelete =
           deleteInvalidMetadataFile(
               pio, metadataLocation, lastTime, validFiles, excludeFileNameRegex);
+      expected = filesToDelete.size();
       deleted = TableFileUtil.deleteFiles(io, filesToDelete);
 
+      final int finalExpected = expected;
+      final int finalDeleted = deleted;
       runWithCondition(
-          !filesToDelete.isEmpty(),
+          finalExpected > 0,
           () -> {
             LOG.info(
                 "Deleted {}/{} metadata files for table {}",
-                deleted,
-                filesToDelete.size(),
+                finalDeleted,
+                finalExpected,
                 table.name());
-            metrics.recordOrphanMetadataFilesCleaned(filesToDelete.size(), deleted);
+            metrics.recordOrphanMetadataFilesCleaned(finalExpected, finalDeleted);
           });
     } else {
-      deleted = 0;
       LOG.warn(
           String.format(
               "Table %s doesn't support a fileIo with listDirectory or listPrefix, so skip clear files.",
               table.name()));
+    }
+    if (expected > 0 && deleted < expected) {
+      throw new IllegalStateException(
+          String.format(
+              "Failed to delete all orphan metadata files for table %s: deleted %d of %d expected files",
+              table.name(), deleted, expected));
     }
     return deleted;
   }
@@ -602,16 +685,10 @@ public class IcebergTableMaintainer implements TableMaintainer {
         danglingDeleteFiles,
         Collections.emptySet(),
         Collections.emptySet());
-    try {
-      rewriteFiles.set(
-          org.apache.amoro.op.SnapshotSummary.SNAPSHOT_PRODUCER,
-          CommitMetaProducer.CLEAN_DANGLING_DELETE.name());
-      rewriteFiles.commit();
-    } catch (ValidationException e) {
-      LOG.warn(
-          "Failed to commit dangling delete file for table {}, but ignore it", table.name(), e);
-      return 0;
-    }
+    rewriteFiles.set(
+        org.apache.amoro.op.SnapshotSummary.SNAPSHOT_PRODUCER,
+        CommitMetaProducer.CLEAN_DANGLING_DELETE.name());
+    rewriteFiles.commit();
     return danglingDeleteFiles.size();
   }
 
@@ -647,7 +724,29 @@ public class IcebergTableMaintainer implements TableMaintainer {
         }
       }
     }
-    for (String domain : protectedVersionDomains()) {
+    Set<String> domains = protectedVersionDomains();
+    List<VersionPin> allContextPins = context.getActiveVersionPins();
+    if (allContextPins != null) {
+      for (VersionPin pin : allContextPins) {
+        if (pin != null
+            && domains.contains(pin.getVersionDomain())
+            && pin.getPinnedVersionId() >= 0L) {
+          Snapshot pinned =
+              requirePinnedSnapshot(table, pin.getPinnedVersionId(), pin.getVersionDomain());
+          earliest = Math.min(earliest, pinned.timestampMillis());
+        }
+      }
+    }
+    for (String domain : domains) {
+      List<VersionPin> domainPins = context.getActiveVersionPins(domain);
+      if (domainPins != null) {
+        for (VersionPin pin : domainPins) {
+          if (pin != null && pin.getPinnedVersionId() >= 0L) {
+            Snapshot pinned = requirePinnedSnapshot(table, pin.getPinnedVersionId(), domain);
+            earliest = Math.min(earliest, pinned.timestampMillis());
+          }
+        }
+      }
       Set<Long> pinnedIds = context.getPinnedVersionIds(domain);
       if (pinnedIds == null || pinnedIds.isEmpty()) {
         continue;
@@ -656,16 +755,7 @@ public class IcebergTableMaintainer implements TableMaintainer {
         if (pinnedId == null || pinnedId < 0L) {
           continue;
         }
-        Snapshot pinned = findSnapshot(table, pinnedId);
-        if (pinned == null) {
-          throw new IllegalStateException(
-              "Cannot resolve pinned snapshot "
-                  + pinnedId
-                  + " in domain "
-                  + domain
-                  + " for "
-                  + table.name());
-        }
+        Snapshot pinned = requirePinnedSnapshot(table, pinnedId, domain);
         earliest = Math.min(earliest, pinned.timestampMillis());
       }
     }
@@ -678,21 +768,115 @@ public class IcebergTableMaintainer implements TableMaintainer {
     if (direct != null) {
       return direct;
     }
-    for (Snapshot snapshot : table.snapshots()) {
-      if (snapshot.snapshotId() == snapshotId) {
-        return snapshot;
+    Iterable<Snapshot> snapshots = table.snapshots();
+    if (snapshots != null) {
+      for (Snapshot snapshot : snapshots) {
+        if (snapshot != null && snapshot.snapshotId() == snapshotId) {
+          return snapshot;
+        }
       }
     }
     return null;
   }
 
+  /**
+   * Verifies every active {@link VersionPin} in {@link #protectedVersionDomains()} resolves to a
+   * snapshot present in {@link #table} so its content and metadata files are guaranteed to be in
+   * the orphan-clean exclusion set.
+   */
+  protected final boolean hasResolvableActivePinsForOrphanClean() {
+    Set<String> domains = protectedVersionDomains();
+    List<VersionPin> allContextPins = context.getActiveVersionPins();
+    if (allContextPins != null) {
+      for (VersionPin pin : allContextPins) {
+        if (pin != null && domains.contains(pin.getVersionDomain())) {
+          if (pin.getPinnedVersionId() < 0L
+              || findSnapshot(table, pin.getPinnedVersionId()) == null) {
+            LOG.info(
+                "Defer orphan file clean for table {} because active VersionPin {} in domain {} cannot be resolved in current snapshots",
+                table.name(),
+                pin.getPinnedVersionId(),
+                pin.getVersionDomain());
+            return false;
+          }
+        }
+      }
+    }
+    for (String domain : domains) {
+      List<VersionPin> domainPins = context.getActiveVersionPins(domain);
+      if (domainPins != null) {
+        for (VersionPin pin : domainPins) {
+          if (pin != null
+              && (pin.getPinnedVersionId() < 0L
+                  || findSnapshot(table, pin.getPinnedVersionId()) == null)) {
+            LOG.info(
+                "Defer orphan file clean for table {} because active VersionPin {} in domain {} cannot be resolved in current snapshots",
+                table.name(),
+                pin.getPinnedVersionId(),
+                domain);
+            return false;
+          }
+        }
+      }
+      Set<Long> pinnedIds = context.getPinnedVersionIds(domain);
+      if (pinnedIds != null) {
+        for (Long pinnedId : pinnedIds) {
+          if (pinnedId != null && pinnedId >= 0L && findSnapshot(table, pinnedId) == null) {
+            LOG.info(
+                "Defer orphan file clean for table {} because pinned snapshot {} in domain {} cannot be resolved in current snapshots",
+                table.name(),
+                pinnedId,
+                domain);
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
   protected final Collection<VersionPin> resolveActivePins(
       @Nullable Collection<VersionPin> explicitPins) {
-    List<VersionPin> resolved = new ArrayList<>();
+    Set<VersionPin> resolved = new LinkedHashSet<>();
     if (explicitPins != null && !explicitPins.isEmpty()) {
-      resolved.addAll(explicitPins);
+      for (VersionPin pin : explicitPins) {
+        if (pin != null) {
+          resolved.add(pin);
+        }
+      }
     }
-    for (String domain : protectedVersionDomains()) {
+    Set<String> domains = protectedVersionDomains();
+    List<VersionPin> allContextPins = context.getActiveVersionPins();
+    if (allContextPins != null) {
+      for (VersionPin pin : allContextPins) {
+        if (pin != null && domains.contains(pin.getVersionDomain())) {
+          requirePinnedSnapshot(table, pin.getPinnedVersionId(), pin.getVersionDomain());
+          resolved.add(pin);
+        }
+      }
+    }
+    for (String domain : domains) {
+      List<VersionPin> domainPins = context.getActiveVersionPins(domain);
+      if (domainPins != null) {
+        for (VersionPin pin : domainPins) {
+          if (pin != null) {
+            requirePinnedSnapshot(table, pin.getPinnedVersionId(), domain);
+            String targetDomain =
+                domains.contains(pin.getVersionDomain()) ? pin.getVersionDomain() : domain;
+            VersionPin normalized =
+                targetDomain.equals(pin.getVersionDomain())
+                    ? pin
+                    : VersionPin.of(
+                        pin.getProcessId(),
+                        pin.getActionClass(),
+                        targetDomain,
+                        pin.getPinnedVersionId(),
+                        pin.getRetentionOrderMillis(),
+                        pin.getPinnedAt());
+            resolved.add(normalized);
+          }
+        }
+      }
       Set<Long> pinnedIds = context.getPinnedVersionIds(domain);
       if (pinnedIds == null || pinnedIds.isEmpty()) {
         continue;
@@ -701,18 +885,9 @@ public class IcebergTableMaintainer implements TableMaintainer {
         if (id == null || id < 0L) {
           continue;
         }
+        Snapshot pinned = requirePinnedSnapshot(table, id, domain);
         if (VersionPinRetentionGuard.isSnapshotPinned(id, resolved, domain)) {
           continue;
-        }
-        Snapshot pinned = findSnapshot(table, id);
-        if (pinned == null) {
-          throw new IllegalStateException(
-              "Cannot resolve pinned snapshot "
-                  + id
-                  + " in domain "
-                  + domain
-                  + " for "
-                  + table.name());
         }
         resolved.add(
             VersionPin.of(
@@ -724,7 +899,58 @@ public class IcebergTableMaintainer implements TableMaintainer {
                 0L));
       }
     }
-    return resolved;
+    return new ArrayList<>(resolved);
+  }
+
+  private static Snapshot requirePinnedSnapshot(Table table, long snapshotId, String domain) {
+    Snapshot pinned = findSnapshot(table, snapshotId);
+    if (pinned == null) {
+      throw new IllegalStateException(
+          "Cannot resolve pinned snapshot "
+              + snapshotId
+              + " in domain "
+              + domain
+              + " for "
+              + table.name());
+    }
+    return pinned;
+  }
+
+  protected static boolean hasMatchingPins(
+      @Nullable Collection<VersionPin> activePins, Collection<String> domains) {
+    if (activePins == null || activePins.isEmpty() || domains == null || domains.isEmpty()) {
+      return false;
+    }
+    for (VersionPin pin : activePins) {
+      if (pin != null && domains.contains(pin.getVersionDomain())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  protected static int countSnapshots(Table table) {
+    int count = 0;
+    Iterable<Snapshot> snapshots = table.snapshots();
+    if (snapshots != null) {
+      for (Snapshot snapshot : snapshots) {
+        if (snapshot != null) {
+          count++;
+        }
+      }
+    }
+    return count;
+  }
+
+  /** Internal outcome tracking cleaned file count and conservative pin deferral. */
+  protected static final class ExpirationResult {
+    final int cleanedFiles;
+    final boolean deferredByPins;
+
+    ExpirationResult(int cleanedFiles, boolean deferredByPins) {
+      this.cleanedFiles = cleanedFiles;
+      this.deferredByPins = deferredByPins;
+    }
   }
 
   public static Snapshot findLatestSnapshotContainsKey(Table table, String summaryKey) {
@@ -751,11 +977,74 @@ public class IcebergTableMaintainer implements TableMaintainer {
     return snapshot.map(Snapshot::timestampMillis).orElse(Long.MAX_VALUE);
   }
 
+  static Set<String> normalizeExcludePaths(@Nullable Collection<String> rawPaths) {
+    if (rawPaths == null || rawPaths.isEmpty()) {
+      return Collections.emptySet();
+    }
+    Set<String> normalized = new LinkedHashSet<>(rawPaths.size());
+    for (String rawPath : rawPaths) {
+      String normalizedPath = normalizeExcludeOrCandidatePath(rawPath);
+      if (!normalizedPath.isEmpty()) {
+        normalized.add(normalizedPath);
+      }
+    }
+    return normalized.isEmpty() ? Collections.emptySet() : normalized;
+  }
+
+  static String normalizeExcludeOrCandidatePath(@Nullable String rawPath) {
+    if (rawPath == null) {
+      return "";
+    }
+    String trimmed = rawPath.trim();
+    if (trimmed.isEmpty()) {
+      return "";
+    }
+    String pathComponent;
+    try {
+      pathComponent = TableFileUtil.getUriPath(trimmed);
+    } catch (IllegalArgumentException e) {
+      pathComponent = new org.apache.hadoop.fs.Path(trimmed).toUri().getPath();
+    }
+    if (pathComponent == null || pathComponent.isEmpty()) {
+      pathComponent = trimmed;
+    }
+    while (pathComponent.length() > 1 && pathComponent.endsWith("/")) {
+      pathComponent = pathComponent.substring(0, pathComponent.length() - 1);
+    }
+    return pathComponent;
+  }
+
+  static boolean isExcludedLocation(
+      @Nullable String candidateLocation, Set<String> normalizedExcludes) {
+    if (normalizedExcludes == null || normalizedExcludes.isEmpty()) {
+      return false;
+    }
+    String normalizedCandidate = normalizeExcludeOrCandidatePath(candidateLocation);
+    if (normalizedCandidate.isEmpty()) {
+      return false;
+    }
+    if (normalizedExcludes.contains(normalizedCandidate)) {
+      return true;
+    }
+    int slash = normalizedCandidate.lastIndexOf('/');
+    while (slash >= 0) {
+      String ancestor = slash == 0 ? "/" : normalizedCandidate.substring(0, slash);
+      if (normalizedExcludes.contains(ancestor)) {
+        return true;
+      }
+      if (slash == 0) {
+        break;
+      }
+      slash = normalizedCandidate.lastIndexOf('/', slash - 1);
+    }
+    return false;
+  }
+
   private Set<String> deleteInvalidFilesInFs(
       SupportsFileSystemOperations fio,
       String location,
       long lastTime,
-      Set<String> excludes,
+      Set<String> normalizedExcludes,
       Set<PathInfo> directories) {
     if (!fio.exists(location)) {
       return Collections.emptySet();
@@ -763,44 +1052,42 @@ public class IcebergTableMaintainer implements TableMaintainer {
 
     Set<String> filesToDelete = new HashSet<>();
     for (PathInfo p : fio.listDirectory(location)) {
-      String uriPath = TableFileUtil.getUriPath(p.location());
       if (p.isDirectory()) {
         directories.add(p);
         filesToDelete.addAll(
-            deleteInvalidFilesInFs(fio, p.location(), lastTime, excludes, directories));
-      } else {
-        String parentLocation = TableFileUtil.getParent(p.location());
-        String parentUriPath = TableFileUtil.getUriPath(parentLocation);
-        if (!excludes.contains(uriPath)
-            && !excludes.contains(parentUriPath)
-            && p.createdAtMillis() < lastTime) {
-          filesToDelete.add(p.location());
-        }
+            deleteInvalidFilesInFs(fio, p.location(), lastTime, normalizedExcludes, directories));
+      } else if (!isExcludedLocation(p.location(), normalizedExcludes)
+          && p.createdAtMillis() < lastTime) {
+        filesToDelete.add(p.location());
       }
     }
     return filesToDelete;
   }
 
   private void deleteEmptyDirectories(
-      SupportsFileSystemOperations fio, Set<PathInfo> paths, long lastTime, Set<String> excludes) {
+      SupportsFileSystemOperations fio,
+      Set<PathInfo> paths,
+      long lastTime,
+      Set<String> normalizedExcludes) {
     paths.forEach(
         p -> {
           if (fio.exists(p.location())
               && !p.location().endsWith(METADATA_FOLDER_NAME)
               && !p.location().endsWith(DATA_FOLDER_NAME)
               && p.createdAtMillis() < lastTime
-              && fio.isEmptyDirectory(p.location())) {
-            TableFileUtil.deleteEmptyDirectory(fio, p.location(), excludes);
+              && fio.isEmptyDirectory(p.location())
+              && !isExcludedLocation(p.location(), normalizedExcludes)) {
+            TableFileUtil.deleteEmptyDirectory(fio, p.location(), normalizedExcludes);
           }
         });
   }
 
   private Set<String> deleteInvalidFilesByPrefix(
-      SupportsPrefixOperations pio, String prefix, long lastTime, Set<String> excludes) {
+      SupportsPrefixOperations pio, String prefix, long lastTime, Set<String> normalizedExcludes) {
     Set<String> filesToDelete = new HashSet<>();
     for (FileInfo fileInfo : pio.listPrefix(prefix)) {
-      String uriPath = TableFileUtil.getUriPath(fileInfo.location());
-      if (!excludes.contains(uriPath) && fileInfo.createdAtMillis() < lastTime) {
+      if (!isExcludedLocation(fileInfo.location(), normalizedExcludes)
+          && fileInfo.createdAtMillis() < lastTime) {
         filesToDelete.add(fileInfo.location());
       }
     }
@@ -876,52 +1163,103 @@ public class IcebergTableMaintainer implements TableMaintainer {
       long expireTimestamp) {
     TableScan tableScan = table.newScan().filter(dataFilter).includeColumnStats();
 
-    CloseableIterable<FileScanTask> tasks;
     Snapshot snapshot = IcebergTableUtil.getSnapshot(table, false);
     if (snapshot == null) {
       return CloseableIterable.empty();
     }
     long snapshotId = snapshot.snapshotId();
-    if (snapshotId == Constants.INVALID_SNAPSHOT_ID) {
-      tasks = tableScan.planFiles();
-    } else {
-      tasks = tableScan.useSnapshot(snapshotId).planFiles();
+    CloseableIterable<FileScanTask> tasks =
+        snapshotId == Constants.INVALID_SNAPSHOT_ID
+            ? tableScan.planFiles()
+            : tableScan.useSnapshot(snapshotId).planFiles();
+    AtomicBoolean tasksClosed = new AtomicBoolean(false);
+    Closeable closeTasksOnce =
+        () -> {
+          if (tasksClosed.compareAndSet(false, true)) {
+            tasks.close();
+          }
+        };
+
+    try {
+      long deleteFileCnt =
+          Long.parseLong(
+              snapshot.summary().getOrDefault(SnapshotSummary.TOTAL_DELETE_FILES_PROP, "0"));
+      Set<DeleteFile> deleteFiles = Collections.emptySet();
+      if (deleteFileCnt > 0) {
+        deleteFiles = new HashSet<>();
+        try (CloseableIterator<FileScanTask> taskIterator = tasks.iterator()) {
+          while (taskIterator.hasNext()) {
+            FileScanTask task = taskIterator.next();
+            if (task != null && !task.deletes().isEmpty()) {
+              deleteFiles.addAll(task.deletes());
+            }
+          }
+        } catch (IOException e) {
+          throw new RuntimeException(
+              "Failed to close delete scan iterator for table " + table.name(), e);
+        }
+      }
+
+      CloseableIterable<FileScanTask> singleCloseTasks =
+          CloseableIterable.combine(tasks, closeTasksOnce);
+      CloseableIterable<ContentFile<?>> dataFiles =
+          CloseableIterable.transform(singleCloseTasks, task -> (ContentFile<?>) task.file());
+      CloseableIterable<ContentFile<?>> deleteFileIterable =
+          CloseableIterable.transform(
+              CloseableIterable.withNoopClose(deleteFiles), file -> (ContentFile<?>) file);
+      Types.NestedField field = table.schema().findField(expirationConfig.getExpirationField());
+      Comparable<?> expireValue = getExpireValue(expirationConfig, field, expireTimestamp);
+      DateTimeFormatter formatter =
+          DateTimeFormatter.ofPattern(expirationConfig.getDateTimePattern(), Locale.getDefault());
+      String numberDateFormat = expirationConfig.getNumberDateFormat();
+
+      CloseableIterable<ContentFile<?>> concatFiles =
+          CloseableIterable.concat(Arrays.asList(dataFiles, deleteFileIterable));
+      CloseableIterable<ContentFile<?>> combinedFiles =
+          CloseableIterable.combine(
+              concatFiles,
+              () -> {
+                IOException closeFailure = null;
+                try {
+                  concatFiles.close();
+                } catch (IOException e) {
+                  closeFailure = e;
+                }
+                try {
+                  closeTasksOnce.close();
+                } catch (IOException e) {
+                  if (closeFailure == null) {
+                    closeFailure = e;
+                  } else if (e != closeFailure) {
+                    closeFailure.addSuppressed(e);
+                  }
+                }
+                if (closeFailure != null) {
+                  throw closeFailure;
+                }
+              });
+
+      return CloseableIterable.transform(
+          combinedFiles,
+          (ContentFile<?> contentFile) -> {
+            Literal<Long> literal =
+                getExpireTimestampLiteral(
+                    contentFile, field, formatter, numberDateFormat, expireValue);
+            // copyWithoutStats() returns ContentFile<?> but with a captured wildcard type
+            // that needs explicit casting for type inference
+            @SuppressWarnings("rawtypes")
+            ContentFile<?> fileWithoutStats =
+                (ContentFile<?>) ((ContentFile) contentFile.copyWithoutStats());
+            return new FileEntry(fileWithoutStats, literal);
+          });
+    } catch (Throwable failure) {
+      try {
+        closeTasksOnce.close();
+      } catch (IOException closeError) {
+        failure.addSuppressed(closeError);
+      }
+      throw failure;
     }
-    long deleteFileCnt =
-        Long.parseLong(
-            snapshot.summary().getOrDefault(SnapshotSummary.TOTAL_DELETE_FILES_PROP, "0"));
-    CloseableIterable<DataFile> dataFiles =
-        CloseableIterable.transform(tasks, ContentScanTask::file);
-    CloseableIterable<FileScanTask> hasDeleteTask =
-        deleteFileCnt > 0
-            ? CloseableIterable.filter(tasks, t -> !t.deletes().isEmpty())
-            : CloseableIterable.empty();
-
-    Set<DeleteFile> deleteFiles =
-        StreamSupport.stream(hasDeleteTask.spliterator(), true)
-            .flatMap(e -> e.deletes().stream())
-            .collect(Collectors.toSet());
-
-    Types.NestedField field = table.schema().findField(expirationConfig.getExpirationField());
-    Comparable<?> expireValue = getExpireValue(expirationConfig, field, expireTimestamp);
-    return CloseableIterable.transform(
-        CloseableIterable.withNoopClose(Iterables.concat(dataFiles, deleteFiles)),
-        (ContentFile<?> contentFile) -> {
-          Literal<Long> literal =
-              getExpireTimestampLiteral(
-                  contentFile,
-                  field,
-                  DateTimeFormatter.ofPattern(
-                      expirationConfig.getDateTimePattern(), Locale.getDefault()),
-                  expirationConfig.getNumberDateFormat(),
-                  expireValue);
-          // copyWithoutStats() returns ContentFile<?> but with a captured wildcard type
-          // that needs explicit casting for type inference
-          @SuppressWarnings("rawtypes")
-          ContentFile<?> fileWithoutStats =
-              (ContentFile<?>) ((ContentFile) contentFile.copyWithoutStats());
-          return new FileEntry(fileWithoutStats, literal);
-        });
   }
 
   public ExpireFiles expiredFileScan(

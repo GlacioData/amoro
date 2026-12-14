@@ -39,7 +39,6 @@ import org.apache.amoro.server.controlplane.envelope.ControlPhase;
 import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
 import org.apache.amoro.server.optimizing.sorter.QuotaOccupySorter;
 import org.apache.amoro.server.optimizing.sorter.SorterFactory;
-import org.apache.amoro.server.process.ProcessFactoryRouter;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.utils.SerializationUtil;
 import org.junit.jupiter.api.Test;
@@ -65,7 +64,7 @@ class TestPlanningAdmissionAndTieredReadyRing {
               try (OptimizingControlPlaneRuntime ignored =
                   new OptimizingControlPlaneRuntime(
                       config,
-                      new ProcessFactoryRouter(Collections.emptyList()),
+                      Collections.emptyMap(),
                       unused -> true,
                       new TaskTimeoutReaper(1000, 1000))) {
                 // Release the runtime if it erroneously accepts the configuration.
@@ -75,11 +74,11 @@ class TestPlanningAdmissionAndTieredReadyRing {
   }
 
   @Test
-  void skippedProcessFactoriesDoNotResurrectTheirOptimizingPlugins() {
+  void emptyPluginRegistryDoesNotResurrectOptimizingPlugins() {
     try (OptimizingControlPlaneRuntime controlPlane =
         new OptimizingControlPlaneRuntime(
             new org.apache.amoro.config.Configurations(),
-            new org.apache.amoro.server.process.ProcessFactoryRouter(Collections.emptyList()),
+            Collections.emptyMap(),
             ignored -> true,
             new org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper(1000, 1000))) {
       assertFalse(controlPlane.supports(org.apache.amoro.TableFormat.ICEBERG));

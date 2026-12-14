@@ -126,8 +126,8 @@ public class AmsEnvironment {
         getExecuteEnginesConfig(),
         Charset.defaultCharset());
     FileUtils.writeStringToFile(
-        new File(rootPath + "/conf/plugins/process-factories.yaml"),
-        getProcessFactoriesConfig(),
+        new File(rootPath + "/conf/plugins/lifecycle-plugins.yaml"),
+        getLifecyclePluginsConfig(),
         Charset.defaultCharset());
     FileUtils.writeStringToFile(
         new File(rootPath + "/conf/plugins/rest-extensions.yaml"),
@@ -446,14 +446,20 @@ public class AmsEnvironment {
         + "      table-meta-sync.thread-count: 1\n";
   }
 
-  private String getProcessFactoriesConfig() {
-    return "process-factories:\n"
-        + "  - name: paimon-maintain\n"
+  private String getLifecyclePluginsConfig() {
+    return "lifecycle-plugins:\n"
+        + "  - name: iceberg\n"
         + "    enabled: true\n"
         + "    priority: 100\n"
         + "    properties:\n"
-        + "      sync-table-meta.enabled: true\n"
-        + "      sync-table-meta.interval: 1 h\n"
-        + "      sync-table-meta.trigger-parallelism: 1\n";
+        + "      optimizing.enabled: \"true\"\n"
+        + "  - name: paimon\n"
+        + "    enabled: true\n"
+        + "    priority: 100\n"
+        + "    properties:\n"
+        + "      optimizing.enabled: \"true\"\n"
+        + "      sync-table-meta.enabled: \"true\"\n"
+        + "      sync-table-meta.interval: \"1h\"\n"
+        + "      sync-table-meta.trigger-parallelism: \"1\"\n";
   }
 }

@@ -20,10 +20,17 @@ package org.apache.amoro.server.table;
 
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
+import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.formats.paimon.PaimonTableCreationTime;
+import org.apache.amoro.formats.paimon.controlplane.PaimonFormatLifecyclePlugin;
+import org.apache.amoro.table.StateKey;
 import org.junit.Assert;
 import org.junit.Test;
+import org.mockito.Mockito;
 
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
 public class TestDefaultTableRuntimeFactory {
 
@@ -59,5 +66,53 @@ public class TestDefaultTableRuntimeFactory {
         factory.accept(identifier, Collections.emptyMap()).get().requiredStateKeys().stream()
             .anyMatch(
                 key -> key.getKey().equals(DefaultTableRuntime.LEGACY_COMMIT_GUARD_KEY.getKey())));
+  }
+
+  @Test
+  public void testInitializeLifecyclePluginsRegistersRequiredStatesWithoutDuplicates() {
+    StateKey<String> customStateKey =
+        StateKey.stateKey("custom_lifecycle_state").jsonType(String.class).defaultValue("default");
+    FormatLifecyclePlugin paimonPlugin = Mockito.mock(FormatLifecyclePlugin.class);
+    Mockito.when(paimonPlugin.name()).thenReturn("custom-paimon");
+    Mockito.when(paimonPlugin.supportedFormats())
+        .thenReturn(Collections.singleton(TableFormat.PAIMON));
+    Mockito.when(paimonPlugin.requiredStates(TableFormat.PAIMON))
+        .thenReturn(Collections.singletonList(customStateKey));
+
+    DefaultTableRuntimeFactory factory = new DefaultTableRuntimeFactory();
+    factory.initializeLifecyclePlugins(
+        Arrays.asList(new PaimonFormatLifecyclePlugin(), paimonPlugin));
+
+    ServerTableIdentifier identifier =
+        ServerTableIdentifier.of("catalog", "database", "table", TableFormat.PAIMON);
+    List<StateKey<?>> states =
+        factory.accept(identifier, Collections.emptyMap()).get().requiredStateKeys();
+    long creationKeyCount =
+        states.stream()
+            .filter(key -> key.getKey().equals(PaimonTableCreationTime.KEY.getKey()))
+            .count();
+    long customKeyCount =
+        states.stream().filter(key -> key.getKey().equals(customStateKey.getKey())).count();
+    Assert.assertEquals(1L, creationKeyCount);
+    Assert.assertEquals(1L, customKeyCount);
+  }
+
+  @Test
+  public void testInitializeLifecyclePluginsRejectsDuplicateStateKeys() {
+    FormatLifecyclePlugin duplicatePlugin = Mockito.mock(FormatLifecyclePlugin.class);
+    Mockito.when(duplicatePlugin.name()).thenReturn("duplicate-paimon");
+    Mockito.when(duplicatePlugin.supportedFormats())
+        .thenReturn(Collections.singleton(TableFormat.PAIMON));
+    Mockito.when(duplicatePlugin.requiredStates(TableFormat.PAIMON))
+        .thenReturn(Collections.singletonList(PaimonTableCreationTime.KEY));
+
+    DefaultTableRuntimeFactory factory = new DefaultTableRuntimeFactory();
+    factory.initializeLifecyclePlugins(Collections.singletonList(duplicatePlugin));
+
+    ServerTableIdentifier identifier =
+        ServerTableIdentifier.of("catalog", "database", "table", TableFormat.PAIMON);
+    Assert.assertThrows(
+        IllegalStateException.class,
+        () -> factory.accept(identifier, Collections.emptyMap()).get().requiredStateKeys());
   }
 }
