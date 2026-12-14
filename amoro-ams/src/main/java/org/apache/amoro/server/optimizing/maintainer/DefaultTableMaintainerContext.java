@@ -29,14 +29,13 @@ import org.apache.amoro.server.optimizing.OptimizingProcess;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.server.table.TableOrphanFilesCleaningMetrics;
-import org.apache.amoro.shade.guava32.com.google.common.annotations.VisibleForTesting;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 /**
  * Format-agnostic {@link TableMaintainerContext} implementation for AMS adapting {@link
@@ -54,7 +53,6 @@ public class DefaultTableMaintainerContext implements TableMaintainerContext {
     this(tableRuntime, new VersionPinStore());
   }
 
-  @VisibleForTesting
   public DefaultTableMaintainerContext(
       DefaultTableRuntime tableRuntime, VersionPinStore versionPins) {
     this.tableRuntime = tableRuntime;
@@ -99,20 +97,29 @@ public class DefaultTableMaintainerContext implements TableMaintainerContext {
 
   @Override
   public Set<Long> getPinnedVersionIds(String versionDomain) {
-    List<VersionPin> pins = loadAllActivePins();
+    List<VersionPin> pins = getActiveVersionPins(versionDomain);
     if (pins.isEmpty()) {
       return Collections.emptySet();
     }
     Set<Long> ordered = new LinkedHashSet<>();
     for (VersionPin pin : pins) {
-      if (matchesDomain(pin, versionDomain)) {
-        ordered.add(pin.getPinnedVersionId());
-      }
+      ordered.add(pin.getPinnedVersionId());
     }
-    return ordered.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(ordered);
+    return Collections.unmodifiableSet(ordered);
   }
 
-  private List<VersionPin> loadAllActivePins() {
+  @Override
+  public List<VersionPin> getActiveVersionPins() {
+    return loadActivePins(null);
+  }
+
+  @Override
+  public List<VersionPin> getActiveVersionPins(String versionDomain) {
+    String domain = versionDomain == null ? "" : versionDomain.trim();
+    return domain.isEmpty() ? Collections.emptyList() : loadActivePins(domain);
+  }
+
+  private List<VersionPin> loadActivePins(String domain) {
     if (versionPins == null
         || tableRuntime == null
         || tableRuntime.getTableIdentifier() == null
@@ -134,32 +141,24 @@ public class DefaultTableMaintainerContext implements TableMaintainerContext {
     if (pins == null || pins.isEmpty()) {
       return Collections.emptyList();
     }
-    return pins.stream().filter(pin -> pin != null).collect(Collectors.toList());
-  }
-
-  private List<VersionPin> loadDefaultOrBasePins() {
-    List<VersionPin> pins = loadAllActivePins();
-    if (pins.isEmpty()) {
-      return Collections.emptyList();
+    // Keep the immutable pin itself, including its original domain and zero retention floor.
+    List<VersionPin> selected = new ArrayList<>(pins.size());
+    for (VersionPin pin : pins) {
+      if (pin != null && (domain == null || matchesDomain(pin, domain))) {
+        selected.add(pin);
+      }
     }
-    return pins.stream()
-        .filter(pin -> matchesDomain(pin, TableVersionStamp.DEFAULT_DOMAIN))
-        .collect(Collectors.toList());
+    return Collections.unmodifiableList(selected);
   }
 
   private static boolean matchesDomain(VersionPin pin, String requestedDomain) {
-    if (pin == null) {
-      return false;
-    }
     String pinDomain = pin.getVersionDomain();
-    if (requestedDomain == null
-        || requestedDomain.trim().isEmpty()
-        || TableVersionStamp.DEFAULT_DOMAIN.equals(requestedDomain)
+    if (TableVersionStamp.DEFAULT_DOMAIN.equals(requestedDomain)
         || TableVersionStamp.BASE_DOMAIN.equals(requestedDomain)) {
       return TableVersionStamp.DEFAULT_DOMAIN.equals(pinDomain)
           || TableVersionStamp.BASE_DOMAIN.equals(pinDomain);
     }
-    return requestedDomain.trim().equals(pinDomain);
+    return requestedDomain.equals(pinDomain);
   }
 
   /** OptimizingInfo implementation based on DefaultTableRuntime and active {@link VersionPin}s. */
@@ -170,7 +169,7 @@ public class DefaultTableMaintainerContext implements TableMaintainerContext {
       OptimizingStatus status = tableRuntime.getOptimizingStatus();
       return status.isProcessing()
           || status == OptimizingStatus.PLANNING
-          || !loadAllActivePins().isEmpty();
+          || !getActiveVersionPins().isEmpty();
     }
 
     @Override
@@ -190,7 +189,7 @@ public class DefaultTableMaintainerContext implements TableMaintainerContext {
         return target;
       }
 
-      List<VersionPin> pins = loadDefaultOrBasePins();
+      List<VersionPin> pins = getActiveVersionPins(TableVersionStamp.DEFAULT_DOMAIN);
       if (pins.isEmpty()) {
         return Long.MAX_VALUE;
       }

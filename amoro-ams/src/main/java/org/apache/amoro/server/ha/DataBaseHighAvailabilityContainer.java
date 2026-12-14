@@ -21,6 +21,8 @@ package org.apache.amoro.server.ha;
 import org.apache.amoro.client.AmsServerInfo;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.server.AmoroManagementConf;
+import org.apache.amoro.server.DBBucketAssignStore;
+import org.apache.amoro.server.controlplane.sharding.OwnerLivenessProbe;
 import org.apache.amoro.server.persistence.BucketAssignmentMeta;
 import org.apache.amoro.server.persistence.HaLeaseMeta;
 import org.apache.amoro.server.persistence.PersistentBase;
@@ -214,6 +216,15 @@ public class DataBaseHighAvailabilityContainer extends PersistentBase
     return optimizingServiceServerInfo;
   }
 
+  public long getLeaseTtlMillis() {
+    return TimeUnit.SECONDS.toMillis(ttlSeconds);
+  }
+
+  /** The leadership lease is shared. Only the owning node refreshes this heartbeat. */
+  public OwnerLivenessProbe ownerLivenessProbe() {
+    return new DBBucketAssignStore(clusterName, getLeaseTtlMillis(), getNodeKey());
+  }
+
   /** Closes the heartbeat executor safely and removes this node's registration row. */
   @Override
   public synchronized void close() {
@@ -309,7 +320,7 @@ public class DataBaseHighAvailabilityContainer extends PersistentBase
                       nodeId,
                       nodeIp,
                       JacksonUtil.toJSONString(tableServiceServerInfo),
-                      now + TimeUnit.SECONDS.toMillis(ttlSeconds),
+                      now + getLeaseTtlMillis(),
                       now);
               return updated == 1 ? lease.getVersion() + 1 : -1;
             });
@@ -328,12 +339,7 @@ public class DataBaseHighAvailabilityContainer extends PersistentBase
               mapper.lockLease(clusterName, AMS_SERVICE);
               long now = mapper.selectCurrentDbTimeMillis();
               return mapper.renewLease(
-                  clusterName,
-                  AMS_SERVICE,
-                  nodeId,
-                  leaseVersion,
-                  now + TimeUnit.SECONDS.toMillis(ttlSeconds),
-                  now);
+                  clusterName, AMS_SERVICE, nodeId, leaseVersion, now + getLeaseTtlMillis(), now);
             });
     if (affected == 1) {
       leaseVersion++;
@@ -412,7 +418,7 @@ public class DataBaseHighAvailabilityContainer extends PersistentBase
     // stores one row per node; node_heartbeat_ts is updated exclusively by the owning node
     // so the leader's refreshLastUpdateTime calls cannot mask a dead node's staleness.
     try {
-      long cutoff = dbNow() - TimeUnit.SECONDS.toMillis(ttlSeconds);
+      long cutoff = dbNow() - getLeaseTtlMillis();
       List<BucketAssignmentMeta> rows =
           getAs(BucketAssignMapper.class, mapper -> mapper.selectAllByCluster(clusterName));
       for (BucketAssignmentMeta meta : rows) {

@@ -27,13 +27,24 @@ import org.apache.amoro.api.CatalogMeta;
 import org.apache.amoro.client.AmsServerInfo;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.config.TableConfiguration;
+import org.apache.amoro.controlplane.spi.CommitReceipt;
+import org.apache.amoro.exception.RuntimeStateConflictException;
+import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.server.AmoroManagementConf;
 import org.apache.amoro.server.BucketAssignStore;
 import org.apache.amoro.server.catalog.CatalogManager;
 import org.apache.amoro.server.catalog.ExternalCatalog;
 import org.apache.amoro.server.catalog.InternalCatalog;
 import org.apache.amoro.server.catalog.ServerCatalog;
+import org.apache.amoro.server.controlplane.envelope.ControlPhase;
+import org.apache.amoro.server.controlplane.optimizing.ManagedProcessFinalizer;
+import org.apache.amoro.server.controlplane.optimizing.ManagedProcessFinalizer.DropInspection;
+import org.apache.amoro.server.controlplane.persistence.ProcessRecoveryEvidence;
+import org.apache.amoro.server.controlplane.reconcile.LifecycleCheckpoint;
+import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
 import org.apache.amoro.server.controlplane.sharding.EpochShardCoordinator;
+import org.apache.amoro.server.controlplane.sharding.EpochShardCoordinator.LocalExitReceipt;
+import org.apache.amoro.server.controlplane.sharding.OwnerLivenessProbe;
 import org.apache.amoro.server.controlplane.sharding.TableRemovalCause;
 import org.apache.amoro.server.ha.DataBaseHighAvailabilityContainer;
 import org.apache.amoro.server.ha.HighAvailabilityContainer;
@@ -41,16 +52,20 @@ import org.apache.amoro.server.manager.MetricManager;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.persistence.BucketIdCount;
 import org.apache.amoro.server.persistence.BucketShardEpochMeta;
+import org.apache.amoro.server.persistence.NestedSqlSession;
 import org.apache.amoro.server.persistence.PersistenceFailureReporter;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
 import org.apache.amoro.server.persistence.TableRuntimeState;
 import org.apache.amoro.server.persistence.mapper.TableMetaMapper;
+import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
 import org.apache.amoro.server.process.ProcessFactoryRouter;
+import org.apache.amoro.server.process.TableProcessMeta;
 import org.apache.amoro.shade.guava32.com.google.common.annotations.VisibleForTesting;
 import org.apache.amoro.shade.guava32.com.google.common.base.MoreObjects;
 import org.apache.amoro.shade.guava32.com.google.common.base.Objects;
+import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Lists;
 import org.apache.amoro.shade.guava32.com.google.common.collect.Sets;
 import org.apache.amoro.shade.guava32.com.google.common.util.concurrent.ThreadFactoryBuilder;
@@ -58,6 +73,8 @@ import org.apache.amoro.table.TableRuntimeFactory;
 import org.apache.amoro.table.TableSummary;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.util.AbstractMap;
 import java.util.ArrayList;
@@ -71,6 +88,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -80,8 +98,10 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -93,6 +113,16 @@ public class DefaultTableService extends PersistentBase implements TableService 
   private final Map<Long, TableRuntime> tableRuntimeMap = new ConcurrentHashMap<>();
   private final Map<Long, BucketShardEpochMeta> loadedShards = new ConcurrentHashMap<>();
   private final EpochShardCoordinator shardCoordinator = new EpochShardCoordinator();
+  private final long drainTimeoutMillis;
+  private static final String LOCAL_INCARNATION_ID = UUID.randomUUID().toString();
+  private final Map<Long, LocalWorker> localWorkers = new ConcurrentHashMap<>();
+  private final Set<String> drainingBuckets = new HashSet<>();
+  private final Map<Long, Integer> droppingTables = new HashMap<>();
+  private final ThreadLocal<DropGuard> activeDropGuard = new ThreadLocal<>();
+  private final ThreadLocal<Boolean> disappearedExternalTableCleanup = new ThreadLocal<>();
+  private volatile DropCancelHook dropCancelHook;
+  private volatile long remoteDropWaitMillis = 1500L;
+  private volatile boolean closing;
   private volatile Map<String, BucketShardEpochMeta> ownedShards = Collections.emptyMap();
   private final SelfOptimizingTableMetrics selfOptimizingTableMetrics;
 
@@ -172,6 +202,8 @@ public class DefaultTableService extends PersistentBase implements TableService 
     this.isMasterSlaveMode = configuration.getBoolean(AmoroManagementConf.HA_USE_MASTER_SLAVE_MODE);
     this.bucketTableSyncInterval =
         configuration.get(AmoroManagementConf.HA_BUCKET_TABLE_SYNC_INTERVAL).toMillis();
+    this.drainTimeoutMillis =
+        configuration.get(AmoroManagementConf.LIFECYCLE_LOCAL_MAINTENANCE_DRAIN_TIMEOUT).toMillis();
     this.selfOptimizingTableMetrics =
         new SelfOptimizingTableMetrics(
             MetricManager.getInstance().getGlobalRegistry(),
@@ -186,24 +218,75 @@ public class DefaultTableService extends PersistentBase implements TableService 
 
   @Override
   public void onTableDropped(InternalCatalog catalog, ServerTableIdentifier identifier) {
-    Optional.ofNullable(tableRuntimeMap.get(identifier.getId()))
-        .ifPresent(
-            tableRuntime -> {
-              try {
-                if (headHandler != null) {
-                  headHandler.fireTableRemoved(tableRuntime, TableRemovalCause.TABLE_DROPPED);
-                }
-                tableRuntime.dispose();
-                loadedShards.remove(identifier.getId());
-                tableRuntimeMap.remove(
-                    identifier.getId()); // remove only after successful operation
-              } catch (Exception e) {
-                LOG.error(
-                    "Error occurred while removing tableRuntime of table {}",
-                    identifier.getId(),
-                    e);
-              }
-            });
+    if (identifier == null || identifier.getId() == null) {
+      return;
+    }
+    long tableId = identifier.getId();
+    DropGuard boundGuard = activeDropGuard.get();
+    if (NestedSqlSession.hasActiveSession()) {
+      performOnTableDroppedInCurrentSession(identifier, boundGuard);
+      return;
+    }
+    boolean ownGuard = boundGuard == null || boundGuard.getTableId() != tableId;
+    try {
+      DropGuard guard = ownGuard ? prepareTableDrop(tableId) : boundGuard;
+      try {
+        doAsTransaction(() -> performOnTableDroppedInCurrentSession(identifier, guard));
+      } finally {
+        if (ownGuard) {
+          releaseDropGuard(guard);
+        }
+      }
+    } catch (RuntimeStateConflictException deferred) {
+      LOG.warn(
+          "Deferred removal of dropped table {} due to active lifecycle work or shard conflict: {}",
+          tableId,
+          deferred.getMessage());
+    } catch (Exception e) {
+      LOG.error("Error occurred while removing tableRuntime of table {}", tableId, e);
+    }
+  }
+
+  private void performOnTableDroppedInCurrentSession(
+      ServerTableIdentifier identifier, @Nullable DropGuard boundGuard) {
+    long tableId = identifier.getId();
+    TableRuntime tableRuntime = tableRuntimeMap.get(tableId);
+    long expectedEpoch;
+    if (boundGuard != null && boundGuard.getTableId() == tableId) {
+      expectedEpoch = boundGuard.isRuntimePresent() ? boundGuard.getExpectedShardEpoch() : -1L;
+    } else if (tableRuntime instanceof DefaultTableRuntime) {
+      expectedEpoch = ((DefaultTableRuntime) tableRuntime).shardEpoch();
+    } else {
+      try (NestedSqlSession session = beginSession()) {
+        TableRuntimeMeta meta = getMapper(session, TableRuntimeMapper.class).selectRuntime(tableId);
+        expectedEpoch = meta == null ? -1L : meta.getShardEpoch();
+      }
+    }
+    if (tableRuntime != null) {
+      if (tableRuntime instanceof DefaultTableRuntime
+          && ((DefaultTableRuntime) tableRuntime).store() instanceof DefaultTableRuntimeStore) {
+        try (NestedSqlSession session = beginSession()) {
+          ManagedProcessFinalizer.verifySafeToDropInTransaction(session, tableId);
+        }
+        DefaultTableRuntimeStore.withExpectedDropEpoch(expectedEpoch, tableRuntime::dispose);
+      } else {
+        try (NestedSqlSession session = beginSession()) {
+          disposeCustomRuntimeInSession(session, tableRuntime, tableId, expectedEpoch);
+        }
+      }
+      NestedSqlSession.registerAfterCommit(
+          () -> {
+            loadedShards.remove(tableId);
+            tableRuntimeMap.remove(tableId, tableRuntime);
+            if (headHandler != null) {
+              headHandler.fireTableRemoved(tableRuntime, TableRemovalCause.TABLE_DROPPED);
+            }
+          });
+      return;
+    }
+    try (NestedSqlSession session = beginSession()) {
+      ManagedProcessFinalizer.disposeUnloadedTableInTransaction(session, tableId, expectedEpoch);
+    }
   }
 
   @Override
@@ -256,7 +339,9 @@ public class DefaultTableService extends PersistentBase implements TableService 
         () -> {
           // The first scan is scheduled immediately, before initialization is published.
           checkStarted();
-          exploreTableRuntimes();
+          if (!closing) {
+            exploreTableRuntimes();
+          }
         },
         0,
         externalCatalogRefreshingInterval,
@@ -279,6 +364,10 @@ public class DefaultTableService extends PersistentBase implements TableService 
           bucketTableSyncInterval,
           bucketTableSyncInterval,
           TimeUnit.MILLISECONDS);
+      // A follower's normal table sync interval may exceed the entire drain deadline.
+      long pollMillis = Math.max(100L, Math.min(1000L, drainTimeoutMillis / 4));
+      bucketTableSyncScheduler.scheduleWithFixedDelay(
+          this::pollDrainIntent, pollMillis, pollMillis, TimeUnit.MILLISECONDS);
       LOG.info(
           "Master-slave mode: Started bucket table sync scheduler with interval {} ms (first sync delayed by {} ms)",
           bucketTableSyncInterval,
@@ -322,6 +411,7 @@ public class DefaultTableService extends PersistentBase implements TableService 
 
     Map<Long, List<TableRuntimeState>> statesMap =
         getAs(TableRuntimeMapper.class, TableRuntimeMapper::selectAllStates).stream()
+            .filter(DefaultTableService::isRuntimeState)
             .collect(
                 Collectors.toMap(
                     TableRuntimeState::getTableId,
@@ -424,14 +514,25 @@ public class DefaultTableService extends PersistentBase implements TableService 
 
   @Override
   public void dispose() {
-    selfOptimizingTableMetrics.close();
-    tableExplorerScheduler.shutdown();
+    requireOutsideTransaction();
+    closing = true;
     if (bucketTableSyncScheduler != null) {
       bucketTableSyncScheduler.shutdown();
     }
     if (tableExplorerExecutors != null) {
       tableExplorerExecutors.shutdown();
     }
+    try {
+      drainLocalMaintenance(Collections.emptySet(), true);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      LOG.warn("Interrupted during local maintenance shutdown", interrupted);
+    } catch (Exception failure) {
+      LOG.warn("Could not confirm local maintenance shutdown", failure);
+    } finally {
+      tableExplorerScheduler.shutdown();
+    }
+    selfOptimizingTableMetrics.close();
     if (headHandler != null) {
       headHandler.dispose();
     }
@@ -440,6 +541,788 @@ public class DefaultTableService extends PersistentBase implements TableService 
 
   private String nodeKey(AmsServerInfo node) {
     return node.getHost() + ":" + node.getThriftBindPort();
+  }
+
+  public OwnerLivenessProbe ownerLivenessProbe() {
+    return OwnerLivenessProbe.create(haContainer, bucketAssignStore);
+  }
+
+  public String localOwnerIncarnationId() {
+    return LOCAL_INCARNATION_ID;
+  }
+
+  public String localOwnerNodeKey() {
+    AmsServerInfo node = haContainer == null ? null : haContainer.getOptimizingServiceServerInfo();
+    return node == null
+        ? serverConfiguration.getString(AmoroManagementConf.SERVER_EXPOSE_HOST)
+            + ":"
+            + serverConfiguration.getInteger(
+                AmoroManagementConf.OPTIMIZING_SERVICE_THRIFT_BIND_PORT)
+        : nodeKey(node);
+  }
+
+  @FunctionalInterface
+  public interface LocalMaintenanceDrainHook {
+    /**
+     * Request cooperative interruption without waiting. Queued runnables must still run finally.
+     */
+    void stopAdmission();
+  }
+
+  /**
+   * Cooperative cancel callback for non-local maintenance processes during table drop preparation.
+   */
+  @FunctionalInterface
+  public interface DropCancelHook {
+    /**
+     * Issue non-blocking cancellation requests for non-terminal processes blocking a table drop.
+     */
+    void requestCancel(long tableId, List<TableProcessMeta> nonTerminalProcesses);
+  }
+
+  /** Epoch-bound drop verification token issued by {@link #prepareTableDrop(long)}. */
+  public static final class DropGuard {
+    private final long tableId;
+    private final long expectedShardEpoch;
+    private final boolean runtimePresent;
+    private final long preparedAtMillis;
+    private final boolean remoteQuiescentOnly;
+    private final AtomicBoolean released;
+
+    public DropGuard(
+        long tableId, long expectedShardEpoch, boolean runtimePresent, long preparedAtMillis) {
+      this(tableId, expectedShardEpoch, runtimePresent, preparedAtMillis, false, false);
+    }
+
+    private DropGuard(
+        long tableId,
+        long expectedShardEpoch,
+        boolean runtimePresent,
+        long preparedAtMillis,
+        boolean remoteQuiescentOnly,
+        boolean trackedHold) {
+      Preconditions.checkArgument(tableId > 0L, "tableId must be positive: %s", tableId);
+      Preconditions.checkArgument(
+          runtimePresent ? expectedShardEpoch >= 0L : expectedShardEpoch == -1L,
+          "Invalid shard epoch %s for runtimePresent=%s",
+          Long.valueOf(expectedShardEpoch),
+          Boolean.valueOf(runtimePresent));
+      this.tableId = tableId;
+      this.expectedShardEpoch = expectedShardEpoch;
+      this.runtimePresent = runtimePresent;
+      this.preparedAtMillis = preparedAtMillis;
+      this.remoteQuiescentOnly = remoteQuiescentOnly;
+      this.released = new AtomicBoolean(!trackedHold);
+    }
+
+    public long getTableId() {
+      return tableId;
+    }
+
+    public long getExpectedShardEpoch() {
+      return expectedShardEpoch;
+    }
+
+    public boolean isRuntimePresent() {
+      return runtimePresent;
+    }
+
+    public long getPreparedAtMillis() {
+      return preparedAtMillis;
+    }
+
+    public boolean isRemoteQuiescentOnly() {
+      return remoteQuiescentOnly;
+    }
+
+    private boolean markReleased() {
+      return released.compareAndSet(false, true);
+    }
+
+    @Override
+    public boolean equals(Object other) {
+      if (this == other) {
+        return true;
+      }
+      if (!(other instanceof DropGuard)) {
+        return false;
+      }
+      DropGuard dropGuard = (DropGuard) other;
+      return tableId == dropGuard.tableId
+          && expectedShardEpoch == dropGuard.expectedShardEpoch
+          && runtimePresent == dropGuard.runtimePresent
+          && preparedAtMillis == dropGuard.preparedAtMillis;
+    }
+
+    @Override
+    public int hashCode() {
+      return java.util.Objects.hash(tableId, expectedShardEpoch, runtimePresent, preparedAtMillis);
+    }
+
+    @Override
+    public String toString() {
+      return MoreObjects.toStringHelper(this)
+          .add("tableId", tableId)
+          .add("expectedShardEpoch", expectedShardEpoch)
+          .add("runtimePresent", runtimePresent)
+          .add("preparedAtMillis", preparedAtMillis)
+          .add("remoteQuiescentOnly", remoteQuiescentOnly)
+          .toString();
+    }
+  }
+
+  public void setDropCancelHook(@Nullable DropCancelHook dropCancelHook) {
+    this.dropCancelHook = dropCancelHook;
+  }
+
+  @VisibleForTesting
+  public void setRemoteDropWaitMillis(long remoteDropWaitMillis) {
+    Preconditions.checkArgument(remoteDropWaitMillis >= 0L, "remoteDropWaitMillis must be >= 0");
+    this.remoteDropWaitMillis = remoteDropWaitMillis;
+  }
+
+  public boolean isTableDropping(long tableId) {
+    synchronized (localWorkers) {
+      return isTableDroppingLocked(tableId);
+    }
+  }
+
+  private boolean isTableDroppingLocked(long tableId) {
+    return droppingTables.getOrDefault(tableId, 0) > 0;
+  }
+
+  private void acquireDropHoldLocked(long tableId) {
+    droppingTables.merge(tableId, 1, Integer::sum);
+  }
+
+  private void releaseDropHold(long tableId) {
+    synchronized (localWorkers) {
+      Integer count = droppingTables.get(tableId);
+      if (count != null) {
+        if (count <= 1) {
+          droppingTables.remove(tableId);
+        } else {
+          droppingTables.put(tableId, count - 1);
+        }
+      }
+    }
+  }
+
+  public void releaseDropGuard(@Nullable DropGuard guard) {
+    if (guard != null && guard.markReleased()) {
+      releaseDropHold(guard.getTableId());
+    }
+  }
+
+  public void clearDroppingTable(long tableId) {
+    releaseDropHold(tableId);
+  }
+
+  public void withDropGuard(@Nullable DropGuard guard, Runnable action) {
+    java.util.Objects.requireNonNull(action, "action must not be null");
+    DropGuard previous = activeDropGuard.get();
+    if (guard == null) {
+      activeDropGuard.remove();
+    } else {
+      activeDropGuard.set(guard);
+    }
+    try {
+      action.run();
+    } finally {
+      if (previous == null) {
+        activeDropGuard.remove();
+      } else {
+        activeDropGuard.set(previous);
+      }
+    }
+  }
+
+  /** Idempotently prepares a table for two-phase safe drop outside any DB transaction. */
+  public DropGuard prepareTableDrop(ServerTableIdentifier tableIdentifier) {
+    Preconditions.checkNotNull(tableIdentifier, "tableIdentifier must not be null");
+    Preconditions.checkNotNull(tableIdentifier.getId(), "tableIdentifier id must not be null");
+    return prepareTableDrop(tableIdentifier.getId());
+  }
+
+  /**
+   * Idempotently prepares {@code tableId} for safe two-phase table drop strictly outside any SQL
+   * transaction: blocks new local admission, verifies shard ownership, persists cancel intent,
+   * drains in-JVM workers and polls asynchronous cancellations outside transactions, and fails
+   * closed if active or unknown lifecycle work remains.
+   */
+  public DropGuard prepareTableDrop(long tableId) {
+    return prepareTableDrop(tableId, Boolean.TRUE.equals(disappearedExternalTableCleanup.get()));
+  }
+
+  private DropGuard prepareTableDrop(long tableId, boolean allowQuiescentLeaderRemoteDrop) {
+    Preconditions.checkArgument(tableId > 0L, "tableId must be positive: %s", tableId);
+    Preconditions.checkState(
+        !NestedSqlSession.hasActiveSession(),
+        "prepareTableDrop must execute outside SQL transactions");
+    LocalWorker worker;
+    synchronized (localWorkers) {
+      acquireDropHoldLocked(tableId);
+      worker = localWorkers.get(tableId);
+    }
+    boolean keepDroppingMarker = false;
+    try {
+      TableRuntimeMeta runtimeMeta =
+          getAs(TableRuntimeMapper.class, mapper -> mapper.selectRuntime(tableId));
+      boolean remoteQuiescentOnly =
+          ensureDropShardOwnership(tableId, runtimeMeta, allowQuiescentLeaderRemoteDrop);
+      boolean runtimePresent = runtimeMeta != null;
+      long expectedShardEpoch = runtimePresent ? runtimeMeta.getShardEpoch() : -1L;
+
+      if (!remoteQuiescentOnly) {
+        DropInspection initial = inspectDropStateOutsideTx(tableId);
+        if (worker != null || initial.isBlocked()) {
+          boolean waitForAsyncCancel =
+              persistDropCancelIntent(tableId, expectedShardEpoch, runtimePresent);
+          if (worker != null) {
+            worker.requestDrain();
+          }
+          DropCancelHook hook = this.dropCancelHook;
+          if (hook != null && !initial.getBlockingProcesses().isEmpty()) {
+            try {
+              hook.requestCancel(tableId, initial.getBlockingProcesses());
+            } catch (RuntimeException failure) {
+              LOG.warn("Drop cancel hook failed for table {}", tableId, failure);
+            }
+          }
+          drainBeforeDrop(tableId, worker, hook != null || waitForAsyncCancel);
+        }
+      }
+
+      synchronized (localWorkers) {
+        if (localWorkers.get(tableId) != null) {
+          throw new RuntimeStateConflictException(tableId, EpochShardCoordinator.LOCAL_WORKER_KEY);
+        }
+      }
+      DropInspection recheck = inspectDropStateOutsideTx(tableId);
+      if (remoteQuiescentOnly) {
+        if (!ManagedProcessFinalizer.isStrictlyQuiescent(recheck)) {
+          throw new RuntimeStateConflictException(
+              tableId,
+              recheck.getBlockingStateKey() != null
+                  ? recheck.getBlockingStateKey()
+                  : TableTransitions.STATE_KEY);
+        }
+      } else if (recheck.isBlocked()) {
+        throw new RuntimeStateConflictException(tableId, recheck.getBlockingStateKey());
+      }
+      TableRuntimeMeta latestMeta =
+          getAs(TableRuntimeMapper.class, mapper -> mapper.selectRuntime(tableId));
+      if (runtimePresent != (latestMeta != null)
+          || (runtimePresent && latestMeta.getShardEpoch() != expectedShardEpoch)) {
+        throw new RuntimeStateConflictException(tableId, "table_runtime");
+      }
+      DropGuard guard =
+          new DropGuard(
+              tableId,
+              expectedShardEpoch,
+              runtimePresent,
+              System.currentTimeMillis(),
+              remoteQuiescentOnly,
+              true);
+      keepDroppingMarker = true;
+      return guard;
+    } finally {
+      if (!keepDroppingMarker) {
+        releaseDropHold(tableId);
+      }
+    }
+  }
+
+  /**
+   * Re-verifies inside the locked drop transaction that no local worker, shard migration, blocking
+   * non-terminal process, active lane, version pin, busy checkpoint, or bound/in-flight commit
+   * receipt appeared after {@link #prepareTableDrop(long)}.
+   */
+  public void verifyDropGuardInTransaction(NestedSqlSession session, DropGuard guard) {
+    Preconditions.checkNotNull(session, "session must not be null");
+    Preconditions.checkNotNull(guard, "guard must not be null");
+    long tableId = guard.getTableId();
+    synchronized (localWorkers) {
+      if (localWorkers.get(tableId) != null) {
+        throw new RuntimeStateConflictException(tableId, EpochShardCoordinator.LOCAL_WORKER_KEY);
+      }
+    }
+    TableRuntimeMapper runtimeMapper = getMapper(session, TableRuntimeMapper.class);
+    if (guard.isRuntimePresent()) {
+      runtimeMapper.lockRuntimeRow(tableId);
+      Long actualEpoch = runtimeMapper.selectShardEpoch(tableId);
+      if (actualEpoch == null || actualEpoch.longValue() != guard.getExpectedShardEpoch()) {
+        throw new RuntimeStateConflictException(tableId, "table_runtime");
+      }
+    } else if (runtimeMapper.selectShardEpoch(tableId) != null) {
+      throw new RuntimeStateConflictException(tableId, "table_runtime");
+    }
+    if (guard.isRemoteQuiescentOnly()) {
+      ManagedProcessFinalizer.verifyStrictlyQuiescentInTransaction(session, tableId);
+    } else {
+      ManagedProcessFinalizer.verifySafeToDropInTransaction(session, tableId);
+    }
+  }
+
+  private boolean ensureDropShardOwnership(
+      long tableId,
+      @Nullable TableRuntimeMeta runtimeMeta,
+      boolean allowQuiescentLeaderRemoteDrop) {
+    if (!isMasterSlaveMode
+        || haContainer == null
+        || bucketAssignStore == null
+        || runtimeMeta == null) {
+      return false;
+    }
+    String bucketId = runtimeMeta.getBucketId();
+    if (bucketId == null || bucketId.trim().isEmpty()) {
+      if (!haContainer.hasLeadership()) {
+        throw new RuntimeStateConflictException(tableId, "bucket_shard_epoch");
+      }
+      return false;
+    }
+    String clusterName = serverConfiguration.getString(AmoroManagementConf.HA_CLUSTER_NAME);
+    String localNode = localOwnerNodeKey();
+    BucketShardEpochMeta dbAssignment = null;
+    for (BucketShardEpochMeta entry : shardCoordinator.getAssignments(clusterName)) {
+      if (bucketId.equals(entry.getBucketId())) {
+        dbAssignment = entry;
+        break;
+      }
+    }
+    if (dbAssignment != null) {
+      boolean ownedLocally =
+          dbAssignment.getOwnerNodeKey() == null
+              ? haContainer.hasLeadership()
+              : localNode.equals(dbAssignment.getOwnerNodeKey());
+      if (ownedLocally) {
+        if (dbAssignment.getShardEpoch() != runtimeMeta.getShardEpoch()) {
+          throw new RuntimeStateConflictException(tableId, "bucket_shard_epoch");
+        }
+        return false;
+      }
+      if (allowQuiescentLeaderRemoteDrop && canLeaderDisposeQuiescentRemoteTable(tableId)) {
+        return true;
+      }
+      throw new RuntimeStateConflictException(tableId, "bucket_shard_epoch");
+    }
+    BucketShardEpochMeta loaded = loadedShards.get(tableId);
+    if (loaded != null && (!matchesOwnedShard(loaded) || drainingBuckets.contains(bucketId))) {
+      throw new RuntimeStateConflictException(tableId, "bucket_shard_epoch");
+    }
+    if (!ownedShards.isEmpty() && !ownedShards.containsKey(bucketId)) {
+      if (allowQuiescentLeaderRemoteDrop && canLeaderDisposeQuiescentRemoteTable(tableId)) {
+        return true;
+      }
+      throw new RuntimeStateConflictException(tableId, "bucket_shard_epoch");
+    }
+    return false;
+  }
+
+  private boolean canLeaderDisposeQuiescentRemoteTable(long tableId) {
+    if (!isMasterSlaveMode
+        || haContainer == null
+        || !haContainer.hasLeadership()
+        || tableRuntimeMap.get(tableId) != null
+        || loadedShards.get(tableId) != null) {
+      return false;
+    }
+    synchronized (localWorkers) {
+      if (localWorkers.get(tableId) != null) {
+        return false;
+      }
+    }
+    return ManagedProcessFinalizer.isStrictlyQuiescent(inspectDropStateOutsideTx(tableId));
+  }
+
+  private void withDisappearedExternalTableDrop(Runnable action) {
+    Boolean previous = disappearedExternalTableCleanup.get();
+    disappearedExternalTableCleanup.set(Boolean.TRUE);
+    try {
+      action.run();
+    } finally {
+      if (previous == null) {
+        disappearedExternalTableCleanup.remove();
+      } else {
+        disappearedExternalTableCleanup.set(previous);
+      }
+    }
+  }
+
+  private DropInspection inspectDropStateOutsideTx(long tableId) {
+    try (NestedSqlSession session = beginSession()) {
+      return ManagedProcessFinalizer.inspectDropBlockers(session, tableId);
+    }
+  }
+
+  private boolean persistDropCancelIntent(
+      long tableId, long expectedShardEpoch, boolean runtimePresent) {
+    boolean[] waitForAsync = new boolean[] {false};
+    doAsTransaction(
+        () -> {
+          try (NestedSqlSession session = beginSession()) {
+            TableRuntimeMapper runtimeMapper = getMapper(session, TableRuntimeMapper.class);
+            if (runtimePresent) {
+              runtimeMapper.lockRuntimeRow(tableId);
+              Long actualEpoch = runtimeMapper.selectShardEpoch(tableId);
+              if (actualEpoch == null || actualEpoch.longValue() != expectedShardEpoch) {
+                throw new RuntimeStateConflictException(tableId, "table_runtime");
+              }
+            } else if (runtimeMapper.selectRuntime(tableId) != null) {
+              throw new RuntimeStateConflictException(tableId, "table_runtime");
+            }
+            DropInspection inspection =
+                ManagedProcessFinalizer.inspectDropBlockers(session, tableId);
+            LifecycleCheckpoint checkpoint = inspection.getCheckpoint();
+            if (checkpoint != null
+                && !checkpoint.isCancelRequested()
+                && (checkpoint.getPhase().isBusy() || checkpoint.getProcessId() > 0L)) {
+              TableRuntimeState rawState =
+                  runtimeMapper.getCurrentState(tableId, TableTransitions.STATE_KEY);
+              if (rawState != null) {
+                int updated =
+                    runtimeMapper.setStateValueIfVersion(
+                        tableId,
+                        TableTransitions.STATE_KEY,
+                        rawState.getStateVersion(),
+                        checkpoint.withCancelRequested(true).encode());
+                if (updated == 1) {
+                  waitForAsync[0] = true;
+                }
+              }
+            }
+            if (checkpoint != null
+                && (checkpoint.isCancelRequested()
+                    || checkpoint.getPhase().isCommitPhase()
+                    || checkpoint.getPhase() == ControlPhase.DRAINING)) {
+              waitForAsync[0] = true;
+            }
+            CommitReceipt receipt = inspection.getReceipt();
+            if (receipt != null
+                && (receipt.isInFlight() || receipt.getState() == CommitReceipt.State.COMMITTED)) {
+              waitForAsync[0] = true;
+            }
+            TableProcessMapper processMapper = getMapper(session, TableProcessMapper.class);
+            for (TableProcessMeta process : inspection.getBlockingProcesses()) {
+              ProcessStatus status = process.getStatus();
+              if (status == ProcessStatus.CANCELING) {
+                waitForAsync[0] = true;
+                continue;
+              }
+              if (status != ProcessStatus.PENDING
+                  && status != ProcessStatus.SUBMITTED
+                  && status != ProcessStatus.RUNNING) {
+                continue;
+              }
+              if (status == ProcessStatus.PENDING
+                  && checkpoint != null
+                  && !checkpoint.isLegacyRecoveryBarrierActive()
+                  && checkpoint.getProcessId() == process.getProcessId()
+                  && (ProcessRecoveryEvidence.PREPARED.equals(checkpoint.getRemoteSubmitState())
+                      || ProcessRecoveryEvidence.DISPATCHING.equals(
+                          checkpoint.getRemoteSubmitState()))
+                  && process.normalizedExternalProcessIdentifier() == null) {
+                continue;
+              }
+              String failMessage =
+                  process.getFailMessage() == null || process.getFailMessage().trim().isEmpty()
+                      ? "Table drop requested"
+                      : process.getFailMessage();
+              int updated =
+                  processMapper.updateProcessIfVersion(
+                      tableId,
+                      process.getProcessId(),
+                      process.getExternalProcessIdentifier(),
+                      ProcessStatus.CANCELING,
+                      "canceling",
+                      process.getRetryNumber(),
+                      0L,
+                      failMessage,
+                      process.getProcessParameters(),
+                      process.getSummary(),
+                      process.getStateVersion());
+              if (updated == 1) {
+                waitForAsync[0] = true;
+              }
+            }
+          }
+        });
+    return waitForAsync[0];
+  }
+
+  private void drainBeforeDrop(
+      long tableId, @Nullable LocalWorker worker, boolean waitForAsyncCancel) {
+    long now = System.nanoTime();
+    long localDeadline = now + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, drainTimeoutMillis));
+    if (worker != null) {
+      try {
+        worker.exit.get(Math.max(0L, localDeadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+      } catch (TimeoutException timeout) {
+        LOG.warn(
+            "Timed out waiting {} ms for local maintenance exit before dropping table {}",
+            drainTimeoutMillis,
+            tableId);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw new RuntimeStateConflictException(tableId, EpochShardCoordinator.LOCAL_WORKER_KEY);
+      } catch (Exception failure) {
+        LOG.warn("Failed waiting for local maintenance exit on table {}", tableId, failure);
+      }
+    }
+    if (!waitForAsyncCancel) {
+      return;
+    }
+    long remoteWindowMs =
+        Math.min(Math.max(0L, drainTimeoutMillis), Math.max(0L, remoteDropWaitMillis));
+    long remoteDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(remoteWindowMs);
+    int pollCount = 0;
+    while (System.nanoTime() < remoteDeadline && inspectDropStateOutsideTx(tableId).isBlocked()) {
+      if (pollCount % 2 == 0) {
+        TableRuntime runtime = tableRuntimeMap.get(tableId);
+        if (runtime instanceof DefaultTableRuntime && headHandler != null) {
+          headHandler.fireStatusChanged(
+              runtime, ((DefaultTableRuntime) runtime).getOptimizingStatus());
+        }
+      }
+      pollCount++;
+      long remainingMs = TimeUnit.NANOSECONDS.toMillis(remoteDeadline - System.nanoTime());
+      if (remainingMs <= 0L) {
+        break;
+      }
+      try {
+        Thread.sleep(Math.min(15L, remainingMs));
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw new RuntimeStateConflictException(tableId, "table_process");
+      }
+    }
+  }
+
+  /** Register in the admission transaction after the local checkpoint and before dispatch. */
+  public LocalWorker registerLocalWorker(
+      NestedSqlSession session,
+      long tableId,
+      long processId,
+      long epoch,
+      LocalMaintenanceDrainHook hook) {
+    LocalExitReceipt binding = shardCoordinator.bindLocalWorker(session, tableId, processId, epoch);
+    if (!binding.ownerNodeKey.equals(localOwnerNodeKey())
+        || !binding.ownerIncarnationId.equals(LOCAL_INCARNATION_ID)) {
+      throw new RuntimeStateConflictException(tableId, EpochShardCoordinator.LOCAL_WORKER_KEY);
+    }
+    synchronized (localWorkers) {
+      BucketShardEpochMeta shard = loadedShards.get(tableId);
+      if (closing
+          || isTableDroppingLocked(tableId)
+          || (isMasterSlaveMode
+              && bucketAssignStore != null
+              && (shard == null
+                  || shard.getShardEpoch() != epoch
+                  || drainingBuckets.contains(shard.getBucketId())
+                  || !matchesOwnedShard(shard)))) {
+        throw new RuntimeStateConflictException(tableId, EpochShardCoordinator.LOCAL_WORKER_KEY);
+      }
+      LocalWorker worker = new LocalWorker(binding, shard, hook);
+      if (localWorkers.putIfAbsent(tableId, worker) != null) {
+        throw new RuntimeStateConflictException(tableId, EpochShardCoordinator.LOCAL_WORKER_KEY);
+      }
+      session.afterRollback(worker::retire);
+      return worker;
+    }
+  }
+
+  /** A submission is tracked until finally, independently of cancellation and runtime detach. */
+  public final class LocalWorker {
+    private final LocalExitReceipt binding;
+    private final BucketShardEpochMeta shard;
+    private final LocalMaintenanceDrainHook hook;
+    private final AtomicBoolean draining = new AtomicBoolean();
+    private final AtomicBoolean finished = new AtomicBoolean();
+    private final CompletableFuture<Void> exit = new CompletableFuture<>();
+
+    private LocalWorker(
+        LocalExitReceipt binding, BucketShardEpochMeta shard, LocalMaintenanceDrainHook hook) {
+      this.binding = binding;
+      this.shard = shard;
+      this.hook = java.util.Objects.requireNonNull(hook, "hook");
+    }
+
+    /** Call from the dequeued worker immediately before starting storage I/O. */
+    public boolean canStart() {
+      requireOutsideTransaction();
+      if (shard != null) {
+        try {
+          if (!bucketAssignStore
+                  .getAssignments(haContainer.getOptimizingServiceServerInfo())
+                  .contains(shard.getBucketId())
+              || !shardCoordinator.verifyNodeOwnsBucket(
+                  shard.getClusterName(),
+                  shard.getBucketId(),
+                  binding.ownerNodeKey,
+                  binding.oldEpoch)) {
+            return false;
+          }
+        } catch (Exception unavailable) {
+          LOG.warn("Cannot verify admission for table {}", binding.tableId, unavailable);
+          return false;
+        }
+      }
+      synchronized (localWorkers) {
+        return !closing
+            && !isTableDroppingLocked(binding.tableId)
+            && !draining.get()
+            && !finished.get()
+            && (shard == null
+                || (matchesOwnedShard(shard) && !drainingBuckets.contains(shard.getBucketId())))
+            && localWorkers.get(binding.tableId) == this;
+      }
+    }
+
+    private void requestDrain() {
+      if (!finished.get() && draining.compareAndSet(false, true)) {
+        try {
+          hook.stopAdmission();
+        } catch (RuntimeException failure) {
+          LOG.warn("Failed to interrupt local worker for table {}", binding.tableId, failure);
+        }
+      }
+    }
+
+    /** Invoke only from the worker's outermost finally, even after timeout or loss of ownership. */
+    public void exited() {
+      requireOutsideTransaction();
+      if (finished.compareAndSet(false, true)) {
+        // Cooperative cancellation must not interrupt the final JDBC acknowledgement.
+        boolean interrupted = Thread.interrupted();
+        try {
+          deliver(binding.exitedAt(System.currentTimeMillis()), 1);
+        } finally {
+          if (interrupted) {
+            Thread.currentThread().interrupt();
+          }
+        }
+      }
+    }
+
+    private void deliver(LocalExitReceipt receipt, int delaySeconds) {
+      try {
+        shardCoordinator.recordLocalExit(receipt);
+        retire();
+      } catch (RuntimeException failure) {
+        // One retry at a time per tracked worker. Never change the original exit timestamp.
+        LOG.warn("Cannot persist worker exit for table {}", binding.tableId, failure);
+        try {
+          tableExplorerScheduler.schedule(
+              () -> deliver(receipt, Math.min(30, delaySeconds * 2)),
+              delaySeconds,
+              TimeUnit.SECONDS);
+        } catch (RejectedExecutionException shutdown) {
+          LOG.warn(
+              "Worker exit could not be confirmed before shutdown for table {}", binding.tableId);
+        }
+      }
+    }
+
+    private void retire() {
+      localWorkers.remove(binding.tableId, this);
+      exit.complete(null);
+    }
+  }
+
+  /** Recover a late worker exit from the shared database, including on a different AMS node. */
+  public boolean consumeLocalExit(
+      long tableId,
+      long processId,
+      long newEpoch,
+      BiConsumer<NestedSqlSession, LifecycleCheckpoint> converge) {
+    requireOutsideTransaction();
+    BucketShardEpochMeta shard = loadedShards.get(tableId);
+    if (closing
+        || shard == null
+        || shard.getShardEpoch() != newEpoch
+        || !matchesOwnedShard(shard)
+        || !shardCoordinator.verifyNodeOwnsBucket(
+            shard.getClusterName(), shard.getBucketId(), localOwnerNodeKey(), newEpoch)) {
+      return false;
+    }
+    return shardCoordinator.consumeLocalExit(tableId, processId, newEpoch, converge);
+  }
+
+  private static void requireOutsideTransaction() {
+    if (NestedSqlSession.hasActiveSession()) {
+      throw new IllegalStateException("Local maintenance drain cannot run in a SQL transaction");
+    }
+  }
+
+  private void pollDrainIntent() {
+    if (closing || localWorkers.isEmpty()) {
+      return;
+    }
+    try {
+      Set<String> revoked = new HashSet<>(ownedShards.keySet());
+      revoked.removeAll(
+          bucketAssignStore.getAssignments(haContainer.getOptimizingServiceServerInfo()));
+      if (!revoked.isEmpty()) {
+        requestDrains(revoked, false);
+      }
+    } catch (Exception unavailable) {
+      LOG.warn("Cannot read local maintenance drain requests", unavailable);
+    }
+  }
+
+  private List<LocalWorker> requestDrains(Set<String> buckets, boolean shutdown) {
+    requireOutsideTransaction();
+    List<LocalWorker> workers = new ArrayList<>();
+    synchronized (localWorkers) {
+      drainingBuckets.addAll(buckets);
+      for (LocalWorker worker : localWorkers.values()) {
+        if (shutdown || (worker.shard != null && buckets.contains(worker.shard.getBucketId()))) {
+          workers.add(worker);
+        }
+      }
+    }
+    workers.forEach(LocalWorker::requestDrain);
+    return workers;
+  }
+
+  /** All outgoing buckets share one deadline. No session survives a wait or a polling interval. */
+  private void drainLocalMaintenance(Set<String> buckets, boolean shutdown) throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(drainTimeoutMillis);
+    List<LocalWorker> workers = requestDrains(buckets, shutdown);
+    try {
+      for (LocalWorker worker : workers) {
+        worker.exit.get(Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+      }
+      // The assignment store is the cross-process drain intent. Remote owners acknowledge it by
+      // retiring their pending slots in the same transaction as their graceful-release flag.
+      while (!shutdown
+          && haContainer.hasLeadership()
+          && shardCoordinator.hasPendingWorkers(buckets)) {
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) {
+          throw new TimeoutException();
+        }
+        TimeUnit.NANOSECONDS.sleep(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(200)));
+      }
+    } catch (TimeoutException timeout) {
+      LOG.warn(
+          "Local maintenance drain timed out after {} ms. Unverified slots remain held",
+          drainTimeoutMillis);
+    }
+  }
+
+  private Map<String, Set<String>> requestedOwners() throws Exception {
+    Map<String, Set<String>> requested = new HashMap<>();
+    bucketAssignStore
+        .getAllAssignments()
+        .forEach(
+            (server, buckets) ->
+                buckets.forEach(
+                    bucket ->
+                        requested
+                            .computeIfAbsent(bucket, k -> new HashSet<>())
+                            .add(nodeKey(server))));
+    return requested;
   }
 
   private void refreshOwnedShards() throws Exception {
@@ -451,16 +1334,23 @@ public class DefaultTableService extends PersistentBase implements TableService 
     String localNodeKey = nodeKey(node);
     List<BucketShardEpochMeta> current = shardCoordinator.getAssignments(clusterName);
     if (haContainer.hasLeadership()) {
-      Map<String, Set<String>> requested = new HashMap<>();
-      bucketAssignStore
-          .getAllAssignments()
-          .forEach(
-              (server, buckets) ->
-                  buckets.forEach(
-                      bucket ->
-                          requested
-                              .computeIfAbsent(bucket, k -> new HashSet<>())
-                              .add(nodeKey(server))));
+      Map<String, Set<String>> requested = requestedOwners();
+      Set<String> outgoing = new HashSet<>();
+      for (BucketShardEpochMeta shard : current) {
+        Set<String> targets = requested.getOrDefault(shard.getBucketId(), Collections.emptySet());
+        if (shard.getOwnerNodeKey() != null
+            && targets.size() <= 1
+            && !targets.contains(shard.getOwnerNodeKey())) {
+          outgoing.add(shard.getBucketId());
+        }
+      }
+      if (!outgoing.isEmpty()) {
+        // Phase one. Even the leader can be the old owner. Wait before acquiring any lease.
+        drainLocalMaintenance(outgoing, false);
+        Map<String, Set<String>> latest = requestedOwners();
+        // A reassignment during the wait requires a fresh drain decision on the next sync.
+        outgoing.removeIf(bucket -> !Objects.equal(requested.get(bucket), latest.get(bucket)));
+      }
       Map<String, BucketShardEpochMeta> byBucket =
           current.stream()
               .collect(Collectors.toMap(BucketShardEpochMeta::getBucketId, Function.identity()));
@@ -476,7 +1366,10 @@ public class DefaultTableService extends PersistentBase implements TableService 
           continue;
         }
         String nextOwner = candidates.isEmpty() ? null : candidates.iterator().next();
-        if (!Objects.equal(owner, nextOwner)) {
+        if (!closing
+            && !Objects.equal(owner, nextOwner)
+            && (owner == null || outgoing.contains(bucket))) {
+          // Phase two. The lease lock and the owner/epoch CAS share one short SQL transaction.
           Runnable handoff =
               () ->
                   shardCoordinator.transferBucket(
@@ -493,6 +1386,8 @@ public class DefaultTableService extends PersistentBase implements TableService 
         }
       }
       current = shardCoordinator.getAssignments(clusterName);
+    } else {
+      pollDrainIntent();
     }
 
     Set<String> locallyAssigned = new HashSet<>(bucketAssignStore.getAssignments(node));
@@ -502,6 +1397,9 @@ public class DefaultTableService extends PersistentBase implements TableService 
             .filter(shard -> localNodeKey.equals(shard.getOwnerNodeKey()))
             .collect(Collectors.toMap(BucketShardEpochMeta::getBucketId, Function.identity()));
     assignedBucketIds = new ArrayList<>(ownedShards.keySet());
+    synchronized (localWorkers) {
+      drainingBuckets.clear();
+    }
   }
 
   public Collection<TableRuntime> localTableRuntimes() {
@@ -533,11 +1431,14 @@ public class DefaultTableService extends PersistentBase implements TableService 
   /** Reconcile local tables with the active bucket epochs, including an empty assignment. */
   @VisibleForTesting
   synchronized void syncBucketTables() {
-    if (!isMasterSlaveMode || haContainer == null || bucketAssignStore == null) {
+    if (closing || !isMasterSlaveMode || haContainer == null || bucketAssignStore == null) {
       return;
     }
     try {
       refreshOwnedShards();
+      if (closing) {
+        return;
+      }
       Set<Long> unseen = new HashSet<>(tableRuntimeMap.keySet());
       for (Long tableId : unseen) {
         BucketShardEpochMeta loaded = loadedShards.get(tableId);
@@ -564,6 +1465,9 @@ public class DefaultTableService extends PersistentBase implements TableService 
         afterId = page.get(page.size() - 1).getTableId();
       }
       unseen.forEach(this::unloadMigratedTable);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      LOG.warn("Interrupted before shard handoff", interrupted);
     } catch (Exception e) {
       PersistenceFailureReporter.record(PersistenceFailureReporter.Phase.STATEMENT, e);
       LOG.error("Error during bucket table sync", e);
@@ -586,6 +1490,7 @@ public class DefaultTableService extends PersistentBase implements TableService 
     Map<Long, List<TableRuntimeState>> states =
         getAs(TableRuntimeMapper.class, mapper -> mapper.selectStatesByTableIds(missingIds))
             .stream()
+            .filter(DefaultTableService::isRuntimeState)
             .collect(Collectors.groupingBy(TableRuntimeState::getTableId));
 
     for (TableRuntimeMeta meta : page) {
@@ -808,7 +1713,7 @@ public class DefaultTableService extends PersistentBase implements TableService 
             LOG.warn("Failed to check bucketId for table {}", tableRuntime.getTableIdentifier(), e);
           }
         }
-        disposeTable(tableRuntime.getTableIdentifier());
+        disposeTableSafelyDuringExplore(tableRuntime.getTableIdentifier());
       }
     }
 
@@ -895,7 +1800,13 @@ public class DefaultTableService extends PersistentBase implements TableService 
                     CompletableFuture.runAsync(
                         () -> {
                           try {
-                            disposeTable(serverTableIdentifiers.get(tableIdentity));
+                            withDisappearedExternalTableDrop(
+                                () -> disposeTable(serverTableIdentifiers.get(tableIdentity)));
+                          } catch (RuntimeStateConflictException deferred) {
+                            LOG.warn(
+                                "TableExplorer deferred disposal of disappeared table {} due to active lifecycle work: {}",
+                                tableIdentity,
+                                deferred.getMessage());
                           } catch (Exception e) {
                             LOG.error(
                                 "TableExplorer dispose table {} error",
@@ -998,12 +1909,17 @@ public class DefaultTableService extends PersistentBase implements TableService 
             }
           }
         });
-    tablesToBeDisposed.forEach(this::disposeTable);
+    int disposedCount = 0;
+    for (ServerTableIdentifier tableToBeDisposed : tablesToBeDisposed) {
+      if (disposeTableSafelyDuringExplore(tableToBeDisposed)) {
+        disposedCount++;
+      }
+    }
     LOG.info(
         "Explore internal catalog {} finished, {} tables are added, {} tables are disposed.",
         internalCatalog.name(),
         addedCount.get(),
-        tablesToBeDisposed.size());
+        disposedCount);
   }
 
   private void checkStarted() {
@@ -1161,6 +2077,12 @@ public class DefaultTableService extends PersistentBase implements TableService 
     return true;
   }
 
+  // Runtime restore prunes unclaimed format state. Exit slots must survive every adoption.
+  private static boolean isRuntimeState(TableRuntimeState state) {
+    return !EpochShardCoordinator.LOCAL_WORKER_KEY.equals(state.getStateKey())
+        && !EpochShardCoordinator.LOCAL_EXIT_KEY.equals(state.getStateKey());
+  }
+
   private Optional<TableRuntime> createTableRuntime(
       ServerTableIdentifier identifier,
       TableRuntimeMeta runtimeMeta,
@@ -1190,40 +2112,222 @@ public class DefaultTableService extends PersistentBase implements TableService 
     }
   }
 
+  private boolean disposeTableSafelyDuringExplore(ServerTableIdentifier tableIdentifier) {
+    try {
+      disposeTable(tableIdentifier);
+      return true;
+    } catch (RuntimeStateConflictException deferred) {
+      LOG.warn(
+          "TableExplorer deferred disposal of table {} due to active lifecycle work or shard conflict: {}",
+          tableIdentifier,
+          deferred.getMessage());
+    } catch (Exception e) {
+      LOG.error("TableExplorer dispose table {} error", tableIdentifier, e);
+    }
+    return false;
+  }
+
   @VisibleForTesting
   public void disposeTable(ServerTableIdentifier tableIdentifier) {
-    TableRuntime existedTableRuntime = tableRuntimeMap.get(tableIdentifier.getId());
+    disposeTable(tableIdentifier, null);
+  }
+
+  /**
+   * Executes fenced two-phase table disposal for both runtime-present and runtime-absent tables.
+   * When {@code preAcquiredGuard} is null, prepares an epoch-bound {@link DropGuard} outside any
+   * transaction first.
+   */
+  public void disposeTable(
+      ServerTableIdentifier tableIdentifier, @Nullable DropGuard preAcquiredGuard) {
+    Preconditions.checkNotNull(tableIdentifier, "tableIdentifier must not be null");
+    Preconditions.checkNotNull(tableIdentifier.getId(), "tableIdentifier id must not be null");
+    long tableId = tableIdentifier.getId();
+    if (preAcquiredGuard == null) {
+      requireOutsideTransaction();
+    } else {
+      Preconditions.checkArgument(
+          preAcquiredGuard.getTableId() == tableId,
+          "DropGuard tableId %s does not match %s",
+          preAcquiredGuard.getTableId(),
+          tableId);
+    }
+    DropGuard guard = preAcquiredGuard != null ? preAcquiredGuard : prepareTableDrop(tableId);
     try {
-      doAsTransaction(
-          () ->
-              Optional.ofNullable(existedTableRuntime)
-                  .ifPresent(
-                      tableRuntime -> {
-                        try {
-                          if (headHandler != null) {
-                            headHandler.fireTableRemoved(
-                                tableRuntime, TableRemovalCause.TABLE_DROPPED);
-                          }
-                          tableRuntime.dispose();
-                          tableRuntimeMap.remove(
-                              tableIdentifier.getId()); // remove only after successful operation
-                        } catch (Exception e) {
-                          LOG.error("Error occurred while disposing table {}", tableIdentifier, e);
-                          throw e;
-                        }
-                      }),
-          () ->
+      TableRuntime existedTableRuntime = tableRuntimeMap.get(tableId);
+      BucketShardEpochMeta existedShard = loadedShards.get(tableId);
+      try {
+        Runnable disposeTx =
+            () ->
+                executeDisposeTableTransaction(
+                    tableIdentifier, guard, existedTableRuntime, existedShard);
+        if (guard.isRemoteQuiescentOnly()) {
+          runRemoteQuiescentLeaderDrop(tableId, disposeTx);
+        } else {
+          disposeTx.run();
+        }
+      } catch (Throwable t) {
+        if (existedTableRuntime != null) {
+          tableRuntimeMap.putIfAbsent(tableId, existedTableRuntime);
+        }
+        if (existedShard != null) {
+          loadedShards.putIfAbsent(tableId, existedShard);
+        }
+        throw t;
+      }
+    } finally {
+      releaseDropGuard(guard);
+    }
+  }
+
+  private void runRemoteQuiescentLeaderDrop(long tableId, Runnable disposeTx) {
+    if (haContainer == null) {
+      throw new RuntimeStateConflictException(tableId, "ha_lease");
+    }
+    if (haContainer instanceof DataBaseHighAvailabilityContainer) {
+      requireOutsideTransaction();
+      boolean[] executed = new boolean[] {false};
+      // Lock ha_lease before opening the inner drop transaction so lock order stays
+      // ha_lease -> table_identifier -> table_runtime -> state/process.
+      ((DataBaseHighAvailabilityContainer) haContainer)
+          .runIfLeaseOwned(
+              () -> {
+                executed[0] = true;
+                disposeTx.run();
+              });
+      if (!executed[0]) {
+        throw new RuntimeStateConflictException(tableId, "ha_lease");
+      }
+      return;
+    }
+    if (!haContainer.hasLeadership()) {
+      throw new RuntimeStateConflictException(tableId, "ha_lease");
+    }
+    disposeTx.run();
+  }
+
+  private void verifyNonDatabaseHaLeadership(long tableId) {
+    if (!(haContainer instanceof DataBaseHighAvailabilityContainer)
+        && (haContainer == null || !haContainer.hasLeadership())) {
+      throw new RuntimeStateConflictException(tableId, "ha_lease");
+    }
+  }
+
+  private void executeDisposeTableTransaction(
+      ServerTableIdentifier tableIdentifier,
+      DropGuard guard,
+      @Nullable TableRuntime existedTableRuntime,
+      @Nullable BucketShardEpochMeta existedShard) {
+    long tableId = tableIdentifier.getId();
+    doAsTransaction(
+        () -> {
+          synchronized (localWorkers) {
+            if (localWorkers.get(tableId) != null) {
+              throw new RuntimeStateConflictException(
+                  tableId, EpochShardCoordinator.LOCAL_WORKER_KEY);
+            }
+          }
+          if (existedTableRuntime != null) {
+            boolean defaultStoreRuntime =
+                existedTableRuntime instanceof DefaultTableRuntime
+                    && ((DefaultTableRuntime) existedTableRuntime).store()
+                        instanceof DefaultTableRuntimeStore;
+            try (NestedSqlSession session = beginSession()) {
+              if (defaultStoreRuntime) {
+                long expectedEpoch = guard.isRuntimePresent() ? guard.getExpectedShardEpoch() : -1L;
+                Long actualEpoch =
+                    getMapper(session, TableRuntimeMapper.class).selectShardEpoch(tableId);
+                if ((expectedEpoch >= 0L
+                        && (actualEpoch == null || actualEpoch.longValue() != expectedEpoch))
+                    || (expectedEpoch < 0L && actualEpoch != null)) {
+                  throw new RuntimeStateConflictException(tableId, "table_runtime");
+                }
+                if (guard.isRemoteQuiescentOnly()) {
+                  ManagedProcessFinalizer.verifyStrictlyQuiescentInTransaction(session, tableId);
+                  verifyNonDatabaseHaLeadership(tableId);
+                } else {
+                  ManagedProcessFinalizer.verifySafeToDropInTransaction(session, tableId);
+                }
+                DefaultTableRuntimeStore.withExpectedDropEpoch(
+                    expectedEpoch, existedTableRuntime::dispose);
+              } else {
+                verifyDropGuardInTransaction(session, guard);
+                if (guard.isRemoteQuiescentOnly()) {
+                  verifyNonDatabaseHaLeadership(tableId);
+                }
+                disposeCustomRuntimeInSession(
+                    session,
+                    existedTableRuntime,
+                    tableId,
+                    guard.isRuntimePresent() ? guard.getExpectedShardEpoch() : -1L);
+              }
+              NestedSqlSession.registerAfterCommit(
+                  () -> {
+                    if (existedShard != null) {
+                      loadedShards.remove(tableId, existedShard);
+                    } else {
+                      loadedShards.remove(tableId);
+                    }
+                    tableRuntimeMap.remove(tableId, existedTableRuntime);
+                    if (headHandler != null) {
+                      headHandler.fireTableRemoved(
+                          existedTableRuntime, TableRemovalCause.TABLE_DROPPED);
+                    }
+                  });
+            } catch (Exception e) {
+              LOG.error("Error occurred while disposing table {}", tableIdentifier, e);
+              throw e;
+            }
+            if (defaultStoreRuntime) {
+              tableIdentifier.getTableName();
+            } else {
               doAs(
                   TableMetaMapper.class,
-                  mapper ->
-                      mapper.deleteTableIdByName(
-                          tableIdentifier.getCatalog(),
-                          tableIdentifier.getDatabase(),
-                          tableIdentifier.getTableName())));
-    } catch (Throwable t) {
-      tableRuntimeMap.putIfAbsent(tableIdentifier.getId(), existedTableRuntime);
-      throw t;
+                  mapper -> {
+                    tableIdentifier.getTableName();
+                    mapper.deleteTableIdById(tableId);
+                  });
+            }
+          } else {
+            if (guard.isRemoteQuiescentOnly()) {
+              verifyNonDatabaseHaLeadership(tableId);
+            }
+            doAs(
+                TableMetaMapper.class,
+                mapper -> {
+                  tableIdentifier.getTableName();
+                  mapper.deleteTableIdById(tableId);
+                });
+            try (NestedSqlSession session = beginSession()) {
+              synchronized (localWorkers) {
+                if (localWorkers.get(tableId) != null) {
+                  throw new RuntimeStateConflictException(
+                      tableId, EpochShardCoordinator.LOCAL_WORKER_KEY);
+                }
+              }
+              if (guard.isRemoteQuiescentOnly()) {
+                verifyDropGuardInTransaction(session, guard);
+                verifyNonDatabaseHaLeadership(tableId);
+              }
+              ManagedProcessFinalizer.disposeUnloadedTableInTransaction(
+                  session, tableId, guard.isRuntimePresent() ? guard.getExpectedShardEpoch() : -1L);
+            }
+          }
+        });
+  }
+
+  private void disposeCustomRuntimeInSession(
+      NestedSqlSession session, TableRuntime tableRuntime, long tableId, long expectedEpoch) {
+    ManagedProcessFinalizer.closeDroppedTable(session, tableId, expectedEpoch);
+    if (headHandler != null) {
+      // Resolve format before deleting persisted state so invalid custom runtimes fail atomically.
+      tableRuntime.getFormat();
     }
+    tableRuntime.dispose();
+    TableRuntimeMapper runtimeMapper = getMapper(session, TableRuntimeMapper.class);
+    if (expectedEpoch >= 0L) {
+      runtimeMapper.deleteRuntime(tableId);
+    }
+    runtimeMapper.removeAllTableStates(tableId);
   }
 
   private static class TableIdentity {

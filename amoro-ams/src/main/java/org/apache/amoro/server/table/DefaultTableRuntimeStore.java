@@ -85,6 +85,7 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
   private final ReentrantLock tableLock = new ReentrantLock();
   private final ThreadLocal<Deque<Runnable>> deferredRuntimeHandlerCallbacks =
       ThreadLocal.withInitial(ArrayDeque::new);
+  private static final ThreadLocal<Long> EXPECTED_DROP_EPOCH = new ThreadLocal<>();
   private final ServerTableIdentifier tableIdentifier;
   private final TableRuntimeMeta meta;
   private final NestedSqlSession.TransactionLocal<RuntimeProjection> pendingProjection =
@@ -444,17 +445,43 @@ public class DefaultTableRuntimeStore extends PersistentBase implements TableRun
     throw new IllegalStateException(throwable);
   }
 
+  static void withExpectedDropEpoch(long expectedShardEpoch, Runnable action) {
+    Long previous = EXPECTED_DROP_EPOCH.get();
+    EXPECTED_DROP_EPOCH.set(expectedShardEpoch);
+    try {
+      action.run();
+    } finally {
+      if (previous == null) {
+        EXPECTED_DROP_EPOCH.remove();
+      } else {
+        EXPECTED_DROP_EPOCH.set(previous);
+      }
+    }
+  }
+
   @Override
   public void dispose() {
+    Long overrideEpoch = EXPECTED_DROP_EPOCH.get();
+    dispose(overrideEpoch != null ? overrideEpoch : shardEpoch());
+  }
+
+  /**
+   * Disposes persisted runtime state while fencing against concurrent shard migration or remaining
+   * blocking control-plane work at {@code expectedShardEpoch}.
+   */
+  public void dispose(long expectedShardEpoch) {
+    Preconditions.checkState(
+        !tableLock.isHeldByCurrentThread(), "Cannot dispose runtime while holding tableLock");
     doAsTransaction(
         () -> doAs(TableMetaMapper.class, m -> m.deleteTableIdById(tableIdentifier.getId())),
         () -> {
           long id = tableIdentifier.getId();
           try (NestedSqlSession session = beginSession()) {
-            TableRuntimeMapper mapper = getMapper(session, TableRuntimeMapper.class);
-            mapper.lockRuntimeRow(id);
-            ManagedProcessFinalizer.closeDroppedTable(session, id);
-            mapper.deleteRuntime(id);
+            ManagedProcessFinalizer.closeDroppedTable(session, id, expectedShardEpoch);
+            if (expectedShardEpoch >= 0L) {
+              getMapper(session, TableRuntimeMapper.class).deleteRuntime(id);
+            }
+            session.commit();
           }
         },
         () -> doAs(TableRuntimeMapper.class, m -> m.removeAllTableStates(tableIdentifier.getId())));

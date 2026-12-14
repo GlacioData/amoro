@@ -38,10 +38,13 @@ import org.apache.amoro.server.controlplane.optimizing.OptimizingRecoveryCoordin
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler.ReconcileResult;
 import org.apache.amoro.server.optimizing.OptimizingOwnership;
 
+import javax.annotation.Nullable;
+
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -53,6 +56,8 @@ import java.util.function.Supplier;
 
 /** Single-table controller. Bind {@link #reconcile} to the owning mailbox scheduler. */
 public final class TableLifecycleController implements Controller {
+  private static final String MAILBOX_THREAD_PREFIX = "ams-mailbox-";
+
   final TableControlEnvelope envelope;
   final TableRuntime runtime;
   final FormatLifecyclePlugin plugin;
@@ -62,7 +67,9 @@ public final class TableLifecycleController implements Controller {
   private final TableTransitions transitions;
   private final LongSupplier localShardEpoch;
   private Supplier<OptimizingOwnership> tableOwnership;
-  private volatile OptimizingOwnership lastOwnership = OptimizingOwnership.UNKNOWN;
+  private volatile boolean requiresOwnershipProbe;
+  private volatile OptimizingOwnership lastOwnership;
+  private final AtomicLong ownershipEpoch = new AtomicLong();
   private final long shardEpoch;
   private final Predicate<TableControlEnvelope> wakeUp;
   private final AtomicBoolean invoking = new AtomicBoolean();
@@ -84,8 +91,46 @@ public final class TableLifecycleController implements Controller {
   Supplier<ManagedOptimizingProcess.CommitReadiness> commitReadiness =
       () -> ManagedOptimizingProcess.CommitReadiness.READY;
 
+  @Nullable private volatile BooleanSupplier mailboxWorkerThread;
+  @Nullable private volatile Executor recoveryOffloadExecutor;
+  @Nullable private volatile Executor ownershipOffloadExecutor;
+  private volatile CompletableFuture<OptimizingOwnership> pendingOwnership;
+  private volatile boolean pendingInitialRecovery;
+  @Nullable private volatile OptimizingOwnership mailboxVerifiedOwnership;
+
   public void bindOwnership(Supplier<OptimizingOwnership> ownership) {
     this.tableOwnership = Objects.requireNonNull(ownership, "ownership");
+    this.requiresOwnershipProbe = true;
+    this.ownershipEpoch.incrementAndGet();
+    this.pendingOwnership = null;
+    this.lastOwnership = OptimizingOwnership.UNKNOWN;
+  }
+
+  /** Seeds cached ownership from an out-of-band startup probe without blocking future probes. */
+  public void seedOwnership(OptimizingOwnership ownership) {
+    this.lastOwnership = Objects.requireNonNull(ownership, "ownership");
+  }
+
+  /**
+   * Binds the mailbox worker thread predicate used to enforce zero synchronous I/O on mailboxes.
+   */
+  public void bindMailboxThreadPredicate(@Nullable BooleanSupplier mailboxThreadPredicate) {
+    this.mailboxWorkerThread = mailboxThreadPredicate;
+  }
+
+  /** Binds a single bounded async executor for both initial recovery and ownership offloading. */
+  public void bindAsyncOffloadExecutor(@Nullable Executor executor) {
+    bindAsyncOffloadExecutors(executor, executor);
+  }
+
+  /**
+   * Binds bounded async executors isolating initial/retry recovery reads from fast ownership
+   * probes.
+   */
+  public void bindAsyncOffloadExecutors(
+      @Nullable Executor recoveryExecutor, @Nullable Executor ownershipExecutor) {
+    this.recoveryOffloadExecutor = recoveryExecutor;
+    this.ownershipOffloadExecutor = ownershipExecutor;
   }
 
   public void bindOptimizingGroup(
@@ -152,10 +197,11 @@ public final class TableLifecycleController implements Controller {
         plugin,
         table,
         localShardEpoch,
-        () -> true,
+        () -> OptimizingOwnership.OWNED,
         maintenanceDue,
-        wakeUp,
-        transitions);
+        reportingWakeUp(wakeUp),
+        transitions,
+        false);
   }
 
   public TableLifecycleController(
@@ -177,7 +223,8 @@ public final class TableLifecycleController implements Controller {
         () -> tableOwned.getAsBoolean() ? OptimizingOwnership.OWNED : OptimizingOwnership.NOT_OWNED,
         maintenanceDue,
         reportingWakeUp(wakeUp),
-        transitions);
+        transitions,
+        true);
     Objects.requireNonNull(tableOwned, "tableOwned");
   }
 
@@ -191,12 +238,39 @@ public final class TableLifecycleController implements Controller {
       BooleanSupplier maintenanceDue,
       Predicate<TableControlEnvelope> wakeUp,
       TableTransitions transitions) {
+    this(
+        envelope,
+        runtime,
+        plugin,
+        table,
+        localShardEpoch,
+        tableOwnership,
+        maintenanceDue,
+        wakeUp,
+        transitions,
+        true);
+  }
+
+  private TableLifecycleController(
+      TableControlEnvelope envelope,
+      TableRuntime runtime,
+      FormatLifecyclePlugin plugin,
+      Supplier<AmoroTable<?>> table,
+      LongSupplier localShardEpoch,
+      Supplier<OptimizingOwnership> tableOwnership,
+      BooleanSupplier maintenanceDue,
+      Predicate<TableControlEnvelope> wakeUp,
+      TableTransitions transitions,
+      boolean requiresOwnershipProbe) {
     this.envelope = Objects.requireNonNull(envelope, "envelope");
     this.runtime = Objects.requireNonNull(runtime, "runtime");
     this.plugin = Objects.requireNonNull(plugin, "plugin");
     this.table = Objects.requireNonNull(table, "table");
     this.localShardEpoch = Objects.requireNonNull(localShardEpoch, "localShardEpoch");
     this.tableOwnership = Objects.requireNonNull(tableOwnership, "tableOwnership");
+    this.requiresOwnershipProbe = requiresOwnershipProbe;
+    this.lastOwnership =
+        requiresOwnershipProbe ? OptimizingOwnership.UNKNOWN : OptimizingOwnership.OWNED;
     this.shardEpoch = envelope.getShardEpoch();
     this.maintenanceDue = Objects.requireNonNull(maintenanceDue, "maintenanceDue");
     this.wakeUp = Objects.requireNonNull(wakeUp, "wakeUp");
@@ -232,46 +306,35 @@ public final class TableLifecycleController implements Controller {
       settleAllEvaluationRequests();
       throw TerminalState.INSTANCE;
     }
-    OptimizingOwnership ownership;
-    try {
-      ownership = checkOwnership();
-    } catch (RuntimeException failure) {
-      withdrawPendingPlanning();
-      throw failure;
-    }
-    if (ownership == OptimizingOwnership.UNKNOWN) {
-      withdrawPendingPlanning();
-      settleAllEvaluationRequests();
-      return Either.left(ControlFailure.recoverable("ownership-unknown", "Retry table ownership"));
-    }
-    if (ownership == OptimizingOwnership.NOT_OWNED) {
-      if (pending == null
-          && envelope.getPhase() == ControlPhase.EXECUTING
-          && envelope.getActiveProcessId() > 0
-          && (checkpoint == null || checkpoint.mode == ExecutionMode.OPTIMIZER_TASKS)) {
-        settleAllEvaluationRequests();
-        return Either.right(
-            ReconcileResult.after(TransitionResult.COMPLETED, TimeUnit.SECONDS.toNanos(1)));
-      }
-      terminated = true;
-      withdrawPendingPlanning();
-      settleAllEvaluationRequests();
-      throw TerminalState.INSTANCE;
-    }
     if (!invoking.compareAndSet(false, true)) {
       return Either.right(ReconcileResult.asyncPending());
     }
+    boolean mailboxThread = isMailboxWorkerThread();
     try {
       if (pending != null) {
         if (!pending.isDone()) {
-          if (envelope.getPhase() != ControlPhase.EVALUATING) {
+          if (checkpoint != null
+              && !pendingInitialRecovery
+              && envelope.getPhase() != ControlPhase.EVALUATING) {
             settleAllEvaluationRequests();
           }
           return Either.right(ReconcileResult.asyncPending());
         }
         CompletableFuture<ReconcileResult> completed = pending;
-        pending = null;
-        ReconcileResult completedResult = completed.join();
+        boolean completedInitialRecovery = pendingInitialRecovery;
+        ReconcileResult completedResult;
+        try {
+          completedResult = completed.join();
+        } finally {
+          pending = null;
+          pendingInitialRecovery = false;
+        }
+        if (completedInitialRecovery) {
+          if (checkpoint == null) {
+            settleAllEvaluationRequests();
+          }
+          return Either.right(completedResult);
+        }
         if (completedResult.nextDelayNanos() > 0L
             && checkpoint != null
             && checkpoint.phase == ControlPhase.IDLE
@@ -281,29 +344,45 @@ public final class TableLifecycleController implements Controller {
         }
         return Either.right(completedResult);
       }
-      reconcileCount.incrementAndGet();
-      if (checkpoint == null) {
-        if (recovery != null) {
-          OptimizingRecoveryCoordinator.Result result = recovery.get();
-          if (result.route == Route.RETRY) {
-            settleAllEvaluationRequests();
-            return Either.right(
-                ReconcileResult.after(
-                    TransitionResult.COMPLETED,
-                    TimeUnit.MILLISECONDS.toNanos(result.retryAfterMs)));
-          }
-          recovery = null;
-        }
-        transitions.restore(this);
-      }
+
       ControlPhase phase = envelope.getPhase();
       Executor executor = transitions.stageExecutor(phase);
+      if (mailboxThread && checkpoint == null) {
+        Executor recoveryExecutor = resolveRecoveryOffloadExecutor();
+        if (recoveryExecutor != null) {
+          return dispatchAsyncInitialRecovery(recoveryExecutor);
+        }
+      }
+      Either<ControlFailure, ReconcileResult> precheck =
+          checkPreTransitionOwnership(mailboxThread, executor);
+      if (precheck != null) {
+        return precheck;
+      }
+      if (checkpoint == null) {
+        ReconcileResult recoveryRetry = restoreMissingCheckpoint();
+        if (recoveryRetry != null) {
+          settleAllEvaluationRequests();
+          return Either.right(recoveryRetry);
+        }
+      }
+
+      reconcileCount.incrementAndGet();
       if (executor == null) {
         return Either.right(transitions.step(this));
       }
-      pending = CompletableFuture.supplyAsync(() -> transitions.step(this), executor);
-      pending.whenComplete((result, failure) -> wakeUp());
+      pendingInitialRecovery = false;
+      CompletableFuture<ReconcileResult> stepFuture =
+          CompletableFuture.supplyAsync(() -> transitions.step(this), executor);
+      pending = stepFuture;
+      stepFuture.whenComplete((result, failure) -> wakeUp());
       return Either.right(ReconcileResult.asyncPending());
+    } catch (RejectedExecutionException saturated) {
+      pendingInitialRecovery = false;
+      pending = null;
+      withdrawPendingPlanning();
+      return Either.left(
+          ControlFailure.recoverable(
+              "async-stage-saturated", "Retry offloaded lifecycle stage", saturated));
     } catch (CompletionException failure) {
       return failure(failure.getCause());
     } catch (RuntimeStateConflictException
@@ -316,8 +395,186 @@ public final class TableLifecycleController implements Controller {
       withdrawPendingPlanning();
       throw failure;
     } finally {
+      mailboxVerifiedOwnership = null;
       invoking.set(false);
     }
+  }
+
+  @Nullable
+  private Either<ControlFailure, ReconcileResult> checkPreTransitionOwnership(
+      boolean mailboxThread, @Nullable Executor stageExecutor) {
+    // Offloaded stages execute transitions.step() on a stage worker thread where
+    // TableTransitions.step() immediately checks synchronous ownership; avoid an extra
+    // pre-stage ownership probe hop through commitProbeExecutor on the mailbox.
+    if (mailboxThread
+        && (!requiresOwnershipProbe || (checkpoint != null && stageExecutor != null))) {
+      return null;
+    }
+    OptimizingOwnership ownership;
+    try {
+      ownership = mailboxThread ? handleAsyncMailboxOwnership() : checkOwnershipSync();
+    } catch (RuntimeException failure) {
+      withdrawPendingPlanning();
+      throw failure;
+    }
+    if (ownership == null) {
+      return Either.right(ReconcileResult.asyncPending());
+    }
+    if (ownership == OptimizingOwnership.UNKNOWN) {
+      withdrawPendingPlanning();
+      settleAllEvaluationRequests();
+      return Either.left(ControlFailure.recoverable("ownership-unknown", "Retry table ownership"));
+    }
+    if (ownership == OptimizingOwnership.NOT_OWNED) {
+      return handleNotOwned();
+    }
+    if (mailboxThread) {
+      mailboxVerifiedOwnership = ownership;
+    }
+    return null;
+  }
+
+  private Either<ControlFailure, ReconcileResult> handleNotOwned() {
+    if (pending == null && isExecutingOptimizerTasksWithActiveProcess()) {
+      settleAllEvaluationRequests();
+      return Either.right(
+          ReconcileResult.after(TransitionResult.COMPLETED, TimeUnit.SECONDS.toNanos(1)));
+    }
+    terminated = true;
+    withdrawPendingPlanning();
+    settleAllEvaluationRequests();
+    throw TerminalState.INSTANCE;
+  }
+
+  private boolean isExecutingOptimizerTasksWithActiveProcess() {
+    return envelope.getPhase() == ControlPhase.EXECUTING
+        && envelope.getActiveProcessId() > 0
+        && (checkpoint == null || checkpoint.mode == ExecutionMode.OPTIMIZER_TASKS);
+  }
+
+  private boolean isMailboxWorkerThread() {
+    BooleanSupplier predicate = this.mailboxWorkerThread;
+    if (predicate != null && predicate.getAsBoolean()) {
+      return true;
+    }
+    return Thread.currentThread().getName().startsWith(MAILBOX_THREAD_PREFIX);
+  }
+
+  @Nullable
+  private Executor resolveRecoveryOffloadExecutor() {
+    Executor executor = this.recoveryOffloadExecutor;
+    return executor != null ? executor : transitions.stageExecutor(ControlPhase.EVALUATING);
+  }
+
+  @Nullable
+  private Executor resolveOwnershipOffloadExecutor() {
+    Executor executor = this.ownershipOffloadExecutor;
+    if (executor != null) {
+      return executor;
+    }
+    Executor commitExecutor = transitions.stageExecutor(ControlPhase.COMMITTING);
+    return commitExecutor != null
+        ? commitExecutor
+        : transitions.stageExecutor(ControlPhase.EVALUATING);
+  }
+
+  @Nullable
+  private OptimizingOwnership handleAsyncMailboxOwnership() {
+    CompletableFuture<OptimizingOwnership> probe = pendingOwnership;
+    if (probe == null) {
+      Executor executor = resolveOwnershipOffloadExecutor();
+      if (executor == null) {
+        return checkOwnershipSync();
+      }
+      long expectedEpoch = ownershipEpoch.get();
+      CompletableFuture<OptimizingOwnership> submitted =
+          CompletableFuture.supplyAsync(() -> probeOwnershipOffloaded(expectedEpoch), executor);
+      pendingOwnership = submitted;
+      submitted.whenComplete((result, failure) -> wakeUp());
+      return null;
+    }
+    if (!probe.isDone()) {
+      return null;
+    }
+    pendingOwnership = null;
+    try {
+      return probe.join();
+    } catch (CompletionException failure) {
+      Throwable cause = failure.getCause();
+      if (cause instanceof Error) {
+        throw (Error) cause;
+      }
+      if (cause instanceof RuntimeException) {
+        throw (RuntimeException) cause;
+      }
+      throw new IllegalStateException("Unexpected ownership probe failure", cause);
+    }
+  }
+
+  private OptimizingOwnership probeOwnershipOffloaded(long expectedEpoch) {
+    try {
+      OptimizingOwnership result = tableOwnership.get();
+      if (result == null) {
+        result = OptimizingOwnership.UNKNOWN;
+      }
+      if (ownershipEpoch.get() == expectedEpoch) {
+        lastOwnership = result;
+      }
+      return result;
+    } catch (RuntimeException failure) {
+      if (ownershipEpoch.get() == expectedEpoch) {
+        lastOwnership = OptimizingOwnership.UNKNOWN;
+      }
+      throw failure;
+    }
+  }
+
+  private Either<ControlFailure, ReconcileResult> dispatchAsyncInitialRecovery(Executor executor) {
+    pendingInitialRecovery = true;
+    try {
+      CompletableFuture<ReconcileResult> recoveryTask =
+          CompletableFuture.supplyAsync(this::restoreAtMailboxOffload, executor);
+      pending = recoveryTask;
+      recoveryTask.whenComplete((result, failure) -> wakeUp());
+      return Either.right(ReconcileResult.asyncPending());
+    } catch (RuntimeException | Error failure) {
+      pendingInitialRecovery = false;
+      pending = null;
+      throw failure;
+    }
+  }
+
+  private ReconcileResult restoreAtMailboxOffload() {
+    requireShardOwnership();
+    OptimizingOwnership ownership = checkOwnershipSync();
+    if (ownership == OptimizingOwnership.UNKNOWN) {
+      throw OwnershipUnknown.INSTANCE;
+    }
+    if (ownership == OptimizingOwnership.NOT_OWNED) {
+      if (isExecutingOptimizerTasksWithActiveProcess()) {
+        return ReconcileResult.after(TransitionResult.COMPLETED, TimeUnit.SECONDS.toNanos(1));
+      }
+      throw TerminalState.INSTANCE;
+    }
+    ReconcileResult retry = restoreMissingCheckpoint();
+    return retry != null ? retry : ReconcileResult.of(TransitionResult.UNCOMPLETED);
+  }
+
+  @Nullable
+  private ReconcileResult restoreMissingCheckpoint() {
+    if (checkpoint != null) {
+      return null;
+    }
+    if (recovery != null) {
+      OptimizingRecoveryCoordinator.Result result = recovery.get();
+      if (result.route == Route.RETRY) {
+        return ReconcileResult.after(
+            TransitionResult.COMPLETED, TimeUnit.MILLISECONDS.toNanos(result.retryAfterMs));
+      }
+      recovery = null;
+    }
+    transitions.restore(this);
+    return null;
   }
 
   /**
@@ -333,6 +590,9 @@ public final class TableLifecycleController implements Controller {
       return 0L;
     }
     try {
+      if (pending != null && !pending.isDone()) {
+        return 0L;
+      }
       requireOwnership();
       long retryDelayNanos = 0L;
       boolean settledToIdle = false;
@@ -363,6 +623,7 @@ public final class TableLifecycleController implements Controller {
 
   public boolean isIdleAndSettled() {
     return pending == null
+        && pendingOwnership == null
         && envelope.getPhase() == ControlPhase.IDLE
         && envelope.getActiveProcessId() == 0
         && (checkpoint == null || checkpoint.phase == ControlPhase.IDLE);
@@ -370,12 +631,18 @@ public final class TableLifecycleController implements Controller {
 
   public boolean hasLiveProgressingState() {
     CompletableFuture<ReconcileResult> inflight = pending;
-    return !terminated && (inflight == null || !inflight.isCompletedExceptionally());
+    CompletableFuture<OptimizingOwnership> ownershipProbe = pendingOwnership;
+    return !terminated
+        && (inflight == null || !inflight.isCompletedExceptionally())
+        && (ownershipProbe == null || !ownershipProbe.isCompletedExceptionally());
   }
 
   public boolean isTransitionActive() {
     CompletableFuture<ReconcileResult> inflight = pending;
-    return invoking.get() || (inflight != null && !inflight.isDone());
+    CompletableFuture<OptimizingOwnership> ownershipProbe = pendingOwnership;
+    return invoking.get()
+        || (inflight != null && !inflight.isDone())
+        || (ownershipProbe != null && !ownershipProbe.isDone());
   }
 
   void withdrawPendingPlanning() {
@@ -385,6 +652,8 @@ public final class TableLifecycleController implements Controller {
   }
 
   private Either<ControlFailure, ReconcileResult> failure(Throwable failure) {
+    pending = null;
+    pendingInitialRecovery = false;
     if (failure instanceof VirtualMachineError || failure instanceof ThreadDeath) {
       throw (Error) failure;
     }
@@ -407,6 +676,9 @@ public final class TableLifecycleController implements Controller {
       }
       casConflictCount.incrementAndGet();
       checkpoint = null;
+      if (requiresOwnershipProbe && isMailboxWorkerThread()) {
+        lastOwnership = OptimizingOwnership.UNKNOWN;
+      }
       return Either.left(
           ControlFailure.recoverable("state-conflict", "Reload control state", failure));
     }
@@ -467,8 +739,36 @@ public final class TableLifecycleController implements Controller {
       throw new IllegalStateException(
           "Bucket ownership must be checked before locking the runtime");
     }
+    if (!requiresOwnershipProbe) {
+      lastOwnership = OptimizingOwnership.OWNED;
+      return OptimizingOwnership.OWNED;
+    }
+    if (isMailboxWorkerThread()) {
+      OptimizingOwnership verified = mailboxVerifiedOwnership;
+      if (verified != null) {
+        return verified;
+      }
+      if (resolveOwnershipOffloadExecutor() != null) {
+        return lastOwnership;
+      }
+    }
+    return checkOwnershipSync();
+  }
+
+  private OptimizingOwnership checkOwnershipSync() {
+    if (FencedTableTransaction.hasRuntimeLock()) {
+      throw new IllegalStateException(
+          "Bucket ownership must be checked before locking the runtime");
+    }
+    if (!requiresOwnershipProbe) {
+      lastOwnership = OptimizingOwnership.OWNED;
+      return OptimizingOwnership.OWNED;
+    }
     try {
       OptimizingOwnership ownership = tableOwnership.get();
+      if (ownership == null) {
+        ownership = OptimizingOwnership.UNKNOWN;
+      }
       lastOwnership = ownership;
       return ownership;
     } catch (RuntimeException failure) {

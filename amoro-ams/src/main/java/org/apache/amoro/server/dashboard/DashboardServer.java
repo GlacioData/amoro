@@ -31,10 +31,15 @@ import io.javalin.http.Context;
 import io.javalin.http.HandlerType;
 import io.javalin.http.Header;
 import io.javalin.http.HttpStatus;
+import org.apache.amoro.Constants;
+import org.apache.amoro.TableRuntime;
+import org.apache.amoro.api.OptimizingService;
 import org.apache.amoro.authentication.PasswdAuthenticationProvider;
 import org.apache.amoro.authentication.TokenAuthenticationProvider;
+import org.apache.amoro.client.OptimizingClientPools;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.exception.ForbiddenException;
+import org.apache.amoro.exception.ObjectNotExistsException;
 import org.apache.amoro.exception.SignatureCheckException;
 import org.apache.amoro.server.AmoroManagementConf;
 import org.apache.amoro.server.AmoroServiceContainer;
@@ -45,6 +50,7 @@ import org.apache.amoro.server.authorization.CasbinAuthorizationManager;
 import org.apache.amoro.server.authorization.DashboardPrivilegeMapper;
 import org.apache.amoro.server.authorization.RoleResolver;
 import org.apache.amoro.server.catalog.CatalogManager;
+import org.apache.amoro.server.controlplane.reconcile.UnifiedProcessCancelService;
 import org.apache.amoro.server.dashboard.controller.ApiTokenController;
 import org.apache.amoro.server.dashboard.controller.CatalogController;
 import org.apache.amoro.server.dashboard.controller.HealthCheckController;
@@ -57,11 +63,22 @@ import org.apache.amoro.server.dashboard.controller.ProcessController;
 import org.apache.amoro.server.dashboard.controller.TableController;
 import org.apache.amoro.server.dashboard.controller.VersionController;
 import org.apache.amoro.server.dashboard.response.ErrorResponse;
+import org.apache.amoro.server.dashboard.utils.AmsUtil;
+import org.apache.amoro.server.persistence.SqlSessionFactoryProvider;
+import org.apache.amoro.server.persistence.TableRuntimeMeta;
+import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
 import org.apache.amoro.server.resource.OptimizerManager;
+import org.apache.amoro.server.table.DefaultTableRuntime;
+import org.apache.amoro.server.table.DefaultTableService;
 import org.apache.amoro.server.table.TableManager;
+import org.apache.amoro.server.table.TableService;
 import org.apache.amoro.shade.guava32.com.google.common.base.Preconditions;
+import org.apache.amoro.shade.thrift.org.apache.thrift.TException;
+import org.apache.ibatis.session.SqlSession;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -72,6 +89,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.Principal;
 import java.util.Collections;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 public class DashboardServer {
 
@@ -107,6 +125,16 @@ public class DashboardServer {
       TableManager tableManager,
       OptimizerManager optimizerManager,
       AmoroServiceContainer ams) {
+    this(serviceConfig, catalogManager, tableManager, optimizerManager, ams, null);
+  }
+
+  public DashboardServer(
+      Configurations serviceConfig,
+      CatalogManager catalogManager,
+      TableManager tableManager,
+      OptimizerManager optimizerManager,
+      AmoroServiceContainer ams,
+      UnifiedProcessCancelService cancelService) {
     PlatformFileManager platformFileManager = new PlatformFileManager();
     this.catalogController = new CatalogController(catalogManager, platformFileManager);
     this.healthCheckController = new HealthCheckController(ams);
@@ -118,7 +146,9 @@ public class DashboardServer {
     this.platformFileInfoController = new PlatformFileInfoController(platformFileManager);
     ServerTableDescriptor tableDescriptor =
         new ServerTableDescriptor(catalogManager, tableManager, serviceConfig);
-    this.processController = new ProcessController(tableManager);
+    UnifiedProcessCancelService effectiveCancelService =
+        cancelService != null ? cancelService : createCancelService(serviceConfig, ams);
+    this.processController = new ProcessController(tableManager, effectiveCancelService);
     this.tableController =
         new TableController(
             catalogManager, tableManager, tableDescriptor, serviceConfig, ams::getTableService);
@@ -315,10 +345,13 @@ public class DashboardServer {
                 tableController::getTableConsumerInfos);
             post(
                 "/catalogs/{catalog}/dbs/{db}/tables/{table}/optimizing-processes/{processId}/cancel",
-                tableController::cancelOptimizingProcess);
+                processController::cancelProcess);
             get(
                 "/catalogs/{catalog}/dbs/{db}/tables/{table}/processes",
                 processController::getTableProcesses);
+            post(
+                "/catalogs/{catalog}/dbs/{db}/tables/{table}/processes/{processId}/cancel",
+                processController::cancelProcess);
           });
       get("/upgrade/properties", tableController::getUpgradeHiveTableProperties);
 
@@ -477,10 +510,105 @@ public class DashboardServer {
       }
     } else if (e instanceof SignatureCheckException) {
       ctx.json(new ErrorResponse(HttpStatus.FORBIDDEN, "Signature check failed", ""));
+    } else if (e instanceof ObjectNotExistsException) {
+      ctx.json(new ErrorResponse(HttpStatus.NOT_FOUND, e.getMessage(), ""));
+    } else if (e instanceof IllegalArgumentException) {
+      ctx.json(new ErrorResponse(HttpStatus.BAD_REQUEST, e.getMessage(), ""));
+    } else if (e instanceof UnifiedProcessCancelService.NonLocalShardException) {
+      ctx.json(new ErrorResponse(HttpStatus.CONFLICT, e.getMessage(), ""));
     } else {
       ctx.json(new ErrorResponse(HttpStatus.INTERNAL_SERVER_ERROR, e.getMessage(), ""));
     }
     LOG.error("An error occurred while processing the url:{}", ctx.url(), e);
+  }
+
+  private static UnifiedProcessCancelService createCancelService(
+      Configurations serviceConfig, AmoroServiceContainer ams) {
+    Supplier<TableService> tableServiceSupplier = ams == null ? () -> null : ams::getTableService;
+    return UnifiedProcessCancelService.builder()
+        .maxRetryCount(
+            Math.max(
+                0,
+                serviceConfig.get(
+                    AmoroManagementConf.LIFECYCLE_REMOTE_MAINTENANCE_MAX_RETRY_COUNT)))
+        .shardOwnershipVerifier(tableId -> isLocalShardOwned(ams, serviceConfig, tableId))
+        .optimizingCanceller(
+            (tableId, processId) -> {
+              OptimizingService.Iface client =
+                  OptimizingClientPools.getClient(
+                      AmsUtil.getAMSThriftAddress(
+                          serviceConfig, Constants.THRIFT_OPTIMIZING_SERVICE_NAME));
+              try {
+                return client.cancelProcess(processId);
+              } catch (TException e) {
+                throw new IllegalStateException(
+                    "Failed to cancel optimizing process:" + e.getMessage(), e);
+              }
+            })
+        .tableMailboxWaker(
+            tableId -> {
+              TableRuntime runtime =
+                  TableService.getRuntimeIfReady(tableServiceSupplier.get(), tableId);
+              if (runtime instanceof DefaultTableRuntime) {
+                ((DefaultTableRuntime) runtime).requestManagedEvaluation();
+              }
+            })
+        .build();
+  }
+
+  private static boolean isLocalShardOwned(
+      @Nullable AmoroServiceContainer ams, Configurations serviceConfig, long tableId) {
+    TableService tableService = ams == null ? null : ams.getTableService();
+    if (tableService == null) {
+      return false;
+    }
+    if (tableService instanceof DefaultTableService) {
+      DefaultTableService defaultTableService = (DefaultTableService) tableService;
+      if (!defaultTableService.isInitialized()) {
+        return false;
+      }
+      if (!serviceConfig.getBoolean(AmoroManagementConf.HA_USE_MASTER_SLAVE_MODE)) {
+        return true;
+      }
+      TableRuntime runtime = defaultTableService.getRuntime(tableId);
+      if (runtime == null || !defaultTableService.isCurrentRuntime(runtime)) {
+        return false;
+      }
+      try {
+        if (defaultTableService.ownsCurrentShard(runtime)) {
+          return true;
+        }
+      } catch (RuntimeException unavailable) {
+        LOG.warn("Failed to verify local shard ownership for table {}", tableId, unavailable);
+        return false;
+      }
+      // In master-slave mode, fail closed on migration/unload/unknown ownership. Unbucketed
+      // fallback is permitted only when this node is the verified HA leader and the current runtime
+      // and persisted runtime row are confirmed present and unbucketed.
+      if (ams.getHaState() != AmoroServiceContainer.HAState.LEADER
+          || !defaultTableService.isCurrentRuntime(runtime)) {
+        return false;
+      }
+      try {
+        if (defaultTableService.getCurrentRuntimeBucketId(runtime).isPresent()
+            || !defaultTableService.isCurrentRuntime(runtime)) {
+          return false;
+        }
+        return isUnbucketedRuntimePresentInDb(tableId);
+      } catch (RuntimeException unavailable) {
+        LOG.warn("Failed to verify unbucketed runtime state for table {}", tableId, unavailable);
+        return false;
+      }
+    }
+    return !serviceConfig.getBoolean(AmoroManagementConf.HA_USE_MASTER_SLAVE_MODE)
+        && tableService.getRuntime(tableId) != null;
+  }
+
+  private static boolean isUnbucketedRuntimePresentInDb(long tableId) {
+    try (SqlSession session = SqlSessionFactoryProvider.getInstance().get().openSession(true)) {
+      TableRuntimeMeta meta = session.getMapper(TableRuntimeMapper.class).selectRuntime(tableId);
+      return meta != null && (meta.getBucketId() == null || meta.getBucketId().trim().isEmpty());
+    }
   }
 
   /** Preserve endpoint-local typed errors instead of overwriting their outcome in Javalin. */

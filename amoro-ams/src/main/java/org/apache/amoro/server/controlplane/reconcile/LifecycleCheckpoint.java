@@ -29,19 +29,37 @@ import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.server.controlplane.envelope.ControlPhase;
 import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
+import org.apache.amoro.server.controlplane.persistence.ProcessRecoveryEvidence;
 import org.apache.amoro.server.persistence.TableRuntimeState;
+import org.apache.amoro.shade.guava32.com.google.common.collect.ImmutableMap;
+import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.annotation.JsonCreator;
+import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.annotation.JsonInclude;
+import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.annotation.JsonProperty;
+import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.core.type.TypeReference;
 import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
 import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.databind.node.ArrayNode;
 import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.databind.node.ObjectNode;
 
+import javax.annotation.Nullable;
+
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
-/** Durable lifecycle cursor. Reusable format analysis remains local to the planning step. */
-final class LifecycleCheckpoint {
-  private static final ObjectMapper JSON = new ObjectMapper();
+/**
+ * Durable lifecycle cursor. The reconciler owns the mutable planning state. Other packages read
+ * detached checkpoints through {@link #decode} or {@link #snapshot} and derive copies via withers.
+ */
+public final class LifecycleCheckpoint {
+  private static final ObjectMapper JSON =
+      new ObjectMapper().setSerializationInclusion(JsonInclude.Include.NON_NULL);
+  private static final TypeReference<Map<String, ActionScheduleState>> SCHEDULES_TYPE =
+      new TypeReference<Map<String, ActionScheduleState>>() {};
 
   long version = -1;
   final ControlPhase phase;
@@ -66,7 +84,22 @@ final class LifecycleCheckpoint {
   boolean persistedEvaluating;
   long evaluationRequestVersion;
 
+  // Shared across attempts. The plugin supplies the bounded set of enabled periodic actions.
+  private Map<String, ActionScheduleState> actionSchedules;
+  private boolean legacyRecoveryBarrierActive;
+
+  // Evidence for this attempt only. Only same-attempt transitions copy it.
+  @Nullable private String submitIntentKey;
+  @Nullable private String remoteSubmitState;
+  private long nextRetryAtMs;
+  @Nullable private String localOwnerNodeKey;
+  @Nullable private String localOwnerIncarnationId;
+  private long localStartedAtMs;
+  private long localLeaseObservedExpiryMs;
+  private boolean localGracefulReleased;
+
   private LifecycleCheckpoint(
+      @Nullable LifecycleCheckpoint previous,
       ControlPhase phase,
       long processId,
       ActionDescriptor action,
@@ -91,10 +124,13 @@ final class LifecycleCheckpoint {
     this.requiresCommit = requiresCommit;
     this.pendingSiblings = pendingSiblings;
     this.resolvedActions = resolvedActions;
+    this.actionSchedules = previous == null ? Collections.emptyMap() : previous.actionSchedules;
+    this.legacyRecoveryBarrierActive = previous != null && previous.legacyRecoveryBarrierActive;
   }
 
-  static LifecycleCheckpoint initial(TableControlEnvelope envelope) {
+  public static LifecycleCheckpoint initial(TableControlEnvelope envelope) {
     return new LifecycleCheckpoint(
+        null,
         ControlPhase.IDLE,
         0,
         null,
@@ -116,6 +152,7 @@ final class LifecycleCheckpoint {
       TableVersionStamp pinned,
       ExecutionMode executionMode) {
     return new LifecycleCheckpoint(
+        this,
         recoveredPhase,
         id,
         descriptor,
@@ -133,6 +170,7 @@ final class LifecycleCheckpoint {
   LifecycleCheckpoint at(ControlPhase next) {
     LifecycleCheckpoint nextCheckpoint =
         new LifecycleCheckpoint(
+            this,
             next,
             processId,
             action,
@@ -151,6 +189,14 @@ final class LifecycleCheckpoint {
     nextCheckpoint.optimizingType = optimizingType;
     nextCheckpoint.analysis = analysis;
     nextCheckpoint.commitStatus = commitStatus;
+    nextCheckpoint.submitIntentKey = submitIntentKey;
+    nextCheckpoint.remoteSubmitState = remoteSubmitState;
+    nextCheckpoint.nextRetryAtMs = nextRetryAtMs;
+    nextCheckpoint.localOwnerNodeKey = localOwnerNodeKey;
+    nextCheckpoint.localOwnerIncarnationId = localOwnerIncarnationId;
+    nextCheckpoint.localStartedAtMs = localStartedAtMs;
+    nextCheckpoint.localLeaseObservedExpiryMs = localLeaseObservedExpiryMs;
+    nextCheckpoint.localGracefulReleased = localGracefulReleased;
     return nextCheckpoint;
   }
 
@@ -163,6 +209,7 @@ final class LifecycleCheckpoint {
     long nextChange = envelope.getObservedChangeVersionId();
     boolean sameVersion = observedBase == nextBase && observedChange == nextChange;
     return new LifecycleCheckpoint(
+        this,
         ControlPhase.EVALUATING,
         0,
         null,
@@ -179,8 +226,18 @@ final class LifecycleCheckpoint {
 
   LifecycleCheckpoint planning(
       long id, ActionDescriptor descriptor, TableVersionStamp pinVersion, boolean moreActions) {
+    return pending(ControlPhase.PLANNING, id, descriptor, pinVersion, moreActions);
+  }
+
+  private LifecycleCheckpoint pending(
+      ControlPhase phase,
+      long id,
+      ActionDescriptor descriptor,
+      TableVersionStamp pinVersion,
+      boolean moreActions) {
     return new LifecycleCheckpoint(
-        ControlPhase.PLANNING,
+        this,
+        phase,
         id,
         descriptor,
         pinVersion,
@@ -196,8 +253,7 @@ final class LifecycleCheckpoint {
 
   LifecycleCheckpoint unpinnedPending() {
     LifecycleCheckpoint pending =
-        planning(processId, action, TableVersionStamp.empty(), pendingSiblings)
-            .at(ControlPhase.IDLE);
+        pending(ControlPhase.IDLE, processId, action, TableVersionStamp.empty(), pendingSiblings);
     pending.cancelRequested = cancelRequested;
     return pending;
   }
@@ -210,6 +266,7 @@ final class LifecycleCheckpoint {
       OptimizingType type) {
     LifecycleCheckpoint executing =
         new LifecycleCheckpoint(
+            this,
             ControlPhase.EXECUTING,
             plannedProcessId,
             action,
@@ -238,17 +295,22 @@ final class LifecycleCheckpoint {
     Set<String> completed = resolvedActions;
     if (resolved) {
       completed = new LinkedHashSet<>(resolvedActions);
-      completed.add(actionKey(action));
+      completed.add(resolvedActionKey(action));
     }
     return idle(false, pendingSiblings || !completed.isEmpty(), completed);
   }
 
   boolean isResolved(ActionDescriptor descriptor) {
-    return !resolvedActions.isEmpty() && resolvedActions.contains(actionKey(descriptor));
+    return !resolvedActions.isEmpty() && resolvedActions.contains(resolvedActionKey(descriptor));
   }
 
-  // Urgency and creation time can change between evaluations of the same logical action.
-  private static String actionKey(ActionDescriptor descriptor) {
+  /** Stable periodic schedule identity, independent of scope, urgency and creation time. */
+  public static String actionKey(ActionDescriptor descriptor) {
+    return descriptor.getActionClass().name() + ":" + descriptor.getActionName();
+  }
+
+  // Preserve the scope-sensitive 009 identity for completed actions at one observed version.
+  private static String resolvedActionKey(ActionDescriptor descriptor) {
     String name = descriptor.getActionName();
     String scope = descriptor.getScopeKey();
     return descriptor.getActionClass().name()
@@ -261,6 +323,7 @@ final class LifecycleCheckpoint {
 
   private LifecycleCheckpoint idle(boolean reconciled, boolean moreActions, Set<String> completed) {
     return new LifecycleCheckpoint(
+        this,
         ControlPhase.IDLE,
         0,
         null,
@@ -275,7 +338,173 @@ final class LifecycleCheckpoint {
         reconciled ? Collections.emptySet() : completed);
   }
 
-  String encode() {
+  /** Detach the cursor without retaining the planner's potentially large analysis in a reader. */
+  public LifecycleCheckpoint snapshot() {
+    LifecycleCheckpoint snapshot = copy();
+    snapshot.analysis = null;
+    return snapshot;
+  }
+
+  private LifecycleCheckpoint copy() {
+    LifecycleCheckpoint copy = at(phase);
+    copy.version = version;
+    copy.forceEvaluation = forceEvaluation;
+    copy.persistedEvaluating = persistedEvaluating;
+    copy.evaluationRequestVersion = evaluationRequestVersion;
+    return copy;
+  }
+
+  public long getVersion() {
+    return version;
+  }
+
+  public ControlPhase getPhase() {
+    return phase;
+  }
+
+  public long getProcessId() {
+    return processId;
+  }
+
+  @Nullable
+  public ActionDescriptor getAction() {
+    return action;
+  }
+
+  public TableVersionStamp getPin() {
+    return pin;
+  }
+
+  @Nullable
+  public ExecutionMode getMode() {
+    return mode;
+  }
+
+  public boolean isCancelRequested() {
+    return cancelRequested;
+  }
+
+  public Map<String, ActionScheduleState> getActionSchedules() {
+    return actionSchedules;
+  }
+
+  @Nullable
+  public String getSubmitIntentKey() {
+    return submitIntentKey;
+  }
+
+  @Nullable
+  public String getRemoteSubmitState() {
+    return remoteSubmitState;
+  }
+
+  public long getNextRetryAtMs() {
+    return nextRetryAtMs;
+  }
+
+  @Nullable
+  public String getLocalOwnerNodeKey() {
+    return localOwnerNodeKey;
+  }
+
+  @Nullable
+  public String getLocalOwnerIncarnationId() {
+    return localOwnerIncarnationId;
+  }
+
+  public long getLocalStartedAtMs() {
+    return localStartedAtMs;
+  }
+
+  public long getLocalLeaseObservedExpiryMs() {
+    return localLeaseObservedExpiryMs;
+  }
+
+  public boolean isLocalGracefulReleased() {
+    return localGracefulReleased;
+  }
+
+  public boolean isLegacyRecoveryBarrierActive() {
+    return legacyRecoveryBarrierActive;
+  }
+
+  public LifecycleCheckpoint withActionSchedule(String actionKey, ActionScheduleState state) {
+    Map<String, ActionScheduleState> schedules = new LinkedHashMap<>(actionSchedules);
+    schedules.put(
+        Objects.requireNonNull(actionKey, "actionKey"), Objects.requireNonNull(state, "state"));
+    LifecycleCheckpoint copy = copy();
+    copy.actionSchedules = Collections.unmodifiableMap(schedules);
+    return copy;
+  }
+
+  /** Replace the complete set, dropping schedules for actions no longer enabled. */
+  public LifecycleCheckpoint withActionSchedules(Map<String, ActionScheduleState> schedules) {
+    LifecycleCheckpoint copy = copy();
+    copy.actionSchedules = ImmutableMap.copyOf(schedules);
+    return copy;
+  }
+
+  public LifecycleCheckpoint withRemoteSubmission(
+      @Nullable String submitIntentKey, @Nullable String remoteSubmitState, long nextRetryAtMs) {
+    LifecycleCheckpoint copy = copy();
+    copy.submitIntentKey = submitIntentKey;
+    copy.remoteSubmitState = normalizeRemoteState(remoteSubmitState);
+    copy.nextRetryAtMs = nextRetryAtMs;
+    return copy;
+  }
+
+  @Nullable
+  private static String normalizeRemoteState(@Nullable String state) {
+    if (state == null || ProcessRecoveryEvidence.NONE.equals(state)) {
+      return null;
+    }
+    switch (state) {
+      case ProcessRecoveryEvidence.PREPARED:
+      case ProcessRecoveryEvidence.DISPATCHING:
+      case ProcessRecoveryEvidence.TRACKING:
+      case ProcessRecoveryEvidence.CANCELING:
+      case ProcessRecoveryEvidence.UNKNOWN_SUBMIT_HOLD:
+        return state;
+      default:
+        throw new IllegalArgumentException("Unknown remote submit state " + state);
+    }
+  }
+
+  public ProcessRecoveryEvidence toRecoveryEvidence(int retryNumber) {
+    if (submitIntentKey == null && remoteSubmitState == null) {
+      return ProcessRecoveryEvidence.none();
+    }
+    return ProcessRecoveryEvidence.of(processId, retryNumber, submitIntentKey, remoteSubmitState);
+  }
+
+  public LifecycleCheckpoint withLocalExecution(
+      @Nullable String ownerNodeKey,
+      @Nullable String ownerIncarnationId,
+      long startedAtMs,
+      long leaseObservedExpiryMs,
+      boolean gracefulReleased) {
+    LifecycleCheckpoint copy = copy();
+    copy.localOwnerNodeKey = ownerNodeKey;
+    copy.localOwnerIncarnationId = ownerIncarnationId;
+    copy.localStartedAtMs = startedAtMs;
+    copy.localLeaseObservedExpiryMs = leaseObservedExpiryMs;
+    copy.localGracefulReleased = gracefulReleased;
+    return copy;
+  }
+
+  public LifecycleCheckpoint withLegacyRecoveryBarrierActive(boolean active) {
+    LifecycleCheckpoint copy = copy();
+    copy.legacyRecoveryBarrierActive = active;
+    return copy;
+  }
+
+  public LifecycleCheckpoint withCancelRequested(boolean cancelRequested) {
+    LifecycleCheckpoint copy = copy();
+    copy.cancelRequested = cancelRequested;
+    return copy;
+  }
+
+  public String encode() {
     ObjectNode json = JSON.createObjectNode();
     json.put("phase", phase.name());
     json.put("processId", processId);
@@ -312,17 +541,47 @@ final class LifecycleCheckpoint {
       json.put("urgency", action.getUrgency().name());
       json.put("capability", action.getRequiredCapability().value());
       json.put("priority", action.getPriorityOrder());
-      json.put("scope", action.getScopeKey());
-      json.put("createdAt", action.getCreatedAtMillis());
+      putString(json, "scope", action.getScopeKey());
+      putTimestamp(json, "createdAt", action.getCreatedAtMillis());
     }
     if (mode != null) {
       json.put("mode", mode.name());
-      json.put("requiresCommit", requiresCommit);
+      if (requiresCommit) {
+        json.put("requiresCommit", true);
+      }
+    }
+    if (!actionSchedules.isEmpty()) {
+      json.set("actionSchedules", JSON.valueToTree(actionSchedules));
+    }
+    putString(json, "submitIntentKey", submitIntentKey);
+    putString(json, "remoteSubmitState", remoteSubmitState);
+    putTimestamp(json, "nextRetryAtMs", nextRetryAtMs);
+    putString(json, "localOwnerNodeKey", localOwnerNodeKey);
+    putString(json, "localOwnerIncarnationId", localOwnerIncarnationId);
+    putTimestamp(json, "localStartedAtMs", localStartedAtMs);
+    putTimestamp(json, "localLeaseObservedExpiryMs", localLeaseObservedExpiryMs);
+    if (localGracefulReleased) {
+      json.put("localGracefulReleased", true);
+    }
+    if (legacyRecoveryBarrierActive) {
+      json.put("legacyRecoveryBarrierActive", true);
     }
     return json.toString();
   }
 
-  static LifecycleCheckpoint decode(TableRuntimeState state) {
+  private static void putString(ObjectNode json, String key, @Nullable String value) {
+    if (value != null) {
+      json.put(key, value);
+    }
+  }
+
+  private static void putTimestamp(ObjectNode json, String key, long value) {
+    if (value != 0L) {
+      json.put(key, value);
+    }
+  }
+
+  public static LifecycleCheckpoint decode(TableRuntimeState state) {
     try {
       JsonNode json = JSON.readTree(state.getStateValue());
       ActionDescriptor action =
@@ -334,8 +593,8 @@ final class LifecycleCheckpoint {
                       ActionUrgency.valueOf(json.get("urgency").asText()))
                   .requiredCapability(CapabilityTag.of(json.get("capability").asText()))
                   .priorityOrder(json.get("priority").asInt())
-                  .scopeKey(json.get("scope").asText(null))
-                  .createdAtMillis(json.get("createdAt").asLong())
+                  .scopeKey(json.path("scope").asText(null))
+                  .createdAtMillis(json.path("createdAt").asLong())
                   .build();
       Set<String> completed = Collections.emptySet();
       if (json.has("resolvedActions")) {
@@ -346,6 +605,7 @@ final class LifecycleCheckpoint {
       }
       LifecycleCheckpoint checkpoint =
           new LifecycleCheckpoint(
+              null,
               ControlPhase.valueOf(json.get("phase").asText()),
               json.get("processId").asLong(),
               action,
@@ -359,6 +619,20 @@ final class LifecycleCheckpoint {
               json.path("pendingSiblings").asBoolean(),
               completed);
       checkpoint.cancelRequested = json.path("cancelRequested").asBoolean(false);
+      if (json.hasNonNull("actionSchedules")) {
+        checkpoint.actionSchedules =
+            ImmutableMap.copyOf(JSON.convertValue(json.get("actionSchedules"), SCHEDULES_TYPE));
+      }
+      checkpoint.submitIntentKey = json.path("submitIntentKey").asText(null);
+      checkpoint.remoteSubmitState =
+          normalizeRemoteState(json.path("remoteSubmitState").asText(null));
+      checkpoint.nextRetryAtMs = json.path("nextRetryAtMs").asLong();
+      checkpoint.localOwnerNodeKey = json.path("localOwnerNodeKey").asText(null);
+      checkpoint.localOwnerIncarnationId = json.path("localOwnerIncarnationId").asText(null);
+      checkpoint.localStartedAtMs = json.path("localStartedAtMs").asLong();
+      checkpoint.localLeaseObservedExpiryMs = json.path("localLeaseObservedExpiryMs").asLong();
+      checkpoint.localGracefulReleased = json.path("localGracefulReleased").asBoolean();
+      checkpoint.legacyRecoveryBarrierActive = json.path("legacyRecoveryBarrierActive").asBoolean();
       checkpoint.recoveryReplay = json.path("recoveryReplay").asBoolean(false);
       checkpoint.commitOnCancel = json.path("commitOnCancel").asBoolean(false);
       if (json.has("optimizingType")) {
@@ -373,6 +647,100 @@ final class LifecycleCheckpoint {
     } catch (Exception failure) {
       throw new IllegalStateException(
           "Invalid persisted lifecycle state for table " + state.getTableId(), failure);
+    }
+  }
+
+  /** Immutable timing and retry state of one enabled periodic action. Zero means unset. */
+  @JsonIgnoreProperties(ignoreUnknown = true)
+  @JsonInclude(JsonInclude.Include.NON_DEFAULT)
+  public static final class ActionScheduleState {
+    private final long nextDueAtMs;
+    private final long firstDueAtMs;
+    private final long backoffUntilMs;
+    private final int consecutiveFailures;
+    private final long lastSuccessAtMs;
+
+    private ActionScheduleState(
+        long nextDueAtMs,
+        long firstDueAtMs,
+        long backoffUntilMs,
+        int consecutiveFailures,
+        long lastSuccessAtMs) {
+      this.nextDueAtMs = nextDueAtMs;
+      this.firstDueAtMs = firstDueAtMs;
+      this.backoffUntilMs = backoffUntilMs;
+      this.consecutiveFailures = consecutiveFailures;
+      this.lastSuccessAtMs = lastSuccessAtMs;
+    }
+
+    @JsonCreator
+    public static ActionScheduleState of(
+        @JsonProperty("nextDueAtMs") long nextDueAtMs,
+        @JsonProperty("firstDueAtMs") long firstDueAtMs,
+        @JsonProperty("backoffUntilMs") long backoffUntilMs,
+        @JsonProperty("consecutiveFailures") int consecutiveFailures,
+        @JsonProperty("lastSuccessAtMs") long lastSuccessAtMs) {
+      return new ActionScheduleState(
+          nextDueAtMs, firstDueAtMs, backoffUntilMs, consecutiveFailures, lastSuccessAtMs);
+    }
+
+    public long getNextDueAtMs() {
+      return nextDueAtMs;
+    }
+
+    public long getFirstDueAtMs() {
+      return firstDueAtMs;
+    }
+
+    public long getBackoffUntilMs() {
+      return backoffUntilMs;
+    }
+
+    public int getConsecutiveFailures() {
+      return consecutiveFailures;
+    }
+
+    public long getLastSuccessAtMs() {
+      return lastSuccessAtMs;
+    }
+
+    public ActionScheduleState withNextDueAtMs(long value) {
+      return of(value, firstDueAtMs, backoffUntilMs, consecutiveFailures, lastSuccessAtMs);
+    }
+
+    public ActionScheduleState withFirstDueAtMs(long value) {
+      return of(nextDueAtMs, value, backoffUntilMs, consecutiveFailures, lastSuccessAtMs);
+    }
+
+    public ActionScheduleState withBackoffUntilMs(long value) {
+      return of(nextDueAtMs, firstDueAtMs, value, consecutiveFailures, lastSuccessAtMs);
+    }
+
+    public ActionScheduleState withConsecutiveFailures(int value) {
+      return of(nextDueAtMs, firstDueAtMs, backoffUntilMs, value, lastSuccessAtMs);
+    }
+
+    public ActionScheduleState withLastSuccessAtMs(long value) {
+      return of(nextDueAtMs, firstDueAtMs, backoffUntilMs, consecutiveFailures, value);
+    }
+
+    @Override
+    public boolean equals(Object other) {
+      if (!(other instanceof ActionScheduleState)) {
+        return false;
+      }
+      ActionScheduleState that = (ActionScheduleState) other;
+      return nextDueAtMs == that.nextDueAtMs
+          && firstDueAtMs == that.firstDueAtMs
+          && backoffUntilMs == that.backoffUntilMs
+          && consecutiveFailures == that.consecutiveFailures
+          && lastSuccessAtMs == that.lastSuccessAtMs;
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(
+          nextDueAtMs, firstDueAtMs, backoffUntilMs, consecutiveFailures, lastSuccessAtMs);
     }
   }
 }

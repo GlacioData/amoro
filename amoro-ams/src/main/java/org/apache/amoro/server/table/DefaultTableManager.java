@@ -28,21 +28,25 @@ import org.apache.amoro.api.Blocker;
 import org.apache.amoro.api.TableIdentifier;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.exception.AlreadyExistsException;
+import org.apache.amoro.exception.AmoroRuntimeException;
 import org.apache.amoro.exception.BlockerConflictException;
 import org.apache.amoro.exception.IllegalMetadataException;
 import org.apache.amoro.exception.ObjectNotExistsException;
 import org.apache.amoro.exception.PersistenceException;
+import org.apache.amoro.exception.RuntimeStateConflictException;
 import org.apache.amoro.server.AmoroManagementConf;
 import org.apache.amoro.server.AmoroServiceConstants;
 import org.apache.amoro.server.catalog.CatalogManager;
 import org.apache.amoro.server.catalog.InternalCatalog;
 import org.apache.amoro.server.controlplane.envelope.ControlPhase;
+import org.apache.amoro.server.controlplane.optimizing.ManagedProcessFinalizer;
 import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
 import org.apache.amoro.server.dashboard.model.TableOptimizingInfo;
 import org.apache.amoro.server.dashboard.utils.OptimizingUtil;
 import org.apache.amoro.server.optimizing.OptimizingTaskMeta;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.NestedSqlSession;
+import org.apache.amoro.server.persistence.PersistenceFailureReporter;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
 import org.apache.amoro.server.persistence.TableRuntimeState;
@@ -110,6 +114,19 @@ public class DefaultTableManager extends PersistentBase implements TableManager 
 
   @Override
   public void dropTableMetadata(TableIdentifier tableIdentifier, boolean deleteData) {
+    dropTableMetadata(tableIdentifier, deleteData, null);
+  }
+
+  /**
+   * Executes two-phase safe table metadata drop: prepares an epoch-bound {@link
+   * DefaultTableService.DropGuard} outside DB transactions (when {@code preAcquiredGuard} is null),
+   * locks and re-verifies the guard inside the drop transaction before {@link
+   * InternalCatalog#dropTable(String, String)}, and disposes runtime state atomically.
+   */
+  public void dropTableMetadata(
+      TableIdentifier tableIdentifier,
+      boolean deleteData,
+      @Nullable DefaultTableService.DropGuard preAcquiredGuard) {
     if (StringUtils.isBlank(tableIdentifier.getTableName())) {
       throw new IllegalMetadataException("table name is blank");
     }
@@ -120,16 +137,97 @@ public class DefaultTableManager extends PersistentBase implements TableManager 
       throw new IllegalMetadataException("database is blank");
     }
 
-    InternalCatalog internalCatalog =
-        catalogManager.getInternalCatalog(tableIdentifier.getCatalog());
+    String catalog = tableIdentifier.getCatalog();
     String database = tableIdentifier.getDatabase();
     String table = tableIdentifier.getTableName();
+    InternalCatalog internalCatalog = catalogManager.getInternalCatalog(catalog);
     if (!internalCatalog.tableExists(database, table)) {
       throw new ObjectNotExistsException(tableIdentifier);
     }
+    ServerTableIdentifier identifier =
+        getAs(
+            TableMetaMapper.class,
+            mapper -> mapper.selectTableIdentifier(catalog, database, table));
+    if (identifier == null || identifier.getId() == null) {
+      throw new ObjectNotExistsException(tableIdentifier);
+    }
 
-    ServerTableIdentifier serverTableIdentifier = internalCatalog.dropTable(database, table);
-    tableService().ifPresent(s -> s.onTableDropped(internalCatalog, serverTableIdentifier));
+    long tableId = identifier.getId();
+    if (preAcquiredGuard != null && preAcquiredGuard.getTableId() != tableId) {
+      throw new RuntimeStateConflictException(tableId, "table_runtime");
+    }
+    TableService currentService = tableService;
+    if (!(currentService instanceof DefaultTableService)) {
+      try (NestedSqlSession session = beginSession()) {
+        try {
+          TableMetaMapper metaMapper = getMapper(session, TableMetaMapper.class);
+          metaMapper.lockTableIdentifier(catalog, database, table);
+          ServerTableIdentifier locked = metaMapper.selectTableIdentifier(catalog, database, table);
+          if (locked == null
+              || !Objects.equals(locked.getId(), identifier.getId())
+              || !internalCatalog.tableExists(database, table)) {
+            throw new ObjectNotExistsException(tableIdentifier);
+          }
+          TableRuntimeMapper runtimeMapper = getMapper(session, TableRuntimeMapper.class);
+          if (preAcquiredGuard != null) {
+            if (preAcquiredGuard.isRuntimePresent()) {
+              runtimeMapper.lockRuntimeRow(tableId);
+              Long actualEpoch = runtimeMapper.selectShardEpoch(tableId);
+              if (actualEpoch == null
+                  || actualEpoch.longValue() != preAcquiredGuard.getExpectedShardEpoch()) {
+                throw new RuntimeStateConflictException(tableId, "table_runtime");
+              }
+            } else if (runtimeMapper.selectShardEpoch(tableId) != null) {
+              throw new RuntimeStateConflictException(tableId, "table_runtime");
+            }
+          } else {
+            runtimeMapper.lockRuntimeRow(tableId);
+          }
+          ManagedProcessFinalizer.verifySafeToDropInTransaction(session, tableId);
+          ServerTableIdentifier dropped = internalCatalog.dropTable(database, table);
+          if (currentService != null) {
+            currentService.onTableDropped(internalCatalog, dropped);
+          }
+          session.commit();
+        } catch (Throwable t) {
+          PersistenceFailureReporter.record(PersistenceFailureReporter.Phase.STATEMENT, t);
+          rollbackAfterFailure(session, t);
+          throw AmoroRuntimeException.wrap(t, PersistenceException::new);
+        }
+      }
+      return;
+    }
+
+    DefaultTableService defaultTableService = (DefaultTableService) currentService;
+    DefaultTableService.DropGuard guard =
+        preAcquiredGuard != null
+            ? preAcquiredGuard
+            : defaultTableService.prepareTableDrop(identifier);
+    try {
+      try (NestedSqlSession session = beginSession()) {
+        try {
+          TableMetaMapper metaMapper = getMapper(session, TableMetaMapper.class);
+          metaMapper.lockTableIdentifier(catalog, database, table);
+          ServerTableIdentifier locked = metaMapper.selectTableIdentifier(catalog, database, table);
+          if (locked == null
+              || !Objects.equals(locked.getId(), identifier.getId())
+              || !internalCatalog.tableExists(database, table)) {
+            throw new ObjectNotExistsException(tableIdentifier);
+          }
+          defaultTableService.verifyDropGuardInTransaction(session, guard);
+          ServerTableIdentifier dropped = internalCatalog.dropTable(database, table);
+          defaultTableService.withDropGuard(
+              guard, () -> defaultTableService.onTableDropped(internalCatalog, dropped));
+          session.commit();
+        } catch (Throwable t) {
+          PersistenceFailureReporter.record(PersistenceFailureReporter.Phase.STATEMENT, t);
+          rollbackAfterFailure(session, t);
+          throw AmoroRuntimeException.wrap(t, PersistenceException::new);
+        }
+      }
+    } finally {
+      defaultTableService.releaseDropGuard(guard);
+    }
   }
 
   @Override

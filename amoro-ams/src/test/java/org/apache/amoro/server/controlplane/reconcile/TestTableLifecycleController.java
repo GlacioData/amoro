@@ -42,6 +42,7 @@ import org.apache.amoro.TableRuntime;
 import org.apache.amoro.api.BlockableOperation;
 import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.api.OptimizingTaskId;
+import org.apache.amoro.config.Configurations;
 import org.apache.amoro.controlplane.ControlFailure;
 import org.apache.amoro.controlplane.Either;
 import org.apache.amoro.controlplane.TerminalState;
@@ -52,12 +53,15 @@ import org.apache.amoro.controlplane.spi.ActionEvalContext;
 import org.apache.amoro.controlplane.spi.ActionPlanContext;
 import org.apache.amoro.controlplane.spi.ActionUrgency;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.controlplane.spi.CleanupTimestampField;
 import org.apache.amoro.controlplane.spi.CommitPublicationProbe;
 import org.apache.amoro.controlplane.spi.CommitPublicationProbe.ProbeOutcome;
 import org.apache.amoro.controlplane.spi.CommitReceipt;
 import org.apache.amoro.controlplane.spi.ExecutionMode;
+import org.apache.amoro.controlplane.spi.ExecutionRequirement;
 import org.apache.amoro.controlplane.spi.ExternalAsyncJobSpec;
 import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
+import org.apache.amoro.controlplane.spi.LocalMaintenanceSpec;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.TableActionEvaluation;
 import org.apache.amoro.controlplane.spi.TableActionPlan;
@@ -98,8 +102,10 @@ import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
 import org.apache.amoro.server.controlplane.persistence.VersionPinStore;
 import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker;
 import org.apache.amoro.server.controlplane.scheduler.BoundedAsyncStagePools;
+import org.apache.amoro.server.controlplane.scheduler.LocalMaintenanceExecutor;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler.ReconcileResult;
+import org.apache.amoro.server.controlplane.sharding.OwnerLivenessProbe;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.NestedSqlSession;
@@ -111,13 +117,16 @@ import org.apache.amoro.server.persistence.TableRuntimeState;
 import org.apache.amoro.server.persistence.TaskFilesPersistence;
 import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableBlockerMapper;
+import org.apache.amoro.server.persistence.mapper.TableProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
 import org.apache.amoro.server.process.TableProcessMeta;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.server.table.DefaultTableRuntimeStore;
+import org.apache.amoro.server.table.DefaultTableService;
 import org.apache.amoro.server.table.blocker.TableBlocker;
 import org.apache.amoro.table.FormatPendingInput;
 import org.apache.amoro.table.StateKey;
+import org.apache.amoro.table.TableCleanupState;
 import org.apache.amoro.table.health.TableAnalysisKey;
 import org.apache.amoro.table.health.TableHealthComponent;
 import org.apache.amoro.table.health.TableHealthDetails;
@@ -343,6 +352,8 @@ class TestTableLifecycleController {
     assertEquals(0, pullGroup.onlineCores());
     assertEquals(1, pullGroup.availableCores());
     assertNull(pollPullGroup(0));
+    assertEquals(0L, TableTransitions.persistedProcessId(savedState()));
+    assertTrue(lanes.loadOrGetActiveLanes(id.getId()).isEmpty());
     long version = savedState().getStateVersion();
     long checks = controller.reconcileCount();
     IdleWriteSpy writes = IdleWriteSpy.register();
@@ -412,7 +423,8 @@ class TestTableLifecycleController {
     assertNull(pollPullGroup(TimeUnit.SECONDS.toNanos(1)));
     assertEquals(1, plans.get());
     assertEquals(OptimizingStatus.PENDING, envelope.getProjectedStatus());
-    assertFalse(pullGroup.hasPlanningGrant(envelope, processId));
+    assertFalse(pullGroup.hasPlanningGrant(id.getId()));
+    assertTrue(lanes.loadOrGetActiveLanes(id.getId()).isEmpty());
     assertNull(derby.process(processId));
     assertTrue(pins.loadOrGetActivePins(id.getId()).isEmpty());
     assertEquals(0L, budget.getUsedBytes());
@@ -453,7 +465,8 @@ class TestTableLifecycleController {
     start();
     await(() -> controller.reconcileCount() > 0);
     assertEquals(ControlPhase.IDLE, TableTransitions.persistedPhase(savedState()));
-    assertEquals(processId, TableTransitions.persistedProcessId(savedState()));
+    assertEquals(0L, TableTransitions.persistedProcessId(savedState()));
+    assertEquals(0L, envelope.getActiveProcessId());
     assertEquals(OptimizingStatus.PENDING, envelope.getProjectedStatus());
     org.apache.amoro.table.TableSummary summary =
         derby
@@ -1199,14 +1212,444 @@ class TestTableLifecycleController {
         EPOCH);
   }
 
+  private static final ActionDescriptor CLEAN =
+      ActionDescriptor.builder(
+              TableActionClass.RECLAIM_STORAGE, "clean-orphans", ActionUrgency.NORMAL_MAINTENANCE)
+          .build();
+
+  private void seedRemote(long pid, String job, ProcessStatus status, int retry) {
+    derby.write(
+        TableProcessMapper.class,
+        mapper ->
+            mapper.insertProcess(
+                id.getId(),
+                pid,
+                job,
+                status,
+                CLEAN.getActionName(),
+                "running",
+                "engine",
+                retry,
+                System.currentTimeMillis(),
+                Collections.emptyMap(),
+                Collections.singletonMap("clean-orphans-trigger-time", "123456")));
+  }
+
+  @Test
+  void productionDefaultSkipsMaintenanceEvenWhenDue() {
+    when(plugin.supportedActionClasses(TableFormat.ICEBERG))
+        .thenReturn(Collections.singleton(CLEAN.getActionClass()));
+    maintenanceDue.set(true);
+    transitions.restore(controller);
+    transitions.step(controller);
+    transitions.step(controller);
+    verify(plugin, never()).evaluateAll(any());
+    verify(plugin, never()).plan(any());
+    verify(engine, never()).submitTableProcess(any(), any());
+    assertReleased();
+  }
+
+  @Test
+  void productionDefaultDoesNotAdoptLegacyMaintenance() {
+    seedRemote(processId, "legacy", ProcessStatus.RUNNING, 2);
+    assertFalse(transitions.isUnifiedMaintenanceEnabled());
+    assertEquals(0, controller.recoverAtStartup());
+    assertEquals(0, external.trackedCount());
+    assertNull(savedState());
+    assertEquals(0, derby.process(processId).getStateVersion());
+  }
+
+  @Test
+  void legacyBarrierTracksDisabledActionsAndHonorsEachCancelIndependently() throws Exception {
+    seedRemote(processId, "canceling", ProcessStatus.CANCELING, 2);
+    seedRemote(processId + 1, "running", ProcessStatus.RUNNING, 1);
+    AtomicBoolean done = new AtomicBoolean();
+    when(engine.getStatusInfo("canceling"))
+        .thenAnswer(
+            call ->
+                ProcessStatusInfo.of(done.get() ? ProcessStatus.CANCELED : ProcessStatus.RUNNING));
+    when(engine.getStatusInfo("running"))
+        .thenAnswer(
+            call ->
+                ProcessStatusInfo.of(done.get() ? ProcessStatus.SUCCESS : ProcessStatus.RUNNING));
+    transitions.enableUnifiedMaintenance(null, new LifecycleMetrics(), new Configurations());
+    assertEquals(0, controller.recoverAtStartup());
+    assertTrue(LifecycleCheckpoint.decode(savedState()).isLegacyRecoveryBarrierActive());
+    assertEquals(2, external.trackedCount());
+    assertEquals(ProcessStatus.CANCELING, derby.process(processId).getStatus());
+    assertEquals(ProcessStatus.RUNNING, derby.process(processId + 1).getStatus());
+    done.set(true);
+    await(() -> external.trackedCount() == 0);
+    assertEquals(ProcessStatus.CANCELED, derby.process(processId).getStatus());
+    assertEquals(ProcessStatus.SUCCESS, derby.process(processId + 1).getStatus());
+    assertFalse(LifecycleCheckpoint.decode(savedState()).isLegacyRecoveryBarrierActive());
+    TableRuntimeState cleanup =
+        derby.read(
+            TableRuntimeMapper.class,
+            mapper -> mapper.getState(id.getId(), TableCleanupState.KEY.getKey()));
+    assertEquals(
+        123456L,
+        TableCleanupState.KEY.deserialize(cleanup.getStateValue()).getLastOrphanFilesCleanTime());
+    verify(plugin, never()).recoverExternalAction(any(), any());
+    verify(engine, never()).submitTableProcess(any(), any());
+    verify(engine, never()).tryCancelTableProcess(any(), any());
+  }
+
+  @Test
+  void recoversPreparedFinalRetryWithPersistedIntentAndRetryNumber() throws Exception {
+    seedRemote(processId, null, ProcessStatus.PENDING, 2);
+    String key = "amoro-" + id.getId() + "-" + processId + "-r2";
+    LifecycleCheckpoint prepared =
+        LifecycleCheckpoint.initial(envelope)
+            .recovered(
+                ControlPhase.EXECUTING,
+                processId,
+                CLEAN,
+                TableVersionStamp.empty(),
+                ExecutionMode.EXTERNAL_ASYNC_ENGINE)
+            .withRemoteSubmission(key, "PREPARED", 0L);
+    derby.write(
+        TableRuntimeMapper.class,
+        mapper -> mapper.saveState(id.getId(), TableTransitions.STATE_KEY, prepared.encode()));
+    when(plugin.supportedActionClasses(TableFormat.ICEBERG))
+        .thenReturn(Collections.singleton(CLEAN.getActionClass()));
+    when(engine.submitTableProcess(any(), eq(key))).thenReturn("last-retry");
+    when(engine.getStatusInfo("last-retry")).thenReturn(ProcessStatusInfo.of(ProcessStatus.FAILED));
+    Configurations config =
+        Configurations.fromMap(
+            Collections.singletonMap("lifecycle.remote-maintenance.max-retry-count", "2"));
+    transitions.enableUnifiedMaintenance(null, new LifecycleMetrics(), config);
+    assertEquals(0, controller.recoverAtStartup());
+    await(() -> derby.process(processId).getStatus() == ProcessStatus.FAILED);
+    verify(engine).submitTableProcess(any(), eq(key));
+    assertEquals(2, derby.process(processId).getRetryNumber());
+    assertEquals(
+        TableProcessMeta.FAILED_TERMINAL_STAGE, derby.process(processId).getProcessStage());
+  }
+
+  @Test
+  void discardedPlanningReleasesOnlyItsOwnPins() {
+    long idValue = id.getId();
+    LifecycleCheckpoint planning =
+        LifecycleCheckpoint.initial(envelope).planning(processId, CLEAN, VERSION, false);
+    derby.write(
+        TableRuntimeMapper.class,
+        mapper -> mapper.saveState(idValue, TableTransitions.STATE_KEY, planning.encode()));
+    lanes.registerLane(
+        idValue,
+        ActionArbiter.planningLaneEntry(processId, CLEAN, ExecutionRequirement.localMaintenance(1)),
+        EPOCH);
+    pins.addPin(idValue, VersionPin.of(processId, CLEAN.getActionClass(), 41, 100, 1), EPOCH);
+    pins.addPin(idValue, VersionPin.of(processId + 1, CLEAN.getActionClass(), 42, 100, 1), EPOCH);
+    transitions.enableUnifiedMaintenance(null, new LifecycleMetrics(), new Configurations());
+    assertEquals(0, controller.recoverAtStartup());
+    assertEquals(ControlPhase.IDLE, TableTransitions.persistedPhase(savedState()));
+    assertTrue(lanes.loadOrGetActiveLanes(idValue).isEmpty());
+    assertEquals(1, pins.loadOrGetActivePins(idValue).size());
+    assertEquals(processId + 1, pins.loadOrGetActivePins(idValue).get(0).getProcessId());
+  }
+
+  @Test
+  void onlyReleasesPinsForVerifiedTerminalOwners() {
+    seedRemote(processId, "running", ProcessStatus.RUNNING, 0);
+    seedRemote(processId + 1, "done", ProcessStatus.SUCCESS, 0);
+    seedRemote(processId + 2, "failed", ProcessStatus.FAILED, 1);
+    when(engine.getStatusInfo("running")).thenReturn(ProcessStatusInfo.of(ProcessStatus.RUNNING));
+    for (long pid = processId; pid <= processId + 2; pid++) {
+      pins.addPin(id.getId(), VersionPin.of(pid, CLEAN.getActionClass(), 41, 100, 1), EPOCH);
+    }
+    transitions.enableUnifiedMaintenance(null, new LifecycleMetrics(), new Configurations());
+    assertEquals(0, controller.recoverAtStartup());
+    List<VersionPin> active = pins.loadOrGetActivePins(id.getId());
+    assertEquals(1, active.size());
+    assertEquals(processId, active.get(0).getProcessId());
+  }
+
+  private LocalMaintenanceExecutor enableLocalMaintenance(LifecycleMetrics metrics) {
+    DefaultTableService tables = mock(DefaultTableService.class);
+    when(tables.localOwnerNodeKey()).thenReturn("local-node");
+    when(tables.localOwnerIncarnationId()).thenReturn("incarnation");
+    when(tables.ownerLivenessProbe()).thenReturn(mock(OwnerLivenessProbe.class));
+    LocalMaintenanceExecutor executor =
+        new LocalMaintenanceExecutor(
+            pools, metrics, lanes, pins, TableTransitions.localCheckpointTransitions(), tables);
+    transitions.enableUnifiedMaintenance(executor, metrics, new Configurations());
+    return executor;
+  }
+
+  @Test
+  void saturatedLocalExecutorLeavesNoPlanningLaneOrPin() {
+    bindPullGroup(new AtomicLong());
+    LifecycleMetrics metrics = new LifecycleMetrics();
+    LocalMaintenanceExecutor executor = enableLocalMaintenance(metrics);
+    when(plugin.supportedActionClasses(TableFormat.ICEBERG))
+        .thenReturn(Collections.singleton(CLEAN.getActionClass()));
+    when(plugin.evaluateAll(any()))
+        .thenReturn(
+            Collections.singletonList(
+                TableActionEvaluation.necessaryWithRequirement(
+                    CLEAN, VERSION, VERSION, ExecutionRequirement.localMaintenance(1))));
+    envelope.observeVersions(41, -1);
+    transitions.restore(controller);
+    transitions.step(controller);
+    List<LocalMaintenanceExecutor.Reservation> held = new ArrayList<>();
+    try {
+      LocalMaintenanceExecutor.Reservation slot;
+      while ((slot = executor.tryReserve()) != null) {
+        held.add(slot);
+      }
+      long rejected = metrics.getLocalMaintenanceRejectedTotal();
+      transitions.step(controller);
+      assertEquals(rejected + 1, metrics.getLocalMaintenanceRejectedTotal());
+      verify(plugin, never()).plan(any());
+      assertNull(derby.process(processId));
+      assertReleased();
+    } finally {
+      held.forEach(LocalMaintenanceExecutor.Reservation::close);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"local", "LOCAL_AMS"})
+  void checkpointlessLocalLaneWaitsForSafeReleaseEvidence(String localEngine) {
+    bindPullGroup(new AtomicLong());
+    LifecycleMetrics metrics = new LifecycleMetrics();
+    LocalMaintenanceExecutor executor = enableLocalMaintenance(metrics);
+    lanes.registerLane(
+        id.getId(),
+        new ActionLaneEntry(
+            processId,
+            CLEAN.getActionClass(),
+            CLEAN.getActionName(),
+            CLEAN.getUrgency(),
+            localEngine,
+            null,
+            1L),
+        EPOCH);
+    derby.write(
+        TableProcessMapper.class,
+        mapper ->
+            mapper.insertProcess(
+                id.getId(),
+                processId,
+                null,
+                ProcessStatus.RUNNING,
+                CLEAN.getActionName(),
+                "running",
+                localEngine,
+                0,
+                1L,
+                Collections.emptyMap(),
+                Collections.emptyMap()));
+    assertEquals(0L, controller.recoverAtStartup());
+    transitions.step(controller);
+    assertEquals(ExecutionMode.LOCAL_AMS_MAINTENANCE, envelope.getActiveExecutionMode());
+    assertEquals(ControlPhase.DRAINING, TableTransitions.persistedPhase(savedState()));
+    assertEquals(1, lanes.loadOrGetActiveLanes(id.getId()).size());
+    assertEquals(0, external.trackedCount());
+    assertEquals(1L, metrics.getLocalHandoffWaitTables());
+    executor.detachTable(id.getId());
+  }
+
+  @Test
+  void optimizerTasksForMaintenanceNeverProjectAnOptimizingTypeOrStatus() throws Exception {
+    transitions.enableUnifiedMaintenance(null, new LifecycleMetrics(), new Configurations());
+    when(plugin.supportedActionClasses(TableFormat.ICEBERG))
+        .thenReturn(Collections.singleton(CLEAN.getActionClass()));
+    when(plugin.evaluateAll(any()))
+        .thenReturn(
+            Collections.singletonList(
+                TableActionEvaluation.necessaryWithRequirement(
+                    CLEAN,
+                    VERSION,
+                    VERSION,
+                    ExecutionRequirement.optimizerTasks(CLEAN.getRequiredCapability()))));
+    envelope.projectOptimizingState(ControlPhase.IDLE, null, 1);
+    envelope.updateDispatchPriority(12345L, 0.25);
+    envelope.updatePlanningSummary(7, 700L, 10L);
+    start();
+    await(() -> ring.readyTaskCount() == 1);
+    assertEquals(ExecutionMode.OPTIMIZER_TASKS, envelope.getActiveExecutionMode());
+    assertNull(LifecycleCheckpoint.decode(savedState()).optimizingType);
+    assertEquals(CLEAN.getActionName(), derby.process(processId).getProcessType());
+    assertEquals(OptimizingStatus.PENDING, envelope.getProjectedStatus());
+    completeReadyTask(processId);
+    await(() -> envelope.getPhase() == ControlPhase.IDLE);
+    assertEquals(ProcessStatus.SUCCESS, derby.process(processId).getStatus());
+    assertEquals(OptimizingStatus.PENDING, envelope.getProjectedStatus());
+    assertEquals(7, envelope.getPendingFileCount());
+    assertEquals(700L, envelope.getPendingBytes());
+    assertEquals(12345L, envelope.getLastOptimizingTimeMs());
+    assertReleased();
+  }
+
+  @Test
+  void localPublicationMigratesPidAndPreservesOptimizingProjection() throws Exception {
+    bindPullGroup(new AtomicLong());
+    DefaultTableService tables = mock(DefaultTableService.class);
+    when(tables.localOwnerNodeKey()).thenReturn("local-node");
+    when(tables.localOwnerIncarnationId()).thenReturn("incarnation");
+    OwnerLivenessProbe liveness = mock(OwnerLivenessProbe.class);
+    when(liveness.currentLocalLeaseExpiryMs()).thenReturn(5000L);
+    when(tables.ownerLivenessProbe()).thenReturn(liveness);
+    DefaultTableService.LocalWorker worker = mock(DefaultTableService.LocalWorker.class);
+    when(worker.canStart()).thenReturn(true);
+    long published = processId + 1;
+    when(tables.registerLocalWorker(any(), eq(id.getId()), eq(published), eq(EPOCH), any()))
+        .thenReturn(worker);
+    LifecycleMetrics metrics = new LifecycleMetrics();
+    LocalMaintenanceExecutor executor =
+        new LocalMaintenanceExecutor(
+            pools, metrics, lanes, pins, TableTransitions.localCheckpointTransitions(), tables);
+    transitions.enableUnifiedMaintenance(executor, metrics, new Configurations());
+    ExecutionRequirement requirement = ExecutionRequirement.localMaintenance(1);
+    when(plugin.supportedActionClasses(TableFormat.ICEBERG))
+        .thenReturn(Collections.singleton(CLEAN.getActionClass()));
+    when(plugin.evaluateAll(any()))
+        .thenReturn(
+            Collections.singletonList(
+                TableActionEvaluation.necessaryWithRequirement(
+                    CLEAN, VERSION, VERSION, requirement)));
+    CountDownLatch running = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    doAnswer(
+            call -> {
+              ActionPlanContext context = call.getArgument(0);
+              assertEquals(requirement, context.getAdmittedRequirement());
+              return TableActionPlan.localMaintenance(
+                  CLEAN,
+                  VERSION,
+                  published,
+                  LocalMaintenanceSpec.custom(
+                      task -> {
+                        running.countDown();
+                        release.await(5, TimeUnit.SECONDS);
+                        return Collections.emptyMap();
+                      }));
+            })
+        .when(plugin)
+        .plan(any());
+    envelope.projectOptimizingState(ControlPhase.IDLE, null, 1);
+    envelope.updateDispatchPriority(12345L, 0.25);
+    envelope.updatePlanningSummary(9, 8192L, 10L);
+    try {
+      start();
+      assertTrue(running.await(5, TimeUnit.SECONDS), () -> String.valueOf(lastFailure.get()));
+      LifecycleCheckpoint active = LifecycleCheckpoint.decode(savedState());
+      assertEquals("local-node", active.getLocalOwnerNodeKey());
+      assertEquals("incarnation", active.getLocalOwnerIncarnationId());
+      assertEquals(5000L, active.getLocalLeaseObservedExpiryMs());
+      assertTrue(active.getLocalStartedAtMs() > 0);
+      assertEquals("LOCAL_AMS", derby.process(published).getExecutionEngine());
+      assertEquals(published, lanes.loadOrGetActiveLanes(id.getId()).get(0).getProcessId());
+      assertEquals(published, pins.loadOrGetActivePins(id.getId()).get(0).getProcessId());
+      assertEquals(ExecutionMode.LOCAL_AMS_MAINTENANCE, envelope.getActiveExecutionMode());
+      assertEquals(OptimizingStatus.PENDING, envelope.getProjectedStatus());
+    } finally {
+      release.countDown();
+    }
+    await(() -> envelope.getPhase() == ControlPhase.IDLE);
+    assertEquals(ProcessStatus.SUCCESS, derby.process(published).getStatus());
+    assertEquals(OptimizingStatus.PENDING, envelope.getProjectedStatus());
+    assertEquals(9, envelope.getPendingFileCount());
+    assertEquals(8192L, envelope.getPendingBytes());
+    assertEquals(12345L, envelope.getLastOptimizingTimeMs());
+    assertReleased();
+  }
+
+  @Test
+  void rejectsEngineDriftAndReturnsTheOnlyAvailableTimerSlot() {
+    transitions.enableUnifiedMaintenance(null, new LifecycleMetrics(), new Configurations());
+    when(plugin.supportedActionClasses(TableFormat.ICEBERG))
+        .thenReturn(Collections.singleton(CLEAN.getActionClass()));
+    when(plugin.evaluateAll(any()))
+        .thenReturn(
+            Collections.singletonList(
+                TableActionEvaluation.necessaryWithRequirement(
+                    CLEAN, VERSION, VERSION, ExecutionRequirement.externalAsyncEngine("engine"))));
+    doReturn(
+            TableActionPlan.externalAsyncEngine(
+                CLEAN,
+                VERSION,
+                processId,
+                ExternalAsyncJobSpec.of(
+                    CLEAN.getActionName(), "changed", Collections.emptyMap(), 0)))
+        .when(plugin)
+        .plan(any());
+    envelope.observeVersions(41, -1);
+    transitions.restore(controller);
+    transitions.step(controller);
+    List<BoundedAsyncStagePools.TimerSlot> timers = new ArrayList<>();
+    try {
+      for (int i = 0; i < 15; i++) {
+        timers.add(pools.reserveTimerSlot());
+      }
+      transitions.step(controller);
+      timers.add(pools.reserveTimerSlot());
+      verify(plugin).plan(any());
+      assertEquals(ControlPhase.EVALUATING, TableTransitions.persistedPhase(savedState()));
+      assertNull(derby.process(processId));
+      assertEquals(0, external.trackedCount());
+      assertReleased();
+    } finally {
+      timers.forEach(BoundedAsyncStagePools.TimerSlot::close);
+    }
+  }
+
+  @Test
+  void skipsBackedOffMaintenanceWithoutResettingFirstDue() {
+    transitions.enableUnifiedMaintenance(null, new LifecycleMetrics(), new Configurations());
+    when(plugin.supportedActionClasses(TableFormat.ICEBERG))
+        .thenReturn(Collections.singleton(CLEAN.getActionClass()));
+    when(plugin.supportedActionNames(TableFormat.ICEBERG, CLEAN.getActionClass()))
+        .thenReturn(Collections.singletonList(CLEAN.getActionName()));
+    String key = LifecycleCheckpoint.actionKey(CLEAN);
+    long now = System.currentTimeMillis();
+    LifecycleCheckpoint saved =
+        LifecycleCheckpoint.initial(envelope)
+            .withActionSchedule(
+                key,
+                LifecycleCheckpoint.ActionScheduleState.of(
+                    now - 1000L, now - 2000L, now + 60000L, 1, 0L));
+    derby.write(
+        TableRuntimeMapper.class,
+        mapper -> mapper.saveState(id.getId(), TableTransitions.STATE_KEY, saved.encode()));
+    envelope.observeVersions(41, -1);
+    transitions.restore(controller);
+    transitions.step(controller);
+    transitions.step(controller);
+    verify(plugin, never()).evaluateAll(any());
+    assertEquals(
+        saved.getActionSchedules(), LifecycleCheckpoint.decode(savedState()).getActionSchedules());
+    assertReleased();
+  }
+
   @Test
   void externalActionsPersistTheirEngineIdentifierAndReleasePinsOnCompletion() throws Exception {
-    TableProcess job = mock(TableProcess.class);
-    when(job.getAction()).thenReturn(Action.register(ACTION.getActionName()));
-    when(engine.submitTableProcess(job))
+    when(plugin.supportedActionClasses(TableFormat.ICEBERG))
+        .thenReturn(Collections.singleton(CLEAN.getActionClass()));
+    envelope.projectOptimizingState(ControlPhase.IDLE, null, 1);
+    envelope.updateDispatchPriority(12345L, 0.25);
+    envelope.updatePlanningSummary(4, 4096L, 1L);
+    transitions.enableUnifiedMaintenance(null, new LifecycleMetrics(), new Configurations());
+    String intent = "amoro-" + id.getId() + "-" + processId + "-r0";
+    when(plugin.evaluateAll(any()))
+        .thenReturn(
+            Collections.singletonList(
+                TableActionEvaluation.necessaryWithRequirement(
+                    CLEAN, VERSION, VERSION, ExecutionRequirement.externalAsyncEngine("engine"))));
+    when(engine.submitTableProcess(any(TableProcess.class), eq(intent)))
         .thenAnswer(
             invocation -> {
-              assertNotNull(derby.process(processId));
+              TableProcessMeta dispatching = derby.process(processId);
+              assertNull(dispatching.getExternalProcessIdentifier());
+              assertEquals("frozen", dispatching.getProcessParameters().get("sql"));
+              assertEquals(
+                  "234567",
+                  dispatching
+                      .getProcessParameters()
+                      .get(AsyncExternalActionTracker.CLEANUP_TIMESTAMP_OVERRIDE_PARAM));
+              assertEquals(intent, LifecycleCheckpoint.decode(savedState()).getSubmitIntentKey());
               assertEquals(1, new VersionPinStore().loadOrGetActivePins(id.getId()).size());
               assertFalse(NestedSqlSession.hasActiveSession());
               return "engine-id";
@@ -1214,11 +1657,16 @@ class TestTableLifecycleController {
     when(engine.getStatusInfo("engine-id")).thenReturn(ProcessStatusInfo.of(ProcessStatus.SUCCESS));
     doReturn(
             TableActionPlan.externalAsyncEngine(
-                ACTION,
+                CLEAN,
                 VERSION,
                 processId,
                 ExternalAsyncJobSpec.of(
-                    ACTION.getActionName(), "engine", Collections.emptyMap(), 0, job)))
+                    CLEAN.getActionName(),
+                    "engine",
+                    Collections.singletonMap("sql", "frozen"),
+                    0,
+                    CleanupTimestampField.LAST_ORPHAN_FILES_CLEAN_TIME,
+                    234567L)))
         .when(plugin)
         .plan(any());
 
@@ -1229,7 +1677,19 @@ class TestTableLifecycleController {
                 && envelope.getPhase() == ControlPhase.IDLE
                 && derby.process(processId) != null);
     assertEquals(ProcessStatus.SUCCESS, derby.process(processId).getStatus());
+    verify(engine).submitTableProcess(any(TableProcess.class), eq(intent));
     assertEquals("engine-id", derby.process(processId).getExternalProcessIdentifier());
+    TableRuntimeState cleanup =
+        derby.read(
+            TableRuntimeMapper.class,
+            mapper -> mapper.getState(id.getId(), TableCleanupState.KEY.getKey()));
+    assertEquals(
+        234567L,
+        TableCleanupState.KEY.deserialize(cleanup.getStateValue()).getLastOrphanFilesCleanTime());
+    assertEquals(OptimizingStatus.PENDING, envelope.getProjectedStatus());
+    assertEquals(4, envelope.getPendingFileCount());
+    assertEquals(4096L, envelope.getPendingBytes());
+    assertEquals(12345L, envelope.getLastOptimizingTimeMs());
     assertReleased();
   }
 
@@ -1320,7 +1780,10 @@ class TestTableLifecycleController {
             .build();
     TableProcess job = mock(TableProcess.class);
     when(job.getAction()).thenReturn(Action.register(sync.getActionName()));
-    when(engine.submitTableProcess(job)).thenReturn("metadata-sync");
+    transitions.enableUnifiedMaintenance(null, new LifecycleMetrics(), new Configurations());
+    String intent = "amoro-" + id.getId() + "-" + processId + "-r0";
+    when(engine.submitTableProcess(any(TableProcess.class), eq(intent)))
+        .thenReturn("metadata-sync");
     when(engine.getStatusInfo("metadata-sync"))
         .thenReturn(ProcessStatusInfo.of(ProcessStatus.SUCCESS));
     when(plugin.supportedActionClasses(TableFormat.ICEBERG))
@@ -1332,7 +1795,11 @@ class TestTableLifecycleController {
               return Collections.singletonList(
                   context.getActionClass() == TableActionClass.REWRITE_DATA
                       ? TableActionEvaluation.necessary(ACTION, VERSION, VERSION)
-                      : TableActionEvaluation.necessary(sync, VERSION, TableVersionStamp.empty()));
+                      : TableActionEvaluation.necessaryWithRequirement(
+                          sync,
+                          VERSION,
+                          TableVersionStamp.empty(),
+                          ExecutionRequirement.externalAsyncEngine("engine")));
             });
     doAnswer(
             invocation -> {
@@ -1372,6 +1839,7 @@ class TestTableLifecycleController {
           TableProcessMeta metadata = derby.process(processId);
           return metadata != null && metadata.getStatus() == ProcessStatus.SUCCESS;
         });
+    verify(engine).submitTableProcess(any(TableProcess.class), eq(intent));
     assertEquals(TableActionClass.SYNC_METADATA.name(), derby.process(processId).getActionClass());
     assertTrue(visited.contains(ControlPhase.EXECUTING));
     await(() -> envelope.getPhase() == ControlPhase.EVALUATING);

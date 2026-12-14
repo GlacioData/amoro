@@ -32,6 +32,7 @@ import org.apache.amoro.AmoroTable;
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
+import org.apache.amoro.config.Configurations;
 import org.apache.amoro.controlplane.ControlFailure;
 import org.apache.amoro.controlplane.Either;
 import org.apache.amoro.controlplane.lance.LanceLifecyclePluginContract;
@@ -43,6 +44,7 @@ import org.apache.amoro.controlplane.spi.ActionPlanContext;
 import org.apache.amoro.controlplane.spi.ActionUrgency;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
 import org.apache.amoro.controlplane.spi.CommitReceipt;
+import org.apache.amoro.controlplane.spi.ExecutionRequirement;
 import org.apache.amoro.controlplane.spi.ExternalAsyncJobSpec;
 import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
 import org.apache.amoro.controlplane.spi.TableActionClass;
@@ -68,6 +70,7 @@ import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
 import org.apache.amoro.server.controlplane.persistence.VersionPinStore;
 import org.apache.amoro.server.controlplane.persistence.VersionedTableControlStore;
 import org.apache.amoro.server.controlplane.reconcile.ActionArbiter;
+import org.apache.amoro.server.controlplane.reconcile.LifecycleMetrics;
 import org.apache.amoro.server.controlplane.reconcile.TableLifecycleController;
 import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
 import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker;
@@ -157,9 +160,12 @@ class TestControlPlaneEndToEndSimulatedMerge {
       AtomicLong expiryProcess = new AtomicLong();
       TableProcess expiryJob = mock(TableProcess.class);
       when(expiryJob.getAction()).thenReturn(Action.register(EXPIRE.getActionName()));
-      when(h.engine.submitTableProcess(expiryJob))
+      when(h.engine.submitTableProcess(any(TableProcess.class), any(String.class)))
           .thenAnswer(
               call -> {
+                assertEquals(
+                    "amoro-" + h.id.getId() + "-" + expiryProcess.get() + "-r0",
+                    call.getArgument(1));
                 assertTrue(new VersionPinStore().loadOrGetActivePins(h.id.getId()).isEmpty());
                 assertTrue(history.containsAll(Arrays.asList(1L, 2L)));
                 return "iceberg-expiry-S1";
@@ -196,7 +202,10 @@ class TestControlPlaneEndToEndSimulatedMerge {
                   assertEquals(ActionArbiter.RejectionReason.BLOCKED_BY_PINS, h.rejection(EXPIRE));
                   return optimizerPlan(context, current.get());
                 }
-                assertEquals(ActionArbiter.RejectionReason.NONE, h.rejection(EXPIRE));
+                assertEquals(ActionArbiter.RejectionReason.ACTIVE_CONFLICT, h.rejection(EXPIRE));
+                assertEquals(
+                    ExecutionRequirement.externalAsyncEngine("engine"),
+                    context.getAdmittedRequirement());
                 expiryProcess.set(context.getProcessId());
                 return TableActionPlan.externalAsyncEngine(
                     EXPIRE,
@@ -466,10 +475,13 @@ class TestControlPlaneEndToEndSimulatedMerge {
 
   private static TableActionEvaluation necessary(ActionDescriptor action, long version) {
     TableVersionStamp stamp = TableVersionStamp.singleDomain(version, version);
-    return TableActionEvaluation.necessary(
-        action,
-        stamp,
-        action.getActionClass().isOptimizingLane() ? stamp : TableVersionStamp.empty());
+    return action.getActionClass().isOptimizingLane()
+        ? TableActionEvaluation.necessary(action, stamp, stamp)
+        : TableActionEvaluation.necessaryWithRequirement(
+            action,
+            stamp,
+            TableVersionStamp.empty(),
+            ExecutionRequirement.externalAsyncEngine("engine"));
   }
 
   private static TableActionPlan optimizerPlan(ActionPlanContext context, List<Path> fragments)
@@ -615,15 +627,16 @@ class TestControlPlaneEndToEndSimulatedMerge {
           new AsyncExternalActionTracker(pools, 10, 1000, System::nanoTime, new long[] {5, 10, 20});
       transitions =
           new TableTransitions(
-              pins,
-              lanes,
-              receipts,
-              ring,
-              external,
-              pools,
-              name -> engine,
-              PROCESS_IDS::incrementAndGet,
-              TimeUnit.SECONDS.toNanos(30));
+                  pins,
+                  lanes,
+                  receipts,
+                  ring,
+                  external,
+                  pools,
+                  name -> engine,
+                  PROCESS_IDS::incrementAndGet,
+                  TimeUnit.SECONDS.toNanos(30))
+              .enableUnifiedMaintenance(null, new LifecycleMetrics(), new Configurations());
       TableRuntime runtime = mock(TableRuntime.class);
       when(runtime.getFormat()).thenReturn(id.getFormat());
       when(runtime.getTableIdentifier()).thenReturn(id);

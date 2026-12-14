@@ -26,6 +26,7 @@ import org.apache.amoro.controlplane.ControlFailure;
 import org.apache.amoro.controlplane.Either;
 import org.apache.amoro.controlplane.TerminalState;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.controlplane.spi.ExecutionMode;
 import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
 import org.apache.amoro.controlplane.spi.LegacyProcessFactoryBridge;
 import org.apache.amoro.process.ExecuteEngine;
@@ -40,12 +41,14 @@ import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
 import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
 import org.apache.amoro.server.controlplane.persistence.VersionPinStore;
+import org.apache.amoro.server.controlplane.reconcile.LifecycleMetrics;
 import org.apache.amoro.server.controlplane.reconcile.TableLifecycleController;
 import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
 import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker;
 import org.apache.amoro.server.controlplane.scheduler.BoundedAsyncStagePools;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler.ReconcileResult;
+import org.apache.amoro.server.manager.MetricManager;
 import org.apache.amoro.server.optimizing.OptimizingOwnership;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.persistence.OptimizingPayloadCodec;
@@ -54,15 +57,25 @@ import org.apache.amoro.server.process.ProcessFactoryRouter;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 import org.apache.amoro.server.table.DefaultTableRuntimeStore;
 import org.apache.amoro.server.table.blocker.ActiveBlockerCache;
+import org.apache.amoro.server.table.blocker.ActiveBlockerCache.BlockerLookupResult;
 import org.apache.amoro.table.TableIdentifier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
@@ -70,6 +83,8 @@ import java.util.function.Predicate;
 
 /** Shared optimizing services and the mailbox registrations for locally owned tables. */
 public final class OptimizingControlPlaneRuntime extends PersistentBase implements AutoCloseable {
+  private static final Logger LOG = LoggerFactory.getLogger(OptimizingControlPlaneRuntime.class);
+
   private final Map<TableFormat, FormatLifecyclePlugin> plugins = new HashMap<>();
   private final Map<Long, Registration> tables = new ConcurrentHashMap<>();
   private final ConfigProfilePool profiles = new ConfigProfilePool();
@@ -87,13 +102,21 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
   private final TaskTimeoutReaper timeouts;
   private final long maxPayloadBytes;
   private final BoundedAsyncStagePools pools;
+  private final BoundedAsyncStagePools.TimerSlot blockerRetryTimer;
+  private final BoundedAsyncStagePools.TimerSlot retirementRetryTimer;
+  private final LifecycleMetrics lifecycleMetrics = new LifecycleMetrics();
   private final AsyncExternalActionTracker external;
   private final TableTransitions transitions;
   private final SingleFlightMailBoxScheduler mailbox;
   private final Function<DefaultTableRuntime, OptimizingOwnership> ownership;
   private final Predicate<DefaultTableRuntime> localOwnership;
+  private final Set<Long> blockerRefreshWaiters = ConcurrentHashMap.newKeySet();
+  private final AtomicBoolean blockerRetryScheduled = new AtomicBoolean();
+  private final Set<DefaultTableRuntime> retiredRefreshPending = ConcurrentHashMap.newKeySet();
+  private final AtomicBoolean retirementRetryScheduled = new AtomicBoolean();
+  private final Runnable blockerRefreshListener = this::onBlockerRefreshCompleted;
   private volatile Function<String, ExecuteEngine> engines = name -> null;
-  private boolean closed;
+  private volatile boolean closed;
   private OptimizingGroupCoordinator unassignedGroup;
   private final Set<OptimizingGroupCoordinator> retiringGroups = ConcurrentHashMap.newKeySet();
 
@@ -176,43 +199,115 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     int planningThreads =
         Math.max(1, config.get(AmoroManagementConf.OPTIMIZER_MAX_PLANNING_PARALLELISM));
     int commitThreads = Math.max(1, config.get(AmoroManagementConf.OPTIMIZING_COMMIT_THREAD_COUNT));
-    pools = new BoundedAsyncStagePools(planningThreads, commitThreads, 4, 256, 1, 4096);
-    external = new AsyncExternalActionTracker(pools);
-    transitions =
-        new TableTransitions(
-            pins,
-            lanes,
-            receipts,
-            commits,
-            external,
-            pools,
-            name -> engines.apply(name),
-            TimeUnit.SECONDS.toNanos(
-                config.get(AmoroManagementConf.OPTIMIZING_COLD_PATROL_SECONDS)));
-    mailbox =
-        new SingleFlightMailBoxScheduler(
-            Math.max(4, Math.min(16, Runtime.getRuntime().availableProcessors())),
-            envelope -> {
-              Registration registration = tables.get(envelope.getTableId());
-              if (registration == null || registration.envelope != envelope) {
-                throw TerminalState.INSTANCE;
-              }
-              if (registration.envelope.getActiveProcessId() > 0) {
-                try {
-                  refreshDispatchBlocker(registration);
-                } catch (RuntimeException failure) {
-                  registration.group.withdrawPending(envelope);
-                  throw failure;
+    int localMaintenanceThreads =
+        config.get(AmoroManagementConf.LIFECYCLE_LOCAL_MAINTENANCE_THREAD_COUNT);
+    int localMaintenanceQueueCapacity =
+        config.get(AmoroManagementConf.LIFECYCLE_LOCAL_MAINTENANCE_QUEUE_CAPACITY);
+    int maintenanceEvalThreads =
+        config.get(AmoroManagementConf.LIFECYCLE_LOCAL_MAINTENANCE_EVAL_THREAD_COUNT);
+    pools =
+        new BoundedAsyncStagePools(
+            planningThreads,
+            commitThreads,
+            4,
+            256,
+            1,
+            4096,
+            localMaintenanceThreads,
+            localMaintenanceQueueCapacity,
+            maintenanceEvalThreads);
+    BoundedAsyncStagePools.TimerSlot allocatedTimer = null;
+    BoundedAsyncStagePools.TimerSlot allocatedRetirementTimer = null;
+    AsyncExternalActionTracker allocatedExternal = null;
+    SingleFlightMailBoxScheduler allocatedMailbox = null;
+    try {
+      allocatedTimer = pools.reserveTimerSlot();
+      this.blockerRetryTimer = allocatedTimer;
+      allocatedRetirementTimer = pools.reserveTimerSlot();
+      this.retirementRetryTimer = allocatedRetirementTimer;
+      blockers.bindAsyncRefreshExecutor(pools.maintenanceEvalExecutor());
+      blockers.addRefreshListener(blockerRefreshListener);
+      allocatedExternal = new AsyncExternalActionTracker(pools);
+      this.external = allocatedExternal;
+      this.transitions =
+          new TableTransitions(
+              pins,
+              lanes,
+              receipts,
+              commits,
+              external,
+              pools,
+              name -> engines.apply(name),
+              TimeUnit.SECONDS.toNanos(
+                  config.get(AmoroManagementConf.OPTIMIZING_COLD_PATROL_SECONDS)));
+      allocatedMailbox =
+          new SingleFlightMailBoxScheduler(
+              Math.max(4, Math.min(16, Runtime.getRuntime().availableProcessors())),
+              envelope -> {
+                Registration registration = tables.get(envelope.getTableId());
+                if (registration == null || registration.envelope != envelope) {
+                  throw TerminalState.INSTANCE;
                 }
-              }
-              Either<ControlFailure, ReconcileResult> result =
-                  registration.controller.reconcile(envelope);
-              if (registration.controller.isRetiring()
-                  && registration.controller.isIdleAndSettled()) {
-                finishRetirement(registration);
-              }
-              return result;
-            });
+                if (registration.envelope.getActiveProcessId() > 0
+                    || registration.envelope.isDispatchBlocked()) {
+                  try {
+                    refreshDispatchBlockerNonBlocking(registration);
+                  } catch (RuntimeException failure) {
+                    if (registration.group != null) {
+                      registration.group.withdrawPending(envelope);
+                    }
+                    throw failure;
+                  }
+                }
+                Either<ControlFailure, ReconcileResult> result =
+                    registration.controller.reconcile(envelope);
+                if (registration.controller.isRetiring()
+                    && registration.controller.isIdleAndSettled()) {
+                  finishRetirement(registration);
+                }
+                return result;
+              });
+      this.mailbox = allocatedMailbox;
+      lifecycleMetrics.bind(pools);
+      lifecycleMetrics.register(MetricManager.getInstance().getGlobalRegistry());
+    } catch (RuntimeException | Error failure) {
+      cleanupPartialConstruction(
+          failure, allocatedTimer, allocatedRetirementTimer, allocatedExternal, allocatedMailbox);
+      throw failure;
+    }
+  }
+
+  private void cleanupPartialConstruction(
+      Throwable failure,
+      @Nullable BoundedAsyncStagePools.TimerSlot timerSlot,
+      @Nullable BoundedAsyncStagePools.TimerSlot retirementTimerSlot,
+      @Nullable AsyncExternalActionTracker tracker,
+      @Nullable SingleFlightMailBoxScheduler scheduler) {
+    closeQuietly(failure, () -> blockers.removeRefreshListener(blockerRefreshListener));
+    if (scheduler != null) {
+      closeQuietly(failure, scheduler::close);
+    }
+    if (timerSlot != null) {
+      closeQuietly(failure, timerSlot::close);
+    }
+    if (retirementTimerSlot != null) {
+      closeQuietly(failure, retirementTimerSlot::close);
+    }
+    if (tracker != null) {
+      closeQuietly(failure, tracker::close);
+    }
+    closeQuietly(failure, lifecycleMetrics::close);
+    closeQuietly(failure, pools::close);
+  }
+
+  private static void closeQuietly(Throwable primary, Runnable action) {
+    try {
+      action.run();
+    } catch (RuntimeException | Error cleanupFailure) {
+      if (cleanupFailure != primary) {
+        primary.addSuppressed(cleanupFailure);
+      }
+    }
   }
 
   public void bindEngines(Function<String, ExecuteEngine> resolver) {
@@ -225,6 +320,18 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
 
   public PlanningAdmissionCoordinator planning() {
     return planning;
+  }
+
+  public BoundedAsyncStagePools pools() {
+    return pools;
+  }
+
+  public LifecycleMetrics lifecycleMetrics() {
+    return lifecycleMetrics;
+  }
+
+  public ActiveBlockerCache blockers() {
+    return blockers;
   }
 
   public OptimizingGroupCoordinator createGroup(
@@ -240,20 +347,24 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     return plugins.containsKey(format);
   }
 
-  public synchronized void attach(DefaultTableRuntime runtime, OptimizingGroupCoordinator group) {
+  public synchronized void attach(
+      DefaultTableRuntime runtime, @Nullable OptimizingGroupCoordinator group) {
     attachInternal(runtime, group, false);
   }
 
   public synchronized void attachAndRecover(
-      DefaultTableRuntime runtime, OptimizingGroupCoordinator group) {
+      DefaultTableRuntime runtime, @Nullable OptimizingGroupCoordinator group) {
     attachInternal(runtime, group, true);
   }
 
   private void attachInternal(
-      DefaultTableRuntime runtime, OptimizingGroupCoordinator group, boolean recoverSynchronously) {
+      DefaultTableRuntime runtime,
+      @Nullable OptimizingGroupCoordinator group,
+      boolean recoverSynchronously) {
+    OptimizingOwnership initialOwnership = ownership.apply(runtime);
     if (closed
         || !(runtime.store() instanceof DefaultTableRuntimeStore)
-        || ownership.apply(runtime) == OptimizingOwnership.NOT_OWNED) {
+        || initialOwnership == OptimizingOwnership.NOT_OWNED) {
       return;
     }
     FormatLifecyclePlugin plugin = plugins.get(runtime.getFormat());
@@ -280,7 +391,7 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     TableControlEnvelope envelope =
         new TableControlEnvelope(identifier.getId(), formats.register(runtime.getFormat().name()));
     envelope.setShardEpoch(runtime.shardEpoch());
-    envelope.setGroupName(group.groupName());
+    envelope.setGroupName(group != null ? group.groupName() : null);
     envelope.setConfigProfileId(profiles.intern(runtime.getTableConfig()));
     envelope.observeVersions(runtime.getCurrentSnapshotId(), runtime.getCurrentChangeSnapshotId());
     syncDispatchPriority(runtime, envelope, group);
@@ -300,16 +411,21 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
             () -> reevaluate.getAndSet(false),
             e -> mailbox.wakeUp(e, 0),
             transitions);
+    controller.seedOwnership(initialOwnership);
+    controller.bindMailboxThreadPredicate(mailbox::isCurrentWorkerThread);
+    controller.bindAsyncOffloadExecutors(pools.evalPlanExecutor(), pools.commitProbeExecutor());
     controller.bindOptimizingBlocker(
-        () -> blockers.isBlocked(identifier.getIdentifier(), BlockableOperation.OPTIMIZE));
-    controller.bindOptimizingGroup(
-        group,
-        () -> recover(runtime, envelope, group, plugin),
-        () ->
-            runtime.getOptimizingConfig().isEnabled()
-                && Objects.equals(group.groupName(), runtime.getGroupName())
-                && optimizingEligibility(plugin, runtime) == Eligibility.ELIGIBLE,
-        () -> commitReadiness(runtime, group, plugin));
+        () -> isOptimizingBlockedForController(identifier.getIdentifier(), identifier.getId()));
+    if (group != null) {
+      controller.bindOptimizingGroup(
+          group,
+          () -> recover(runtime, envelope, group, plugin),
+          () ->
+              runtime.getOptimizingConfig().isEnabled()
+                  && Objects.equals(group.groupName(), runtime.getGroupName())
+                  && optimizingEligibility(plugin, runtime) == Eligibility.ELIGIBLE,
+          () -> commitReadiness(runtime, group, plugin));
+    }
     if (previous != null) {
       detach(previous.runtime, false);
     }
@@ -332,9 +448,11 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     tables.put(identifier.getId(), registration);
     try {
       refreshDispatchBlocker(registration);
-      group.onTableChanged(envelope);
-      if (group == unassignedGroup || retiringGroups.contains(group)) {
-        controller.retire();
+      if (group != null) {
+        group.onTableChanged(envelope);
+        if (group == unassignedGroup || retiringGroups.contains(group)) {
+          controller.retire();
+        }
       }
       long retryDelayNanos = recoverSynchronously ? controller.recoverAtStartup() : 0L;
       boolean registered =
@@ -363,18 +481,23 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     if (previous.envelope.isDetached() || !previous.controller.hasLiveProgressingState()) {
       return false;
     }
+    ControlPhase phase = previous.envelope.getPhase();
+    if (phase == ControlPhase.PLANNING) {
+      // A PLANNING envelope is actively planning only while its admission grant is still held.
+      // Once release(grant) removes it, any unwinding worker/mailbox step must not block
+      // recoverAtStartup() from normalizing an interrupted or rejected PLANNING state.
+      return planning.isPlanning(previous.envelope.getTableId());
+    }
     if (previous.controller.isTransitionActive()
         || planning.isPlanning(previous.envelope.getTableId())) {
       return true;
     }
-    ControlPhase phase = previous.envelope.getPhase();
-    if (phase == ControlPhase.PLANNING) {
-      return false;
-    }
     long pid = previous.envelope.getActiveProcessId();
     if (pid > 0) {
-      return previous.group.process(pid) != null
-          || external.isTracked(previous.envelope.getTableId(), pid);
+      return (previous.group != null && previous.group.process(pid) != null)
+          || external.isTracked(previous.envelope.getTableId(), pid)
+          || previous.envelope.getActiveExecutionMode() == ExecutionMode.LOCAL_AMS_MAINTENANCE
+          || phase == ControlPhase.DRAINING;
     }
     return true;
   }
@@ -411,7 +534,7 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
   public static void syncDispatchPriority(
       DefaultTableRuntime runtime,
       TableControlEnvelope envelope,
-      OptimizingGroupCoordinator group) {
+      @Nullable OptimizingGroupCoordinator group) {
     if (runtime == null || envelope == null || runtime.getOptimizingConfig() == null) {
       return;
     }
@@ -440,7 +563,7 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
 
   /** Cancels work for the former configuration before moving the table to its new group. */
   public synchronized boolean settlePreviousConfiguration(
-      DefaultTableRuntime runtime, OptimizingGroupCoordinator nextGroup) {
+      DefaultTableRuntime runtime, @Nullable OptimizingGroupCoordinator nextGroup) {
     long tableId = runtime.getTableIdentifier().getId();
     Registration registration = tables.get(tableId);
     if (registration == null || registration.runtime != runtime) {
@@ -458,6 +581,9 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
         plugin == null ? Eligibility.ELIGIBLE : optimizingEligibility(plugin, runtime);
     if (registration.controller.isRetiring()) {
       return true;
+    }
+    if (registration.group == null && nextGroup == null) {
+      return false;
     }
     if (registration.group == nextGroup && eligibility != Eligibility.INELIGIBLE) {
       return false;
@@ -478,7 +604,8 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
       }
       return false;
     }
-    ManagedOptimizingProcess process = registration.group.process(activeId);
+    ManagedOptimizingProcess process =
+        registration.group == null ? null : registration.group.process(activeId);
     if (registration.group == nextGroup) {
       ControlPhase phase = registration.envelope.getPhase();
       if (phase == ControlPhase.COMMITTING || phase == ControlPhase.RECONCILING_COMMIT) {
@@ -509,7 +636,9 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
   }
 
   private ManagedOptimizingProcess.CommitReadiness commitReadiness(
-      DefaultTableRuntime runtime, OptimizingGroupCoordinator group, FormatLifecyclePlugin plugin) {
+      DefaultTableRuntime runtime,
+      @Nullable OptimizingGroupCoordinator group,
+      FormatLifecyclePlugin plugin) {
     // Task completion holds the runtime row. The mailbox verifies database ownership before
     // publication. Never call the database-backed ownership function from this callback.
     Registration registration = tables.get(runtime.getTableIdentifier().getId());
@@ -520,7 +649,7 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
         || !localOwnership.test(runtime)) {
       return ManagedOptimizingProcess.CommitReadiness.DEFER;
     }
-    if (!Objects.equals(group.groupName(), runtime.getGroupName())) {
+    if (group == null || !Objects.equals(group.groupName(), runtime.getGroupName())) {
       return ManagedOptimizingProcess.CommitReadiness.INELIGIBLE;
     }
     return optimizingEligibility(plugin, runtime) == Eligibility.INELIGIBLE
@@ -571,7 +700,10 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     return retiringGroups.stream().anyMatch(group -> group.groupName().equals(name));
   }
 
-  public synchronized void retireGroup(OptimizingGroupCoordinator group) {
+  public synchronized void retireGroup(@Nullable OptimizingGroupCoordinator group) {
+    if (group == null) {
+      return;
+    }
     retiringGroups.add(group);
     tables.values().stream()
         .filter(registration -> registration.group == group)
@@ -586,11 +718,83 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
       }
       detach(registration.runtime, false);
     }
-    registration.runtime.refreshManagedLifecycle();
+    dispatchRetiredLifecycleRefresh(registration.runtime);
   }
 
-  private void closeRetiredGroupIfUnused(OptimizingGroupCoordinator group) {
-    if (retiringGroups.contains(group)
+  private void dispatchRetiredLifecycleRefresh(DefaultTableRuntime runtime) {
+    if (closed) {
+      return;
+    }
+    ExecutorService stagePool = pools == null ? null : pools.commitProbeExecutor();
+    if (stagePool == null) {
+      runtime.refreshManagedLifecycle();
+      return;
+    }
+    try {
+      stagePool.execute(() -> runRetiredLifecycleRefresh(runtime));
+    } catch (RejectedExecutionException rejected) {
+      if (!closed && !stagePool.isShutdown()) {
+        retiredRefreshPending.add(runtime);
+        scheduleRetiredLifecycleRefreshRetry();
+      }
+    }
+  }
+
+  private void runRetiredLifecycleRefresh(DefaultTableRuntime runtime) {
+    if (closed) {
+      return;
+    }
+    try {
+      runtime.refreshManagedLifecycle();
+    } catch (RuntimeException failure) {
+      LOG.warn(
+          "Failed to refresh lifecycle after retiring table {}",
+          runtime.getTableIdentifier(),
+          failure);
+    }
+  }
+
+  private void scheduleRetiredLifecycleRefreshRetry() {
+    if (closed || retirementRetryTimer == null) {
+      retiredRefreshPending.clear();
+      return;
+    }
+    if (retirementRetryScheduled.compareAndSet(false, true)) {
+      try {
+        retirementRetryTimer.schedule(
+            this::drainRetiredLifecycleRefreshes, TimeUnit.MILLISECONDS.toNanos(50));
+      } catch (RuntimeException | Error failure) {
+        retirementRetryScheduled.set(false);
+        if (!closed) {
+          throw failure;
+        }
+      }
+    }
+  }
+
+  private void drainRetiredLifecycleRefreshes() {
+    retirementRetryScheduled.set(false);
+    if (closed) {
+      retiredRefreshPending.clear();
+      return;
+    }
+    List<DefaultTableRuntime> batch = new ArrayList<>();
+    Iterator<DefaultTableRuntime> iterator = retiredRefreshPending.iterator();
+    while (iterator.hasNext()) {
+      DefaultTableRuntime runtime = iterator.next();
+      iterator.remove();
+      if (runtime != null) {
+        batch.add(runtime);
+      }
+    }
+    for (DefaultTableRuntime runtime : batch) {
+      dispatchRetiredLifecycleRefresh(runtime);
+    }
+  }
+
+  private void closeRetiredGroupIfUnused(@Nullable OptimizingGroupCoordinator group) {
+    if (group != null
+        && retiringGroups.contains(group)
         && tables.values().stream().noneMatch(registration -> registration.group == group)) {
       group.close();
       retiringGroups.remove(group);
@@ -609,7 +813,9 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
                 refreshDispatchBlocker(registration);
               } catch (RuntimeException unavailable) {
                 registration.envelope.setDispatchBlocked(true);
-                registration.group.dispatchPriorityChanged(registration.envelope);
+                if (registration.group != null) {
+                  registration.group.dispatchPriorityChanged(registration.envelope);
+                }
               } finally {
                 mailbox.wakeUp(registration.envelope, 0);
               }
@@ -617,11 +823,101 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
   }
 
   private void refreshDispatchBlocker(Registration registration) {
-    if (registration.envelope.setDispatchBlocked(
+    boolean blocked =
         blockers.isBlocked(
-            registration.runtime.getTableIdentifier().getIdentifier(),
-            BlockableOperation.OPTIMIZE))) {
+            registration.runtime.getTableIdentifier().getIdentifier(), BlockableOperation.OPTIMIZE);
+    blockerRefreshWaiters.remove(registration.envelope.getTableId());
+    if (registration.envelope.setDispatchBlocked(blocked) && registration.group != null) {
       registration.group.dispatchPriorityChanged(registration.envelope);
+    }
+  }
+
+  private void refreshDispatchBlockerNonBlocking(Registration registration) {
+    boolean blocked =
+        isOptimizingBlockedNonBlocking(
+            registration.runtime.getTableIdentifier().getIdentifier(),
+            registration.envelope.getTableId());
+    if (registration.envelope.setDispatchBlocked(blocked) && registration.group != null) {
+      registration.group.dispatchPriorityChanged(registration.envelope);
+    }
+  }
+
+  private boolean isOptimizingBlockedForController(TableIdentifier identifier, long tableId) {
+    if (mailbox.isCurrentWorkerThread()
+        || Thread.currentThread().getName().startsWith("ams-mailbox-")) {
+      return isOptimizingBlockedNonBlocking(identifier, tableId);
+    }
+    return blockers.isBlocked(identifier, BlockableOperation.OPTIMIZE);
+  }
+
+  private boolean isOptimizingBlockedNonBlocking(TableIdentifier identifier, long tableId) {
+    BlockerLookupResult result =
+        blockers.lookupNonBlocking(identifier, pools.maintenanceEvalExecutor());
+    if (result.isKnownFresh()) {
+      blockerRefreshWaiters.remove(tableId);
+      return result.isBlockedConservative(BlockableOperation.OPTIMIZE);
+    }
+    blockerRefreshWaiters.add(tableId);
+    if (blockers.hasFreshSnapshot()) {
+      BlockerLookupResult rechecked =
+          blockers.lookupNonBlocking(identifier, pools.maintenanceEvalExecutor());
+      if (rechecked.isKnownFresh()) {
+        blockerRefreshWaiters.remove(tableId);
+        return rechecked.isBlockedConservative(BlockableOperation.OPTIMIZE);
+      }
+    }
+    if (!result.isRefreshScheduled() || !blockers.isRefreshInFlight()) {
+      scheduleBlockerRefreshRetry();
+    }
+    return result.isBlockedConservative(BlockableOperation.OPTIMIZE);
+  }
+
+  private void onBlockerRefreshCompleted() {
+    if (closed) {
+      blockerRefreshWaiters.clear();
+      return;
+    }
+    if (blockers.hasFreshSnapshot()) {
+      wakeBlockerRefreshWaiters();
+    } else if (!blockers.isRefreshInFlight() && !blockerRefreshWaiters.isEmpty()) {
+      scheduleBlockerRefreshRetry();
+    }
+  }
+
+  private void scheduleBlockerRefreshRetry() {
+    if (!closed && blockerRetryScheduled.compareAndSet(false, true)) {
+      try {
+        blockerRetryTimer.schedule(
+            () -> {
+              blockerRetryScheduled.set(false);
+              wakeBlockerRefreshWaiters();
+            },
+            TimeUnit.MILLISECONDS.toNanos(50));
+      } catch (RuntimeException | Error failure) {
+        blockerRetryScheduled.set(false);
+        if (!closed) {
+          throw failure;
+        }
+      }
+    }
+  }
+
+  private void wakeBlockerRefreshWaiters() {
+    if (closed) {
+      blockerRefreshWaiters.clear();
+      return;
+    }
+    Iterator<Long> waiters = blockerRefreshWaiters.iterator();
+    while (waiters.hasNext()) {
+      Long tableId = waiters.next();
+      if (tableId == null) {
+        continue;
+      }
+      waiters.remove();
+      Registration registration = tables.get(tableId);
+      if (registration != null) {
+        mailbox.wakeUp(registration.envelope, 0);
+      }
     }
   }
 
@@ -635,9 +931,12 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     if (registration != null
         && registration.runtime == runtime
         && tables.remove(id, registration)) {
+      blockerRefreshWaiters.remove(id);
       mailbox.detach(id);
       registration.controller.settleAllEvaluationRequests();
-      registration.group.detach(registration.envelope);
+      if (registration.group != null) {
+        registration.group.detach(registration.envelope);
+      }
       profiles.release(registration.envelope.getConfigProfileId());
       pins.evictCache(id);
       receipts.evictCache(id);
@@ -656,12 +955,18 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     synchronized (this) {
       closed = true;
     }
+    blockers.removeRefreshListener(blockerRefreshListener);
+    blockerRetryTimer.close();
+    retirementRetryTimer.close();
+    retiredRefreshPending.clear();
     mailbox.close();
     tables.values().forEach(registration -> detach(registration.runtime));
+    blockerRefreshWaiters.clear();
     if (unassignedGroup != null) {
       unassignedGroup.close();
     }
     external.close();
+    lifecycleMetrics.close();
     pools.close();
   }
 
@@ -669,13 +974,13 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     private final DefaultTableRuntime runtime;
     private final TableControlEnvelope envelope;
     private final TableLifecycleController controller;
-    private final OptimizingGroupCoordinator group;
+    @Nullable private final OptimizingGroupCoordinator group;
 
     private Registration(
         DefaultTableRuntime runtime,
         TableControlEnvelope envelope,
         TableLifecycleController controller,
-        OptimizingGroupCoordinator group) {
+        @Nullable OptimizingGroupCoordinator group) {
       this.runtime = runtime;
       this.envelope = envelope;
       this.controller = controller;

@@ -486,6 +486,8 @@ class TestControlPlaneChaosTlaRegression {
       assertNull(derby.process(processId));
       List<VersionPin> durablePins = new VersionPinStore().loadOrGetActivePins(tableId);
       assertEquals(1, durablePins.size());
+      assertEquals(
+          processId, new ActionLaneStore().loadOrGetActiveLanes(tableId).get(0).getProcessId());
       assertEquals(processId, durablePins.get(0).getProcessId());
       assertEquals(41, durablePins.get(0).getPinnedVersionId());
 
@@ -796,7 +798,7 @@ class TestControlPlaneChaosTlaRegression {
       completed.set(true);
       assertTrue(done.await(5, TimeUnit.SECONDS));
       assertEquals(ProcessStatus.SUCCESS, derby.process(attempt.pid).getStatus());
-      verify(engine, never()).submitTableProcess(any());
+      verify(engine, never()).submitTableProcess(any(), any());
     }
   }
 
@@ -851,7 +853,7 @@ class TestControlPlaneChaosTlaRegression {
       complete.set(true);
       assertTrue(newOwnerCompleted.await(5, TimeUnit.SECONDS));
       verify(engine, never()).tryCancelTableProcess(any(), any());
-      verify(engine, never()).submitTableProcess(any());
+      verify(engine, never()).submitTableProcess(any(), any());
       assertEquals(ProcessStatus.SUCCESS, derby.process(attempt.pid).getStatus());
     }
   }

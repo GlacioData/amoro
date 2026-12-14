@@ -20,13 +20,17 @@ package org.apache.amoro.server;
 
 import org.apache.amoro.client.AmsServerInfo;
 import org.apache.amoro.exception.BucketAssignStoreException;
+import org.apache.amoro.server.controlplane.sharding.OwnerLivenessProbe;
 import org.apache.amoro.server.persistence.BucketAssignmentMeta;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.mapper.BucketAssignMapper;
+import org.apache.amoro.server.persistence.mapper.HaLeaseMapper;
 import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.core.type.TypeReference;
 import org.apache.amoro.utils.JacksonUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -38,7 +42,8 @@ import java.util.Map;
  * assignments in the {@code bucket_assignments} table, keyed by cluster name and node key
  * (host:thriftBindPort).
  */
-public class DBBucketAssignStore extends PersistentBase implements BucketAssignStore {
+public class DBBucketAssignStore extends PersistentBase
+    implements BucketAssignStore, OwnerLivenessProbe {
 
   private static final Logger LOG = LoggerFactory.getLogger(DBBucketAssignStore.class);
   private static final TypeReference<List<String>> LIST_STRING_TYPE =
@@ -46,10 +51,84 @@ public class DBBucketAssignStore extends PersistentBase implements BucketAssignS
 
   private final String clusterName;
   private final long nodeHeartbeatTtlMs;
+  @Nullable private final String localNodeKey;
 
   public DBBucketAssignStore(String clusterName, long nodeHeartbeatTtlMs) {
+    this(clusterName, nodeHeartbeatTtlMs, null);
+  }
+
+  public DBBucketAssignStore(
+      String clusterName, long nodeHeartbeatTtlMs, @Nullable String localNodeKey) {
     this.clusterName = clusterName;
     this.nodeHeartbeatTtlMs = nodeHeartbeatTtlMs;
+    this.localNodeKey = localNodeKey;
+  }
+
+  /** A missing row or non-positive heartbeat indicates an unregistered node. */
+  @Nullable
+  public Long getNodeHeartbeatTs(String nodeKey) {
+    BucketAssignmentMeta row =
+        getAs(BucketAssignMapper.class, mapper -> mapper.selectByNode(clusterName, nodeKey));
+    if (row == null || row.getNodeHeartbeatTs() == null || row.getNodeHeartbeatTs() <= 0L) {
+      return null;
+    }
+    return row.getNodeHeartbeatTs();
+  }
+
+  @Override
+  public Observation probeOwner(String ownerNodeKey, long observedLeaseExpiryMs, long nowMillis) {
+    if (ownerNodeKey == null || ownerNodeKey.trim().isEmpty() || nodeHeartbeatTtlMs <= 0) {
+      return Observation.unknown("Missing owner or invalid heartbeat TTL");
+    }
+    try {
+      Long heartbeat = getNodeHeartbeatTs(ownerNodeKey);
+      if (heartbeat == null) {
+        return new Observation(
+            OwnerLiveness.EXPIRED,
+            observedLeaseExpiryMs > 0 ? observedLeaseExpiryMs : nowMillis,
+            "Node unregistered");
+      }
+      long dbNow;
+      try {
+        dbNow = requireDbTimeMillis();
+      } catch (RuntimeException unavailable) {
+        LOG.warn("DB clock unavailable while probing owner {}", ownerNodeKey, unavailable);
+        return Observation.unknown("DB clock unavailable");
+      }
+      long ageMs = dbNow - heartbeat;
+      long remainingMs =
+          ageMs < 0 && nodeHeartbeatTtlMs > Long.MAX_VALUE + ageMs
+              ? Long.MAX_VALUE
+              : nodeHeartbeatTtlMs - ageMs;
+      if (remainingMs >= 0L) {
+        long expiry =
+            nowMillis > 0 && remainingMs > Long.MAX_VALUE - nowMillis
+                ? Long.MAX_VALUE
+                : nowMillis + remainingMs;
+        return new Observation(OwnerLiveness.ALIVE, expiry, null);
+      }
+      long expiry =
+          remainingMs == Long.MIN_VALUE || nowMillis <= -remainingMs ? 1L : nowMillis + remainingMs;
+      return new Observation(OwnerLiveness.EXPIRED, expiry, null);
+    } catch (RuntimeException failure) {
+      LOG.warn("Cannot read heartbeat for {}", ownerNodeKey, failure);
+      return Observation.unknown("Heartbeat unavailable");
+    }
+  }
+
+  private long requireDbTimeMillis() {
+    Long dbNow = getAs(HaLeaseMapper.class, HaLeaseMapper::selectCurrentDbTimeMillis);
+    if (dbNow == null || dbNow <= 0L) {
+      throw new IllegalStateException("DB clock unavailable: " + dbNow);
+    }
+    return dbNow;
+  }
+
+  @Override
+  public long currentLocalLeaseExpiryMs() {
+    return localNodeKey == null
+        ? 0L
+        : probeOwner(localNodeKey, 0L, System.currentTimeMillis()).getObservedLeaseExpiryMs();
   }
 
   @Override
@@ -68,7 +147,7 @@ public class DBBucketAssignStore extends PersistentBase implements BucketAssignS
             mapper ->
                 mapper.insert(
                     new BucketAssignmentMeta(
-                        clusterName, nodeKey, serverInfoJson, assignmentsJson, now)));
+                        clusterName, nodeKey, serverInfoJson, assignmentsJson, now, 0L)));
       } catch (Exception insertException) {
         // If insert failed (record already exists), then perform update
         doAsExisted(
@@ -173,7 +252,7 @@ public class DBBucketAssignStore extends PersistentBase implements BucketAssignS
         doAs(
             BucketAssignMapper.class,
             mapper ->
-                mapper.insert(new BucketAssignmentMeta(clusterName, nodeKey, null, null, now)));
+                mapper.insert(new BucketAssignmentMeta(clusterName, nodeKey, null, null, now, 0L)));
       }
     } catch (Exception e) {
       LOG.error("Failed to update last update time for node {}", nodeKey, e);
@@ -185,13 +264,13 @@ public class DBBucketAssignStore extends PersistentBase implements BucketAssignS
   @Override
   public List<AmsServerInfo> getAliveNodes() throws BucketAssignStoreException {
     try {
-      long cutoff = System.currentTimeMillis() - nodeHeartbeatTtlMs;
+      long cutoff = requireDbTimeMillis() - nodeHeartbeatTtlMs;
       List<BucketAssignmentMeta> rows =
           getAs(BucketAssignMapper.class, mapper -> mapper.selectAllByCluster(clusterName));
       List<AmsServerInfo> nodes = new ArrayList<>();
       for (BucketAssignmentMeta meta : rows) {
         Long heartbeatTs = meta.getNodeHeartbeatTs();
-        if (heartbeatTs == null || heartbeatTs < cutoff) {
+        if (heartbeatTs == null || heartbeatTs <= 0L || heartbeatTs < cutoff) {
           LOG.debug(
               "Skipping stale node key={}, node_heartbeat_ts={}", meta.getNodeKey(), heartbeatTs);
           continue;

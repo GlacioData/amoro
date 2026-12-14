@@ -23,7 +23,9 @@ import com.github.pagehelper.PageHelper;
 import com.github.pagehelper.PageInfo;
 import io.javalin.http.Context;
 import org.apache.amoro.ServerTableIdentifier;
+import org.apache.amoro.exception.ObjectNotExistsException;
 import org.apache.amoro.process.ProcessStatus;
+import org.apache.amoro.server.controlplane.reconcile.UnifiedProcessCancelService;
 import org.apache.amoro.server.dashboard.response.OkResponse;
 import org.apache.amoro.server.dashboard.response.PageResult;
 import org.apache.amoro.server.persistence.PersistentBase;
@@ -36,13 +38,20 @@ import org.apache.commons.lang3.StringUtils;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 
 public class ProcessController extends PersistentBase {
 
   private final TableManager tableManager;
+  private final UnifiedProcessCancelService cancelService;
 
   public ProcessController(TableManager tableManager) {
-    this.tableManager = tableManager;
+    this(tableManager, new UnifiedProcessCancelService());
+  }
+
+  public ProcessController(TableManager tableManager, UnifiedProcessCancelService cancelService) {
+    this.tableManager = Objects.requireNonNull(tableManager, "tableManager");
+    this.cancelService = Objects.requireNonNull(cancelService, "cancelService");
   }
 
   public void getTableProcesses(Context ctx) {
@@ -86,5 +95,36 @@ public class ProcessController extends PersistentBase {
     }
 
     ctx.json(OkResponse.of(PageResult.of(processMetaList, total)));
+  }
+
+  public void cancelProcess(Context ctx) {
+    String catalog = ctx.pathParam("catalog");
+    String db = ctx.pathParam("db");
+    String table = ctx.pathParam("table");
+    String processIdParam = ctx.pathParam("processId");
+    Preconditions.checkArgument(
+        StringUtils.isNotBlank(catalog)
+            && StringUtils.isNotBlank(db)
+            && StringUtils.isNotBlank(table),
+        "catalog.database.tableName can not be empty in any element");
+    Preconditions.checkArgument(
+        StringUtils.isNotBlank(processIdParam), "processId can not be empty");
+    long processId;
+    try {
+      processId = Long.parseLong(processIdParam.trim());
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException("Invalid processId: " + processIdParam, e);
+    }
+    Preconditions.checkArgument(processId > 0L, "processId[%s] must > 0", processId);
+
+    TableIdentifier tableIdentifier = TableIdentifier.of(catalog, db, table);
+    ServerTableIdentifier serverTableIdentifier =
+        tableManager.getServerTableIdentifier(tableIdentifier.buildTableIdentifier());
+    if (serverTableIdentifier == null) {
+      throw new ObjectNotExistsException(tableIdentifier.buildTableIdentifier());
+    }
+
+    cancelService.cancel(serverTableIdentifier.getId(), processId);
+    ctx.json(OkResponse.ok());
   }
 }

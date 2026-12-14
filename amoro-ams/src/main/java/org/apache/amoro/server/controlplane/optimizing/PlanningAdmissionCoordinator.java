@@ -30,6 +30,7 @@ import org.apache.amoro.server.table.DefaultTableRuntime;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -45,6 +46,8 @@ import java.util.function.Supplier;
 
 /** Node-global table admission with a separate concurrency limit for each resource group. */
 public final class PlanningAdmissionCoordinator {
+  // Direct plans use zero and legacy checkpoint-backed requests use their positive process id.
+  static final long TABLE_DEMAND = -1L;
   private static final org.slf4j.Logger LOG =
       org.slf4j.LoggerFactory.getLogger(PlanningAdmissionCoordinator.class);
   private final ConcurrentHashMap<Long, Grant> planningTables = new ConcurrentHashMap<>();
@@ -94,6 +97,26 @@ public final class PlanningAdmissionCoordinator {
     }
   }
 
+  /** Registers revocable demand without allocating a process or changing the table's phase. */
+  public void registerPending(
+      TableControlEnvelope envelope,
+      DefaultTableRuntime runtime,
+      CapabilityTag capability,
+      BooleanSupplier eligible,
+      BooleanSupplier wakeUp) {
+    registerPending(envelope, runtime, capability, envelope.getPendingUrgency(), eligible, wakeUp);
+  }
+
+  public void registerPending(
+      TableControlEnvelope envelope,
+      DefaultTableRuntime runtime,
+      CapabilityTag capability,
+      int urgency,
+      BooleanSupplier eligible,
+      BooleanSupplier wakeUp) {
+    registerPending(envelope, TABLE_DEMAND, runtime, capability, urgency, eligible, wakeUp);
+  }
+
   void registerPending(
       TableControlEnvelope envelope,
       long processId,
@@ -101,34 +124,57 @@ public final class PlanningAdmissionCoordinator {
       CapabilityTag capability,
       BooleanSupplier eligible,
       BooleanSupplier wakeUp) {
+    registerPending(envelope, processId, runtime, capability, 0, eligible, wakeUp);
+  }
+
+  private void registerPending(
+      TableControlEnvelope envelope,
+      long processId,
+      DefaultTableRuntime runtime,
+      CapabilityTag capability,
+      int urgency,
+      BooleanSupplier eligible,
+      BooleanSupplier wakeUp) {
     String group = envelope.getGroupName();
     SlotLimit slots = group == null ? null : planningSlots.get(group);
     if (slots == null) {
       return;
     }
-    Pending entry = new Pending(envelope, processId, runtime, capability, eligible, wakeUp);
+    Pending entry =
+        new Pending(envelope, processId, runtime, capability, urgency, eligible, wakeUp);
+    Grant replaced = null;
     synchronized (slots) {
       long tableId = envelope.getTableId();
-      Grant active = slots.grants.get(tableId);
       if (slots.limit == 0
           || planningSlots.get(group) != slots
-          || !entry.isPending()
-          || (active != null
-              && active.envelope == envelope
-              && active.generation == entry.generation)) {
+          || !group.equals(entry.group)
+          || !entry.isPending()) {
         return;
+      }
+      Grant active = slots.grants.get(tableId);
+      if (active != null) {
+        if (active.processId == 0 || active.matches(entry) || !releaseUnclaimed(active)) {
+          return;
+        }
+        replaced = active;
       }
       Pending previous = slots.pending.get(tableId);
       if (previous != null
           && previous.envelope == envelope
           && previous.processId == processId
           && previous.generation == entry.generation
-          && previous.epoch == entry.epoch) {
+          && previous.epoch == entry.epoch
+          && previous.urgency == urgency
+          && previous.capability.equals(entry.capability)
+          && previous.runtime == runtime) {
         return;
       }
       slots.pending.put(tableId, entry);
     }
     ring.pendingChanged(group);
+    if (replaced != null) {
+      replaced.handoff();
+    }
   }
 
   long requestPlanning(
@@ -137,15 +183,30 @@ public final class PlanningAdmissionCoordinator {
       LongSupplier onlineCores,
       Set<CapabilityTag> capabilities,
       Supplier<Runnable> start) {
-    SlotLimit slots = planningSlots.get(group);
+    return requestPlanning(
+        planningSlots.get(group), sorter, onlineCores, capabilities, start, false);
+  }
+
+  private long requestPlanning(
+      SlotLimit slots,
+      SorterFactory sorter,
+      LongSupplier onlineCores,
+      Set<CapabilityTag> capabilities,
+      Supplier<Runnable> start,
+      boolean handoff) {
     long cores = onlineCores.getAsLong();
     if (slots == null || cores <= 0L) {
       return Long.MAX_VALUE;
     }
     List<Pending> candidates;
+    int remaining;
     synchronized (slots) {
-      if (slots.available() == 0 || slots.pending.isEmpty()) {
+      remaining = slots.available();
+      if (remaining == 0 || slots.pending.isEmpty()) {
         return Long.MAX_VALUE;
+      }
+      if (handoff) {
+        remaining = 1;
       }
       candidates = new ArrayList<>(slots.pending.values());
     }
@@ -168,40 +229,50 @@ public final class PlanningAdmissionCoordinator {
       }
     }
     sortPending(eligible, sorter, cores);
-    Map<Grant, BooleanSupplier> granted = new LinkedHashMap<>();
-    try {
+    Runnable next = null;
+    for (Pending entry : eligible) {
+      Grant grant;
       synchronized (slots) {
-        for (Pending entry : eligible) {
-          if (slots.available() == 0 || onlineCores.getAsLong() <= 0L) {
-            break;
-          }
-          long tableId = entry.envelope.getTableId();
-          if (slots.pending.get(tableId) != entry
-              || !entry.isPending()
-              || entry.envelope.isDispatchBlocked()) {
-            continue;
-          }
-          Grant grant =
-              reserve(
-                  slots,
-                  entry.envelope,
-                  entry.processId,
-                  entry.generation,
-                  entry.epoch,
-                  entry.group);
-          if (grant == null) {
-            continue;
-          }
-          if (!startGrant(grant, start)) {
-            break;
-          }
-          slots.pending.remove(tableId);
-          granted.put(grant, entry.wakeUp);
+        if (slots.available() == 0 || onlineCores.getAsLong() <= 0L) {
+          break;
         }
+        long tableId = entry.envelope.getTableId();
+        if (slots.pending.get(tableId) != entry
+            || !entry.isPending()
+            || entry.envelope.isDispatchBlocked()) {
+          continue;
+        }
+        if (entry.processId == TABLE_DEMAND && next == null) {
+          // Share the worker's capabilities, never a poller's mutable skipped-task map.
+          Set<CapabilityTag> supported = handoff ? capabilities : new HashSet<>(capabilities);
+          String group = entry.group;
+          next =
+              () ->
+                  requestPlanning(
+                      slots,
+                      sorter,
+                      onlineCores,
+                      supported,
+                      () -> ring.planningStarted(group),
+                      true);
+        }
+        grant =
+            reserve(
+                slots, entry.envelope, entry.processId, entry.generation, entry.epoch, entry.group);
+        if (grant == null) {
+          continue;
+        }
+        grant.capability = entry.capability;
+        grant.handoff = entry.processId == TABLE_DEMAND ? next : null;
+        if (!startGrant(grant, start)) {
+          break;
+        }
+        slots.pending.remove(tableId);
       }
-    } finally {
-      // The mailbox can acquire its scheduler lock and re-enter group code.
-      granted.forEach(this::wakeGranted);
+      // Mailboxes may re-enter group code. A rejected wake leaves this permit for the next entry.
+      if (wakeGranted(grant, entry.wakeUp) && --remaining == 0) {
+        break;
+      }
     }
     return earliest == Long.MAX_VALUE
         ? Long.MAX_VALUE
@@ -227,10 +298,12 @@ public final class PlanningAdmissionCoordinator {
     }
     boolean balanced = sorter == null || sorter.getClass() == BalancedSorter.class;
     boolean quota = !balanced && sorter.getClass() == QuotaOccupySorter.class;
+    Comparator<Pending> urgency =
+        Comparator.comparingInt((Pending entry) -> entry.urgency).reversed();
     if (!balanced && !quota) {
       eligible.sort(
-          Comparator.comparing(
-              (Pending entry) -> entry.runtime, Comparator.nullsLast(sorter.createComparator())));
+          urgency.thenComparing(
+              entry -> entry.runtime, Comparator.nullsLast(sorter.createComparator())));
       return;
     }
     IntSupplier threadCount = () -> (int) Math.max(1L, cores);
@@ -256,7 +329,8 @@ public final class PlanningAdmissionCoordinator {
       ranked.add(new RankedPending(entry, lastOptimizingTime, quotaOccupancy));
     }
     Comparator<RankedPending> nullsLast =
-        Comparator.comparing(entry -> entry.pending.runtime == null);
+        Comparator.comparing((RankedPending entry) -> entry.pending, urgency)
+            .thenComparing(entry -> entry.pending.runtime == null);
     ranked.sort(
         balanced
             ? nullsLast.thenComparingLong(entry -> entry.lastOptimizingTime)
@@ -265,15 +339,16 @@ public final class PlanningAdmissionCoordinator {
     ranked.forEach(entry -> eligible.add(entry.pending));
   }
 
-  private void wakeGranted(Grant grant, BooleanSupplier wakeUp) {
+  private boolean wakeGranted(Grant grant, BooleanSupplier wakeUp) {
     try {
-      if (!wakeUp.getAsBoolean()) {
-        releaseUnclaimed(grant);
+      if (wakeUp.getAsBoolean()) {
+        return true;
       }
     } catch (RuntimeException | Error failure) {
-      releaseUnclaimed(grant);
       LOG.warn("Could not wake pending table {} for planning", grant.tableId(), failure);
     }
+    // Another worker may already be running the plan despite a failed wake.
+    return !releaseUnclaimed(grant);
   }
 
   public static long minPlanDelayMillis(DefaultTableRuntime runtime, long now) {
@@ -286,34 +361,101 @@ public final class PlanningAdmissionCoordinator {
     return grantFor(envelope, processId) != null;
   }
 
+  public boolean hasPlanningGrant(long tableId) {
+    return hasPlanningGrant(tableId, TABLE_DEMAND);
+  }
+
+  public boolean hasPlanningGrant(long tableId, long processId) {
+    return hasPlanningGrant(tableId, processId, null);
+  }
+
+  boolean hasPlanningGrant(long tableId, long processId, String group) {
+    return grantFor(tableId, processId, group) != null;
+  }
+
   private Grant grantFor(TableControlEnvelope envelope, long processId) {
-    Grant grant = planningTables.get(envelope.getTableId());
+    Grant grant = grantFor(envelope.getTableId(), processId, envelope.getGroupName());
+    return grant != null && grant.envelope == envelope ? grant : null;
+  }
+
+  private Grant grantFor(long tableId, long processId, String group) {
+    Grant grant = planningTables.get(tableId);
     return grant != null
             && grant.active
+            && (group == null || group.equals(grant.group))
             && planningSlots.get(grant.group) == grant.slots
-            && grant.envelope == envelope
             && grant.processId == processId
-            && sameLease(envelope, grant.generation, grant.epoch, grant.group)
+            && (processId != TABLE_DEMAND || !grant.used.get())
+            && sameLease(grant.envelope, grant.generation, grant.epoch, grant.group)
         ? grant
         : null;
   }
 
-  void withdrawPending(TableControlEnvelope envelope, String group) {
-    SlotLimit slots = planningSlots.get(group);
-    if (slots != null) {
-      synchronized (slots) {
-        long tableId = envelope.getTableId();
-        Pending entry = slots.pending.get(tableId);
-        if (entry != null && entry.envelope == envelope) {
-          slots.pending.remove(tableId);
-          ring.pendingChanged(group);
-        }
-        Grant grant = slots.grants.get(tableId);
-        if (grant != null && grant.envelope == envelope && grant.processId > 0) {
-          releaseUnclaimed(grant);
-        }
+  /** Consumes a one-shot admission. Use planGranted to hold the slot through fenced planning. */
+  public boolean consumePlanningGrant(long tableId) {
+    return consumePlanningGrant(tableId, null);
+  }
+
+  boolean consumePlanningGrant(long tableId, String group) {
+    Grant grant = grantFor(tableId, TABLE_DEMAND, group);
+    return grant != null && releaseUnclaimed(grant);
+  }
+
+  public boolean releaseUnusedGrant(long tableId) {
+    return withdrawPending(tableId);
+  }
+
+  public boolean withdrawPending(long tableId) {
+    for (String group : planningSlots.keySet()) {
+      if (withdrawPending(tableId, group, null)) {
+        return true;
       }
     }
+    return false;
+  }
+
+  void withdrawPending(TableControlEnvelope envelope, String group) {
+    withdrawPending(envelope.getTableId(), group, envelope);
+  }
+
+  // An envelope also identifies legacy PID requests. An id alone only revokes table demand.
+  boolean withdrawPending(long tableId, String group, TableControlEnvelope envelope) {
+    SlotLimit slots = planningSlots.get(group);
+    if (slots == null) {
+      return false;
+    }
+    Grant released = null;
+    boolean removed = false;
+    synchronized (slots) {
+      Pending entry = slots.pending.get(tableId);
+      if (entry != null
+          && (envelope == null ? entry.processId == TABLE_DEMAND : entry.envelope == envelope)) {
+        slots.pending.remove(tableId);
+        removed = true;
+      }
+      Grant grant = slots.grants.get(tableId);
+      if (grant != null
+          && grant.processId != 0
+          && (envelope == null ? grant.processId == TABLE_DEMAND : grant.envelope == envelope)
+          && releaseUnclaimed(grant)) {
+        released = grant;
+      }
+    }
+    if (released != null) {
+      // Eligibility checks and mailbox callbacks must run outside the group lock.
+      released.handoff();
+    } else if (removed) {
+      ring.pendingChanged(group);
+    }
+    return removed || released != null;
+  }
+
+  public boolean planGranted(
+      TableControlEnvelope envelope,
+      BooleanSupplier eligible,
+      BooleanSupplier owned,
+      Supplier<PlannedWork> work) {
+    return planGranted(envelope, TABLE_DEMAND, eligible, owned, work);
   }
 
   boolean planGranted(
@@ -382,11 +524,13 @@ public final class PlanningAdmissionCoordinator {
     }
   }
 
-  private void releaseUnclaimed(Grant grant) {
+  private boolean releaseUnclaimed(Grant grant) {
     synchronized (grant.slots) {
       if (grant.used.compareAndSet(false, true)) {
         release(grant);
+        return true;
       }
+      return false;
     }
   }
 
@@ -520,6 +664,8 @@ public final class PlanningAdmissionCoordinator {
     private final long epoch;
     private final String group;
     private final AtomicBoolean used = new AtomicBoolean();
+    private CapabilityTag capability;
+    private Runnable handoff;
     private Runnable finish;
     private volatile boolean active;
 
@@ -541,6 +687,20 @@ public final class PlanningAdmissionCoordinator {
     private long tableId() {
       return envelope.getTableId();
     }
+
+    private boolean matches(Pending entry) {
+      return envelope == entry.envelope
+          && generation == entry.generation
+          && epoch == entry.epoch
+          && processId == entry.processId
+          && entry.capability.equals(capability);
+    }
+
+    private void handoff() {
+      if (handoff != null) {
+        handoff.run();
+      }
+    }
   }
 
   private static final class Pending {
@@ -548,6 +708,7 @@ public final class PlanningAdmissionCoordinator {
     private final long processId;
     private final DefaultTableRuntime runtime;
     private final CapabilityTag capability;
+    private final int urgency;
     private final long generation;
     private final long epoch;
     private final String group;
@@ -559,12 +720,14 @@ public final class PlanningAdmissionCoordinator {
         long processId,
         DefaultTableRuntime runtime,
         CapabilityTag capability,
+        int urgency,
         BooleanSupplier eligible,
         BooleanSupplier wakeUp) {
       this.envelope = envelope;
       this.processId = processId;
       this.runtime = runtime;
       this.capability = capability == null ? CapabilityTag.CPU_GENERAL : capability;
+      this.urgency = urgency;
       this.generation = envelope.useManagedSpecGeneration();
       this.epoch = envelope.getShardEpoch();
       this.group = envelope.getGroupName();
@@ -575,7 +738,7 @@ public final class PlanningAdmissionCoordinator {
     private boolean isPending() {
       return sameLease(envelope, generation, epoch, group)
           && envelope.getPhase() == ControlPhase.IDLE
-          && envelope.getActiveProcessId() == processId;
+          && envelope.getActiveProcessId() == (processId == TABLE_DEMAND ? 0L : processId);
     }
   }
 

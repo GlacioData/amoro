@@ -18,10 +18,13 @@
 
 package org.apache.amoro.server.controlplane.envelope;
 
+import org.apache.amoro.controlplane.spi.ExecutionMode;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingStatusProjector;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
+
+import javax.annotation.Nullable;
 
 import java.util.Map;
 import java.util.Objects;
@@ -41,6 +44,7 @@ public final class TableControlEnvelope {
   public static final int DIRTY_WAKEUP = 0b100;
   public static final int DETACHED = 0b1000;
 
+  private static final byte NO_EXECUTION_MODE = -1;
   private static final int MAX_INTERNED_GROUPS = 4096;
   private static final Map<String, String> GROUP_NAMES = new ConcurrentHashMap<>();
   private static final AtomicIntegerFieldUpdater<TableControlEnvelope> ACTION_MASK =
@@ -95,9 +99,10 @@ public final class TableControlEnvelope {
   private volatile long lastReconciledChangeVersionId = -1L;
   private volatile long minPinnedVersionId = Long.MAX_VALUE;
   private volatile int activeActionMask;
+  private volatile byte activeExecutionMode = NO_EXECUTION_MODE;
   private volatile int configProfileId;
   private volatile long configVersion;
-  private volatile String groupName;
+  @Nullable private volatile String groupName;
   private final AtomicInteger mailBoxBits = new AtomicInteger(0);
   private volatile long nextDesiredNanos;
   private volatile int consecutiveFailures;
@@ -190,26 +195,100 @@ public final class TableControlEnvelope {
     projectOptimizingState(phase, optimizingType, pendingUrgency);
   }
 
+  /** Advance the lifecycle without changing the execution mode or optimizing projection. */
+  public synchronized void setInternalPhase(ControlPhase phase) {
+    this.phase = Objects.requireNonNull(phase, "phase");
+  }
+
+  /** Publish the mode before the new phase. A null mode clears the active channel. */
+  public synchronized void setInternalPhase(ControlPhase phase, @Nullable ExecutionMode mode) {
+    Objects.requireNonNull(phase, "phase");
+    activeExecutionMode = modeCode(mode);
+    this.phase = phase;
+  }
+
+  public byte activeExecutionModeCode() {
+    return activeExecutionMode;
+  }
+
+  @Nullable
+  public ExecutionMode getActiveExecutionMode() {
+    byte code = activeExecutionMode;
+    switch (code) {
+      case NO_EXECUTION_MODE:
+        return null;
+      case 0:
+        return ExecutionMode.OPTIMIZER_TASKS;
+      case 1:
+        return ExecutionMode.LOCAL_AMS_MAINTENANCE;
+      case 2:
+        return ExecutionMode.EXTERNAL_ASYNC_ENGINE;
+      default:
+        throw new IllegalStateException("Unknown execution mode code " + code);
+    }
+  }
+
+  public synchronized void setActiveExecutionMode(@Nullable ExecutionMode mode) {
+    activeExecutionMode = modeCode(mode);
+  }
+
+  // The envelope codes are independent of the SPI enum's declaration order.
+  private static byte modeCode(@Nullable ExecutionMode mode) {
+    if (mode == null) {
+      return NO_EXECUTION_MODE;
+    }
+    switch (mode) {
+      case OPTIMIZER_TASKS:
+        return 0;
+      case LOCAL_AMS_MAINTENANCE:
+        return 1;
+      case EXTERNAL_ASYNC_ENGINE:
+        return 2;
+      default:
+        throw new IllegalArgumentException("Unsupported execution mode " + mode);
+    }
+  }
+
   public synchronized void projectOptimizingState(
       ControlPhase phase, OptimizingType type, int urgency) {
     this.phase = Objects.requireNonNull(phase, "phase");
     this.optimizingType = type;
     this.pendingUrgency = urgency;
     this.projectedStatus = OptimizingStatusProjector.project(phase, type, urgency);
+    if (this.phase == ControlPhase.IDLE) {
+      this.activeExecutionMode = NO_EXECUTION_MODE;
+    }
   }
 
   /** Publishes a committed process projection only while its envelope lease is current. */
   public synchronized boolean projectManagedProcess(
       long generation, long epoch, long pid, ControlPhase next, OptimizingType type) {
-    if (specGeneration != generation || shardEpoch != epoch || isDetached()) {
+    if (!hasCurrentLease(generation, epoch)) {
       return false;
     }
-    activeProcessId = pid;
-    if (processProjection != null) {
-      processProjection.accept(pid);
-    }
+    Objects.requireNonNull(next, "next");
+    setActiveProcessId(pid);
+    this.activeExecutionMode =
+        next.isIdle() ? NO_EXECUTION_MODE : modeCode(ExecutionMode.OPTIMIZER_TASKS);
     projectOptimizingState(next, type, 0);
     return true;
+  }
+
+  /** A maintenance PID belongs to the envelope only, even when it runs on optimizer tasks. */
+  public synchronized boolean projectManagedNonOptimizingProcess(
+      long generation, long epoch, long pid, ControlPhase next, @Nullable ExecutionMode mode) {
+    if (!hasCurrentLease(generation, epoch)) {
+      return false;
+    }
+    Objects.requireNonNull(next, "next");
+    activeExecutionMode = modeCode(mode);
+    activeProcessId = pid;
+    phase = next;
+    return true;
+  }
+
+  private boolean hasCurrentLease(long generation, long epoch) {
+    return specGeneration == generation && shardEpoch == epoch && !isDetached();
   }
 
   public OptimizingType getOptimizingType() {
@@ -343,15 +422,17 @@ public final class TableControlEnvelope {
     this.configVersion++;
   }
 
+  @Nullable
   public String getGroupName() {
     return groupName;
   }
 
-  public void setGroupName(String groupName) {
+  public void setGroupName(@Nullable String groupName) {
     this.groupName = internGroupName(groupName);
   }
 
-  private static String internGroupName(String name) {
+  @Nullable
+  private static String internGroupName(@Nullable String name) {
     if (name == null) {
       return null;
     }
@@ -450,6 +531,8 @@ public final class TableControlEnvelope {
         + minPinnedVersionId
         + ", activeActionMask="
         + activeActionMask
+        + ", activeExecutionMode="
+        + getActiveExecutionMode()
         + ", configProfileId="
         + configProfileId
         + ", configVersion="

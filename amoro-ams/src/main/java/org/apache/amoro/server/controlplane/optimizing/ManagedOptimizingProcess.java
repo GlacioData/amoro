@@ -22,6 +22,7 @@ import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.api.OptimizingTaskId;
 import org.apache.amoro.api.OptimizingTaskResult;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.controlplane.spi.ExecutionMode;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.exception.RuntimeStateConflictException;
 import org.apache.amoro.optimizing.OptimizingType;
@@ -43,6 +44,10 @@ import org.apache.amoro.server.persistence.mapper.OptimizingProcessMapper;
 import org.apache.amoro.server.persistence.mapper.TableRuntimeMapper;
 import org.apache.amoro.server.table.TableConfigurations;
 
+import javax.annotation.Nullable;
+
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
@@ -65,12 +70,16 @@ public final class ManagedOptimizingProcess extends PersistentBase {
   }
 
   private static final long IMPLICIT_ACK_ATTEMPT = Long.MIN_VALUE;
+  private static final ReferenceQueue<ManagedOptimizingProcess> QUOTA_REF_QUEUE =
+      new ReferenceQueue<>();
+  private static final ConcurrentHashMap<ProcessKey, QuotaRef> QUOTA_REFS =
+      new ConcurrentHashMap<>();
   private final long processId;
   private final long tableId;
   private final long shardEpoch;
   private final TableControlEnvelope envelope;
-  private final TableActionClass actionClass;
-  private final OptimizingType optimizingType;
+  @Nullable private final TableActionClass actionClass;
+  @Nullable private final OptimizingType optimizingType;
   private final CapabilityTag capabilityTag;
   private final boolean allowPartialCommit;
   private final boolean replanOnRecovery;
@@ -92,11 +101,70 @@ public final class ManagedOptimizingProcess extends PersistentBase {
   private boolean transactionChanged;
   private volatile Runnable onChange = () -> {};
 
+  /**
+   * Legacy constructor defaulting action classification to {@link TableActionClass#REWRITE_DATA}.
+   */
   public ManagedOptimizingProcess(
       TableControlEnvelope envelope,
       long processId,
-      TableActionClass actionClass,
       OptimizingType optimizingType,
+      CapabilityTag capabilityTag,
+      boolean allowPartialCommit,
+      boolean replanOnRecovery,
+      QuotaLedger quota,
+      PlanningMemoryBudget budget,
+      Collection<ManagedTask> tasks,
+      Function<byte[], TaskCompletion> decodeOutput) {
+    this(
+        envelope,
+        processId,
+        TableActionClass.REWRITE_DATA,
+        optimizingType,
+        capabilityTag,
+        allowPartialCommit,
+        replanOnRecovery,
+        quota,
+        budget,
+        tasks,
+        decodeOutput,
+        (Supplier<CommitReadiness>) null);
+  }
+
+  /**
+   * Legacy constructor defaulting action classification to {@link TableActionClass#REWRITE_DATA}.
+   */
+  public ManagedOptimizingProcess(
+      TableControlEnvelope envelope,
+      long processId,
+      OptimizingType optimizingType,
+      CapabilityTag capabilityTag,
+      boolean allowPartialCommit,
+      boolean replanOnRecovery,
+      QuotaLedger quota,
+      PlanningMemoryBudget budget,
+      Collection<ManagedTask> tasks,
+      Function<byte[], TaskCompletion> decodeOutput,
+      Supplier<CommitReadiness> commitReadiness) {
+    this(
+        envelope,
+        processId,
+        TableActionClass.REWRITE_DATA,
+        optimizingType,
+        capabilityTag,
+        allowPartialCommit,
+        replanOnRecovery,
+        quota,
+        budget,
+        tasks,
+        decodeOutput,
+        commitReadiness);
+  }
+
+  public ManagedOptimizingProcess(
+      TableControlEnvelope envelope,
+      long processId,
+      @Nullable TableActionClass actionClass,
+      @Nullable OptimizingType optimizingType,
       CapabilityTag capabilityTag,
       boolean allowPartialCommit,
       boolean replanOnRecovery,
@@ -122,8 +190,8 @@ public final class ManagedOptimizingProcess extends PersistentBase {
   public ManagedOptimizingProcess(
       TableControlEnvelope envelope,
       long processId,
-      TableActionClass actionClass,
-      OptimizingType optimizingType,
+      @Nullable TableActionClass actionClass,
+      @Nullable OptimizingType optimizingType,
       CapabilityTag capabilityTag,
       boolean allowPartialCommit,
       boolean replanOnRecovery,
@@ -136,8 +204,11 @@ public final class ManagedOptimizingProcess extends PersistentBase {
     this.processId = processId;
     this.tableId = envelope.getTableId();
     this.shardEpoch = envelope.getShardEpoch();
-    this.actionClass = Objects.requireNonNull(actionClass, "actionClass");
-    this.optimizingType = Objects.requireNonNull(optimizingType, "optimizingType");
+    this.actionClass = actionClass;
+    this.optimizingType =
+        OptimizingProjectionPolicy.allowStatusProjection(actionClass)
+            ? Objects.requireNonNull(optimizingType, "optimizingType")
+            : optimizingType;
     this.capabilityTag = Objects.requireNonNull(capabilityTag, "capabilityTag");
     this.allowPartialCommit = allowPartialCommit;
     this.replanOnRecovery = replanOnRecovery;
@@ -152,6 +223,7 @@ public final class ManagedOptimizingProcess extends PersistentBase {
     this.tasks =
         new ManagedTasks(
             tableId, processId, envelope.useManagedSpecGeneration(), quota, budget, tasks);
+    registerQuotaVisibility();
   }
 
   /** Call after publishing the durable process or completing its recovery transaction. */
@@ -165,8 +237,15 @@ public final class ManagedOptimizingProcess extends PersistentBase {
     try {
       if (active
           || detached
-          || !envelope.projectManagedProcess(
-              tasks.generation(), shardEpoch, processId, initialPhase, optimizingType)) {
+          || !(OptimizingProjectionPolicy.allowStatusProjection(actionClass)
+              ? envelope.projectManagedProcess(
+                  tasks.generation(), shardEpoch, processId, initialPhase, optimizingType)
+              : envelope.projectManagedNonOptimizingProcess(
+                  tasks.generation(),
+                  shardEpoch,
+                  processId,
+                  initialPhase,
+                  ExecutionMode.OPTIMIZER_TASKS))) {
         throw new IllegalStateException("Process activation no longer owns its table");
       }
       cancelRequested = canceled;
@@ -296,16 +375,24 @@ public final class ManagedOptimizingProcess extends PersistentBase {
                 }
                 return false;
               }
+              boolean publishUserQuota =
+                  OptimizingProjectionPolicy.allowUserVisibleQuotaPublication(actionClass);
               TaskRuntime.TaskQuota attemptQuota =
-                  task.runtime.completedAttemptQuota(now, retry, completion.reason);
-              mapper(session).insertTaskQuota(attemptQuota);
+                  publishUserQuota
+                      ? task.runtime.completedAttemptQuota(now, retry, completion.reason)
+                      : null;
+              if (publishUserQuota) {
+                mapper(session).insertTaskQuota(attemptQuota);
+              }
               afterCommit(
                   () -> {
                     task.cost = cost;
                     task.retry = retry;
                     task.runtime.projectCompletedAttempt(
                         now, cost, retry, completion.reason, completion.output, completion.summary);
-                    publishQuota.accept(attemptQuota);
+                    if (publishUserQuota && publishQuota != null) {
+                      publishQuota.accept(attemptQuota);
+                    }
                     removeAssignment(task);
                     quota.onCompletedOrFailed(tableId);
                     if (retrying) {
@@ -573,9 +660,10 @@ public final class ManagedOptimizingProcess extends PersistentBase {
     TableRuntimeMeta runtime = getMapper(session, TableRuntimeMapper.class).selectRuntime(tableId);
     if (runtime != null) {
       if (!Objects.equals(runtime.getGroupName(), envelope.getGroupName())
-          || !TableConfigurations.parseTableConfig(runtime.getTableConfig())
-              .getOptimizingConfig()
-              .isEnabled()) {
+          || (OptimizingProjectionPolicy.allowStatusProjection(actionClass)
+              && !TableConfigurations.parseTableConfig(runtime.getTableConfig())
+                  .getOptimizingConfig()
+                  .isEnabled())) {
         return CommitReadiness.INELIGIBLE;
       }
     }
@@ -713,10 +801,12 @@ public final class ManagedOptimizingProcess extends PersistentBase {
     return envelope;
   }
 
+  @Nullable
   public TableActionClass getActionClass() {
     return actionClass;
   }
 
+  @Nullable
   public OptimizingType getOptimizingType() {
     return optimizingType;
   }
@@ -755,5 +845,89 @@ public final class ManagedOptimizingProcess extends PersistentBase {
 
   public boolean canCommitCanceled() {
     return allowPartialCommit && !replanOnRecovery && !discardOnCancel;
+  }
+
+  /**
+   * Returns user-visible running optimizing quota time in {@code [start, end]}, suppressing
+   * non-optimizing maintenance actions even when executed via optimizer tasks.
+   */
+  public long getRunningQuotaTime(long start, long end) {
+    if (!OptimizingProjectionPolicy.allowUserVisibleQuotaPublication(actionClass)) {
+      return 0L;
+    }
+    return taskRuntimes().stream()
+        .filter(task -> !task.finished())
+        .mapToLong(task -> task.getQuotaTime(start, end))
+        .sum();
+  }
+
+  /**
+   * Returns whether a managed optimizing process for {@code (tableId, processId)} is permitted to
+   * contribute to user-visible optimizing quota windows.
+   */
+  public static boolean allowsUserVisibleQuota(long tableId, long processId) {
+    drainQuotaRefQueue();
+    QuotaRef ref = QUOTA_REFS.get(new ProcessKey(tableId, processId));
+    if (ref == null) {
+      return true;
+    }
+    ManagedOptimizingProcess process = ref.get();
+    if (process == null) {
+      QUOTA_REFS.remove(ref.key, ref);
+      return true;
+    }
+    return OptimizingProjectionPolicy.allowUserVisibleQuotaPublication(process.actionClass);
+  }
+
+  private void registerQuotaVisibility() {
+    drainQuotaRefQueue();
+    ProcessKey key = new ProcessKey(tableId, processId);
+    QUOTA_REFS.put(key, new QuotaRef(key, this, QUOTA_REF_QUEUE));
+  }
+
+  private static void drainQuotaRefQueue() {
+    QuotaRef stale;
+    while ((stale = (QuotaRef) QUOTA_REF_QUEUE.poll()) != null) {
+      QUOTA_REFS.remove(stale.key, stale);
+    }
+  }
+
+  private static final class ProcessKey {
+    private final long tableId;
+    private final long processId;
+
+    private ProcessKey(long tableId, long processId) {
+      this.tableId = tableId;
+      this.processId = processId;
+    }
+
+    @Override
+    public boolean equals(Object other) {
+      if (this == other) {
+        return true;
+      }
+      if (!(other instanceof ProcessKey)) {
+        return false;
+      }
+      ProcessKey that = (ProcessKey) other;
+      return tableId == that.tableId && processId == that.processId;
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(tableId, processId);
+    }
+  }
+
+  private static final class QuotaRef extends WeakReference<ManagedOptimizingProcess> {
+    private final ProcessKey key;
+
+    private QuotaRef(
+        ProcessKey key,
+        ManagedOptimizingProcess referent,
+        ReferenceQueue<ManagedOptimizingProcess> queue) {
+      super(referent, queue);
+      this.key = key;
+    }
   }
 }

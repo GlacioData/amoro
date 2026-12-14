@@ -42,6 +42,7 @@ import org.apache.amoro.AmoroTable;
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
+import org.apache.amoro.config.Configurations;
 import org.apache.amoro.controlplane.spi.ActionUrgency;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
 import org.apache.amoro.controlplane.spi.CommitPublicationProbe.ProbeOutcome;
@@ -55,10 +56,12 @@ import org.apache.amoro.maintainer.ExternalTableMetadataSnapshot;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.optimizing.TableRuntimeOptimizingState;
 import org.apache.amoro.process.ExecuteEngine;
+import org.apache.amoro.process.ExternalProcessIds;
 import org.apache.amoro.process.LocalExecutionEngine;
 import org.apache.amoro.process.ProcessEvent;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.TableProcess;
+import org.apache.amoro.process.TableProcessStore;
 import org.apache.amoro.server.controlplane.commit.FencedTableTransaction;
 import org.apache.amoro.server.controlplane.dispatch.ReadyProcessRing;
 import org.apache.amoro.server.controlplane.envelope.ControlPhase;
@@ -67,6 +70,8 @@ import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcess;
 import org.apache.amoro.server.controlplane.optimizing.ManagedProcessFinalizer;
 import org.apache.amoro.server.controlplane.persistence.ProcessChannelResolver.Outcome;
 import org.apache.amoro.server.controlplane.persistence.ProcessChannelResolver.Resolution;
+import org.apache.amoro.server.controlplane.reconcile.LifecycleCheckpoint;
+import org.apache.amoro.server.controlplane.reconcile.LifecycleMetrics;
 import org.apache.amoro.server.controlplane.reconcile.TableLifecycleController;
 import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
 import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker;
@@ -108,6 +113,7 @@ import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 
 import java.io.Reader;
@@ -135,6 +141,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
@@ -247,6 +254,7 @@ class TestUnifiedLifecyclePersistenceAndLockOrder {
 
   private void assertRecovery(
       long id, ProcessStatus status, String externalId, String type, boolean adopt) {
+    insertRuntime(id, "r" + id);
     processes.insertProcess(
         id, id, externalId, status, type, "running", ENGINE, 0, 1L, Map.of(), Map.of());
     ActionLaneStore lanes = new ActionLaneStore();
@@ -259,42 +267,72 @@ class TestUnifiedLifecyclePersistenceAndLockOrder {
             ActionUrgency.NORMAL_MAINTENANCE,
             ENGINE,
             null,
-            1L));
+            1L),
+        EPOCH);
     FormatLifecyclePlugin plugin = mock(FormatLifecyclePlugin.class);
     TableProcess process = mock(TableProcess.class);
     when(plugin.recoverExternalAction(any(), any())).thenReturn(Optional.of(process));
     AsyncExternalActionTracker tracker = mock(AsyncExternalActionTracker.class);
+    AtomicBoolean tracked = new AtomicBoolean();
+    when(tracker.isTracked(id, id)).thenAnswer(call -> tracked.get());
+    when(tracker.adoptRecovered(eq(id), eq(id), any(), any(), any(), any(), any()))
+        .thenAnswer(
+            call -> {
+              tracked.set(true);
+              return true;
+            });
     ExecuteEngine engine = mock(ExecuteEngine.class);
     TableTransitions transitions =
         new TableTransitions(
-            new VersionPinStore(),
-            lanes,
-            new CommitReceiptStore(),
-            new ReadyProcessRing(),
-            tracker,
-            mock(BoundedAsyncStagePools.class),
-            name -> engine,
-            1L);
+                new VersionPinStore(),
+                lanes,
+                new CommitReceiptStore(),
+                new ReadyProcessRing(),
+                tracker,
+                mock(BoundedAsyncStagePools.class),
+                name -> engine,
+                1L)
+            .enableUnifiedMaintenance(null, new LifecycleMetrics(), new Configurations());
     TableControlEnvelope envelope = new TableControlEnvelope(id, (byte) 1);
+    envelope.setShardEpoch(EPOCH);
     TableLifecycleController controller =
         new TableLifecycleController(
             envelope,
             mock(TableRuntime.class),
             plugin,
             () -> null,
-            () -> 0L,
+            () -> EPOCH,
             () -> false,
             ignored -> {},
             transitions);
     assertTrue(controller.reconcile().isRight());
-    if (adopt) {
-      verify(tracker).adoptRecovered(eq(id), eq(id), eq(process), any(), eq(engine), any());
+    boolean resolved = !"unknown-legacy-action".equals(type);
+    if (resolved) {
+      ArgumentCaptor<TableProcessStore> storeCaptor =
+          ArgumentCaptor.forClass(TableProcessStore.class);
+      verify(tracker)
+          .adoptRecovered(eq(id), eq(id), any(), storeCaptor.capture(), eq(engine), any(), any());
+      String normalized =
+          ExternalProcessIds.normalize(storeCaptor.getValue().getExternalProcessIdentifier());
+      if (adopt) {
+        assertEquals(externalId.trim(), normalized);
+      } else {
+        assertNull(normalized);
+      }
     } else {
       assertTrue(controller.reconcile().isRight());
-      verify(plugin, never()).recoverExternalAction(any(), any());
-      verify(tracker, never()).adoptRecovered(eq(id), eq(id), any(), any(), any(), any());
+      verify(tracker, never()).adoptRecovered(eq(id), eq(id), any(), any(), any(), any(), any());
+      assertTrue(
+          LifecycleCheckpoint.decode(
+                  session
+                      .getMapper(TableRuntimeMapper.class)
+                      .getCurrentState(id, TableTransitions.STATE_KEY))
+              .isLegacyRecoveryBarrierActive());
     }
+    verify(plugin, never()).recoverExternalAction(any(), any());
+    verify(tracker, never()).adoptRecovered(eq(id), eq(id), any(), any(), any(), any());
     verify(tracker, never()).trackAndSubmit(eq(id), eq(id), any(), any(), any(), any());
+    verify(tracker, never()).trackAndSubmit(eq(id), eq(id), any(), any(), any(), any(), any());
     verifyNoInteractions(engine);
     assertEquals(id, envelope.getActiveProcessId());
     assertEquals(ControlPhase.EXECUTING, envelope.getPhase());

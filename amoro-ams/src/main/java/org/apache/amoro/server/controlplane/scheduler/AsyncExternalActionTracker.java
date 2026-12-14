@@ -18,15 +18,36 @@
 
 package org.apache.amoro.server.controlplane.scheduler;
 
+import static org.apache.amoro.server.controlplane.persistence.ProcessRecoveryEvidence.CANCELING;
+import static org.apache.amoro.server.controlplane.persistence.ProcessRecoveryEvidence.DISPATCHING;
+import static org.apache.amoro.server.controlplane.persistence.ProcessRecoveryEvidence.NONE;
+import static org.apache.amoro.server.controlplane.persistence.ProcessRecoveryEvidence.PREPARED;
+import static org.apache.amoro.server.controlplane.persistence.ProcessRecoveryEvidence.TRACKING;
+import static org.apache.amoro.server.controlplane.persistence.ProcessRecoveryEvidence.UNKNOWN_SUBMIT_HOLD;
+
+import org.apache.amoro.Action;
+import org.apache.amoro.controlplane.spi.CleanupTimestampField;
+import org.apache.amoro.controlplane.spi.ExternalAsyncJobSpec;
 import org.apache.amoro.process.ExecuteEngine;
+import org.apache.amoro.process.ExternalProcessIds;
 import org.apache.amoro.process.ProcessEvent;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.ProcessStatusInfo;
+import org.apache.amoro.process.RemoteSubmitRejectedBeforeDispatchException;
+import org.apache.amoro.process.SubmitProbeResult;
+import org.apache.amoro.process.SubmitRecoveryCapability;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.process.TableProcessStore;
+import org.apache.amoro.server.controlplane.persistence.ProcessRecoveryEvidence;
+import org.apache.amoro.server.controlplane.reconcile.LifecycleCheckpoint;
+import org.apache.amoro.server.controlplane.reconcile.LifecycleMetrics;
+import org.apache.amoro.server.process.TableProcessMeta;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -34,9 +55,15 @@ import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
+import java.util.function.LongSupplier;
 
 /** Owns local asynchronous submission and observation of external table processes. */
 public final class AsyncExternalActionTracker implements AutoCloseable {
+  public static final String CLEANUP_TIMESTAMP_FIELD_PARAM = "amoro.cleanup.timestamp.field";
+  public static final String CLEANUP_TIMESTAMP_OVERRIDE_PARAM =
+      "amoro.cleanup.timestamp.override.millis";
+  private static final String LEGACY_TRIGGER_TIME = "clean-orphans-trigger-time";
   private static final Logger LOG = LoggerFactory.getLogger(AsyncExternalActionTracker.class);
   private static final String TRACK_URI = "trackUri";
   private static final long DISPATCH_RETRY_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
@@ -45,13 +72,26 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
   private final long pollIntervalNanos;
   private final long unknownGraceNanos;
   private final NanoClock clock;
+  private final LongSupplier nowMillis;
+  private final LifecycleMetrics metrics;
   private final RetryBackoff backoff;
   private final Map<ProcessKey, Handle> handles = new HashMap<>();
   private boolean closed;
   private int trackedCount;
 
   public AsyncExternalActionTracker(BoundedAsyncStagePools pools) {
-    this(pools, 5_000, 600_000, System::nanoTime, RetryBackoff.DEFAULT);
+    this(pools, new LifecycleMetrics());
+  }
+
+  public AsyncExternalActionTracker(BoundedAsyncStagePools pools, LifecycleMetrics metrics) {
+    this(
+        pools,
+        5_000,
+        600_000,
+        System::nanoTime,
+        RetryBackoff.DEFAULT,
+        System::currentTimeMillis,
+        metrics);
   }
 
   public AsyncExternalActionTracker(
@@ -65,7 +105,27 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
         pollIntervalMs,
         unknownGraceTimeoutMs,
         clock,
-        new RetryBackoff(backoffMillis, TimeUnit.MILLISECONDS));
+        backoffMillis,
+        System::currentTimeMillis,
+        new LifecycleMetrics());
+  }
+
+  public AsyncExternalActionTracker(
+      BoundedAsyncStagePools pools,
+      long pollIntervalMs,
+      long unknownGraceTimeoutMs,
+      NanoClock clock,
+      long[] backoffMillis,
+      LongSupplier nowMillis,
+      LifecycleMetrics metrics) {
+    this(
+        pools,
+        pollIntervalMs,
+        unknownGraceTimeoutMs,
+        clock,
+        new RetryBackoff(backoffMillis, TimeUnit.MILLISECONDS),
+        nowMillis,
+        metrics);
   }
 
   private AsyncExternalActionTracker(
@@ -73,9 +133,13 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
       long pollIntervalMs,
       long unknownGraceTimeoutMs,
       NanoClock clock,
-      RetryBackoff backoff) {
+      RetryBackoff backoff,
+      LongSupplier nowMillis,
+      LifecycleMetrics metrics) {
     this.pools = Objects.requireNonNull(pools, "pools");
     this.clock = Objects.requireNonNull(clock, "clock");
+    this.nowMillis = Objects.requireNonNull(nowMillis, "nowMillis");
+    this.metrics = Objects.requireNonNull(metrics, "metrics");
     this.pollIntervalNanos = checkedNanos(pollIntervalMs);
     this.unknownGraceNanos = checkedNanos(unknownGraceTimeoutMs);
     this.backoff = backoff;
@@ -97,7 +161,27 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
       TableProcessStore store,
       ExecuteEngine engine,
       CompletionCallback onTerminal) {
-    return track(tableId, processId, process, store, engine, onTerminal, null);
+    return track(tableId, processId, process, store, engine, onTerminal, null, false);
+  }
+
+  /** Starts a prepared attempt under the owner's table fence. */
+  public boolean trackAndSubmit(
+      long tableId,
+      long processId,
+      TableProcess process,
+      TableProcessStore store,
+      ExecuteEngine engine,
+      FencedAttemptDelegate delegate,
+      CompletionCallback onTerminal) {
+    return track(
+        tableId,
+        processId,
+        process,
+        store,
+        engine,
+        onTerminal,
+        Objects.requireNonNull(delegate, "delegate"),
+        false);
   }
 
   /** Adopts a durable external identifier without issuing a new engine submission. */
@@ -108,11 +192,27 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
       TableProcessStore store,
       ExecuteEngine engine,
       CompletionCallback onTerminal) {
-    String identifier = store.getExternalProcessIdentifier();
-    if (!isPresent(identifier)) {
-      return false;
-    }
-    return track(tableId, processId, process, store, engine, onTerminal, identifier);
+    return track(tableId, processId, process, store, engine, onTerminal, null, true);
+  }
+
+  /** Recovery without an ID requires evidence for the exact process and attempt. */
+  public boolean adoptRecovered(
+      long tableId,
+      long processId,
+      TableProcess process,
+      TableProcessStore store,
+      ExecuteEngine engine,
+      FencedAttemptDelegate delegate,
+      CompletionCallback onTerminal) {
+    return track(
+        tableId,
+        processId,
+        process,
+        store,
+        engine,
+        onTerminal,
+        Objects.requireNonNull(delegate, "delegate"),
+        true);
   }
 
   private boolean track(
@@ -122,25 +222,35 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
       TableProcessStore store,
       ExecuteEngine engine,
       CompletionCallback onTerminal,
-      String identifier) {
+      @Nullable FencedAttemptDelegate delegate,
+      boolean recovering) {
     Objects.requireNonNull(process, "process");
     Objects.requireNonNull(store, "store");
     Objects.requireNonNull(engine, "engine");
     Objects.requireNonNull(onTerminal, "onTerminal");
     ProcessKey key = new ProcessKey(tableId, processId);
+    String identifier = ExternalProcessIds.normalize(store.getExternalProcessIdentifier());
+    if (recovering && delegate == null && identifier == null) {
+      return false;
+    }
+    Handle handle =
+        new Handle(key, process, store, engine, onTerminal, identifier, delegate, recovering);
     synchronized (handles) {
-      if (closed || handles.containsKey(key)) {
+      if (closed || handles.containsKey(key) || pools.asyncExternalPollerExecutor().isShutdown()) {
         return false;
       }
-      Handle handle = new Handle(key, process, store, engine, onTerminal, identifier);
-      handles.put(key, handle);
-      trackedCount++;
       try {
+        handle.timer = pools.reserveTimerSlot();
+        handles.put(key, handle);
+        trackedCount++;
+        setHeld(handle, UNKNOWN_SUBMIT_HOLD.equals(handle.state));
         handle.timer.schedule(handle.trigger, identifier == null ? 0 : pollIntervalNanos);
         return true;
       } catch (RejectedExecutionException e) {
-        retire(handle);
-        throw e;
+        if (handle.timer != null) {
+          retire(handle);
+        }
+        return false;
       }
     }
   }
@@ -214,9 +324,23 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
 
   private void deactivate(Handle handle) {
     if (handle.active) {
+      setHeld(handle, false);
       handle.active = false;
       handle.timer.close();
       trackedCount--;
+    }
+  }
+
+  private void setHeld(Handle handle, boolean held) {
+    synchronized (handles) {
+      if (handle.active && handle.held != held) {
+        handle.held = held;
+        if (held) {
+          metrics.incrementRemoteUnknownProcesses();
+        } else {
+          metrics.decrementRemoteUnknownProcesses();
+        }
+      }
     }
   }
 
@@ -259,220 +383,254 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
     }
   }
 
-  private long step(Handle handle) {
-    ProcessStatus storedStatus = handle.store.getStatus();
-    if (shouldRetire(storedStatus)) {
-      retire(handle);
-      return pollIntervalNanos;
-    }
-    if (handle.completion != null) {
-      return persistCompletion(handle);
-    }
-    if (handle.externalId == null
-        && storedStatus != ProcessStatus.PENDING
-        && storedStatus != ProcessStatus.UNKNOWN) {
-      handle.externalId = handle.store.getExternalProcessIdentifier();
-      if (!isPresent(handle.externalId)) {
-        handle.externalId = null;
-      }
-    }
-    if (!handle.active) {
-      return pollIntervalNanos;
-    }
-    if (handle.cancelReason != null) {
-      return cancel(handle);
-    }
-    if (handle.externalId == null
-        && (storedStatus == ProcessStatus.SUBMITTED || storedStatus == ProcessStatus.RUNNING)) {
-      return complete(
-          handle, ProcessStatus.FAILED, "Missing persisted external process identifier");
-    }
-    if (handle.externalId == null
-        || handle.persistSubmission
-        || storedStatus == ProcessStatus.UNKNOWN
-        || storedStatus == ProcessStatus.PENDING) {
-      return submit(handle);
-    }
-    return poll(handle);
+  public static boolean canDispatchPreparedAttempt(
+      boolean cancelRequested,
+      boolean actionEnabled,
+      boolean tableDropping,
+      int retryNumber,
+      int maxRetryCount) {
+    return !cancelRequested && actionEnabled && !tableDropping && retryNumber <= maxRetryCount;
   }
 
-  private long submit(Handle handle) {
-    if (handle.externalId == null) {
+  public static boolean canCreateNextAttempt(
+      boolean cancelRequested,
+      boolean actionEnabled,
+      boolean tableDropping,
+      int retryNumber,
+      int maxRetryCount) {
+    return !cancelRequested && actionEnabled && !tableDropping && retryNumber < maxRetryCount;
+  }
+
+  /** Freeze the plan once, when the owner inserts the initial PREPARED row. */
+  public static Map<String, String> frozenParameters(ExternalAsyncJobSpec spec) {
+    Map<String, String> parameters = new HashMap<>(spec.getParameters());
+    parameters.put(CLEANUP_TIMESTAMP_FIELD_PARAM, spec.getCleanupTimestampField().name());
+    Long override = spec.getCleanupTimestampOverrideMillis();
+    if (override == null) {
+      parameters.remove(CLEANUP_TIMESTAMP_OVERRIDE_PARAM);
+    } else {
+      parameters.put(CLEANUP_TIMESTAMP_OVERRIDE_PARAM, override.toString());
+    }
+    return Collections.unmodifiableMap(parameters);
+  }
+
+  /**
+   * Bound to one table, process and shard epoch. The owner refreshes the store and guards under the
+   * table fence and checks the expected retry and row version. During decide, checkpoint() must
+   * expose the locked snapshot. It must persist the decision (process row, checkpoint, and on
+   * success the cleanup timestamp) and terminal lane release in one transaction. Return the
+   * decision only after commit, or null on a rejected transition (including a null decision). No
+   * submit, cancel or probe RPC is made inside the decision.
+   */
+  public interface FencedAttemptDelegate {
+    LifecycleCheckpoint checkpoint();
+
+    @Nullable
+    AttemptUpdate commit(int expectedRetryNumber, Function<AttemptGuard, AttemptUpdate> decide);
+  }
+
+  /** Values re-read inside the owner's transaction, including per-PID cancellation. */
+  public static final class AttemptGuard {
+    private final boolean cancelRequested;
+    private final boolean actionEnabled;
+    private final boolean tableDropping;
+    private final int maxRetryCount;
+    private final long retryDelayMs;
+
+    public AttemptGuard(
+        boolean cancelRequested,
+        boolean actionEnabled,
+        boolean tableDropping,
+        int maxRetryCount,
+        long retryDelayMs) {
+      if (maxRetryCount < 0 || retryDelayMs < 0) {
+        throw new IllegalArgumentException("Negative external retry policy");
+      }
+      this.cancelRequested = cancelRequested;
+      this.actionEnabled = actionEnabled;
+      this.tableDropping = tableDropping;
+      this.maxRetryCount = maxRetryCount;
+      this.retryDelayMs = retryDelayMs;
+    }
+  }
+
+  /** One atomic process/checkpoint change, with no plugin-dependent completion hook. */
+  public static final class AttemptUpdate {
+    private final ProcessStatus status;
+    private final String processStage;
+    private final String message;
+    private final String externalId;
+    private final int retryNumber;
+    private final String submitIntentKey;
+    private final String remoteSubmitState;
+    private final boolean cancelRequested;
+    private final long nextRetryAtMs;
+    private final Map<String, String> parameters;
+    private final Map<String, String> summary;
+    private final CleanupTimestampField cleanupTimestampField;
+    private final Long effectiveTimestampMillis;
+
+    private AttemptUpdate(
+        Handle handle,
+        String state,
+        ProcessStatus status,
+        String message,
+        boolean cancelRequested,
+        int retryNumber,
+        long nextRetryAtMs) {
+      this.status = status;
+      this.message = message;
+      this.remoteSubmitState = state;
+      this.retryNumber = retryNumber;
+      this.nextRetryAtMs = nextRetryAtMs;
+      this.cancelRequested = cancelRequested;
+      this.submitIntentKey =
+          UNKNOWN_SUBMIT_HOLD.equals(state) && !handle.trustedIntent
+              ? null
+              : ProcessRecoveryEvidence.intentKey(
+                  handle.key.tableId, handle.key.processId, retryNumber);
+      this.externalId = PREPARED.equals(state) ? null : handle.externalId;
+      this.parameters = handle.parameters;
+      this.processStage = stage(status, state);
+      Map<String, String> current = handle.summary();
+      if (retryNumber != handle.retryNumber && handle.externalId != null) {
+        current = handle.engine.buildRetrySummary(handle.externalId, current);
+      }
+      this.summary = Collections.unmodifiableMap(current);
+      this.cleanupTimestampField =
+          status == ProcessStatus.SUCCESS ? handle.watermark.field : CleanupTimestampField.NONE;
+      this.effectiveTimestampMillis =
+          cleanupTimestampField == CleanupTimestampField.NONE
+              ? null
+              : handle.watermark.effectiveTime(handle.completedAtMs);
+    }
+
+    private static String stage(ProcessStatus status, String state) {
+      if (status == ProcessStatus.FAILED) {
+        return TableProcessMeta.FAILED_TERMINAL_STAGE;
+      }
+      if (isTerminal(status)) {
+        return "finished";
+      }
+      if (status == ProcessStatus.CANCELING) {
+        return "canceling";
+      }
+      if (PREPARED.equals(state)) {
+        return "prepared";
+      }
+      if (DISPATCHING.equals(state)) {
+        return "dispatching";
+      }
+      return UNKNOWN_SUBMIT_HOLD.equals(state) ? "unknown_submit_hold" : "running";
+    }
+
+    public LifecycleCheckpoint applyTo(LifecycleCheckpoint checkpoint) {
+      return checkpoint
+          .withRemoteSubmission(
+              isTerminal(status) ? null : submitIntentKey, remoteSubmitState, nextRetryAtMs)
+          .withCancelRequested(cancelRequested);
+    }
+
+    public ProcessStatus getStatus() {
+      return status;
+    }
+
+    public String getProcessStage() {
+      return processStage;
+    }
+
+    public String getMessage() {
+      return message;
+    }
+
+    @Nullable
+    public String getExternalId() {
+      return externalId;
+    }
+
+    public int getRetryNumber() {
+      return retryNumber;
+    }
+
+    public Map<String, String> getProcessParameters() {
+      return parameters;
+    }
+
+    public Map<String, String> getSummary() {
+      return summary;
+    }
+
+    public CleanupTimestampField getCleanupTimestampField() {
+      return cleanupTimestampField;
+    }
+
+    @Nullable
+    public Long getEffectiveTimestampMillis() {
+      return effectiveTimestampMillis;
+    }
+  }
+
+  private static final class Watermark {
+    private static final Watermark ABSENT = new Watermark(CleanupTimestampField.NONE, null);
+    private final CleanupTimestampField field;
+    private final Long override;
+
+    private Watermark(CleanupTimestampField field, @Nullable Long override) {
+      this.field = field;
+      this.override = override;
+    }
+
+    private long effectiveTime(long completedAtMs) {
+      return override != null ? override : completedAtMs;
+    }
+
+    private static Watermark read(Map<String, String> parameters, TableProcessStore store) {
+      String field = parameters.get(CLEANUP_TIMESTAMP_FIELD_PARAM);
+      String value = parameters.get(CLEANUP_TIMESTAMP_OVERRIDE_PARAM);
       try {
-        handle.externalId = handle.engine.submitTableProcess(handle.process);
-        if (!isPresent(handle.externalId)) {
-          handle.externalId = null;
-          throw new IllegalStateException("Engine returned an empty process identifier");
+        if (field != null) {
+          Long override = value == null ? null : Long.valueOf(value);
+          if (override != null && override < 0) {
+            throw new IllegalArgumentException("Negative cleanup timestamp");
+          }
+          return new Watermark(CleanupTimestampField.valueOf(field), override);
         }
-        handle.persistSubmission = true;
-      } catch (RuntimeException e) {
-        LOG.warn("Submission of external process {} failed", handle.key.processId, e);
-        return complete(handle, ProcessStatus.FAILED, "External submission failed: " + e);
+        if (value == null && "clean-orphans".equals(store.getProcessType())) {
+          String trigger = parameters.get(LEGACY_TRIGGER_TIME);
+          Map<String, String> summary = store.getSummary();
+          if (trigger == null && summary != null) {
+            trigger = summary.get(LEGACY_TRIGGER_TIME);
+          }
+          if (trigger != null) {
+            long time = Long.parseLong(trigger);
+            if (time > 0) {
+              return new Watermark(CleanupTimestampField.LAST_ORPHAN_FILES_CLEAN_TIME, time);
+            }
+          }
+        }
+      } catch (IllegalArgumentException e) {
+        // Never advance a watermark to "now" on malformed legacy or frozen evidence.
+        LOG.warn("Ignoring invalid cleanup directive for process {}", store.getProcessId(), e);
       }
+      return ABSENT;
     }
-    // A submission that has entered the engine still publishes its identifier if detached while
-    // in flight. A subsequent owner needs the durable identifier to adopt the external job.
-    if (handle.transition(
-        ProcessStatus.SUBMITTED,
-        ProcessEvent.SUBMIT_REQUESTED,
-        "Process submitted.",
-        handle.process.getSummary())) {
-      handle.persistSubmission = false;
-    }
-    return pollIntervalNanos;
-  }
-
-  private long poll(Handle handle) {
-    ProcessStatusInfo info;
-    try {
-      info = handle.engine.getStatusInfo(handle.externalId);
-    } catch (RuntimeException e) {
-      return unknown(handle, e.toString());
-    }
-    if (!handle.active) {
-      return pollIntervalNanos;
-    }
-    if (info == null) {
-      return unknown(handle, "Engine returned no status");
-    }
-    if (isPresent(info.getTrackUri())) {
-      handle.trackUri = info.getTrackUri();
-    }
-    if (info.getStatus() == ProcessStatus.UNKNOWN) {
-      return unknown(handle, info.getMessage());
-    }
-    handle.unknownStep = 0;
-    if (isTerminal(info.getStatus())) {
-      return complete(handle, info.getStatus(), info.getMessage());
-    }
-    ProcessStatus storedStatus = handle.store.getStatus();
-    if (info.getStatus() == ProcessStatus.RUNNING
-        && storedStatus != ProcessStatus.RUNNING
-        && storedStatus != ProcessStatus.CANCELING
-        && handle.active) {
-      handle.transition(
-          ProcessStatus.RUNNING,
-          ProcessEvent.SUBMIT_REQUESTED,
-          "Process is running.",
-          handle.process.getSummary());
-    }
-    return pollIntervalNanos;
-  }
-
-  private long unknown(Handle handle, String reason) {
-    if (!handle.active) {
-      return pollIntervalNanos;
-    }
-    long now = clock.nanoTime();
-    if (handle.unknownStep == 0) {
-      handle.unknownSinceNanos = now;
-    }
-    long remaining = unknownGraceNanos - (now - handle.unknownSinceNanos);
-    if (remaining > 0) {
-      long delay = backoff.delay(handle.unknownStep);
-      handle.unknownStep = backoff.advance(handle.unknownStep);
-      return Math.min(delay, remaining);
-    }
-    String cancellation;
-    try {
-      cancellation =
-          String.valueOf(handle.engine.tryCancelTableProcess(handle.process, handle.externalId));
-    } catch (RuntimeException e) {
-      cancellation = e.toString();
-    }
-    return complete(
-        handle,
-        ProcessStatus.FAILED,
-        "External process "
-            + handle.externalId
-            + " remained UNKNOWN for "
-            + TimeUnit.NANOSECONDS.toMillis(unknownGraceNanos)
-            + " ms. Last observation: "
-            + reason
-            + ". Cancel attempt: "
-            + cancellation);
-  }
-
-  private long cancel(Handle handle) {
-    handle.cancelStarted = true;
-    if (handle.externalId == null) {
-      return complete(handle, ProcessStatus.CANCELED, handle.cancelReason);
-    }
-    ProcessStatus status = handle.engine.tryCancelTableProcess(handle.process, handle.externalId);
-    if (status == ProcessStatus.CANCELING || status == ProcessStatus.CANCELED) {
-      // The existing store accepts CANCELED for an accepted AMS cancel request.
-      return complete(handle, ProcessStatus.CANCELED, handle.cancelReason);
-    }
-    if (isTerminal(status)) {
-      return complete(handle, status, handle.cancelReason);
-    }
-    // An unacknowledged cancellation can race with normal engine completion.
-    return handle.active ? poll(handle) : pollIntervalNanos;
-  }
-
-  private long complete(Handle handle, ProcessStatus status, String message) {
-    if (handle.active) {
-      handle.completion = ProcessStatusInfo.of(status, message);
-      return persistCompletion(handle);
-    }
-    return pollIntervalNanos;
-  }
-
-  private long persistCompletion(Handle handle) {
-    ProcessStatus status = handle.completion.getStatus();
-    String message = handle.completion.getMessage();
-    ProcessEvent event;
-    switch (status) {
-      case SUCCESS:
-        event = ProcessEvent.COMPLETE_SUCCESS;
-        break;
-      case FAILED:
-        event =
-            handle.externalId == null && handle.store.getStatus() == ProcessStatus.UNKNOWN
-                ? ProcessEvent.SUBMIT_REQUESTED
-                : ProcessEvent.COMPLETE_FAILED;
-        break;
-      case CANCELED:
-        event = ProcessEvent.CANCEL_REQUESTED;
-        break;
-      case CLOSED:
-      case KILLED:
-        // The persistence contract uses KILLED for engine-side termination.
-        status = ProcessStatus.KILLED;
-        event = ProcessEvent.KILL_REQUESTED;
-        break;
-      default:
-        throw new IllegalStateException("Unexpected terminal status " + status);
-    }
-
-    if (!handle.active) {
-      return pollIntervalNanos;
-    }
-    if (handle.transition(status, event, message, handle.terminalSummary())) {
-      if (retire(handle)) {
-        notifyCompletion(handle, status);
-      }
-    } else if (shouldRetire(handle.store.getStatus())) {
-      retire(handle);
-    }
-    return pollIntervalNanos;
   }
 
   private void notifyCompletion(Handle handle, ProcessStatus status) {
-    try {
-      handle.process.afterComplete(status);
-    } catch (RuntimeException e) {
-      LOG.error("Completion hook failed for external process {}", handle.key.processId, e);
+    // Legacy plugins may write TableCleanupState in afterComplete. The fenced path has already
+    // committed that write and must never run a second, unfenced plugin mutation.
+    if (handle.delegate == null) {
+      try {
+        handle.process.afterComplete(status);
+      } catch (RuntimeException e) {
+        LOG.error("Completion hook failed for external process {}", handle.key.processId, e);
+      }
     }
     try {
       handle.onTerminal.onTerminal(handle.key.tableId, handle.key.processId, status);
     } catch (RuntimeException e) {
       LOG.error("Terminal callback failed for external process {}", handle.key.processId, e);
     }
-  }
-
-  private static boolean shouldRetire(ProcessStatus storedStatus) {
-    return storedStatus == ProcessStatus.CANCELING || isTerminal(storedStatus);
   }
 
   private static boolean isTerminal(ProcessStatus status) {
@@ -499,20 +657,34 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
     private final TableProcessStore store;
     private final ExecuteEngine engine;
     private final CompletionCallback onTerminal;
-    private final BoundedAsyncStagePools.TimerSlot timer;
+    private final FencedAttemptDelegate delegate;
+    private final Map<String, String> parameters;
+    private final Watermark watermark;
     private final AtomicBoolean polling = new AtomicBoolean();
     private final Runnable trigger = () -> dispatch(this);
 
+    private BoundedAsyncStagePools.TimerSlot timer;
     private volatile boolean active = true;
     private volatile String cancelReason;
-    private boolean cancelStarted;
-    // These fields belong exclusively to the single-flight poller.
+    private boolean wakeForCancel;
+    private boolean held;
+
+    // Only the single-flight worker advances the attempt. Retain RPC results across failed commits.
+    private String state;
     private String externalId;
+    private int retryNumber;
+    private long nextRetryAtMs;
+    private boolean cancelSent;
+    private boolean trustedIntent;
+    private boolean needsPrepare;
     private boolean persistSubmission;
+    private boolean replayed;
+    private String holdReason;
     private String trackUri;
     private long unknownSinceNanos;
     private short unknownStep;
     private ProcessStatusInfo completion;
+    private long completedAtMs;
 
     private Handle(
         ProcessKey key,
@@ -520,21 +692,86 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
         TableProcessStore store,
         ExecuteEngine engine,
         CompletionCallback onTerminal,
-        String externalId) {
+        String externalId,
+        @Nullable FencedAttemptDelegate delegate,
+        boolean recovering) {
       this.key = key;
-      this.process = process;
       this.store = store;
       this.engine = engine;
       this.onTerminal = onTerminal;
       this.externalId = externalId;
-      this.timer = pools.reserveTimerSlot();
+      this.delegate = delegate;
+      this.retryNumber = store.getRetryNumber();
+      Map<String, String> persisted = store.getProcessParameters();
+      this.parameters =
+          persisted == null || persisted.isEmpty()
+              ? Collections.emptyMap()
+              : Collections.unmodifiableMap(new HashMap<>(persisted));
+      this.watermark = Watermark.read(parameters, store);
+      this.process = delegate == null ? process : frozenProcess(process);
+      LifecycleCheckpoint checkpoint = delegate == null ? null : delegate.checkpoint();
+      ProcessStatus status = store.getStatus();
+      boolean owned = checkpoint != null && checkpoint.getProcessId() == key.processId;
+      String phase = owned ? checkpoint.getRemoteSubmitState() : null;
+      trustedIntent = owned && intentKey().equals(checkpoint.getSubmitIntentKey());
+      if (owned && checkpoint.isCancelRequested()) {
+        cancelReason = "Cancellation requested";
+      }
+      if (externalId != null) {
+        cancelSent = status == ProcessStatus.CANCELING || CANCELING.equals(phase);
+        state = UNKNOWN_SUBMIT_HOLD.equals(phase) ? phase : cancelSent ? CANCELING : TRACKING;
+      } else if (status == ProcessStatus.PENDING
+          && trustedIntent
+          && (PREPARED.equals(phase)
+              || DISPATCHING.equals(phase)
+              || UNKNOWN_SUBMIT_HOLD.equals(phase))) {
+        state = phase;
+        nextRetryAtMs = checkpoint.getNextRetryAtMs();
+      } else if (!recovering
+          && status == ProcessStatus.PENDING
+          && phase == null
+          && (delegate == null || (owned && checkpoint.getSubmitIntentKey() == null))) {
+        state = PREPARED;
+        needsPrepare = delegate != null;
+        trustedIntent = true;
+      } else {
+        // An absent ID or stale checkpoint is not evidence of a safe dispatch.
+        trustedIntent = false;
+        state = UNKNOWN_SUBMIT_HOLD.equals(phase) ? phase : NONE;
+      }
+    }
+
+    private TableProcess frozenProcess(TableProcess original) {
+      return new TableProcess(original.getTableRuntime(), engine) {
+        @Override
+        public Action getAction() {
+          return original.getAction();
+        }
+
+        @Override
+        public Map<String, String> getProcessParameters() {
+          return parameters;
+        }
+
+        @Override
+        public Map<String, String> getSummary() {
+          return store.getSummary();
+        }
+      };
+    }
+
+    private String intentKey() {
+      return ProcessRecoveryEvidence.intentKey(key.tableId, key.processId, retryNumber);
     }
 
     private synchronized boolean requestCancel(String reason) {
       if (!active) {
         return false;
       }
-      cancelReason = reason;
+      if (cancelReason == null) {
+        cancelReason = reason;
+        wakeForCancel = polling.get();
+      }
       return nudge();
     }
 
@@ -551,7 +788,8 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
     private synchronized void finishStep(long delayNanos) {
       polling.set(false);
       if (active) {
-        scheduleNext(this, cancelReason != null && !cancelStarted ? 0 : delayNanos);
+        scheduleNext(this, wakeForCancel ? 0 : delayNanos);
+        wakeForCancel = false;
       } else {
         retire(this);
       }
@@ -562,7 +800,7 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
       long delay = pollIntervalNanos;
       try {
         if (active) {
-          delay = step(this);
+          delay = step();
         }
       } catch (RuntimeException e) {
         LOG.warn("External process {} could not advance", key.processId, e);
@@ -571,21 +809,430 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
       }
     }
 
-    private boolean transition(
-        ProcessStatus status, ProcessEvent event, String message, Map<String, String> summary) {
-      return store.tryTransitState(
-          status, event, externalId, message, process.getProcessParameters(), summary);
+    private boolean canceled() {
+      return cancelReason != null || cancelSent || store.getStatus() == ProcessStatus.CANCELING;
     }
 
-    private Map<String, String> terminalSummary() {
+    private long step() {
+      ProcessStatus status = store.getStatus();
+      if (isTerminal(status)) {
+        retire(this);
+        return pollIntervalNanos;
+      }
+      if (delegate != null) {
+        refreshCheckpoint(delegate.checkpoint());
+      }
+      if (!active) {
+        return pollIntervalNanos;
+      }
+      if (completion != null) {
+        return persistCompletion();
+      }
+      if (persistSubmission
+          || (externalId != null
+              && !cancelSent
+              && (status == ProcessStatus.PENDING || status == ProcessStatus.UNKNOWN))) {
+        return publishIdentifier();
+      }
+      if (holdReason != null) {
+        return hold(holdReason);
+      }
+      if (externalId == null) {
+        externalId = ExternalProcessIds.normalize(store.getExternalProcessIdentifier());
+        return externalId == null ? advanceSubmission() : publishIdentifier();
+      }
+      if (canceled() && !cancelSent) {
+        return cancel();
+      }
+      if (cancelSent && status != ProcessStatus.CANCELING) {
+        return persistCanceling();
+      }
+      return poll();
+    }
+
+    private void refreshCheckpoint(LifecycleCheckpoint checkpoint) {
+      if (checkpoint.getProcessId() != key.processId) {
+        return;
+      }
+      if (checkpoint.isCancelRequested() && cancelReason == null) {
+        cancelReason = "Cancellation requested";
+      }
+      // A dispatch commit may have succeeded even if its acknowledgement was lost.
+      if (PREPARED.equals(state) && intentKey().equals(checkpoint.getSubmitIntentKey())) {
+        if (DISPATCHING.equals(checkpoint.getRemoteSubmitState())) {
+          state = DISPATCHING;
+        } else if (PREPARED.equals(checkpoint.getRemoteSubmitState())) {
+          needsPrepare = false;
+          nextRetryAtMs = checkpoint.getNextRetryAtMs();
+        }
+      }
+      if (UNKNOWN_SUBMIT_HOLD.equals(state)
+          && externalId == null
+          && cancelReason != null
+          && !checkpoint.isCancelRequested()
+          && !ExternalProcessIds.isPresent(store.getExternalProcessIdentifier())) {
+        commit(guard -> update(UNKNOWN_SUBMIT_HOLD, store.getStatus(), cancelReason, true));
+      }
+    }
+
+    private long advanceSubmission() {
+      switch (state) {
+        case PREPARED:
+          if (needsPrepare) {
+            if (commit(this::prepare) == null) {
+              return pollIntervalNanos;
+            }
+            needsPrepare = false;
+          }
+          long delay = retryDelay();
+          return delay > 0 && !canceled() ? delay : admit(false);
+        case DISPATCHING:
+          return recover(true);
+        case UNKNOWN_SUBMIT_HOLD:
+          return trustedIntent ? recover(false) : pollIntervalNanos;
+        default:
+          return hold("Missing external identifier or matching submit evidence");
+      }
+    }
+
+    @Nullable
+    private AttemptUpdate prepare(AttemptGuard guard) {
+      LifecycleCheckpoint current = delegate.checkpoint();
+      if (!active
+          || current.getProcessId() != key.processId
+          || current.getRemoteSubmitState() != null
+          || current.getSubmitIntentKey() != null
+          || store.getStatus() != ProcessStatus.PENDING
+          || ExternalProcessIds.isPresent(store.getExternalProcessIdentifier())) {
+        return null;
+      }
+      return update(
+          PREPARED, ProcessStatus.PENDING, "Prepared", guard.cancelRequested || canceled());
+    }
+
+    private long retryDelay() {
+      return TimeUnit.MILLISECONDS.toNanos(Math.max(0, nextRetryAtMs - nowMillis.getAsLong()));
+    }
+
+    @Nullable
+    private AttemptUpdate decideDispatch(AttemptGuard guard, boolean replay) {
+      boolean cancel = guard.cancelRequested || canceled();
+      if (delegate != null) {
+        LifecycleCheckpoint current = delegate.checkpoint();
+        if (!active
+            || current.getProcessId() != key.processId
+            || !intentKey().equals(current.getSubmitIntentKey())
+            || !state.equals(current.getRemoteSubmitState())
+            || (!cancel && current.getNextRetryAtMs() > nowMillis.getAsLong())
+            || store.getStatus() != ProcessStatus.PENDING
+            || ExternalProcessIds.isPresent(store.getExternalProcessIdentifier())) {
+          return null;
+        }
+      }
+      if (canDispatchPreparedAttempt(
+          cancel, guard.actionEnabled, guard.tableDropping, retryNumber, guard.maxRetryCount)) {
+        return update(DISPATCHING, ProcessStatus.PENDING, "Dispatching", false);
+      }
+      if (replay) {
+        return update(UNKNOWN_SUBMIT_HOLD, store.getStatus(), "Replay blocked", cancel);
+      }
+      return update(
+          NONE,
+          cancel ? ProcessStatus.CANCELED : ProcessStatus.FAILED,
+          cancel ? "Canceled before dispatch" : "Dispatch denied",
+          cancel);
+    }
+
+    private long admit(boolean replay) {
+      // Admission happens on a worker with a reserved timer. All RPCs follow the fence commit.
+      AttemptUpdate admitted = commit(guard -> decideDispatch(guard, replay));
+      if (admitted == null || !active || !DISPATCHING.equals(state)) {
+        return pollIntervalNanos;
+      }
+      if (canceled()) {
+        return replay
+            ? hold("Canceled before replay")
+            : complete(ProcessStatus.CANCELED, "Canceled before dispatch");
+      }
+      replayed = replay;
+      String identifier;
+      try {
+        identifier = ExternalProcessIds.normalize(engine.submitTableProcess(process, intentKey()));
+      } catch (RemoteSubmitRejectedBeforeDispatchException e) {
+        // Rejection of a replay alone cannot disprove acceptance of the original call.
+        return replay ? hold(e.toString()) : complete(ProcessStatus.FAILED, e.toString());
+      } catch (RuntimeException e) {
+        LOG.warn("Indeterminate submission for {}", intentKey(), e);
+        identifier = null;
+      }
+      if (identifier == null) {
+        return recover(!replay);
+      }
+      externalId = identifier;
+      return publishIdentifier();
+    }
+
+    private long recover(boolean allowReplay) {
+      if (!active) {
+        return pollIntervalNanos;
+      }
+      SubmitRecoveryCapability capability;
+      try {
+        capability = engine.submitRecoveryCapability();
+      } catch (RuntimeException e) {
+        return hold(e.toString());
+      }
+      if (capability == SubmitRecoveryCapability.LOOKUP
+          || capability == SubmitRecoveryCapability.IDEMPOTENT_SUBMIT_AND_LOOKUP) {
+        SubmitProbeResult result;
+        try {
+          result = engine.probeSubmitIntent(intentKey());
+        } catch (RuntimeException e) {
+          LOG.warn("Could not probe submit intent {}", intentKey(), e);
+          result = SubmitProbeResult.unknown();
+        }
+        if (result != null && result.isFound()) {
+          externalId = ExternalProcessIds.normalize(result.getExternalProcessId());
+          return publishIdentifier();
+        }
+        if (result != null && result.isDefinitelyNotSubmitted()) {
+          return complete(ProcessStatus.FAILED, "Engine confirmed attempt was not submitted");
+        }
+      }
+      if (active
+          && allowReplay
+          && !replayed
+          && !canceled()
+          && (capability == SubmitRecoveryCapability.IDEMPOTENT_SUBMIT
+              || capability == SubmitRecoveryCapability.IDEMPOTENT_SUBMIT_AND_LOOKUP)) {
+        return admit(true);
+      }
+      return hold("Unresolved submit intent " + intentKey());
+    }
+
+    private long publishIdentifier() {
+      // Keep a returned ID even if detached in flight. Only the fenced owner can publish it.
+      persistSubmission = true;
+      AttemptUpdate published =
+          commit(
+              guard ->
+                  update(
+                      TRACKING,
+                      ProcessStatus.SUBMITTED,
+                      "Process submitted.",
+                      guard.cancelRequested || canceled()));
+      if (published != null) {
+        persistSubmission = false;
+        if (active && canceled()) {
+          return cancel();
+        }
+      }
+      return pollIntervalNanos;
+    }
+
+    private long cancel() {
+      cancelSent = true;
+      ProcessStatus result;
+      try {
+        result = engine.tryCancelTableProcess(process, externalId);
+      } catch (RuntimeException e) {
+        LOG.warn("Indeterminate cancellation of external process {}", externalId, e);
+        result = ProcessStatus.UNKNOWN;
+      }
+      if (isTerminal(result)) {
+        return complete(result, cancelReason);
+      }
+      return persistCanceling();
+    }
+
+    private long persistCanceling() {
+      if (active) {
+        commit(guard -> update(CANCELING, ProcessStatus.CANCELING, cancelReason, true));
+      }
+      return pollIntervalNanos;
+    }
+
+    private long poll() {
+      ProcessStatusInfo info;
+      try {
+        info = engine.getStatusInfo(externalId);
+      } catch (RuntimeException e) {
+        return unknown(e.toString());
+      }
+      if (!active) {
+        return pollIntervalNanos;
+      }
+      if (info == null) {
+        return unknown("Engine returned no status");
+      }
+      if (isPresent(info.getTrackUri())) {
+        trackUri = info.getTrackUri();
+      }
+      ProcessStatus status = info.getStatus();
+      if (status == ProcessStatus.UNKNOWN) {
+        return unknown(info.getMessage());
+      }
+      unknownStep = 0;
+      if (isTerminal(status)) {
+        return complete(status, info.getMessage());
+      }
+      if (status == ProcessStatus.CANCELING) {
+        cancelSent = true;
+      }
+      if (cancelSent || store.getStatus() == ProcessStatus.CANCELING) {
+        if (!CANCELING.equals(state)) {
+          return persistCanceling();
+        }
+      } else if (UNKNOWN_SUBMIT_HOLD.equals(state)
+          || (status == ProcessStatus.RUNNING && store.getStatus() != ProcessStatus.RUNNING)) {
+        ProcessStatus observed = status == ProcessStatus.RUNNING ? status : ProcessStatus.SUBMITTED;
+        commit(
+            guard ->
+                update(TRACKING, observed, info.getMessage(), guard.cancelRequested || canceled()));
+      }
+      return pollIntervalNanos;
+    }
+
+    private long unknown(String reason) {
+      if (!active || UNKNOWN_SUBMIT_HOLD.equals(state)) {
+        return pollIntervalNanos;
+      }
+      long now = clock.nanoTime();
+      if (unknownStep == 0) {
+        unknownSinceNanos = now;
+      }
+      long remaining = unknownGraceNanos - (now - unknownSinceNanos);
+      if (remaining <= 0) {
+        return hold(reason);
+      }
+      long delay = backoff.delay(unknownStep);
+      unknownStep = backoff.advance(unknownStep);
+      return Math.min(delay, remaining);
+    }
+
+    private long hold(String reason) {
+      if (active && !UNKNOWN_SUBMIT_HOLD.equals(state)) {
+        holdReason = reason;
+        if (commit(
+                guard ->
+                    update(
+                        UNKNOWN_SUBMIT_HOLD,
+                        store.getStatus(),
+                        reason,
+                        guard.cancelRequested || canceled()))
+            != null) {
+          holdReason = null;
+          LOG.warn("Holding external process {}: {}", key.processId, reason);
+        }
+      }
+      return pollIntervalNanos;
+    }
+
+    private long complete(ProcessStatus status, String message) {
+      if (!active) {
+        return pollIntervalNanos;
+      }
+      completion =
+          ProcessStatusInfo.of(
+              status == ProcessStatus.CLOSED ? ProcessStatus.KILLED : status, message);
+      completedAtMs = nowMillis.getAsLong();
+      return persistCompletion();
+    }
+
+    private AttemptUpdate decideCompletion(AttemptGuard guard) {
+      boolean cancel = guard.cancelRequested || canceled();
+      ProcessStatus status = completion.getStatus();
+      String message = completion.getMessage();
+      if (status != ProcessStatus.FAILED) {
+        return update(NONE, status, message, cancel);
+      }
+      if (cancel && externalId == null) {
+        return update(NONE, ProcessStatus.CANCELED, message, true);
+      }
+      if (!canCreateNextAttempt(
+          cancel, guard.actionEnabled, guard.tableDropping, retryNumber, guard.maxRetryCount)) {
+        return update(NONE, ProcessStatus.FAILED, message, cancel);
+      }
+      return new AttemptUpdate(
+          this,
+          PREPARED,
+          ProcessStatus.PENDING,
+          message,
+          false,
+          retryNumber + 1,
+          Math.addExact(nowMillis.getAsLong(), guard.retryDelayMs));
+    }
+
+    private long persistCompletion() {
+      AttemptUpdate result = commit(this::decideCompletion);
+      if (result != null && PREPARED.equals(state)) {
+        trustedIntent = true;
+        completion = null;
+        replayed = false;
+        trackUri = null;
+        unknownStep = 0;
+        return retryDelay();
+      }
+      return pollIntervalNanos;
+    }
+
+    private AttemptUpdate update(
+        String phase, ProcessStatus status, String message, boolean cancel) {
+      return new AttemptUpdate(this, phase, status, message, cancel, retryNumber, 0);
+    }
+
+    @Nullable
+    private AttemptUpdate commit(Function<AttemptGuard, AttemptUpdate> decide) {
+      AttemptUpdate change;
+      if (delegate != null) {
+        change = delegate.commit(retryNumber, decide);
+      } else {
+        // The legacy store has no checkpoint CAS. Keep its existing epoch-fenced transition and
+        // never create another attempt without a delegate to rotate both durable records.
+        change = decide.apply(new AttemptGuard(canceled(), true, false, retryNumber, 0));
+        if (!DISPATCHING.equals(change.remoteSubmitState)
+            && !UNKNOWN_SUBMIT_HOLD.equals(change.remoteSubmitState)
+            && !store.tryTransitState(
+                change.status,
+                event(change.status),
+                change.externalId,
+                change.message,
+                parameters,
+                change.summary)) {
+          return null;
+        }
+      }
+      if (change == null) {
+        return null;
+      }
+      state = change.remoteSubmitState;
+      externalId = change.externalId;
+      retryNumber = change.retryNumber;
+      nextRetryAtMs = change.nextRetryAtMs;
+      if (change.cancelRequested && cancelReason == null) {
+        cancelReason = "Cancellation requested";
+      }
+      setHeld(this, UNKNOWN_SUBMIT_HOLD.equals(state));
+      if (isTerminal(change.status) && retire(this)) {
+        notifyCompletion(this, change.status);
+      }
+      return change;
+    }
+
+    private Map<String, String> summary() {
       Map<String, String> summary = new HashMap<>();
       Map<String, String> persisted = store.getSummary();
       if (persisted != null) {
         summary.putAll(persisted);
       }
-      Map<String, String> processSummary = process.getSummary();
-      if (processSummary != null) {
-        summary.putAll(processSummary);
+      if (delegate == null) {
+        Map<String, String> processSummary = process.getSummary();
+        if (processSummary != null) {
+          summary.putAll(processSummary);
+          if (persisted != null && persisted.containsKey(LEGACY_TRIGGER_TIME)) {
+            summary.put(LEGACY_TRIGGER_TIME, persisted.get(LEGACY_TRIGGER_TIME));
+          }
+        }
       }
       if (isPresent(trackUri)) {
         summary.put(TRACK_URI, trackUri);
@@ -595,6 +1242,22 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
         summary.put(TRACK_URI, persisted.get(TRACK_URI));
       }
       return summary;
+    }
+  }
+
+  private static ProcessEvent event(ProcessStatus status) {
+    switch (status) {
+      case SUCCESS:
+        return ProcessEvent.COMPLETE_SUCCESS;
+      case FAILED:
+        return ProcessEvent.COMPLETE_FAILED;
+      case CANCELED:
+      case CANCELING:
+        return ProcessEvent.CANCEL_REQUESTED;
+      case KILLED:
+        return ProcessEvent.KILL_REQUESTED;
+      default:
+        return ProcessEvent.SUBMIT_REQUESTED;
     }
   }
 

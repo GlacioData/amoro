@@ -631,6 +631,66 @@ public class AmoroManagementConf {
           .defaultValue(Duration.ofSeconds(30))
           .withDescription("Optimizer group refresh interval.");
 
+  public static final ConfigOption<Integer> LIFECYCLE_LOCAL_MAINTENANCE_THREAD_COUNT =
+      ConfigOptions.key("lifecycle.local-maintenance.thread-count")
+          .intType()
+          .defaultValue(10)
+          .withDescription(
+              "The number of worker threads in the bounded local AMS maintenance execution pool.");
+
+  public static final ConfigOption<Integer> LIFECYCLE_LOCAL_MAINTENANCE_QUEUE_CAPACITY =
+      ConfigOptions.key("lifecycle.local-maintenance.queue-capacity")
+          .intType()
+          .defaultValue(256)
+          .withDescription(
+              "Maximum queue capacity for the bounded local AMS maintenance execution pool.");
+
+  public static final ConfigOption<Integer> LIFECYCLE_LOCAL_MAINTENANCE_EVAL_THREAD_COUNT =
+      ConfigOptions.key("lifecycle.local-maintenance.eval-thread-count")
+          .intType()
+          .defaultValue(4)
+          .withDescription(
+              "The number of worker threads in the dedicated bounded maintenance evaluation pool.");
+
+  public static final ConfigOption<Duration> LIFECYCLE_LOCAL_MAINTENANCE_DRAIN_TIMEOUT =
+      ConfigOptions.key("lifecycle.local-maintenance.drain-timeout")
+          .durationType()
+          .defaultValue(Duration.ofSeconds(30))
+          .withDescription(
+              "Maximum duration to wait for local AMS maintenance execution drain before shard "
+                  + "migration or shutdown.");
+
+  public static final ConfigOption<Duration> LIFECYCLE_LOCAL_MAINTENANCE_TAKEOVER_SAFETY_WINDOW =
+      ConfigOptions.key("lifecycle.local-maintenance.takeover-safety-window")
+          .durationType()
+          .defaultValue(Duration.ofSeconds(30))
+          .withDescription(
+              "Additional takeover safety window layered on top of ha.lease-ttl when the previous "
+                  + "owner exits abnormally.");
+
+  public static final ConfigOption<Duration> LIFECYCLE_MAINTENANCE_STARVATION_THRESHOLD =
+      ConfigOptions.key("lifecycle.maintenance-starvation-threshold")
+          .durationType()
+          .defaultValue(Duration.ofMinutes(30))
+          .withDescription(
+              "Maximum time a due periodic maintenance action may wait before receiving "
+                  + "starvation promotion.");
+
+  public static final ConfigOption<Integer> LIFECYCLE_REMOTE_MAINTENANCE_MAX_RETRY_COUNT =
+      ConfigOptions.key("lifecycle.remote-maintenance.max-retry-count")
+          .intType()
+          .defaultValue(3)
+          .withDescription(
+              "Maximum number of bounded retries for failed remote asynchronous maintenance "
+                  + "executions.");
+
+  public static final ConfigOption<Duration> LIFECYCLE_REMOTE_MAINTENANCE_RETRY_DELAY =
+      ConfigOptions.key("lifecycle.remote-maintenance.retry-delay")
+          .durationType()
+          .defaultValue(Duration.ofSeconds(30))
+          .withDescription(
+              "Backoff delay before retrying a failed remote asynchronous maintenance execution.");
+
   public static final String SYSTEM_CONFIG = "ams";
 
   public static final String CATALOG_CORE_SITE = "core-site";

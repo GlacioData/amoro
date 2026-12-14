@@ -32,9 +32,14 @@ import static org.mockito.Mockito.when;
 
 import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.config.OptimizingConfig;
+import org.apache.amoro.controlplane.Either;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
+import org.apache.amoro.controlplane.spi.TableActionClass;
+import org.apache.amoro.optimizing.OptimizingType;
+import org.apache.amoro.server.controlplane.envelope.ControlPhase;
 import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler;
+import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler.ReconcileResult;
 import org.apache.amoro.server.optimizing.sorter.BalancedSorter;
 import org.apache.amoro.server.optimizing.sorter.QuotaOccupySorter;
 import org.apache.amoro.server.optimizing.sorter.SorterFactory;
@@ -74,6 +79,226 @@ class TestPullPlanningAdmission {
   @AfterEach
   void close() {
     group.close();
+  }
+
+  @Test
+  void tableDemandWakesTheMailboxWithoutOwningALaneOrProjectingAPid() throws Exception {
+    TableControlEnvelope envelope = idle(1);
+    AtomicInteger projections = new AtomicInteger();
+    envelope.bindRuntimeProcessProjection(ignored -> projections.incrementAndGet());
+    try (SingleFlightMailBoxScheduler mailbox =
+        new SingleFlightMailBoxScheduler(
+            1,
+            table -> {
+              if (group.hasPlanningGrant(table.getTableId())) {
+                woken.add(table.getTableId());
+              }
+              return Either.right(ReconcileResult.asyncPending());
+            })) {
+      assertTrue(mailbox.register(envelope));
+      group.registerPending(
+          envelope,
+          null,
+          CapabilityTag.CPU_GENERAL,
+          5,
+          () -> true,
+          () -> mailbox.wakeUp(envelope, 0));
+      assertEquals(1, planning.availableSlots(GROUP));
+      assertFalse(group.hasPlanningGrant(1));
+      assertNull(poll(0));
+      assertEquals(Long.valueOf(1), woken.poll(2, TimeUnit.SECONDS));
+      assertTrue(planning.hasPlanningGrant(1));
+      assertFalse(group.hasPlanningGrant(1, 0));
+      assertEquals(ControlPhase.IDLE, envelope.getPhase());
+      assertEquals(0, envelope.getActiveProcessId());
+      assertEquals(0, projections.get());
+      for (TableActionClass action : TableActionClass.values()) {
+        assertFalse(envelope.isActionActive(action));
+      }
+      assertTrue(group.consumePlanningGrant(1));
+      assertFalse(group.consumePlanningGrant(1));
+      assertFalse(group.hasPlanningGrant(1));
+      assertEquals(1, planning.availableSlots(GROUP));
+    }
+  }
+
+  @Test
+  void maintenanceWithdrawsWaitingOrGrantedDemandAndHandsOffWithoutAnotherPoll() throws Exception {
+    demand(idle(1), null, 1);
+    demand(idle(2), null, 1);
+    demand(idle(3), CapabilityTag.GPU_VECTOR, 1);
+    demand(idle(4), null, 1);
+    assertNull(poll(0));
+    assertEquals(1L, woken.remove().longValue());
+    assertTrue(planning.withdrawPending(2));
+    assertFalse(group.withdrawPending(2));
+    assertTrue(group.withdrawPending(1));
+    assertFalse(group.withdrawPending(1));
+    assertFalse(planning.isPlanning(1));
+    assertEquals(4L, woken.remove().longValue());
+    assertTrue(group.hasPlanningGrant(4));
+    assertFalse(group.hasPlanningGrant(3));
+    assertEquals(0, planning.availableSlots(GROUP));
+    assertTrue(group.releaseUnusedGrant(4));
+    assertEquals(1, planning.availableSlots(GROUP));
+    assertNull(poll(0));
+    assertTrue(woken.isEmpty());
+  }
+
+  @Test
+  void handoffSkipsRejectedMailboxesAndRechecksResourceAvailability() throws Exception {
+    demand(idle(1), null, 1);
+    planning.registerPending(idle(2), null, null, 1, () -> true, () -> false);
+    demand(idle(3), null, 1);
+    demand(idle(4), null, 1);
+    assertNull(poll(0));
+    assertEquals(1L, woken.remove().longValue());
+    assertTrue(group.withdrawPending(1));
+    assertEquals(Long.valueOf(3), woken.poll());
+    assertFalse(planning.isPlanning(2));
+    onlineCores.set(0);
+    assertTrue(planning.releaseUnusedGrant(3));
+    assertEquals(1, planning.availableSlots(GROUP));
+    assertTrue(woken.isEmpty());
+    onlineCores.set(1);
+    assertNull(poll(0));
+    assertEquals(4L, woken.remove().longValue());
+  }
+
+  @Test
+  void staleLeaseAndForeignGroupCannotConsumeTheCurrentGrant() throws Exception {
+    TableControlEnvelope envelope = idle(1);
+    demand(envelope, null, 1);
+    assertNull(poll(0));
+    envelope.setShardEpoch(2);
+    assertFalse(group.hasPlanningGrant(1));
+    assertFalse(group.consumePlanningGrant(1));
+    planning.detach(envelope);
+    TableControlEnvelope replacement = idle(1);
+    demand(replacement, null, 1);
+    assertNull(poll(0));
+    group.withdrawPending(envelope);
+    OptimizingGroupCoordinator other =
+        new OptimizingGroupCoordinator(
+            "other", config(1, null), planning, ready, null, null, null, null, null);
+    try {
+      assertFalse(other.hasPlanningGrant(1));
+      assertFalse(other.consumePlanningGrant(1));
+      assertFalse(other.withdrawPending(1));
+      assertTrue(group.hasPlanningGrant(1));
+      assertTrue(planning.consumePlanningGrant(1));
+      assertEquals(1, planning.availableSlots(GROUP));
+    } finally {
+      other.close();
+    }
+  }
+
+  @Test
+  void reRegistrationReplacesCapabilityAndUrgencyWithoutDuplicatingDemand() throws Exception {
+    TableControlEnvelope updated = idle(2);
+    demand(idle(1), null, 2);
+    demand(updated, CapabilityTag.GPU_VECTOR, 1);
+    demand(updated, CapabilityTag.CPU_GENERAL, 3);
+    demand(updated, CapabilityTag.CPU_GENERAL, 3);
+    assertNull(poll(0));
+    assertEquals(2L, woken.remove().longValue());
+    demand(updated, CapabilityTag.CPU_GENERAL, 4);
+    assertTrue(group.withdrawPending(2));
+    assertEquals(1L, woken.remove().longValue());
+    assertTrue(group.withdrawPending(1));
+    assertEquals(1, planning.availableSlots(GROUP));
+    assertNull(group.pollTask(Collections.singleton(CapabilityTag.GPU_VECTOR), "gpu", 1, 0));
+    assertTrue(woken.isEmpty());
+  }
+
+  @Test
+  void changedCapabilityRevokesAnIncompatibleGrantAndCannotCrossPidScopes() throws Exception {
+    TableControlEnvelope envelope = idle(1);
+    demand(envelope, null, 1);
+    assertNull(poll(0));
+    assertEquals(1L, woken.remove().longValue());
+    demand(envelope, CapabilityTag.GPU_VECTOR, 1);
+    assertFalse(group.hasPlanningGrant(1));
+    assertEquals(1, planning.availableSlots(GROUP));
+    assertNull(poll(0));
+    assertTrue(woken.isEmpty());
+    envelope.setActiveProcessId(17, 0);
+    group.registerPending(envelope, 17, null, null, () -> true, () -> woken.add(17L));
+    assertNull(poll(0));
+    assertEquals(17L, woken.remove().longValue());
+    assertTrue(group.hasPlanningGrant(1, 17));
+    assertFalse(group.hasPlanningGrant(1));
+    assertFalse(planning.consumePlanningGrant(1));
+    assertFalse(group.withdrawPending(1));
+    assertTrue(group.hasPlanningGrant(envelope, 17));
+    group.withdrawPending(envelope);
+    assertEquals(1, planning.availableSlots(GROUP));
+  }
+
+  @Test
+  void tableGrantProtectsPlanningUntilTheWorkerExitsEvenAfterPidAllocation() throws Exception {
+    TableControlEnvelope envelope = idle(1);
+    demand(envelope, null, 1);
+    assertNull(poll(0));
+    envelope.setActiveProcessId(91, 0);
+    envelope.setPhase(ControlPhase.PLANNING);
+    AtomicInteger invoked = new AtomicInteger();
+    assertFalse(
+        planning.planGranted(
+            envelope,
+            () -> true,
+            () -> true,
+            () -> {
+              invoked.incrementAndGet();
+              assertFalse(group.withdrawPending(1));
+              assertFalse(group.consumePlanningGrant(1));
+              assertEquals(0, planning.availableSlots(GROUP));
+              return null;
+            }));
+    assertEquals(1, invoked.get());
+    assertEquals(1, planning.availableSlots(GROUP));
+  }
+
+  @Test
+  void quotaPolicyOnlyProjectsOptimizingAttemptsAndAlwaysReleasesInternalQuota() throws Exception {
+    verifyQuotaProjection(TableActionClass.REWRITE_DATA, true);
+    verifyQuotaProjection(TableActionClass.BUILD_INDEX, true);
+    verifyQuotaProjection(TableActionClass.EXPIRE_VERSIONS, false);
+    group.bindQuotaProjectionPolicy(action -> false);
+    verifyQuotaProjection(TableActionClass.REWRITE_DATA, false);
+    group.bindQuotaProjectionPolicy(action -> true);
+    verifyQuotaProjection(TableActionClass.SYNC_METADATA, false);
+  }
+
+  private void verifyQuotaProjection(TableActionClass action, boolean visible) throws Exception {
+    OptimizingDerbyFixture fixture = new OptimizingDerbyFixture(1);
+    DefaultTableRuntime runtime = view(0, 0, 0);
+    group.bindOutputDecoder(bytes -> TaskCompletion.success("result", null));
+    ManagedOptimizingProcess process =
+        group.createProcess(
+            fixture.envelope,
+            fixture.pid,
+            action,
+            OptimizingType.MAJOR,
+            CapabilityTag.CPU_GENERAL,
+            false,
+            false,
+            Collections.singletonList(new ManagedTask(fixture.tasks.get(0), 0, 0, 0)));
+    assertTrue(group.admit(process, runtime, () -> {}));
+    long tableId = fixture.envelope.getTableId();
+    String token = OptimizingDerbyFixture.TOKEN;
+    int thread = OptimizingDerbyFixture.THREAD;
+    OptimizingTask task = group.pollTask(null, token, thread, 0);
+    assertNotNull(task);
+    assertTrue(group.ackTask(token, thread, task.getTaskId()));
+    assertEquals(1, group.quota().getInFlightCount(tableId));
+    assertTrue(group.completeTask(token, OptimizingDerbyFixture.success(task)));
+    assertEquals(0, group.quota().getInFlightCount(tableId));
+    if (visible) {
+      verify(runtime).publishTaskQuota(any());
+    } else {
+      verify(runtime, never()).publishTaskQuota(any());
+    }
   }
 
   @Test
@@ -495,9 +720,19 @@ class TestPullPlanningAdmission {
   }
 
   private static TableControlEnvelope pendingEnvelope(long id) {
+    TableControlEnvelope envelope = idle(id);
+    envelope.setActiveProcessId(id, 0);
+    return envelope;
+  }
+
+  private void demand(TableControlEnvelope envelope, CapabilityTag capability, int urgency) {
+    group.registerPending(
+        envelope, null, capability, urgency, () -> true, () -> woken.add(envelope.getTableId()));
+  }
+
+  private static TableControlEnvelope idle(long id) {
     TableControlEnvelope envelope = new TableControlEnvelope(id, (byte) 0);
     envelope.setGroupName(GROUP);
-    envelope.setActiveProcessId(id, 0);
     return envelope;
   }
 

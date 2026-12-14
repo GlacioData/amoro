@@ -22,8 +22,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.sun.management.ThreadMXBean;
@@ -260,6 +263,7 @@ class TestControlPlaneHundredThousandTableScale {
         controllersById.put(id.getId(), controller);
         envelopes.add(envelope);
       }
+      controllers.forEach(controller -> assertEquals(0L, controller.recoverAtStartup()));
       counter.writes = new AtomicInteger();
       try {
         int patrolCycles = 50;
@@ -385,9 +389,11 @@ class TestControlPlaneHundredThousandTableScale {
     java.util.Set<String> seenJobs = ConcurrentHashMap.newKeySet();
     ExecuteEngine engine = mock(ExecuteEngine.class);
     TableProcess process = mock(TableProcess.class);
-    when(engine.submitTableProcess(process))
+    java.util.Set<String> intents = ConcurrentHashMap.newKeySet();
+    when(engine.submitTableProcess(eq(process), anyString()))
         .thenAnswer(
             call -> {
+              intents.add(call.getArgument(1));
               int id = jobIds.getAndIncrement();
               return (id % 2 == 0 ? "spark-" : "flink-") + id;
             });
@@ -447,6 +453,10 @@ class TestControlPlaneHundredThousandTableScale {
       assertTrue(completed.await(15, TimeUnit.SECONDS));
       assertEquals(jobs, successes.get());
       assertEquals(jobs, jobIds.get());
+      verify(engine, times(jobs)).submitTableProcess(eq(process), anyString());
+      for (long id = 1; id <= jobs; id++) {
+        assertTrue(intents.contains("amoro-" + id + "-" + id + "-r0"));
+      }
       assertEquals(0, tracker.trackedCount());
       metric("external_jobs_completed", successes.get(), "jobs");
       metric("external_job_wall_time", (System.nanoTime() - start) / 1_000_000.0, "ms");

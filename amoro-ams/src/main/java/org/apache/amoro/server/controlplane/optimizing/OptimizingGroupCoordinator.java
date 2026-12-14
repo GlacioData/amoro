@@ -57,6 +57,9 @@ import java.util.function.ToLongFunction;
 
 /** Routes optimizers and table events to the owners of planning, task and publication state. */
 public final class OptimizingGroupCoordinator {
+  private static final Predicate<TableActionClass> OPTIMIZING_LANE =
+      TableActionClass::isOptimizingLane;
+
   private final String groupName;
   private volatile Config config;
   private Function<byte[], TaskCompletion> decodeOutput =
@@ -70,6 +73,7 @@ public final class OptimizingGroupCoordinator {
   private final FencedCommitCoordinator commits;
   private final ManagedProcessFinalizer finalizer;
   private final QuotaLedger quota = new QuotaLedger();
+  private volatile Predicate<TableActionClass> quotaProjectionPolicy = OPTIMIZING_LANE;
   private final ConcurrentHashMap<Long, OptimizingStatus> tables = new ConcurrentHashMap<>();
   private final LongAdder[] statusCounts = new LongAdder[OptimizingStatus.values().length];
 
@@ -100,6 +104,11 @@ public final class OptimizingGroupCoordinator {
 
   void bindOutputDecoder(Function<byte[], TaskCompletion> decoder) {
     this.decodeOutput = decoder;
+  }
+
+  /** Allow a projection policy to narrow, but never widen, the optimizing-only quota scope. */
+  public void bindQuotaProjectionPolicy(Predicate<TableActionClass> policy) {
+    quotaProjectionPolicy = OPTIMIZING_LANE.and(policy);
   }
 
   public void configure(Config updated) {
@@ -179,6 +188,27 @@ public final class OptimizingGroupCoordinator {
 
   public void registerPending(
       TableControlEnvelope envelope,
+      DefaultTableRuntime runtime,
+      CapabilityTag capability,
+      BooleanSupplier eligible,
+      BooleanSupplier wakeUp) {
+    registerPending(envelope, runtime, capability, envelope.getPendingUrgency(), eligible, wakeUp);
+  }
+
+  public void registerPending(
+      TableControlEnvelope envelope,
+      DefaultTableRuntime runtime,
+      CapabilityTag capability,
+      int urgency,
+      BooleanSupplier eligible,
+      BooleanSupplier wakeUp) {
+    if (groupName.equals(envelope.getGroupName())) {
+      planning.registerPending(envelope, runtime, capability, urgency, eligible, wakeUp);
+    }
+  }
+
+  public void registerPending(
+      TableControlEnvelope envelope,
       long processId,
       DefaultTableRuntime runtime,
       CapabilityTag capability,
@@ -191,6 +221,26 @@ public final class OptimizingGroupCoordinator {
 
   public boolean hasPlanningGrant(TableControlEnvelope envelope, long processId) {
     return groupName.equals(envelope.getGroupName()) && planning.hasGrant(envelope, processId);
+  }
+
+  public boolean hasPlanningGrant(long tableId, long processId) {
+    return planning.hasPlanningGrant(tableId, processId, groupName);
+  }
+
+  public boolean hasPlanningGrant(long tableId) {
+    return hasPlanningGrant(tableId, PlanningAdmissionCoordinator.TABLE_DEMAND);
+  }
+
+  public boolean consumePlanningGrant(long tableId) {
+    return planning.consumePlanningGrant(tableId, groupName);
+  }
+
+  public boolean releaseUnusedGrant(long tableId) {
+    return withdrawPending(tableId);
+  }
+
+  public boolean withdrawPending(long tableId) {
+    return planning.withdrawPending(tableId, groupName, null);
   }
 
   public void withdrawPending(TableControlEnvelope envelope) {
@@ -283,12 +333,15 @@ public final class OptimizingGroupCoordinator {
         runtime == null
             ? config.maxExecuteRetries
             : Math.max(0, runtime.getOptimizingConfig().getMaxExecuteRetryCount());
+    // The process always accounts for the attempt in its internal QuotaLedger.
+    boolean publishTaskQuota =
+        runtime != null && quotaProjectionPolicy.test(process.getActionClass());
     return process.complete(
         token,
         result,
         System.currentTimeMillis(),
         maxRetries,
-        runtime == null ? ignored -> {} : runtime::publishTaskQuota);
+        publishTaskQuota ? runtime::publishTaskQuota : ignored -> {});
   }
 
   public boolean cancelProcess(long pid) {
@@ -319,6 +372,14 @@ public final class OptimizingGroupCoordinator {
                 owners.normalize(envelope.getTableId(), envelope.getShardEpoch())
                     ? work.get()
                     : null);
+  }
+
+  public boolean planGranted(
+      TableControlEnvelope envelope,
+      BooleanSupplier eligible,
+      BooleanSupplier owned,
+      Supplier<PlanningAdmissionCoordinator.PlannedWork> work) {
+    return planGranted(envelope, PlanningAdmissionCoordinator.TABLE_DEMAND, eligible, owned, work);
   }
 
   public boolean planGranted(

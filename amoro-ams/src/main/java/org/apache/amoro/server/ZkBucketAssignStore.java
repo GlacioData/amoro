@@ -21,11 +21,14 @@ package org.apache.amoro.server;
 import org.apache.amoro.client.AmsServerInfo;
 import org.apache.amoro.exception.BucketAssignStoreException;
 import org.apache.amoro.properties.AmsHAProperties;
+import org.apache.amoro.server.controlplane.sharding.OwnerLivenessProbe;
 import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.core.type.TypeReference;
 import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.amoro.shade.zookeeper3.org.apache.curator.framework.CuratorFramework;
 import org.apache.amoro.shade.zookeeper3.org.apache.zookeeper.CreateMode;
 import org.apache.amoro.shade.zookeeper3.org.apache.zookeeper.KeeperException;
+import org.apache.amoro.shade.zookeeper3.org.apache.zookeeper.ZooKeeper;
+import org.apache.amoro.shade.zookeeper3.org.apache.zookeeper.data.Stat;
 import org.apache.amoro.utils.JacksonUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -41,7 +44,7 @@ import java.util.Map;
  * with the following structure: /{namespace}/amoro/ams/bucket-assignments/{nodeKey}/assignments -
  * bucket IDs /{namespace}/amoro/ams/bucket-assignments/{nodeKey}/last-update-time - timestamp
  */
-public class ZkBucketAssignStore implements BucketAssignStore {
+public class ZkBucketAssignStore implements BucketAssignStore, OwnerLivenessProbe {
 
   private static final Logger LOG = LoggerFactory.getLogger(ZkBucketAssignStore.class);
   private static final String ASSIGNMENTS_SUFFIX = "/assignments";
@@ -52,16 +55,89 @@ public class ZkBucketAssignStore implements BucketAssignStore {
 
   private final CuratorFramework zkClient;
   private final String assignmentsBasePath;
+  private final String nodesPath;
 
   public ZkBucketAssignStore(CuratorFramework zkClient, String clusterName) {
     this.zkClient = zkClient;
     this.assignmentsBasePath = AmsHAProperties.getBucketAssignmentsPath(clusterName);
+    this.nodesPath = AmsHAProperties.getNodesPath(clusterName);
     try {
       createPathIfNeeded(assignmentsBasePath);
     } catch (Exception e) {
       LOG.error("Failed to create bucket assignments path", e);
       throw new RuntimeException("Failed to initialize ZkBucketAssignStore", e);
     }
+  }
+
+  @Override
+  public Observation probeOwner(String ownerNodeKey, long observedLeaseExpiryMs, long nowMillis) {
+    if (ownerNodeKey == null || ownerNodeKey.trim().isEmpty()) {
+      return Observation.unknown("Missing owner");
+    }
+    try {
+      long session = connectedSession();
+      boolean alive = isNodeAliveInZk(ownerNodeKey);
+      if (session != connectedSession()) {
+        return Observation.unknown("ZooKeeper session changed");
+      }
+      if (alive) {
+        // ZooKeeper does not expose the server's expiry deadline for another session.
+        return new Observation(OwnerLiveness.ALIVE, 0L, null);
+      }
+      return new Observation(
+          OwnerLiveness.EXPIRED,
+          observedLeaseExpiryMs > 0 ? observedLeaseExpiryMs : nowMillis,
+          "No ephemeral registration");
+    } catch (Exception failure) {
+      if (failure instanceof InterruptedException) {
+        Thread.currentThread().interrupt();
+      }
+      LOG.warn("Cannot verify ZooKeeper registration for {}", ownerNodeKey, failure);
+      return Observation.unknown("ZooKeeper registration unavailable");
+    }
+  }
+
+  private long connectedSession() throws Exception {
+    if (!zkClient.getZookeeperClient().isConnected()) {
+      throw new IllegalStateException("ZooKeeper disconnected");
+    }
+    ZooKeeper client = zkClient.getZookeeperClient().getZooKeeper();
+    if (client.getState() != ZooKeeper.States.CONNECTED) {
+      throw new IllegalStateException("ZooKeeper session unavailable");
+    }
+    return client.getSessionId();
+  }
+
+  // ZkHighAvailabilityContainer registers EPHEMERAL_SEQUENTIAL children, not host:port
+  // paths. Persistent assignment records may outlive several incarnations of an owner.
+  private boolean isNodeAliveInZk(String nodeKey) throws Exception {
+    zkClient.sync().forPath(nodesPath);
+    Stat parent = new Stat();
+    List<String> children;
+    try {
+      children = zkClient.getChildren().storingStatIn(parent).forPath(nodesPath);
+    } catch (KeeperException.NoNodeException absent) {
+      return false;
+    }
+    for (String child : children) {
+      Stat stat = new Stat();
+      byte[] data = zkClient.getData().storingStatIn(stat).forPath(nodesPath + "/" + child);
+      if (stat.getEphemeralOwner() != 0L) {
+        AmsServerInfo info = OBJECT_MAPPER.readValue(data, AmsServerInfo.class);
+        if (info.getHost() == null || info.getThriftBindPort() == null) {
+          throw new IllegalStateException("Incomplete node registration");
+        }
+        if (nodeKey.equals(getNodeKey(info))) {
+          return true;
+        }
+      }
+    }
+    // A replacement could have registered while the old sequential child was being read.
+    Stat after = zkClient.checkExists().forPath(nodesPath);
+    if (after != null && after.getPzxid() != parent.getPzxid()) {
+      throw new IllegalStateException("ZooKeeper registrations changed during probe");
+    }
+    return false;
   }
 
   @Override
