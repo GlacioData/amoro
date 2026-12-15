@@ -98,6 +98,7 @@ table td:last-child, table th:last-child { width: 40%; word-break: break-all; }
 | lifecycle.maintenance-starvation-threshold | 30 min | Maximum time a due periodic maintenance action may wait before receiving starvation promotion. |
 | lifecycle.remote-maintenance.max-retry-count | 3 | Maximum number of bounded retries for failed remote asynchronous maintenance executions. |
 | lifecycle.remote-maintenance.retry-delay | 30 s | Backoff delay before retrying a failed remote asynchronous maintenance execution. |
+| lifecycle.remote-maintenance.unknown-hold-timeout | 10 min | Maximum time a remote asynchronous maintenance process may remain in UNKNOWN_SUBMIT_HOLD without an external identifier before AMS marks it FAILED (failed_terminal) and releases the table ActionLane and VersionPin. Set to zero to disable automatic expiry. |
 | optimizer-group.max-keeping-attempts | 3 | The maximum number of consecutive attempts to keep the optimizer group at its current parallelism. |
 | optimizer-group.min-parallelism-check-interval | 5 min | The interval for checking and ensuring the optimizer group meets its minimum parallelism requirement. When the current parallelism falls below the configured min-parallelism, the system will attempt to scale out optimizers at this interval. The actual scale-out timing is calculated as: consecutive keeping attempts * this interval. |
 | optimizer.heart-beat-timeout | 1 min | Timeout duration for Optimizer heartbeat. |

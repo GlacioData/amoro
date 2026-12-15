@@ -92,6 +92,7 @@ public final class LifecycleCheckpoint {
   @Nullable private String submitIntentKey;
   @Nullable private String remoteSubmitState;
   private long nextRetryAtMs;
+  private long unknownHoldSinceMs;
   @Nullable private String localOwnerNodeKey;
   @Nullable private String localOwnerIncarnationId;
   private long localStartedAtMs;
@@ -192,6 +193,7 @@ public final class LifecycleCheckpoint {
     nextCheckpoint.submitIntentKey = submitIntentKey;
     nextCheckpoint.remoteSubmitState = remoteSubmitState;
     nextCheckpoint.nextRetryAtMs = nextRetryAtMs;
+    nextCheckpoint.unknownHoldSinceMs = unknownHoldSinceMs;
     nextCheckpoint.localOwnerNodeKey = localOwnerNodeKey;
     nextCheckpoint.localOwnerIncarnationId = localOwnerIncarnationId;
     nextCheckpoint.localStartedAtMs = localStartedAtMs;
@@ -402,6 +404,10 @@ public final class LifecycleCheckpoint {
     return nextRetryAtMs;
   }
 
+  public long getUnknownHoldSinceMs() {
+    return unknownHoldSinceMs;
+  }
+
   @Nullable
   public String getLocalOwnerNodeKey() {
     return localOwnerNodeKey;
@@ -446,10 +452,23 @@ public final class LifecycleCheckpoint {
 
   public LifecycleCheckpoint withRemoteSubmission(
       @Nullable String submitIntentKey, @Nullable String remoteSubmitState, long nextRetryAtMs) {
+    return withRemoteSubmission(
+        submitIntentKey, remoteSubmitState, nextRetryAtMs, unknownHoldSinceMs);
+  }
+
+  public LifecycleCheckpoint withRemoteSubmission(
+      @Nullable String submitIntentKey,
+      @Nullable String remoteSubmitState,
+      long nextRetryAtMs,
+      long unknownHoldSinceMs) {
     LifecycleCheckpoint copy = copy();
     copy.submitIntentKey = submitIntentKey;
     copy.remoteSubmitState = normalizeRemoteState(remoteSubmitState);
     copy.nextRetryAtMs = nextRetryAtMs;
+    copy.unknownHoldSinceMs =
+        ProcessRecoveryEvidence.UNKNOWN_SUBMIT_HOLD.equals(copy.remoteSubmitState)
+            ? unknownHoldSinceMs
+            : 0L;
     return copy;
   }
 
@@ -556,6 +575,7 @@ public final class LifecycleCheckpoint {
     putString(json, "submitIntentKey", submitIntentKey);
     putString(json, "remoteSubmitState", remoteSubmitState);
     putTimestamp(json, "nextRetryAtMs", nextRetryAtMs);
+    putTimestamp(json, "unknownHoldSinceMs", unknownHoldSinceMs);
     putString(json, "localOwnerNodeKey", localOwnerNodeKey);
     putString(json, "localOwnerIncarnationId", localOwnerIncarnationId);
     putTimestamp(json, "localStartedAtMs", localStartedAtMs);
@@ -627,6 +647,9 @@ public final class LifecycleCheckpoint {
       checkpoint.remoteSubmitState =
           normalizeRemoteState(json.path("remoteSubmitState").asText(null));
       checkpoint.nextRetryAtMs = json.path("nextRetryAtMs").asLong();
+      if (ProcessRecoveryEvidence.UNKNOWN_SUBMIT_HOLD.equals(checkpoint.remoteSubmitState)) {
+        checkpoint.unknownHoldSinceMs = json.path("unknownHoldSinceMs").asLong();
+      }
       checkpoint.localOwnerNodeKey = json.path("localOwnerNodeKey").asText(null);
       checkpoint.localOwnerIncarnationId = json.path("localOwnerIncarnationId").asText(null);
       checkpoint.localStartedAtMs = json.path("localStartedAtMs").asLong();

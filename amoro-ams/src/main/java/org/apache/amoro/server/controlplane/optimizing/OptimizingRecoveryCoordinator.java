@@ -2040,16 +2040,20 @@ public final class OptimizingRecoveryCoordinator extends PersistentBase {
               TableProcessMeta row = mapper.getProcessMeta(pid);
               if (row == null
                   || row.getTableId() != id
-                  || row.getRetryNumber() != expectedRetryNumber
-                  || (!owner && !locked.isLegacyRecoveryBarrierActive())
+                  || row.getRetryNumber() != expectedRetryNumber) {
+                return null;
+              }
+              // A concurrent cancel can settle the cursor and release ownership in the same commit.
+              if (isTerminal(row.getStatus())) {
+                session.afterCommit(() -> store.syncFromPersisted(row));
+                return null;
+              }
+              if ((!owner && !locked.isLegacyRecoveryBarrierActive())
                   || resolve(table, locked, row).getExecutionMode()
                       != ExecutionMode.EXTERNAL_ASYNC_ENGINE) {
                 return null;
               }
               store.syncFromPersisted(row);
-              if (isTerminal(row.getStatus())) {
-                return null;
-              }
               snapshot = locked;
               boolean cancel =
                   row.getStatus() == ProcessStatus.CANCELING

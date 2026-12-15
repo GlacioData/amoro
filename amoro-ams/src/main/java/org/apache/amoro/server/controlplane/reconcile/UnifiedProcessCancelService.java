@@ -309,6 +309,24 @@ public class UnifiedProcessCancelService extends PersistentBase {
     // persist per-PID cancel intent solely on that process row so sibling PIDs stay running across
     // AMS restarts.
     if (!singleOwnerOwnsCheckpoint) {
+      if (meta.getStatus() == ProcessStatus.PENDING
+          && meta.normalizedExternalProcessIdentifier() == null
+          && "unknown_submit_hold".equals(meta.getProcessStage())) {
+        finishUnboundProcess(processMapper, meta, expectedEpoch, lanes, holdCancelMessage(meta));
+        if (barrierActive
+            && processMapper
+                .selectNonTerminalProcesses(
+                    Collections.singletonList(tableId), tableId, Long.MIN_VALUE, 1)
+                .isEmpty()) {
+          updateCheckpoint(
+              runtimeMapper,
+              tableId,
+              checkpointRow,
+              checkpoint.withLegacyRecoveryBarrierActive(false));
+        }
+        notifyRemoteCancel(tableId, processId);
+        return true;
+      }
       if (meta.getStatus() != ProcessStatus.CANCELING) {
         persistCancelingStatus(processMapper, tableId, meta);
       }
@@ -379,42 +397,33 @@ public class UnifiedProcessCancelService extends PersistentBase {
       if (meta.getStatus() != ProcessStatus.CANCELING) {
         persistCancelingStatus(processMapper, tableId, meta);
       }
-      NestedSqlSession.registerAfterCommit(
-          () ->
-              dispatchChannelCancel(
-                  ExecutionMode.EXTERNAL_ASYNC_ENGINE, tableId, processId, DEFAULT_CANCEL_REASON));
+      notifyRemoteCancel(tableId, processId);
       return true;
     }
 
     String expectedIntentKey =
         ProcessRecoveryEvidence.intentKey(tableId, processId, meta.getRetryNumber());
-    boolean matchingPreparedIntent = expectedIntentKey.equals(checkpoint.getSubmitIntentKey());
-    if (meta.getStatus() == ProcessStatus.PENDING
-        && ProcessRecoveryEvidence.PREPARED.equals(remoteState)
-        && matchingPreparedIntent) {
-      int updatedRows =
-          processMapper.updateProcessIfVersion(
-              tableId,
-              processId,
-              null,
-              ProcessStatus.CANCELED,
-              FINISHED_STAGE,
-              meta.getRetryNumber(),
-              System.currentTimeMillis(),
-              PREPARED_CANCEL_REASON,
-              safeMap(meta.getProcessParameters()),
-              safeMap(meta.getSummary()),
-              meta.getStateVersion());
-      if (updatedRows != 1) {
-        throw new RuntimeStateConflictException(tableId, "table_process");
-      }
-      releaseLaneAndPins(tableId, processId, expectedEpoch, lanes);
+    boolean prepared =
+        meta.getStatus() == ProcessStatus.PENDING
+            && ProcessRecoveryEvidence.PREPARED.equals(remoteState)
+            && expectedIntentKey.equals(checkpoint.getSubmitIntentKey());
+    if (prepared || ProcessRecoveryEvidence.UNKNOWN_SUBMIT_HOLD.equals(remoteState)) {
+      finishUnboundProcess(
+          processMapper,
+          meta,
+          expectedEpoch,
+          lanes,
+          prepared ? PREPARED_CANCEL_REASON : holdCancelMessage(meta));
       LifecycleCheckpoint idle =
           checkpoint.getAction() != null ? checkpoint.afterAction(true) : checkpoint.idle(true);
       idle.cancelRequested = false;
       idle.commitOnCancel = false;
       updateCheckpoint(runtimeMapper, tableId, checkpointRow, idle);
-      NestedSqlSession.registerAfterCommit(() -> tableMailboxWaker.wakeUp(tableId));
+      if (prepared) {
+        NestedSqlSession.registerAfterCommit(() -> tableMailboxWaker.wakeUp(tableId));
+      } else {
+        notifyRemoteCancel(tableId, processId);
+      }
       return true;
     }
 
@@ -426,15 +435,15 @@ public class UnifiedProcessCancelService extends PersistentBase {
     boolean moveToUnknownSubmitHold =
         ProcessRecoveryEvidence.DISPATCHING.equals(remoteState)
             || ProcessRecoveryEvidence.PREPARED.equals(remoteState)
-            || (!ProcessRecoveryEvidence.UNKNOWN_SUBMIT_HOLD.equals(remoteState)
-                && (checkpoint.getSubmitIntentKey() != null
-                    || meta.getStatus() != ProcessStatus.PENDING));
+            || checkpoint.getSubmitIntentKey() != null
+            || meta.getStatus() != ProcessStatus.PENDING;
     if (moveToUnknownSubmitHold) {
       updated =
           updated.withRemoteSubmission(
               checkpoint.getSubmitIntentKey(),
               ProcessRecoveryEvidence.UNKNOWN_SUBMIT_HOLD,
-              checkpoint.getNextRetryAtMs());
+              checkpoint.getNextRetryAtMs(),
+              System.currentTimeMillis());
     }
     if (!checkpoint.isCancelRequested()
         || checkpoint.commitOnCancel
@@ -444,11 +453,48 @@ public class UnifiedProcessCancelService extends PersistentBase {
     if (meta.getStatus() != ProcessStatus.PENDING && meta.getStatus() != ProcessStatus.CANCELING) {
       persistCancelingStatus(processMapper, tableId, meta);
     }
+    notifyRemoteCancel(tableId, processId);
+    return true;
+  }
+
+  private void notifyRemoteCancel(long tableId, long processId) {
     NestedSqlSession.registerAfterCommit(
         () ->
             dispatchChannelCancel(
                 ExecutionMode.EXTERNAL_ASYNC_ENGINE, tableId, processId, DEFAULT_CANCEL_REASON));
-    return true;
+  }
+
+  private static String holdCancelMessage(TableProcessMeta meta) {
+    String message = meta.getFailMessage();
+    return message == null || message.trim().isEmpty()
+        ? "Canceled while in unknown submit hold"
+        : message;
+  }
+
+  private void finishUnboundProcess(
+      TableProcessMapper mapper,
+      TableProcessMeta meta,
+      long expectedEpoch,
+      List<ActionLaneEntry> lanes,
+      String message) {
+    long tableId = meta.getTableId();
+    long processId = meta.getProcessId();
+    if (mapper.updateProcessIfVersion(
+            tableId,
+            processId,
+            null,
+            ProcessStatus.CANCELED,
+            FINISHED_STAGE,
+            meta.getRetryNumber(),
+            System.currentTimeMillis(),
+            message,
+            safeMap(meta.getProcessParameters()),
+            safeMap(meta.getSummary()),
+            meta.getStateVersion())
+        != 1) {
+      throw new RuntimeStateConflictException(tableId, "table_process");
+    }
+    releaseLaneAndPins(tableId, processId, expectedEpoch, lanes);
   }
 
   private void releaseLaneAndPins(

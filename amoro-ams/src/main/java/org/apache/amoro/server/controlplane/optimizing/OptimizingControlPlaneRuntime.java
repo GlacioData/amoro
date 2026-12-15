@@ -40,6 +40,7 @@ import org.apache.amoro.optimizing.TableOptimizingCommitter;
 import org.apache.amoro.optimizing.TaskMetricsSummary;
 import org.apache.amoro.process.ExecuteEngine;
 import org.apache.amoro.process.ProcessStatus;
+import org.apache.amoro.process.ProcessStatusInfo;
 import org.apache.amoro.process.TableProcessStore;
 import org.apache.amoro.server.AmoroManagementConf;
 import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator;
@@ -60,6 +61,7 @@ import org.apache.amoro.server.controlplane.reconcile.TableLifecycleController;
 import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
 import org.apache.amoro.server.controlplane.reconcile.UnifiedProcessCancelService;
 import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker;
+import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker.ExternalStatusReportResult;
 import org.apache.amoro.server.controlplane.scheduler.BoundedAsyncStagePools;
 import org.apache.amoro.server.controlplane.scheduler.LocalMaintenanceExecutor;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler;
@@ -268,7 +270,13 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
       this.retirementRetryTimer = allocatedRetirementTimer;
       blockers.bindAsyncRefreshExecutor(pools.maintenanceEvalExecutor());
       blockers.addRefreshListener(blockerRefreshListener);
-      allocatedExternal = new AsyncExternalActionTracker(pools);
+      allocatedExternal =
+          new AsyncExternalActionTracker(
+              pools,
+              config
+                  .get(AmoroManagementConf.LIFECYCLE_REMOTE_MAINTENANCE_UNKNOWN_HOLD_TIMEOUT)
+                  .toMillis(),
+              lifecycleMetrics);
       this.external = allocatedExternal;
       this.transitions =
           new TableTransitions(
@@ -374,7 +382,7 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
         .maxRetryCount(maxRetries)
         .actionLaneStore(lanes)
         .versionPinStore(pins)
-        .shardOwnershipVerifier(tableId -> isLocalShardOwnedForCancel(tableService, tableId))
+        .shardOwnershipVerifier(tableId -> isLocalShardOwned(tableService, tableId))
         .optimizingCanceller(this::cancelOptimizingProcess)
         .localMaintenanceCanceller(
             (tableId, processId, reason) -> cancelLocalMaintenance(tableId, processId))
@@ -385,8 +393,7 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
         .build();
   }
 
-  private boolean isLocalShardOwnedForCancel(
-      @Nullable DefaultTableService tableService, long tableId) {
+  private boolean isLocalShardOwned(@Nullable DefaultTableService tableService, long tableId) {
     Registration registration = tables.get(tableId);
     if (registration != null) {
       return ownership.apply(registration.runtime) == OptimizingOwnership.OWNED;
@@ -1110,7 +1117,37 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
   }
 
   public void cancelExternalProcess(long tableId, long processId, String reason) {
-    external.cancelProcess(tableId, processId, reason);
+    if (!external.isTracked(tableId, processId)) {
+      return;
+    }
+    // The cancel service commits independently of the tracker's cached process store.
+    TableProcessMeta row =
+        getAs(TableProcessMapper.class, mapper -> mapper.getProcessMeta(processId));
+    if (row != null && row.getTableId() == tableId && row.getStatus() == ProcessStatus.CANCELED) {
+      external.retireProcess(tableId, processId);
+    } else {
+      // A delayed notification may describe the first cancel of an in-flight dispatch.
+      external.latchCancel(tableId, processId, reason);
+    }
+  }
+
+  public ExternalStatusReportResult reportExternalProcessStatus(
+      long tableId,
+      long processId,
+      @Nullable String submitIntentKey,
+      @Nullable String externalProcessId,
+      ProcessStatusInfo statusInfo) {
+    Objects.requireNonNull(statusInfo, "statusInfo");
+    if (!isLocalShardOwned(defaultTableService, tableId)) {
+      return ExternalStatusReportResult.REJECTED_STALE_OR_MISMATCH;
+    }
+    ExternalStatusReportResult result =
+        external.reportExternalStatus(
+            tableId, processId, submitIntentKey, externalProcessId, statusInfo);
+    if (result == ExternalStatusReportResult.ACCEPTED_TERMINAL) {
+      wakeUp(tableId);
+    }
+    return result;
   }
 
   public boolean ownsPlanningProcess(long tableId, long processId) {

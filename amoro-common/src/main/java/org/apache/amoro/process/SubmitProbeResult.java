@@ -23,6 +23,7 @@ import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.annotation.JsonForm
 import javax.annotation.Nullable;
 
 import java.util.Objects;
+import java.util.Optional;
 
 /** Evidence returned by a read-only lookup of a submit intent. */
 public final class SubmitProbeResult {
@@ -35,23 +36,32 @@ public final class SubmitProbeResult {
   }
 
   private static final SubmitProbeResult NOT_SUBMITTED =
-      new SubmitProbeResult(Outcome.DEFINITELY_NOT_SUBMITTED, null);
-  private static final SubmitProbeResult UNKNOWN = new SubmitProbeResult(Outcome.UNKNOWN, null);
+      new SubmitProbeResult(Outcome.DEFINITELY_NOT_SUBMITTED, null, null);
+  private static final SubmitProbeResult UNKNOWN =
+      new SubmitProbeResult(Outcome.UNKNOWN, null, null);
 
   private final Outcome outcome;
   @Nullable private final String externalProcessId;
+  @Nullable private final ProcessStatusInfo statusInfo;
 
-  private SubmitProbeResult(Outcome outcome, @Nullable String externalProcessId) {
+  private SubmitProbeResult(
+      Outcome outcome, @Nullable String externalProcessId, @Nullable ProcessStatusInfo statusInfo) {
     this.outcome = outcome;
     this.externalProcessId = externalProcessId;
+    this.statusInfo = statusInfo;
   }
 
   public static SubmitProbeResult found(String externalProcessId) {
+    return found(externalProcessId, null);
+  }
+
+  public static SubmitProbeResult found(
+      String externalProcessId, @Nullable ProcessStatusInfo statusInfo) {
     String id = ExternalProcessIds.normalize(externalProcessId);
     if (id == null) {
       throw new IllegalArgumentException("A found submit intent requires an external process ID");
     }
-    return new SubmitProbeResult(Outcome.FOUND, id);
+    return new SubmitProbeResult(Outcome.FOUND, id, statusInfo);
   }
 
   public static SubmitProbeResult definitelyNotSubmitted() {
@@ -69,6 +79,10 @@ public final class SubmitProbeResult {
   @Nullable
   public String getExternalProcessId() {
     return externalProcessId;
+  }
+
+  public Optional<ProcessStatusInfo> getStatusInfo() {
+    return Optional.ofNullable(statusInfo);
   }
 
   public boolean isFound() {
@@ -92,12 +106,14 @@ public final class SubmitProbeResult {
       return false;
     }
     SubmitProbeResult that = (SubmitProbeResult) other;
-    return outcome == that.outcome && Objects.equals(externalProcessId, that.externalProcessId);
+    return outcome == that.outcome
+        && Objects.equals(externalProcessId, that.externalProcessId)
+        && Objects.equals(statusInfo, that.statusInfo);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(outcome, externalProcessId);
+    return Objects.hash(outcome, externalProcessId, statusInfo);
   }
 
   @Override
@@ -106,6 +122,8 @@ public final class SubmitProbeResult {
         + outcome
         + ", externalProcessId="
         + externalProcessId
+        + ", statusInfo="
+        + statusInfo
         + '}';
   }
 }

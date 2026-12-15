@@ -30,6 +30,8 @@ import org.apache.amoro.process.ExecuteEngine;
 import org.apache.amoro.process.HttpRemoteSparkStandAloneSubmit;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.ProcessStatusInfo;
+import org.apache.amoro.process.RemoteSubmitRejectedBeforeDispatchException;
+import org.apache.amoro.process.SubmitProbeResult;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.process.TableProcessStore;
 import org.apache.amoro.table.StateKey;
@@ -38,16 +40,27 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
+import java.net.NoRouteToHostException;
+import java.net.ServerSocket;
+import java.net.SocketTimeoutException;
+import java.net.URL;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 public class TestHttpRemoteSparkStandAloneSubmit {
@@ -612,6 +625,405 @@ public class TestHttpRemoteSparkStandAloneSubmit {
   @Test(expected = IllegalArgumentException.class)
   public void testSubmitWithoutHqlThrows() {
     engine.buildSubmitRequestJson(createTestProcess(Collections.emptyMap()));
+  }
+
+  @Test
+  public void testSubmitIntentKeyPropagatesAsScheduleId() throws Exception {
+    AtomicReference<String> capturedBody = new AtomicReference<>();
+    mockServer.createContext(
+        "/spark/job/submit",
+        exchange -> {
+          capturedBody.set(readBody(exchange.getRequestBody()));
+          String response = "{\"code\":0,\"msg\":\"ok\",\"data\":{\"qid\":\"intent-qid-1\"}}";
+          byte[] bytes = response.getBytes(StandardCharsets.UTF_8);
+          exchange.getResponseHeaders().set("Content-Type", "application/json");
+          exchange.sendResponseHeaders(200, bytes.length);
+          try (OutputStream os = exchange.getResponseBody()) {
+            os.write(bytes);
+          }
+        });
+
+    Map<String, String> params = new HashMap<>();
+    params.put("hql", "SELECT 1");
+    String qid = engine.submitTableProcess(createTestProcess(params), "intent-key-001");
+    Assert.assertEquals("intent-qid-1", qid);
+
+    com.fasterxml.jackson.databind.JsonNode root =
+        new com.fasterxml.jackson.databind.ObjectMapper().readTree(capturedBody.get());
+    Assert.assertEquals("intent-key-001", root.get("scheduleId").asText());
+
+    // Explicit scheduleId in processParameters takes precedence
+    Map<String, String> explicitParams = new HashMap<>();
+    explicitParams.put("hql", "SELECT 1");
+    explicitParams.put("scheduleId", "explicit-sched-99");
+    engine.submitTableProcess(createTestProcess(explicitParams), "intent-key-002");
+    com.fasterxml.jackson.databind.JsonNode explicitRoot =
+        new com.fasterxml.jackson.databind.ObjectMapper().readTree(capturedBody.get());
+    Assert.assertEquals("explicit-sched-99", explicitRoot.get("scheduleId").asText());
+
+    // Blank submitIntentKey does not populate scheduleId
+    engine.submitTableProcess(createTestProcess(params), "   ");
+    com.fasterxml.jackson.databind.JsonNode blankRoot =
+        new com.fasterxml.jackson.databind.ObjectMapper().readTree(capturedBody.get());
+    Assert.assertNull(blankRoot.get("scheduleId"));
+  }
+
+  @Test
+  public void testLocalPreparationFailureIsNonRetryableBeforeDispatch() {
+    RemoteSubmitRejectedBeforeDispatchException missingHql =
+        Assert.assertThrows(
+            RemoteSubmitRejectedBeforeDispatchException.class,
+            () ->
+                engine.submitTableProcess(
+                    createTestProcess(Collections.emptyMap()), "intent-prepare-err"));
+    Assert.assertFalse(missingHql.isRetryable());
+
+    HttpRemoteSparkStandAloneSubmit badUrlEngine = new HttpRemoteSparkStandAloneSubmit();
+    Map<String, String> badProps = new HashMap<>();
+    badProps.put("base-url", "ftp://invalid-scheme");
+    badUrlEngine.open(badProps);
+    try {
+      RemoteSubmitRejectedBeforeDispatchException invalidUrl =
+          Assert.assertThrows(
+              RemoteSubmitRejectedBeforeDispatchException.class,
+              () ->
+                  badUrlEngine.submitTableProcess(
+                      createTestProcess(Collections.singletonMap("hql", "SELECT 1")),
+                      "intent-url-err"));
+      Assert.assertFalse(invalidUrl.isRetryable());
+    } finally {
+      badUrlEngine.close();
+    }
+  }
+
+  @Test
+  public void testSubmitHttpClientErrorsClassifyBeforeDispatch() {
+    AtomicInteger statusCode = new AtomicInteger(400);
+    AtomicReference<String> responseBody = new AtomicReference<>("{\"error\":\"bad request\"}");
+    mockServer.createContext(
+        "/spark/job/submit",
+        exchange -> {
+          readBody(exchange.getRequestBody());
+          byte[] bytes = responseBody.get().getBytes(StandardCharsets.UTF_8);
+          exchange.getResponseHeaders().set("Content-Type", "application/json");
+          exchange.sendResponseHeaders(statusCode.get(), bytes.length);
+          try (OutputStream os = exchange.getResponseBody()) {
+            os.write(bytes);
+          }
+        });
+
+    TableProcess process = createTestProcess(Collections.singletonMap("hql", "SELECT 1"));
+
+    // Non-retryable 4xx (excluding 408 and 429)
+    for (int code : new int[] {400, 401, 403, 404, 422}) {
+      statusCode.set(code);
+      responseBody.set("client error " + code);
+      RemoteSubmitRejectedBeforeDispatchException ex =
+          Assert.assertThrows(
+              "Expected RemoteSubmitRejectedBeforeDispatchException for HTTP " + code,
+              RemoteSubmitRejectedBeforeDispatchException.class,
+              () -> engine.submitTableProcess(process, "intent-" + code));
+      Assert.assertFalse("HTTP " + code + " should be non-retryable", ex.isRetryable());
+    }
+
+    // Retryable 429
+    statusCode.set(429);
+    responseBody.set("too many requests");
+    RemoteSubmitRejectedBeforeDispatchException tooMany =
+        Assert.assertThrows(
+            RemoteSubmitRejectedBeforeDispatchException.class,
+            () -> engine.submitTableProcess(process, "intent-429"));
+    Assert.assertTrue(tooMany.isRetryable());
+
+    // Retryable HTTP 200 business rejection (code != 0)
+    statusCode.set(200);
+    responseBody.set("{\"code\":1,\"msg\":\"rejected\",\"data\":null}");
+    RemoteSubmitRejectedBeforeDispatchException bizReject =
+        Assert.assertThrows(
+            RemoteSubmitRejectedBeforeDispatchException.class,
+            () -> engine.submitTableProcess(process, "intent-code1"));
+    Assert.assertTrue(bizReject.isRetryable());
+  }
+
+  @Test
+  public void testSubmitIndeterminateHttpAndPayloadErrorsStayPlainRuntimeException() {
+    AtomicInteger statusCode = new AtomicInteger(500);
+    AtomicReference<String> responseBody = new AtomicReference<>("internal error");
+    mockServer.createContext(
+        "/spark/job/submit",
+        exchange -> {
+          readBody(exchange.getRequestBody());
+          byte[] bytes = responseBody.get().getBytes(StandardCharsets.UTF_8);
+          exchange.getResponseHeaders().set("Content-Type", "application/json");
+          exchange.sendResponseHeaders(statusCode.get(), bytes.length);
+          try (OutputStream os = exchange.getResponseBody()) {
+            os.write(bytes);
+          }
+        });
+
+    TableProcess process = createTestProcess(Collections.singletonMap("hql", "SELECT 1"));
+
+    for (int code : new int[] {408, 500, 502, 504}) {
+      statusCode.set(code);
+      responseBody.set("server error " + code);
+      RuntimeException ex =
+          Assert.assertThrows(
+              RuntimeException.class, () -> engine.submitTableProcess(process, "intent-" + code));
+      Assert.assertFalse(
+          "HTTP " + code + " must remain indeterminate RuntimeException",
+          ex instanceof RemoteSubmitRejectedBeforeDispatchException);
+    }
+
+    // HTTP 200 malformed JSON
+    statusCode.set(200);
+    responseBody.set("{not-valid-json");
+    RuntimeException malformed =
+        Assert.assertThrows(
+            RuntimeException.class, () -> engine.submitTableProcess(process, "intent-bad-json"));
+    Assert.assertFalse(malformed instanceof RemoteSubmitRejectedBeforeDispatchException);
+
+    // HTTP 200 empty body
+    responseBody.set("");
+    RuntimeException emptyBody =
+        Assert.assertThrows(
+            RuntimeException.class, () -> engine.submitTableProcess(process, "intent-empty"));
+    Assert.assertFalse(emptyBody instanceof RemoteSubmitRejectedBeforeDispatchException);
+
+    // HTTP 200 code == 0 but missing/blank data.qid
+    responseBody.set("{\"code\":0,\"msg\":\"ok\",\"data\":{}}");
+    RuntimeException missingQid =
+        Assert.assertThrows(
+            RuntimeException.class, () -> engine.submitTableProcess(process, "intent-no-qid"));
+    Assert.assertFalse(missingQid instanceof RemoteSubmitRejectedBeforeDispatchException);
+
+    responseBody.set("{\"code\":0,\"msg\":\"ok\",\"data\":{\"qid\":\"   \"}}");
+    RuntimeException blankQid =
+        Assert.assertThrows(
+            RuntimeException.class, () -> engine.submitTableProcess(process, "intent-blank-qid"));
+    Assert.assertFalse(blankQid instanceof RemoteSubmitRejectedBeforeDispatchException);
+  }
+
+  @Test
+  public void testSubmitTcpConnectRefusedIsRetryableBeforeDispatch() throws IOException {
+    int unusedPort;
+    try (ServerSocket socket = new ServerSocket(0)) {
+      unusedPort = socket.getLocalPort();
+    }
+
+    HttpRemoteSparkStandAloneSubmit refusedEngine = new HttpRemoteSparkStandAloneSubmit();
+    Map<String, String> props = new HashMap<>();
+    props.put("base-url", "http://127.0.0.1:" + unusedPort);
+    props.put("connect-timeout-ms", "1000");
+    props.put("read-timeout-ms", "1000");
+    refusedEngine.open(props);
+    try {
+      RemoteSubmitRejectedBeforeDispatchException ex =
+          Assert.assertThrows(
+              RemoteSubmitRejectedBeforeDispatchException.class,
+              () ->
+                  refusedEngine.submitTableProcess(
+                      createTestProcess(Collections.singletonMap("hql", "SELECT 1")),
+                      "intent-refused"));
+      Assert.assertTrue(ex.isRetryable());
+    } finally {
+      refusedEngine.close();
+    }
+  }
+
+  @Test
+  public void testSubmitReadTimeoutAfterDispatchIsIndeterminate() {
+    mockServer.createContext(
+        "/spark/job/submit",
+        exchange -> {
+          readBody(exchange.getRequestBody());
+          try {
+            Thread.sleep(400L);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          }
+          byte[] bytes =
+              "{\"code\":0,\"data\":{\"qid\":\"late\"}}".getBytes(StandardCharsets.UTF_8);
+          try {
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+              os.write(bytes);
+            }
+          } catch (IOException ignored) {
+            // Client already timed out and closed socket
+          }
+        });
+
+    HttpRemoteSparkStandAloneSubmit shortReadEngine = new HttpRemoteSparkStandAloneSubmit();
+    Map<String, String> props = new HashMap<>();
+    props.put("base-url", "http://localhost:" + port);
+    props.put("connect-timeout-ms", "1000");
+    props.put("read-timeout-ms", "100");
+    shortReadEngine.open(props);
+    try {
+      RuntimeException ex =
+          Assert.assertThrows(
+              RuntimeException.class,
+              () ->
+                  shortReadEngine.submitTableProcess(
+                      createTestProcess(Collections.singletonMap("hql", "SELECT 1")),
+                      "intent-read-timeout"));
+      Assert.assertFalse(ex instanceof RemoteSubmitRejectedBeforeDispatchException);
+    } finally {
+      shortReadEngine.close();
+    }
+  }
+
+  @Test
+  public void testSubmitPreConnectVsPostDispatchTransportErrors() {
+    TableProcess process = createTestProcess(Collections.singletonMap("hql", "SELECT 1"));
+
+    // Pre-connect UnknownHostException, NoRouteToHostException, SocketTimeoutException
+    for (IOException connectFailure :
+        new IOException[] {
+          new UnknownHostException("no-such-host"),
+          new NoRouteToHostException("no route"),
+          new SocketTimeoutException("connect timed out")
+        }) {
+      HttpRemoteSparkStandAloneSubmit preConnectFailEngine =
+          new StubConnectionSubmitEngine(
+              (url, method) ->
+                  new StubHttpURLConnection(url) {
+                    @Override
+                    public void connect() throws IOException {
+                      throw connectFailure;
+                    }
+                  });
+      preConnectFailEngine.open(Collections.singletonMap("base-url", "http://localhost:" + port));
+      try {
+        RemoteSubmitRejectedBeforeDispatchException ex =
+            Assert.assertThrows(
+                RemoteSubmitRejectedBeforeDispatchException.class,
+                () -> preConnectFailEngine.submitTableProcess(process, "intent-preconnect"));
+        Assert.assertTrue(ex.isRetryable());
+      } finally {
+        preConnectFailEngine.close();
+      }
+    }
+
+    // Post-dispatch SocketTimeoutException and EOFException must remain indeterminate
+    for (IOException postDispatchFailure :
+        new IOException[] {
+          new SocketTimeoutException("read timed out"), new EOFException("unexpected EOF")
+        }) {
+      HttpRemoteSparkStandAloneSubmit postDispatchFailEngine =
+          new StubConnectionSubmitEngine(
+              (url, method) ->
+                  new StubHttpURLConnection(url) {
+                    @Override
+                    public void connect() {}
+
+                    @Override
+                    public OutputStream getOutputStream() {
+                      return new ByteArrayOutputStream();
+                    }
+
+                    @Override
+                    public int getResponseCode() throws IOException {
+                      throw postDispatchFailure;
+                    }
+                  });
+      postDispatchFailEngine.open(Collections.singletonMap("base-url", "http://localhost:" + port));
+      try {
+        RuntimeException ex =
+            Assert.assertThrows(
+                RuntimeException.class,
+                () -> postDispatchFailEngine.submitTableProcess(process, "intent-postdispatch"));
+        Assert.assertFalse(ex instanceof RemoteSubmitRejectedBeforeDispatchException);
+      } finally {
+        postDispatchFailEngine.close();
+      }
+    }
+  }
+
+  @Test
+  public void testRemoteSubmitRejectedBeforeDispatchExceptionRetryableSemantics() {
+    RemoteSubmitRejectedBeforeDispatchException oneArg =
+        new RemoteSubmitRejectedBeforeDispatchException("msg");
+    Assert.assertTrue(oneArg.isRetryable());
+
+    RemoteSubmitRejectedBeforeDispatchException twoArg =
+        new RemoteSubmitRejectedBeforeDispatchException("msg", new RuntimeException("cause"));
+    Assert.assertTrue(twoArg.isRetryable());
+
+    RemoteSubmitRejectedBeforeDispatchException nonRetryable =
+        RemoteSubmitRejectedBeforeDispatchException.nonRetryable("bad");
+    Assert.assertFalse(nonRetryable.isRetryable());
+
+    RemoteSubmitRejectedBeforeDispatchException nonRetryableWithCause =
+        RemoteSubmitRejectedBeforeDispatchException.nonRetryable(
+            "bad", new IllegalArgumentException("x"));
+    Assert.assertFalse(nonRetryableWithCause.isRetryable());
+    Assert.assertTrue(nonRetryableWithCause.getCause() instanceof IllegalArgumentException);
+  }
+
+  @Test
+  public void testSubmitProbeResultStatusInfo() {
+    SubmitProbeResult legacyFound = SubmitProbeResult.found("ext-1");
+    Assert.assertTrue(legacyFound.isFound());
+    Assert.assertEquals("ext-1", legacyFound.getExternalProcessId());
+    Assert.assertEquals(Optional.empty(), legacyFound.getStatusInfo());
+
+    ProcessStatusInfo statusInfo =
+        ProcessStatusInfo.of(ProcessStatus.RUNNING, "running", "http://ui/1");
+    SubmitProbeResult richFound = SubmitProbeResult.found("ext-1", statusInfo);
+    SubmitProbeResult richFoundSame = SubmitProbeResult.found("ext-1", statusInfo);
+    Assert.assertTrue(richFound.isFound());
+    Assert.assertEquals("ext-1", richFound.getExternalProcessId());
+    Assert.assertTrue(richFound.getStatusInfo().isPresent());
+    Assert.assertSame(statusInfo, richFound.getStatusInfo().get());
+    Assert.assertEquals(richFound, richFoundSame);
+    Assert.assertEquals(richFound.hashCode(), richFoundSame.hashCode());
+    Assert.assertNotEquals(legacyFound, richFound);
+    Assert.assertTrue(richFound.toString().contains("statusInfo="));
+
+    Assert.assertEquals(
+        Optional.empty(), SubmitProbeResult.definitelyNotSubmitted().getStatusInfo());
+    Assert.assertEquals(Optional.empty(), SubmitProbeResult.unknown().getStatusInfo());
+  }
+
+  @FunctionalInterface
+  private interface ConnectionSupplier {
+    HttpURLConnection open(URL url, String method) throws IOException;
+  }
+
+  private static class StubConnectionSubmitEngine extends HttpRemoteSparkStandAloneSubmit {
+    private final ConnectionSupplier supplier;
+
+    StubConnectionSubmitEngine(ConnectionSupplier supplier) {
+      this.supplier = supplier;
+    }
+
+    @Override
+    protected HttpURLConnection openConnection(String path, String method) throws IOException {
+      return supplier.open(new URL(getBaseUrl() + path), method);
+    }
+  }
+
+  private static class StubHttpURLConnection extends HttpURLConnection {
+    StubHttpURLConnection(URL u) {
+      super(u);
+    }
+
+    @Override
+    public void disconnect() {}
+
+    @Override
+    public boolean usingProxy() {
+      return false;
+    }
+
+    @Override
+    public void connect() throws IOException {}
+
+    @Override
+    public InputStream getInputStream() {
+      return new ByteArrayInputStream(new byte[0]);
+    }
   }
 
   private TableProcess createTestProcess(Map<String, String> params) {

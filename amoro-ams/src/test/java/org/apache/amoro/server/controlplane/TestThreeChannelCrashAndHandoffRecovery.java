@@ -93,11 +93,13 @@ import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator;
 import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator.CommitOutcome;
 import org.apache.amoro.server.controlplane.commit.FencedTableTransaction;
 import org.apache.amoro.server.controlplane.dispatch.ReadyProcessRing;
+import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
 import org.apache.amoro.server.controlplane.envelope.ControlPhase;
 import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
 import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcess;
 import org.apache.amoro.server.controlplane.optimizing.ManagedProcessFinalizer;
 import org.apache.amoro.server.controlplane.optimizing.ManagedReadyProcessRing;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingControlPlaneRuntime;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingRecoveryCoordinator;
 import org.apache.amoro.server.controlplane.optimizing.PlanningMemoryBudget;
 import org.apache.amoro.server.controlplane.optimizing.QuotaLedger;
@@ -111,7 +113,9 @@ import org.apache.amoro.server.controlplane.reconcile.LifecycleCheckpoint;
 import org.apache.amoro.server.controlplane.reconcile.LifecycleMetrics;
 import org.apache.amoro.server.controlplane.reconcile.TableLifecycleController;
 import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
+import org.apache.amoro.server.controlplane.reconcile.UnifiedProcessCancelService;
 import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker;
+import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker.ExternalStatusReportResult;
 import org.apache.amoro.server.controlplane.scheduler.BoundedAsyncStagePools;
 import org.apache.amoro.server.controlplane.scheduler.LocalMaintenanceExecutor;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler;
@@ -161,11 +165,13 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -919,6 +925,10 @@ class TestThreeChannelCrashAndHandoffRecovery {
     final Semaphore wakeups = new Semaphore(0);
 
     Remote(int maxRetries) throws Exception {
+      this(maxRetries, PID);
+    }
+
+    Remote(int maxRetries, long nextPid) throws Exception {
       metrics.register();
       pools = timer.pools();
       tracker =
@@ -963,7 +973,7 @@ class TestThreeChannelCrashAndHandoffRecovery {
                   tracker,
                   pools,
                   name -> engine,
-                  () -> PID,
+                  () -> nextPid,
                   TimeUnit.SECONDS.toNanos(45))
               .enableUnifiedMaintenance(null, metrics, config);
       long currentEpoch = epoch();
@@ -1223,6 +1233,294 @@ class TestThreeChannelCrashAndHandoffRecovery {
       }
       verify(engine, never()).probeSubmitIntent(any());
     }
+  }
+
+  @Test
+  void canceledHoldStillProbesAfterRecoveryAndRepeatedPatrols() throws Exception {
+    seedRemote(UNKNOWN_SUBMIT_HOLD, true);
+    when(engine.submitRecoveryCapability()).thenReturn(SubmitRecoveryCapability.LOOKUP);
+    when(engine.probeSubmitIntent(key(0)))
+        .thenReturn(SubmitProbeResult.unknown(), SubmitProbeResult.found("qid"));
+    when(engine.tryCancelTableProcess(any(), eq("qid"))).thenReturn(ProcessStatus.KILLED);
+    try (Remote owner = new Remote(1)) {
+      owner.recover();
+      owner.reconcileOnce();
+      owner.step();
+      owner.unknown();
+      assertTrue(checkpoint().isCancelRequested());
+      owner.reconcileOnce();
+      owner.step();
+      owner.terminal(ProcessStatus.KILLED);
+      assertEquals("qid", db.process(PID).getExternalProcessIdentifier());
+      verify(engine, times(2)).probeSubmitIntent(key(0));
+      verify(engine).tryCancelTableProcess(any(), eq("qid"));
+      verify(engine, never()).submitTableProcess(any(), any());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void delayedDispatchCancelPreservesLookupUntilFoundOrExplicitHoldCancel(boolean cancelAgain)
+      throws Exception {
+    seedRemote(DISPATCHING, false);
+    new VersionPinStore()
+        .addPin(tableId, VersionPin.of(PID, CLEAN.getActionClass(), 41L, 100L, 1L), 1L);
+    CountDownLatch probed = new CountDownLatch(1);
+    AtomicBoolean visible = new AtomicBoolean();
+    when(engine.submitRecoveryCapability()).thenReturn(SubmitRecoveryCapability.LOOKUP);
+    when(engine.probeSubmitIntent(key(0)))
+        .thenAnswer(
+            call -> {
+              assertFalse(FencedTableTransaction.hasRuntimeLock());
+              probed.countDown();
+              return visible.get() ? SubmitProbeResult.found("qid") : SubmitProbeResult.unknown();
+            });
+    when(engine.tryCancelTableProcess(any(), eq("qid")))
+        .thenAnswer(
+            call -> {
+              assertFalse(FencedTableTransaction.hasRuntimeLock());
+              return ProcessStatus.KILLED;
+            });
+    try (OptimizingControlPlaneRuntime controlPlane =
+        new OptimizingControlPlaneRuntime(
+            new Configurations(),
+            Collections.emptyMap(),
+            ignored -> true,
+            new TaskTimeoutReaper(60_000L, 60_000L))) {
+      controlPlane.bindEngines(ignored -> engine);
+      // The first notification can reach a new owner after it has already adopted the hold.
+      AtomicReference<Runnable> notification = new AtomicReference<>();
+      UnifiedProcessCancelService.builder()
+          .remoteProcessCanceller(
+              (id, pid, reason) ->
+                  notification.set(() -> controlPlane.cancelExternalProcess(id, pid, reason)))
+          .build()
+          .cancel(tableId, PID);
+      assertTrue(checkpoint().isCancelRequested());
+      assertEquals(UNKNOWN_SUBMIT_HOLD, checkpoint().getRemoteSubmitState());
+      assertHeld(ControlPhase.EXECUTING);
+      assertEquals(1, new VersionPinStore().loadOrGetActivePins(tableId).size());
+      controlPlane.attachAndRecover(runtime(), null);
+      await(probed);
+      // Synchronize with the first probe without changing the persisted attempt.
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TRACKING,
+          controlPlane.reportExternalProcessStatus(
+              tableId, PID, key(0), null, ProcessStatusInfo.of(ProcessStatus.UNKNOWN)));
+      visible.set(!cancelAgain);
+      notification.get().run();
+      if (cancelAgain) {
+        controlPlane.cancelService().cancel(tableId, PID);
+        assertSettled(ProcessStatus.CANCELED);
+        verify(engine, never()).tryCancelTableProcess(any(), any());
+      } else {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (controlPlane.externalTracker().isTracked(tableId, PID)
+            && System.nanoTime() < deadline) {
+          TimeUnit.MILLISECONDS.sleep(10L);
+        }
+        assertSettled(ProcessStatus.KILLED);
+        assertEquals("qid", db.process(PID).getExternalProcessIdentifier());
+        verify(engine).tryCancelTableProcess(any(), eq("qid"));
+      }
+      assertFalse(controlPlane.externalTracker().isTracked(tableId, PID));
+      assertEquals(0, controlPlane.lifecycleMetrics().getRemoteUnknownProcesses());
+      verify(engine, never()).submitTableProcess(any(), any());
+    }
+  }
+
+  @Test
+  void duplicateCancelingReportLeavesBothRowVersionsUnchanged() throws Exception {
+    seedRemote(TRACKING, false);
+    try (Remote owner = new Remote(1)) {
+      owner.recover();
+      ProcessStatusInfo canceling =
+          ProcessStatusInfo.of(ProcessStatus.CANCELING, "stopping", "job/url");
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TRACKING,
+          owner.tracker.reportExternalStatus(tableId, PID, key(0), "qid", canceling));
+      assertEquals(ProcessStatus.CANCELING, db.process(PID).getStatus());
+      assertTrue(checkpoint().isCancelRequested());
+      long processVersion = db.process(PID).getStateVersion();
+      long checkpointVersion = state(TableTransitions.STATE_KEY).getStateVersion();
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TRACKING,
+          owner.tracker.reportExternalStatus(tableId, PID, null, "qid", canceling));
+      assertEquals(processVersion, db.process(PID).getStateVersion());
+      assertEquals(checkpointVersion, state(TableTransitions.STATE_KEY).getStateVersion());
+      assertHeld(ControlPhase.EXECUTING);
+    }
+  }
+
+  @Test
+  void retriedReportAfterRollbackPublishesIdAndWatermarkTogether() throws Exception {
+    seedRemote(DISPATCHING, false);
+    when(engine.submitRecoveryCapability()).thenReturn(SubmitRecoveryCapability.NONE);
+    try (Remote owner = new Remote(1)) {
+      owner.recover();
+      owner.step();
+      owner.unknown();
+      ProcessStatusInfo success = ProcessStatusInfo.of(ProcessStatus.SUCCESS, "done", "job/url");
+      owner.failRelease.set(true);
+      assertThrows(
+          IllegalStateException.class,
+          () -> owner.tracker.reportExternalStatus(tableId, PID, key(0), "job", success));
+      owner.unknown();
+      assertNull(db.process(PID).getExternalProcessIdentifier());
+      assertEquals(0L, persistedWatermark());
+      assertEquals(0L, owner.runtime.getState(TableCleanupState.KEY).getLastOrphanFilesCleanTime());
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TERMINAL,
+          owner.tracker.reportExternalStatus(tableId, PID, key(0), "job", success));
+      owner.terminal(ProcessStatus.SUCCESS);
+      assertEquals("job", db.process(PID).getExternalProcessIdentifier());
+      assertEquals(WATERMARK, persistedWatermark());
+    }
+  }
+
+  @Test
+  void fencedReportObservesConcurrentCancelEvenAfterCursorRelease() throws Exception {
+    seedRemote(DISPATCHING, false);
+    when(engine.submitRecoveryCapability()).thenReturn(SubmitRecoveryCapability.NONE);
+    try (Remote owner = new Remote(1)) {
+      owner.recover();
+      owner.step();
+      owner.unknown();
+      // Simulate lost after-commit notification. Only the locked row reveals the cancellation.
+      UnifiedProcessCancelService.builder().build().cancel(tableId, PID);
+      assertTrue(owner.tracker.isTracked(tableId, PID));
+      assertEquals(
+          ExternalStatusReportResult.IGNORED_ALREADY_TERMINAL,
+          owner.tracker.reportExternalStatus(
+              tableId, PID, key(0), "job", ProcessStatusInfo.of(ProcessStatus.SUCCESS)));
+      owner.terminal(ProcessStatus.CANCELED);
+      assertEquals(0L, persistedWatermark());
+    }
+  }
+
+  @Test
+  void expiredRemoteHoldLetsTheNextEvaluationAdmitCompaction() throws Exception {
+    seedRemote(PREPARED, false);
+    long rewritePid = PID + 1;
+    ActionDescriptor rewrite =
+        ActionDescriptor.builder(TableActionClass.REWRITE_DATA, "MAJOR", ActionUrgency.REWRITE)
+            .build();
+    TableVersionStamp version = TableVersionStamp.singleDomain(41L, 100L);
+    when(engine.submitRecoveryCapability()).thenReturn(SubmitRecoveryCapability.NONE);
+    when(engine.submitTableProcess(any(), eq(key(0))))
+        .thenAnswer(
+            call -> {
+              assertFalse(FencedTableTransaction.hasRuntimeLock());
+              throw new IllegalStateException("remote submission timed out");
+            });
+    try (Remote owner = new Remote(3, rewritePid)) {
+      when(owner.plugin.supportedActionClasses(TableFormat.ICEBERG))
+          .thenReturn(EnumSet.of(CLEAN.getActionClass(), TableActionClass.REWRITE_DATA));
+      when(owner.plugin.evaluateAll(any()))
+          .thenReturn(
+              Collections.singletonList(
+                  TableActionEvaluation.necessary(rewrite, version, version)));
+      owner.recover();
+      owner.step();
+      owner.unknown();
+      long started = checkpoint().getUnknownHoldSinceMs();
+      assertEquals(millis.get(), started);
+      owner.reconcileOnce();
+      owner.unknown();
+      verify(owner.plugin, never()).evaluateAll(any());
+
+      millis.set(started + TimeUnit.MINUTES.toMillis(10));
+      owner.step();
+      owner.terminal(ProcessStatus.FAILED);
+      assertEquals(0, db.process(PID).getRetryNumber());
+      assertTrue(db.process(PID).getFailMessage().contains("remote submission timed out"));
+      assertTrue(owner.wakeups.tryAcquire(10, TimeUnit.SECONDS));
+      owner.reconcileOnce(); // reload the settled cursor
+      owner.reconcileOnce(); // enter evaluation
+      owner.reconcileOnce(); // arbitrate the next action
+      assertEquals(ControlPhase.PLANNING, checkpoint().getPhase());
+      assertEquals(rewritePid, checkpoint().getProcessId());
+      assertEquals(TableActionClass.REWRITE_DATA, checkpoint().getAction().getActionClass());
+      List<ActionLaneEntry> lanes = new ActionLaneStore().loadOrGetActiveLanes(tableId);
+      assertEquals(1, lanes.size());
+      assertEquals(rewritePid, lanes.get(0).getProcessId());
+      assertEquals(TableActionClass.REWRITE_DATA, lanes.get(0).getActionClass());
+      verify(engine).submitTableProcess(any(), any());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void runtimeReleasesUnboundHoldAndWakesMailboxOnReportOrCancel(boolean cancel) throws Exception {
+    seedRemote(UNKNOWN_SUBMIT_HOLD, false);
+    Configurations config = new Configurations();
+    // A pre-fix row created at 1 ms would immediately expire under the default policy.
+    config.set(
+        AmoroManagementConf.LIFECYCLE_REMOTE_MAINTENANCE_UNKNOWN_HOLD_TIMEOUT, Duration.ZERO);
+    CountDownLatch recovered = new CountDownLatch(1);
+    DefaultTableRuntime runtime = runtime();
+    when(engine.submitRecoveryCapability())
+        .thenAnswer(
+            call -> {
+              assertFalse(FencedTableTransaction.hasRuntimeLock());
+              recovered.countDown();
+              return SubmitRecoveryCapability.NONE;
+            });
+    try (OptimizingControlPlaneRuntime controlPlane =
+        new OptimizingControlPlaneRuntime(
+            config,
+            Collections.emptyMap(),
+            ignored -> true,
+            new TaskTimeoutReaper(60_000L, 60_000L))) {
+      controlPlane.bindEngines(ignored -> engine);
+      controlPlane.attachAndRecover(runtime, null);
+      await(recovered);
+      assertEquals(1, controlPlane.lifecycleMetrics().getRemoteUnknownProcesses());
+      TableControlEnvelope active = registeredEnvelope(controlPlane);
+      assertEquals(PID, active.getActiveProcessId());
+      if (cancel) {
+        controlPlane.cancelService().cancel(tableId, PID);
+        assertSettled(ProcessStatus.CANCELED);
+        assertEquals(0L, persistedWatermark());
+      } else {
+        ProcessStatusInfo success =
+            ProcessStatusInfo.of(ProcessStatus.SUCCESS, "completed", "job/url");
+        assertThrows(
+            NullPointerException.class,
+            () -> controlPlane.reportExternalProcessStatus(tableId + 1, PID, key(0), "job", null));
+        assertEquals(
+            ExternalStatusReportResult.REJECTED_STALE_OR_MISMATCH,
+            controlPlane.reportExternalProcessStatus(tableId + 1, PID, key(0), "job", success));
+        assertEquals(
+            ExternalStatusReportResult.ACCEPTED_TERMINAL,
+            controlPlane.reportExternalProcessStatus(tableId, PID, key(0), "job", success));
+        assertSettled(ProcessStatus.SUCCESS);
+        assertEquals("job", db.process(PID).getExternalProcessIdentifier());
+        assertEquals("job/url", db.process(PID).getSummary().get("trackUri"));
+        assertEquals(WATERMARK, persistedWatermark());
+        assertEquals(
+            WATERMARK, runtime.getState(TableCleanupState.KEY).getLastOrphanFilesCleanTime());
+      }
+      assertFalse(controlPlane.externalTracker().isTracked(tableId, PID));
+      assertEquals(0, controlPlane.lifecycleMetrics().getRemoteUnknownProcesses());
+      // Maintenance publishes to the mailbox envelope, leaving the optimizing projection alone.
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (active.getActiveProcessId() != 0L && System.nanoTime() < deadline) {
+        TimeUnit.MILLISECONDS.sleep(10L);
+      }
+      assertEquals(0L, active.getActiveProcessId());
+      verify(engine, never()).tryCancelTableProcess(any(), any());
+    }
+  }
+
+  private TableControlEnvelope registeredEnvelope(OptimizingControlPlaneRuntime controlPlane)
+      throws ReflectiveOperationException {
+    Field tables = OptimizingControlPlaneRuntime.class.getDeclaredField("tables");
+    tables.setAccessible(true);
+    Object registration = ((Map<?, ?>) tables.get(controlPlane)).get(tableId);
+    Field envelope = registration.getClass().getDeclaredField("envelope");
+    envelope.setAccessible(true);
+    return (TableControlEnvelope) envelope.get(registration);
   }
 
   @Test

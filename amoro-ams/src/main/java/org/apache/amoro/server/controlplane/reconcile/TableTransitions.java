@@ -2497,7 +2497,7 @@ public final class TableTransitions extends PersistentBase {
       if (meta != null) {
         recovery.recoverExternal(new RecoveryContext(table), current, meta);
         if (cancel) {
-          external.cancelProcess(id, pid, "Lifecycle action canceled");
+          external.latchCancel(id, pid, "Lifecycle action canceled");
         }
       }
     } else if (local != null && table.runtime instanceof DefaultTableRuntime) {

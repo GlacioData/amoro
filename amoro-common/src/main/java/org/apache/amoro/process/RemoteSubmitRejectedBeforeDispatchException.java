@@ -25,11 +25,37 @@ package org.apache.amoro.process;
 public class RemoteSubmitRejectedBeforeDispatchException extends RuntimeException {
   private static final long serialVersionUID = 1L;
 
+  private final boolean retryable;
+
   public RemoteSubmitRejectedBeforeDispatchException(String message) {
-    super(message);
+    this(message, true);
   }
 
   public RemoteSubmitRejectedBeforeDispatchException(String message, Throwable cause) {
+    this(message, cause, true);
+  }
+
+  public RemoteSubmitRejectedBeforeDispatchException(String message, boolean retryable) {
+    super(message);
+    this.retryable = retryable;
+  }
+
+  public RemoteSubmitRejectedBeforeDispatchException(
+      String message, Throwable cause, boolean retryable) {
     super(message, cause);
+    this.retryable = retryable;
+  }
+
+  public static RemoteSubmitRejectedBeforeDispatchException nonRetryable(String message) {
+    return new RemoteSubmitRejectedBeforeDispatchException(message, false);
+  }
+
+  public static RemoteSubmitRejectedBeforeDispatchException nonRetryable(
+      String message, Throwable cause) {
+    return new RemoteSubmitRejectedBeforeDispatchException(message, cause, false);
+  }
+
+  public boolean isRetryable() {
+    return retryable;
   }
 }

@@ -52,6 +52,7 @@ import org.apache.amoro.server.controlplane.reconcile.LifecycleCheckpoint;
 import org.apache.amoro.server.controlplane.reconcile.LifecycleMetrics;
 import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker.AttemptGuard;
 import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker.AttemptUpdate;
+import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker.ExternalStatusReportResult;
 import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker.FencedAttemptDelegate;
 import org.apache.amoro.server.persistence.TableRuntimeState;
 import org.junit.jupiter.api.Test;
@@ -73,6 +74,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -1081,12 +1083,488 @@ class TestAsyncExternalActionTracker {
       when(lane.engine.submitRecoveryCapability())
           .thenReturn(SubmitRecoveryCapability.IDEMPOTENT_SUBMIT);
       when(lane.engine.submitTableProcess(any(), eq(FIRST_KEY)))
-          .thenThrow(new RemoteSubmitRejectedBeforeDispatchException("invalid replay"));
+          .thenThrow(RemoteSubmitRejectedBeforeDispatchException.nonRetryable("invalid replay"));
       lane.recoverDispatch(false);
+      assertTrue(lane.store.message.get().contains("invalid replay"));
       lane.fire(POLL_MS);
       lane.assertHeld();
       verify(lane.engine).submitTableProcess(any(), eq(FIRST_KEY));
       assertEquals(0, lane.retry);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void dispatchRejectionRespectsRetryPolicyAndKeepsEngineDetail(boolean retryable)
+      throws Exception {
+    try (Lane lane = new Lane()) {
+      lane.maxRetries = 3;
+      String detail = "HTTP POST rejected by gateway";
+      when(lane.engine.submitTableProcess(any(), anyString()))
+          .thenThrow(
+              retryable
+                  ? new RemoteSubmitRejectedBeforeDispatchException(detail, true)
+                  : RemoteSubmitRejectedBeforeDispatchException.nonRetryable(detail));
+      assertTrue(lane.start());
+      lane.fire(0);
+      int retries = retryable ? 3 : 0;
+      for (int attempt = 1; attempt <= retries; attempt++) {
+        assertEquals(attempt, lane.retry);
+        assertEquals(lane.millis() + Lane.RETRY_MS, lane.checkpoint.getNextRetryAtMs());
+        assertEquals(0L, lane.checkpoint.getUnknownHoldSinceMs());
+        lane.fire(Lane.RETRY_MS);
+      }
+      lane.assertTerminal(ProcessStatus.FAILED);
+      assertEquals(detail, lane.store.message.get());
+      assertEquals(retries, lane.retry);
+      verify(lane.engine, times(retries + 1)).submitTableProcess(any(), anyString());
+      verify(lane.engine, never()).probeSubmitIntent(any());
+    }
+  }
+
+  @Test
+  void indeterminateSubmissionKeepsCauseAndExpiresExactlyOnceAcrossRestart() throws Exception {
+    try (Lane lane = new Lane()) {
+      when(lane.engine.submitRecoveryCapability()).thenReturn(SubmitRecoveryCapability.NONE);
+      when(lane.engine.submitTableProcess(any(), anyString()))
+          .thenThrow(new IllegalStateException("gateway read timed out"));
+      assertTrue(lane.start());
+      lane.fire(0);
+      lane.assertHeld();
+      String reason = "Indeterminate submission (" + FIRST_KEY + "): gateway read timed out";
+      assertEquals(reason, lane.store.message.get());
+      assertEquals(lane.millis(), lane.checkpoint.getUnknownHoldSinceMs());
+      TableRuntimeState saved = new TableRuntimeState();
+      saved.setStateValue(lane.checkpoint.snapshot().encode());
+      lane.checkpoint =
+          LifecycleCheckpoint.decode(saved)
+              .withRemoteSubmission(FIRST_KEY, ProcessRecoveryEvidence.UNKNOWN_SUBMIT_HOLD, 0L);
+      assertEquals(lane.millis(), lane.checkpoint.getUnknownHoldSinceMs());
+      lane.tracker.detachTableWithoutCancel(1);
+      assertTrue(take(lane.timer.dispatches).isCancelled());
+      lane.now.addAndGet(TimeUnit.MILLISECONDS.toNanos(599_999L));
+      lane.adopt();
+      lane.fire(0);
+      lane.assertHeld();
+      lane.fire(1L);
+      lane.assertTerminal(ProcessStatus.FAILED);
+      assertEquals(
+          reason + " (unknown_submit_hold timed out after 600000ms)", lane.last().getMessage());
+      assertEquals(0L, lane.checkpoint.getUnknownHoldSinceMs());
+      assertFalse(lane.checkpoint.encode().contains("unknownHoldSinceMs"));
+      assertEquals(0, lane.retry);
+      verify(lane.engine).submitTableProcess(any(), anyString());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {0L, 600_000L})
+  void legacyHoldUsesCreateTimeUnlessExpiryDisabled(long timeout) throws Exception {
+    try (Lane lane = new Lane(timeout)) {
+      lane.now.set(TimeUnit.DAYS.toNanos(1));
+      lane.checkpoint =
+          lane.checkpoint.withRemoteSubmission(
+              null, ProcessRecoveryEvidence.UNKNOWN_SUBMIT_HOLD, 0);
+      when(lane.store.api.getCreateTime()).thenReturn(1234L);
+      lane.store.message.set("original transport failure");
+      lane.adopt();
+      lane.fire(0);
+      if (timeout == 0) {
+        lane.assertHeld();
+      } else {
+        lane.assertTerminal(ProcessStatus.FAILED);
+        assertTrue(lane.last().getMessage().contains("original transport failure"));
+      }
+      verify(lane.engine, never()).submitTableProcess(any(), anyString());
+    }
+  }
+
+  @Test
+  void rejectsNegativeTimeoutAndNullReports() {
+    try (BoundedAsyncStagePools pools = pools(new ManualTimer());
+        AsyncExternalActionTracker tracker = new AsyncExternalActionTracker(pools)) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> new AsyncExternalActionTracker(pools, -1L, new LifecycleMetrics()));
+      assertThrows(
+          NullPointerException.class,
+          () -> tracker.reportExternalStatus(1, 2, FIRST_KEY, null, null));
+    }
+  }
+
+  @Test
+  void explicitHoldCancelReleasesWithoutWaitingForLookupOrExpiry() throws Exception {
+    try (Lane lane = new Lane(0)) {
+      lane.recoverDispatch(false);
+      lane.assertHeld();
+      assertTrue(lane.tracker.cancelProcess(1, 2, "stop waiting"));
+      assertTrue(take(lane.timer.dispatches).isCancelled());
+      lane.fire(0);
+      lane.assertTerminal(ProcessStatus.CANCELED);
+      assertEquals("finished", lane.last().getProcessStage());
+      verify(lane.engine, never()).tryCancelTableProcess(any(), any());
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = ProcessStatus.class,
+      names = {"SUCCESS", "RUNNING"})
+  void successfulProbeAtDeadlineWinsAndBindsStatusInOneCommit(ProcessStatus outcome)
+      throws Exception {
+    try (Lane lane = new Lane(POLL_MS)) {
+      when(lane.store.api.getProcessType()).thenReturn("clean-orphans");
+      lane.store.summary.set(Collections.singletonMap("clean-orphans-trigger-time", "1234"));
+      when(lane.engine.submitRecoveryCapability()).thenReturn(SubmitRecoveryCapability.LOOKUP);
+      when(lane.engine.probeSubmitIntent(FIRST_KEY))
+          .thenReturn(
+              SubmitProbeResult.unknown(),
+              SubmitProbeResult.found(
+                  " job ", ProcessStatusInfo.of(outcome, "found", "engine/link")));
+      lane.recoverDispatch(false);
+      lane.assertHeld();
+      lane.fire(POLL_MS);
+      assertEquals(2, lane.writes.size());
+      assertEquals("job", lane.last().getExternalId());
+      assertEquals("engine/link", lane.last().getSummary().get("trackUri"));
+      assertEquals(outcome, lane.last().getStatus());
+      assertEquals(0L, lane.checkpoint.getUnknownHoldSinceMs());
+      if (outcome == ProcessStatus.SUCCESS) {
+        lane.assertTerminal(outcome);
+        assertEquals(Long.valueOf(1234), lane.last().getEffectiveTimestampMillis());
+      } else {
+        assertEquals(ProcessRecoveryEvidence.TRACKING, lane.checkpoint.getRemoteSubmitState());
+      }
+      verify(lane.engine, never()).getStatusInfo(any());
+    }
+  }
+
+  @Test
+  void inheritedCancelProbesUntilResolvedThenCancelsBoundJob() throws Exception {
+    try (Lane lane = new Lane()) {
+      when(lane.engine.submitRecoveryCapability()).thenReturn(SubmitRecoveryCapability.LOOKUP);
+      when(lane.engine.probeSubmitIntent(FIRST_KEY))
+          .thenReturn(
+              SubmitProbeResult.unknown(),
+              SubmitProbeResult.found("job", status(ProcessStatus.RUNNING)));
+      when(lane.engine.tryCancelTableProcess(any(), eq("job"))).thenReturn(ProcessStatus.KILLED);
+      lane.recoverDispatch(true);
+      lane.assertHeld();
+      lane.fire(POLL_MS);
+      lane.assertTerminal(ProcessStatus.KILLED);
+      verify(lane.engine).tryCancelTableProcess(any(), eq("job"));
+    }
+  }
+
+  @Test
+  void inheritedCancelStillTimesOutAsFailureWhenProbeIsInconclusive() throws Exception {
+    try (Lane lane = new Lane(POLL_MS)) {
+      when(lane.engine.submitRecoveryCapability()).thenReturn(SubmitRecoveryCapability.LOOKUP);
+      when(lane.engine.probeSubmitIntent(FIRST_KEY)).thenReturn(SubmitProbeResult.unknown());
+      lane.recoverDispatch(true);
+      lane.assertHeld();
+      lane.fire(POLL_MS);
+      lane.assertTerminal(ProcessStatus.FAILED);
+      assertEquals(0, lane.retry);
+      verify(lane.engine, times(2)).probeSubmitIntent(FIRST_KEY);
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = ProcessStatus.class,
+      names = {"SUCCESS", "FAILED", "KILLED", "CANCELED", "CLOSED"})
+  void reportBindsHeldIdentifierAndTerminalOutcomeAtomically(ProcessStatus terminal)
+      throws Exception {
+    try (Lane lane = new Lane()) {
+      lane.maxRetries = 0;
+      when(lane.store.api.getProcessType()).thenReturn("clean-orphans");
+      lane.store.summary.set(Collections.singletonMap("clean-orphans-trigger-time", "734"));
+      lane.recoverDispatch(false);
+      lane.assertHeld();
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TERMINAL,
+          lane.report(" " + FIRST_KEY, " job ", terminal));
+      lane.assertTerminal(terminal);
+      assertEquals(2, lane.writes.size());
+      assertEquals("job", lane.last().getExternalId());
+      assertEquals("observed " + terminal, lane.last().getMessage());
+      assertEquals("uri/" + terminal, lane.last().getSummary().get("trackUri"));
+      assertEquals(
+          terminal == ProcessStatus.SUCCESS ? Long.valueOf(734) : null,
+          lane.last().getEffectiveTimestampMillis());
+      assertEquals(ExternalStatusReportResult.NOT_TRACKED, lane.report(FIRST_KEY, "job", terminal));
+    }
+  }
+
+  @Test
+  void rejectsWrongIdentityAndNeverRegressesRunningOrCanceling() throws Exception {
+    try (Lane lane = new Lane()) {
+      lane.checkpoint =
+          lane.checkpoint.withRemoteSubmission(FIRST_KEY, ProcessRecoveryEvidence.DISPATCHING, 0);
+      lane.adopt();
+      assertEquals(
+          ExternalStatusReportResult.REJECTED_STALE_OR_MISMATCH,
+          lane.report(" ", null, ProcessStatus.SUCCESS));
+      assertEquals(
+          ExternalStatusReportResult.REJECTED_STALE_OR_MISMATCH,
+          lane.report(LAST_KEY, "job", ProcessStatus.SUCCESS));
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TRACKING,
+          lane.report(FIRST_KEY, null, ProcessStatus.UNKNOWN));
+      assertTrue(lane.writes.isEmpty());
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TRACKING,
+          lane.report(null, "job", ProcessStatus.UNKNOWN));
+      assertEquals(ProcessStatus.SUBMITTED, lane.store.status.get());
+      assertEquals(ProcessRecoveryEvidence.TRACKING, lane.checkpoint.getRemoteSubmitState());
+      assertEquals(
+          ExternalStatusReportResult.REJECTED_STALE_OR_MISMATCH,
+          lane.report(FIRST_KEY, "other", ProcessStatus.SUCCESS));
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TRACKING,
+          lane.report(FIRST_KEY, null, ProcessStatus.RUNNING));
+      int writes = lane.writes.size();
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TRACKING,
+          lane.report(FIRST_KEY, "job", ProcessStatus.RUNNING));
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TRACKING,
+          lane.report(null, "job", ProcessStatus.UNKNOWN));
+      assertEquals(writes, lane.writes.size());
+      lane.report(null, "job", ProcessStatus.SUBMITTED);
+      assertEquals(ProcessStatus.RUNNING, lane.store.status.get());
+      lane.report(null, "job", ProcessStatus.CANCELING);
+      lane.report(FIRST_KEY, "job", ProcessStatus.RUNNING);
+      assertEquals(ProcessStatus.CANCELING, lane.store.status.get());
+      assertEquals("uri/RUNNING", lane.store.summary.get().get("trackUri"));
+      lane.report(FIRST_KEY, "job", ProcessStatus.FAILED);
+      lane.assertTerminal(ProcessStatus.FAILED);
+      assertEquals(0, lane.retry);
+    }
+  }
+
+  @Test
+  void identifierAloneCannotClaimPreparedRetryOrReviveRetiredJob() throws Exception {
+    try (Lane lane = new Lane()) {
+      when(lane.store.api.getProcessType()).thenReturn("clean-orphans");
+      lane.store.summary.set(Collections.singletonMap("clean-orphans-trigger-time", "734"));
+      lane.recoverDispatch(false);
+      when(lane.engine.buildRetrySummary(eq("job-0"), any()))
+          .thenAnswer(call -> call.getArgument(1));
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TRACKING,
+          lane.report(FIRST_KEY, "job-0", ProcessStatus.FAILED));
+      int writes = lane.writes.size();
+      for (ProcessStatus stale :
+          new ProcessStatus[] {
+            ProcessStatus.FAILED, ProcessStatus.RUNNING, ProcessStatus.SUCCESS
+          }) {
+        assertEquals(
+            ExternalStatusReportResult.REJECTED_STALE_OR_MISMATCH,
+            lane.report(null, "job-0", stale));
+      }
+      assertEquals(
+          ExternalStatusReportResult.REJECTED_STALE_OR_MISMATCH,
+          lane.report(null, "unseen", ProcessStatus.SUCCESS));
+      assertEquals(writes, lane.writes.size());
+      assertEquals(1, lane.retry);
+      assertEquals(ProcessRecoveryEvidence.PREPARED, lane.checkpoint.getRemoteSubmitState());
+      assertEquals(LAST_KEY, lane.checkpoint.getSubmitIntentKey());
+      assertNull(lane.store.identifier.get());
+      assertNull(lane.last().getEffectiveTimestampMillis());
+      assertTrue(take(lane.timer.dispatches).isCancelled());
+      lane.fire(Lane.RETRY_MS);
+      lane.assertHeld();
+      assertEquals(
+          ExternalStatusReportResult.REJECTED_STALE_OR_MISMATCH,
+          lane.report(null, "job-0", ProcessStatus.SUCCESS));
+      lane.assertHeld();
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TERMINAL,
+          lane.report(null, "job-1", ProcessStatus.SUCCESS));
+      assertEquals(Long.valueOf(734), lane.last().getEffectiveTimestampMillis());
+    }
+  }
+
+  @Test
+  void recoveredRetryRejectsArchivedIdentifiersWithoutAnIntent() {
+    try (Lane lane = new Lane()) {
+      lane.retry = 1;
+      lane.checkpoint =
+          lane.checkpoint.withRemoteSubmission(LAST_KEY, ProcessRecoveryEvidence.DISPATCHING, 0);
+      lane.store.summary.set(Collections.singletonMap("qids", "[\" job-0 \"]"));
+      lane.adopt();
+      assertEquals(
+          ExternalStatusReportResult.REJECTED_STALE_OR_MISMATCH,
+          lane.report(" ", "job-0", ProcessStatus.SUCCESS));
+      assertTrue(lane.writes.isEmpty());
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TRACKING,
+          lane.report(null, "job-1", ProcessStatus.RUNNING));
+      assertEquals("job-1", lane.store.identifier.get());
+    }
+  }
+
+  @Test
+  void intentOnlyProgressCannotExtendUnresolvedHold() throws Exception {
+    try (Lane lane = new Lane(2 * POLL_MS)) {
+      lane.recoverDispatch(false);
+      long start = lane.checkpoint.getUnknownHoldSinceMs();
+      String reason = lane.store.message.get();
+      lane.fire(POLL_MS);
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TRACKING,
+          lane.report(FIRST_KEY, null, ProcessStatus.RUNNING));
+      lane.assertHeld();
+      assertEquals(start, lane.checkpoint.getUnknownHoldSinceMs());
+      assertEquals(ProcessStatus.PENDING, lane.store.status.get());
+      assertEquals(reason, lane.store.message.get());
+      assertEquals(1, lane.writes.size());
+      lane.fire(POLL_MS);
+      lane.assertTerminal(ProcessStatus.FAILED);
+      assertEquals(start + 2 * POLL_MS, lane.millis());
+      assertEquals(0, lane.retry);
+    }
+  }
+
+  @Test
+  void identicalCancelingReportsDoNotRewriteTheAttempt() throws Exception {
+    try (Lane lane = new Lane()) {
+      lane.recoverDispatch(false);
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TRACKING,
+          lane.report(FIRST_KEY, "job", ProcessStatus.CANCELING));
+      assertTrue(lane.checkpoint.isCancelRequested());
+      int writes = lane.writes.size();
+      for (int i = 0; i < 3; i++) {
+        assertEquals(
+            ExternalStatusReportResult.ACCEPTED_TRACKING,
+            lane.report(null, "job", ProcessStatus.CANCELING));
+      }
+      assertEquals(writes, lane.writes.size());
+      assertEquals(ProcessStatus.CANCELING, lane.store.status.get());
+    }
+  }
+
+  @Test
+  void legacyClosedReportUsesValidTerminalEvent() {
+    StoreFixture store = new StoreFixture(ProcessStatus.RUNNING, "job");
+    try (BoundedAsyncStagePools pools = pools(new ManualTimer());
+        AsyncExternalActionTracker tracker = tracker(pools, new AtomicLong(), 600_000)) {
+      assertTrue(
+          tracker.adoptRecovered(
+              1,
+              2,
+              mock(TableProcess.class),
+              store.api,
+              mock(ExecuteEngine.class),
+              (tableId, processId, status) -> {}));
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TERMINAL,
+          tracker.reportExternalStatus(1, 2, null, "job", status(ProcessStatus.CLOSED)));
+      assertEquals(ProcessEvent.KILL_REQUESTED, store.event.get());
+      assertTrue(store.event.get().acceptsTarget(store.status.get()));
+      assertEquals(ProcessStatus.KILLED, store.status.get());
+      assertEquals(0, tracker.trackedCount());
+    }
+  }
+
+  @Test
+  void failedReportRotatesAttemptOnlyAfterCommit() throws Exception {
+    try (Lane lane = new Lane()) {
+      lane.recoverDispatch(false);
+      lane.rejectCommit = true;
+      assertEquals(
+          ExternalStatusReportResult.REJECTED_STALE_OR_MISMATCH,
+          lane.report(FIRST_KEY, "bad", ProcessStatus.RUNNING));
+      lane.assertHeld();
+      assertNull(lane.store.identifier.get());
+      when(lane.engine.buildRetrySummary(eq("job"), any()))
+          .thenReturn(Collections.singletonMap("qids", "job"));
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TRACKING,
+          lane.report(FIRST_KEY, "job", ProcessStatus.FAILED));
+      assertEquals(1, lane.retry);
+      assertEquals(0L, lane.checkpoint.getUnknownHoldSinceMs());
+      assertEquals(
+          ExternalStatusReportResult.REJECTED_STALE_OR_MISMATCH,
+          lane.report(FIRST_KEY, "job", ProcessStatus.SUCCESS));
+      assertEquals(LAST_KEY, lane.checkpoint.getSubmitIntentKey());
+      assertTrue(take(lane.timer.dispatches).isCancelled());
+      when(lane.engine.submitTableProcess(any(), eq(LAST_KEY))).thenReturn("job2");
+      lane.fire(Lane.RETRY_MS);
+      assertEquals("job2", lane.store.identifier.get());
+    }
+  }
+
+  @Test
+  void reportedIdNudgesLatchedCancelOnPoller() throws Exception {
+    try (Lane lane = new Lane()) {
+      lane.recoverDispatch(true);
+      lane.assertHeld();
+      when(lane.engine.tryCancelTableProcess(any(), eq("job"))).thenReturn(ProcessStatus.CANCELED);
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TRACKING,
+          lane.report(FIRST_KEY, "job", ProcessStatus.RUNNING));
+      assertEquals(0, lane.metrics.getRemoteUnknownProcesses());
+      verify(lane.engine, never()).tryCancelTableProcess(any(), any());
+      assertTrue(take(lane.timer.dispatches).isCancelled());
+      lane.fire(0);
+      lane.assertTerminal(ProcessStatus.CANCELED);
+    }
+  }
+
+  @Test
+  void reportRetiresHandleIfAnotherWriterAlreadySettled() throws Exception {
+    try (Lane lane = new Lane()) {
+      lane.recoverDispatch(false);
+      lane.store.status.set(ProcessStatus.CANCELED);
+      assertEquals(
+          ExternalStatusReportResult.IGNORED_ALREADY_TERMINAL,
+          lane.report(FIRST_KEY, "job", ProcessStatus.SUCCESS));
+      assertEquals(0, lane.metrics.getRemoteUnknownProcesses());
+      assertFalse(lane.tracker.isTracked(1, 2));
+      assertTrue(lane.terminals.isEmpty());
+    }
+  }
+
+  @Test
+  void reportSerializesWithInflightPollWithoutBlockingRegistry() throws Exception {
+    try (Lane lane = new Lane()) {
+      CountDownLatch probing = new CountDownLatch(1);
+      CountDownLatch release = new CountDownLatch(1);
+      when(lane.engine.submitTableProcess(any(), anyString())).thenReturn("job");
+      when(lane.engine.getStatusInfo("job"))
+          .thenAnswer(
+              invocation -> {
+                probing.countDown();
+                await(release);
+                return status(ProcessStatus.RUNNING);
+              });
+      assertTrue(lane.start());
+      lane.fire(0);
+      lane.timer.fireNext(POLL_MS, lane.now);
+      await(probing);
+      CountDownLatch reporting = new CountDownLatch(1);
+      FutureTask<ExternalStatusReportResult> report =
+          new FutureTask<>(
+              () -> {
+                reporting.countDown();
+                return lane.report(null, "job", ProcessStatus.SUCCESS);
+              });
+      new Thread(report).start();
+      try {
+        await(reporting);
+        assertThrows(TimeoutException.class, () -> report.get(100, TimeUnit.MILLISECONDS));
+        assertTrue(lane.tracker.isTracked(1, 2));
+      } finally {
+        release.countDown();
+      }
+      assertEquals(ExternalStatusReportResult.ACCEPTED_TERMINAL, report.get(10, TimeUnit.SECONDS));
+      drain(lane.pools);
+      lane.assertTerminal(ProcessStatus.SUCCESS);
+      assertEquals(ProcessStatus.RUNNING, lane.writes.get(lane.writes.size() - 2).getStatus());
     }
   }
 
@@ -1101,9 +1579,7 @@ class TestAsyncExternalActionTracker {
     private final BoundedAsyncStagePools pools = new BoundedAsyncStagePools(1, 1, 1, 4, 1, timer);
     private final LifecycleMetrics metrics = new LifecycleMetrics();
     private final AtomicLong now = new AtomicLong();
-    private final AsyncExternalActionTracker tracker =
-        new AsyncExternalActionTracker(
-            pools, POLL_MS, 3_000, now::get, BACKOFF_MS, this::millis, metrics);
+    private final AsyncExternalActionTracker tracker;
     private final TableProcess process = mock(TableProcess.class);
     private final ExecuteEngine engine = mock(ExecuteEngine.class);
     private final StoreFixture store = new StoreFixture(ProcessStatus.PENDING, null);
@@ -1117,6 +1593,13 @@ class TestAsyncExternalActionTracker {
     private boolean rejectCommit;
 
     private Lane() {
+      this(600_000L);
+    }
+
+    private Lane(long timeoutMs) {
+      tracker =
+          new AsyncExternalActionTracker(
+              pools, POLL_MS, 3_000, timeoutMs, now::get, BACKOFF_MS, this::millis, metrics);
       TableRuntimeState row = new TableRuntimeState();
       String initial = LifecycleCheckpoint.initial(new TableControlEnvelope(1, (byte) 1)).encode();
       row.setStateValue(initial.replace("\"processId\":0", "\"processId\":2"));
@@ -1155,6 +1638,7 @@ class TestAsyncExternalActionTracker {
       store.status.set(change.getStatus());
       store.identifier.set(change.getExternalId());
       store.summary.set(change.getSummary());
+      store.message.set(change.getMessage());
       writes.add(change);
       return change;
     }
@@ -1193,6 +1677,11 @@ class TestAsyncExternalActionTracker {
               .withCancelRequested(canceled);
       adopt();
       fire(0);
+    }
+
+    private ExternalStatusReportResult report(String intent, String id, ProcessStatus status) {
+      return tracker.reportExternalStatus(
+          1, 2, intent, id, ProcessStatusInfo.of(status, "observed " + status, "uri/" + status));
     }
 
     private void fire(long delay) throws Exception {
@@ -1317,6 +1806,7 @@ class TestAsyncExternalActionTracker {
       when(api.getStatus()).thenAnswer(invocation -> status.get());
       when(api.getExternalProcessIdentifier()).thenAnswer(invocation -> identifier.get());
       when(api.getSummary()).thenAnswer(invocation -> summary.get());
+      when(api.getFailMessage()).thenAnswer(invocation -> message.get());
       when(api.tryTransitState(
               any(), any(), nullable(String.class), nullable(String.class), any(), any()))
           .thenAnswer(

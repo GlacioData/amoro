@@ -28,15 +28,21 @@ import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.databind.node.Objec
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.ConnectException;
 import java.net.HttpURLConnection;
+import java.net.NoRouteToHostException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -114,6 +120,10 @@ public class HttpRemoteSparkStandAloneSubmit implements ExecuteEngine {
     return executeUser;
   }
 
+  protected String getBaseUrl() {
+    return baseUrl;
+  }
+
   @Override
   public String name() {
     return ENGINE_NAME;
@@ -158,25 +168,34 @@ public class HttpRemoteSparkStandAloneSubmit implements ExecuteEngine {
 
   @Override
   public String submitTableProcess(TableProcess tableProcess) {
+    return submitTableProcess(tableProcess, null);
+  }
+
+  @Override
+  public String submitTableProcess(TableProcess tableProcess, @Nullable String submitIntentKey) {
     byte[] requestBody;
     try {
       validateSubmitEndpoint();
-      requestBody = buildSubmitRequestJson(tableProcess).getBytes(StandardCharsets.UTF_8);
+      requestBody =
+          buildSubmitRequestJson(tableProcess, submitIntentKey).getBytes(StandardCharsets.UTF_8);
     } catch (RuntimeException e) {
-      throw new RemoteSubmitRejectedBeforeDispatchException(
-          "Failed to prepare Spark submission", e);
+      throw RemoteSubmitRejectedBeforeDispatchException.nonRetryable(
+          "Failed to prepare Spark submission: " + e.getMessage(), e);
     }
 
     // From here on the remote engine may have accepted the request, even without a usable qid.
     LOG.info("Submitting spark job to {}{}", baseUrl, SUBMIT_PATH);
-    String responseBody = doPost(SUBMIT_PATH, requestBody);
+    String responseBody = doSubmitPost(requestBody);
     JsonNode response = parseResponse(responseBody);
+    if (response == null || !response.isObject() || !response.path("code").isIntegralNumber()) {
+      throw new RuntimeException("Invalid submit response: missing integer 'code' field");
+    }
 
-    int code = response.path("code").asInt(-1);
+    int code = response.get("code").asInt();
     if (code != 0) {
       String msg = response.has("msg") ? response.get("msg").asText() : "unknown error";
-      throw new RuntimeException(
-          String.format("Failed to submit spark job: code=%d, msg=%s", code, msg));
+      throw new RemoteSubmitRejectedBeforeDispatchException(
+          String.format("Failed to submit spark job: code=%d, msg=%s", code, msg), true);
     }
 
     JsonNode id = response.path("data").path("qid");
@@ -337,6 +356,11 @@ public class HttpRemoteSparkStandAloneSubmit implements ExecuteEngine {
 
   @VisibleForTesting
   public String buildSubmitRequestJson(TableProcess tableProcess) {
+    return buildSubmitRequestJson(tableProcess, null);
+  }
+
+  protected String buildSubmitRequestJson(
+      TableProcess tableProcess, @Nullable String submitIntentKey) {
     Preconditions.checkArgument(tableProcess != null, "Table process is required");
     Map<String, String> params = tableProcess.getProcessParameters();
     Preconditions.checkArgument(params != null, "Process parameters are required");
@@ -363,6 +387,11 @@ public class HttpRemoteSparkStandAloneSubmit implements ExecuteEngine {
     putIfPresent(requestNode, params, PARAM_USER_NAME);
     putIfPresent(requestNode, params, PARAM_GROUP);
     putIfPresent(requestNode, params, PARAM_SCHEDULE_ID);
+    if (!requestNode.has(PARAM_SCHEDULE_ID)
+        && submitIntentKey != null
+        && !CharMatcher.whitespace().matchesAllOf(submitIntentKey)) {
+      requestNode.put(PARAM_SCHEDULE_ID, submitIntentKey);
+    }
     putIfPresent(requestNode, params, PARAM_CONF);
     putIfPresent(requestNode, params, PARAM_CLIENT_IP);
 
@@ -628,6 +657,56 @@ public class HttpRemoteSparkStandAloneSubmit implements ExecuteEngine {
     return prefix + "\n" + hql;
   }
 
+  private String doSubmitPost(byte[] body) {
+    HttpURLConnection connection = null;
+    boolean requestDispatched = false;
+    try {
+      connection = openConnection(SUBMIT_PATH, "POST");
+      connection.setRequestProperty("Content-Type", "application/json");
+      connection.setDoOutput(true);
+      connection.setFixedLengthStreamingMode(body.length);
+      connection.connect();
+      requestDispatched = true;
+      try (OutputStream output = connection.getOutputStream()) {
+        output.write(body);
+      }
+      int statusCode = connection.getResponseCode();
+      String responseBody =
+          readBody(statusCode >= 400 ? connection.getErrorStream() : connection.getInputStream());
+      if (statusCode != HttpURLConnection.HTTP_OK) {
+        String message =
+            String.format("HTTP %s returned status %d: %s", SUBMIT_PATH, statusCode, responseBody);
+        if (statusCode == 429) {
+          throw new RemoteSubmitRejectedBeforeDispatchException(message, true);
+        }
+        if (statusCode >= 400 && statusCode < 500 && statusCode != 408) {
+          throw RemoteSubmitRejectedBeforeDispatchException.nonRetryable(message);
+        }
+        throw new RuntimeException(message);
+      }
+      return responseBody;
+    } catch (RemoteSubmitRejectedBeforeDispatchException e) {
+      throw e;
+    } catch (UnknownHostException
+        | ConnectException
+        | NoRouteToHostException
+        | SocketTimeoutException e) {
+      if (!requestDispatched) {
+        throw new RemoteSubmitRejectedBeforeDispatchException(
+            "HTTP POST " + SUBMIT_PATH + " failed before dispatch: " + e.getMessage(), e, true);
+      }
+      throw new RuntimeException("HTTP POST " + SUBMIT_PATH + " failed", e);
+    } catch (RuntimeException e) {
+      throw e;
+    } catch (Exception e) {
+      throw new RuntimeException("HTTP POST " + SUBMIT_PATH + " failed", e);
+    } finally {
+      if (connection != null) {
+        connection.disconnect();
+      }
+    }
+  }
+
   private String doPost(String path, byte[] body) {
     HttpURLConnection connection = null;
     try {
@@ -650,7 +729,7 @@ public class HttpRemoteSparkStandAloneSubmit implements ExecuteEngine {
     }
   }
 
-  private String doGet(String path) {
+  protected String doGet(String path) {
     HttpURLConnection connection = null;
     try {
       connection = openConnection(path, "GET");
@@ -666,7 +745,7 @@ public class HttpRemoteSparkStandAloneSubmit implements ExecuteEngine {
     }
   }
 
-  private HttpURLConnection openConnection(String path, String method) throws IOException {
+  protected HttpURLConnection openConnection(String path, String method) throws IOException {
     HttpURLConnection connection = (HttpURLConnection) new URL(baseUrl + path).openConnection();
     connection.setRequestMethod(method);
     connection.setConnectTimeout(connectTimeoutMs);
@@ -700,7 +779,7 @@ public class HttpRemoteSparkStandAloneSubmit implements ExecuteEngine {
     return builder.toString();
   }
 
-  private JsonNode parseResponse(String responseBody) {
+  protected JsonNode parseResponse(String responseBody) {
     try {
       return objectMapper.readTree(responseBody);
     } catch (Exception e) {

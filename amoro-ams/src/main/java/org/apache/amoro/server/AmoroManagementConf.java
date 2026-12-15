@@ -691,6 +691,16 @@ public class AmoroManagementConf {
           .withDescription(
               "Backoff delay before retrying a failed remote asynchronous maintenance execution.");
 
+  public static final ConfigOption<Duration> LIFECYCLE_REMOTE_MAINTENANCE_UNKNOWN_HOLD_TIMEOUT =
+      ConfigOptions.key("lifecycle.remote-maintenance.unknown-hold-timeout")
+          .durationType()
+          .defaultValue(Duration.ofMinutes(10))
+          .withDescription(
+              "Maximum time a remote asynchronous maintenance process may remain in "
+                  + "UNKNOWN_SUBMIT_HOLD without an external identifier before AMS marks it "
+                  + "FAILED (failed_terminal) and releases the table ActionLane and VersionPin. "
+                  + "Set to zero to disable automatic expiry.");
+
   public static final String SYSTEM_CONFIG = "ams";
 
   public static final String CATALOG_CORE_SITE = "core-site";

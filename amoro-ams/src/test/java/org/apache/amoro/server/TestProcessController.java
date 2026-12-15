@@ -92,11 +92,13 @@ import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.databind.ObjectMapp
 import org.apache.amoro.shade.jackson2.com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.amoro.table.TableIdentifier;
 import org.apache.amoro.table.TableSummary;
-import org.apache.commons.io.IOUtils;
 import org.apache.ibatis.datasource.unpooled.UnpooledDataSource;
 import org.apache.ibatis.io.Resources;
 import org.apache.ibatis.jdbc.ScriptRunner;
 import org.apache.ibatis.session.SqlSession;
+import org.eclipse.jetty.http.HttpTester;
+import org.eclipse.jetty.server.LocalConnector;
+import org.eclipse.jetty.server.Server;
 import org.eclipse.jetty.servlet.FilterHolder;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -108,11 +110,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 
-import java.io.InputStream;
 import java.io.Reader;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
@@ -122,6 +120,7 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -134,6 +133,7 @@ public class TestProcessController {
   private static final AtomicLong TABLE_SEQ = new AtomicLong(100L);
   private static final AtomicLong PROCESS_SEQ = new AtomicLong(1000L);
 
+  private LocalConnector connector;
   private TableManager tableManager;
   private ProcessController controller;
   private Context ctx;
@@ -192,6 +192,7 @@ public class TestProcessController {
 
   @AfterEach
   void tearDown() {
+    connector = null;
     try {
       session.close();
     } finally {
@@ -875,8 +876,7 @@ public class TestProcessController {
             conf, mock(CatalogManager.class), tableManager, mock(OptimizerManager.class), ams);
     Javalin app = startDashboardApp(server);
     try {
-      String base =
-          "http://127.0.0.1:" + app.port() + "/api/ams/v1/tables/catalogs/cat/dbs/db/tables/" + tbl;
+      String base = "/api/ams/v1/tables/catalogs/cat/dbs/db/tables/" + tbl;
       JsonNode respTerminal = postJson(base + "/processes/" + terminalAt2Pid + "/cancel");
       assertEquals(200, respTerminal.path("code").asInt(), respTerminal.toString());
       JsonNode respRetryable = postJson(base + "/processes/" + retryableAt1Pid + "/cancel");
@@ -1085,6 +1085,7 @@ public class TestProcessController {
     assertTrue(dispAfter.isCancelRequested());
     assertEquals(ProcessRecoveryEvidence.UNKNOWN_SUBMIT_HOLD, dispAfter.getRemoteSubmitState());
     assertEquals(dispIntent, dispAfter.getSubmitIntentKey());
+    assertTrue(dispAfter.getUnknownHoldSinceMs() > 0L);
     session.clearCache();
     assertEquals(ProcessStatus.PENDING, processMapper.getProcessMeta(dispPid).getStatus());
     lanes.evictCache(dispTable);
@@ -1137,6 +1138,114 @@ public class TestProcessController {
     assertEquals("spark-app-99", trackMeta.getExternalProcessIdentifier());
     lanes.evictCache(trackTable);
     assertEquals(1, lanes.loadOrGetActiveLanes(trackTable).size());
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false,false", "true,false", "true,true"})
+  void cancelUnboundHoldSettlesOnlyTargetAndWakesMailbox(boolean legacy, boolean sibling) {
+    long tableId = insertTableRuntime("cat", "db", "hold_" + TABLE_SEQ.incrementAndGet());
+    long pid = nextPid();
+    long other = nextPid();
+    insertProcess(
+        tableId,
+        pid,
+        null,
+        ProcessStatus.PENDING,
+        "clean-orphans",
+        "unknown_submit_hold",
+        "sl-spark-http");
+    if (sibling) {
+      insertProcess(
+          tableId,
+          other,
+          "other",
+          ProcessStatus.RUNNING,
+          "expire-snapshots",
+          "running",
+          "sl-spark-http");
+    }
+    if (legacy) {
+      saveCheckpoint(
+          tableId,
+          checkpointJson(ControlPhase.IDLE, 0L, null, null, null, false, null, null, true));
+    } else {
+      saveCheckpoint(
+          tableId,
+          checkpointJson(
+              ControlPhase.EXECUTING,
+              pid,
+              TableActionClass.RECLAIM_STORAGE,
+              "clean-orphans",
+              ExecutionMode.EXTERNAL_ASYNC_ENGINE,
+              true,
+              ProcessRecoveryEvidence.intentKey(tableId, pid, 0),
+              ProcessRecoveryEvidence.UNKNOWN_SUBMIT_HOLD,
+              false));
+      assertEquals(
+          1,
+          processMapper.updateProcessIfVersion(
+              tableId,
+              pid,
+              null,
+              ProcessStatus.PENDING,
+              "unknown_submit_hold",
+              0,
+              0L,
+              "original timeout",
+              Collections.emptyMap(),
+              Collections.emptyMap(),
+              0L));
+    }
+    ActionLaneStore lanes = new ActionLaneStore();
+    VersionPinStore pins = new VersionPinStore();
+    lanes.registerLane(
+        tableId,
+        new ActionLaneEntry(
+            pid,
+            TableActionClass.RECLAIM_STORAGE,
+            "clean-orphans",
+            ActionUrgency.NORMAL_MAINTENANCE,
+            "sl-spark-http",
+            null,
+            1L));
+    pins.addPin(
+        tableId,
+        VersionPin.of(
+            pid, TableActionClass.RECLAIM_STORAGE, TableVersionStamp.BASE_DOMAIN, 5L, 1L, 1L));
+    RemoteProcessCanceller remote = mock(RemoteProcessCanceller.class);
+    TableMailboxWaker waker = mock(TableMailboxWaker.class);
+    UnifiedProcessCancelService service =
+        UnifiedProcessCancelService.builder()
+            .actionLaneStore(lanes)
+            .versionPinStore(pins)
+            .remoteProcessCanceller(remote)
+            .tableMailboxWaker(waker)
+            .build();
+
+    service.cancel(tableId, pid);
+    service.cancel(tableId, pid);
+    LifecycleCheckpoint after = loadCheckpoint(tableId);
+    assertEquals(ControlPhase.IDLE, after.getPhase());
+    assertEquals(0L, after.getProcessId());
+    assertFalse(after.isCancelRequested());
+    assertNull(after.getRemoteSubmitState());
+    assertNull(after.getSubmitIntentKey());
+    assertEquals(0L, after.getUnknownHoldSinceMs());
+    assertEquals(sibling, after.isLegacyRecoveryBarrierActive());
+    if (sibling) {
+      assertEquals(ProcessStatus.RUNNING, processMapper.getProcessMeta(other).getStatus());
+    }
+    TableProcessMeta row = processMapper.getProcessMeta(pid);
+    assertEquals(ProcessStatus.CANCELED, row.getStatus());
+    assertEquals("finished", row.getProcessStage());
+    assertTrue(row.getFinishTime() > 0L);
+    assertEquals(
+        legacy ? "Canceled while in unknown submit hold" : "original timeout",
+        row.getFailMessage());
+    assertTrue(new ActionLaneStore().loadOrGetActiveLanes(tableId).isEmpty());
+    assertTrue(new VersionPinStore().loadOrGetActivePins(tableId).isEmpty());
+    verify(remote).cancel(tableId, pid, UnifiedProcessCancelService.DEFAULT_CANCEL_REASON);
+    verify(waker).wakeUp(tableId);
   }
 
   @Test
@@ -1270,11 +1379,7 @@ public class TestProcessController {
             cancelService);
     Javalin app = startDashboardApp(server);
     try {
-      String base =
-          "http://127.0.0.1:"
-              + app.port()
-              + "/api/ams/v1/tables/catalogs/local_cat/dbs/analytics/tables/"
-              + tbl;
+      String base = "/api/ams/v1/tables/catalogs/local_cat/dbs/analytics/tables/" + tbl;
 
       JsonNode legacyOk = postJson(base + "/optimizing-processes/" + pidLegacyRoute + "/cancel");
       assertEquals(200, legacyOk.path("code").asInt(), legacyOk.toString());
@@ -1300,9 +1405,7 @@ public class TestProcessController {
 
       JsonNode missingTable =
           postJson(
-              "http://127.0.0.1:"
-                  + app.port()
-                  + "/api/ams/v1/tables/catalogs/local_cat/dbs/analytics/tables/missing_tbl/processes/"
+              "/api/ams/v1/tables/catalogs/local_cat/dbs/analytics/tables/missing_tbl/processes/"
                   + pidNewRoute
                   + "/cancel");
       assertEquals(404, missingTable.path("code").asInt(), missingTable.toString());
@@ -1379,13 +1482,7 @@ public class TestProcessController {
     Javalin app = startDashboardApp(server);
     try {
       String url =
-          "http://127.0.0.1:"
-              + app.port()
-              + "/api/ams/v1/tables/catalogs/cat/dbs/db/tables/"
-              + tbl
-              + "/processes/"
-              + pid
-              + "/cancel";
+          "/api/ams/v1/tables/catalogs/cat/dbs/db/tables/" + tbl + "/processes/" + pid + "/cancel";
       JsonNode resp = postJson(url);
       assertEquals(409, resp.path("code").asInt(), resp.toString());
     } finally {
@@ -1430,13 +1527,7 @@ public class TestProcessController {
     Javalin app = startDashboardApp(server);
     try {
       String url =
-          "http://127.0.0.1:"
-              + app.port()
-              + "/api/ams/v1/tables/catalogs/cat/dbs/db/tables/"
-              + tbl
-              + "/processes/"
-              + pid
-              + "/cancel";
+          "/api/ams/v1/tables/catalogs/cat/dbs/db/tables/" + tbl + "/processes/" + pid + "/cancel";
 
       // 1. Unloaded runtime -> 409
       when(tableService.getRuntime(tableId)).thenReturn(null);
@@ -1478,6 +1569,14 @@ public class TestProcessController {
     return Javalin.create(
             c -> {
               c.jsonMapper(JavalinJsonMapper.createDefaultJsonMapper());
+              // Exercise the real HTTP parser, filters and routes without opening a TCP port.
+              c.jetty.server(
+                  () -> {
+                    Server jetty = new Server();
+                    connector = new LocalConnector(jetty);
+                    jetty.addConnector(connector);
+                    return jetty;
+                  });
               c.jetty.contextHandlerConfig(
                   handler ->
                       handler.addFilter(
@@ -1496,22 +1595,17 @@ public class TestProcessController {
             })
         .routes(server.endpoints())
         .exception(Exception.class, server::handleException)
-        .start(0);
+        .start();
   }
 
-  private JsonNode postJson(String url) throws Exception {
-    HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-    conn.setRequestMethod("POST");
-    conn.setConnectTimeout(5000);
-    conn.setReadTimeout(5000);
-    try {
-      int code = conn.getResponseCode();
-      InputStream stream = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
-      String body = IOUtils.toString(stream, StandardCharsets.UTF_8);
-      return JSON.readTree(body);
-    } finally {
-      conn.disconnect();
-    }
+  private JsonNode postJson(String path) throws Exception {
+    HttpTester.Request request = HttpTester.newRequest();
+    request.setMethod("POST");
+    request.setURI(path);
+    request.put("Host", "localhost");
+    HttpTester.Response response =
+        HttpTester.parseResponse(connector.getResponse(request.generate(), 5, TimeUnit.SECONDS));
+    return JSON.readTree(response.getContentBytes());
   }
 
   private long insertTableRuntime(String catalog, String db, String table) {
