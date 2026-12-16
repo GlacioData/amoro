@@ -73,7 +73,7 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
   private final IndexedEnvelopeHeap urgentHeap = new IndexedEnvelopeHeap();
   private final IndexedEnvelopeHeap normalHeap = new IndexedEnvelopeHeap();
   private final Map<Long, TableControlEnvelope> registry = new HashMap<>();
-  private final Map<Long, TableControlEnvelope> replacements = new HashMap<>();
+  private final Map<Long, Replacement> replacements = new HashMap<>();
   private Thread timedWaiter;
   private boolean closed;
 
@@ -148,16 +148,38 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
 
   /** Schedules a replacement after the detached invocation releases its table ID. */
   public boolean registerAndWake(TableControlEnvelope envelope) {
+    return registerAndWake(envelope, 0L);
+  }
+
+  /**
+   * Registers and schedules an envelope after {@code delayNanos}, or stores it as a pending
+   * replacement if a detached running envelope still holds the table ID.
+   */
+  public boolean registerAndWake(TableControlEnvelope envelope, long delayNanos) {
+    long clampedDelay = Math.max(0L, Math.min(delayNanos, RetryBackoff.MAX_DELAY_NANOS));
     heapLock.lock();
     try {
+      long deadline = clock.nanoTime() + clampedDelay;
       if (registerUnderLock(envelope)) {
-        return enqueue(envelope, IDLE, clock.nanoTime());
+        return enqueue(envelope, IDLE, deadline);
       }
-      TableControlEnvelope previous = registry.get(envelope.getTableId());
-      if (closed || previous == null || !previous.isDetached()) {
+      long tableId = envelope.getTableId();
+      TableControlEnvelope previous = registry.get(tableId);
+      if (closed || previous == null || !previous.isDetached() || envelope.mailboxState() != IDLE) {
         return false;
       }
-      replacements.put(envelope.getTableId(), envelope);
+      Replacement current = replacements.get(tableId);
+      if (current != null && current.envelope == envelope) {
+        replacements.put(tableId, new Replacement(envelope, deadline));
+        return true;
+      }
+      if (!envelope.claimScheduler(schedulerId)) {
+        return false;
+      }
+      Replacement displaced = replacements.put(tableId, new Replacement(envelope, deadline));
+      if (displaced != null) {
+        displaced.envelope.compareAndSetMailboxState(IDLE, DETACHED | IDLE);
+      }
       return true;
     } finally {
       heapLock.unlock();
@@ -183,7 +205,10 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
 
   private boolean registerUnderLock(TableControlEnvelope envelope) {
     Long key = envelope.getTableId();
-    if (closed || registry.containsKey(key) || !envelope.claimScheduler(schedulerId)) {
+    if (closed
+        || registry.containsKey(key)
+        || envelope.mailboxState() != IDLE
+        || !envelope.claimScheduler(schedulerId)) {
       return false;
     }
     registry.put(key, envelope);
@@ -220,6 +245,17 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
         if (bits != envelope.mailboxState()) {
           continue;
         }
+        long tableId = envelope.getTableId();
+        if (registry.get(tableId) != envelope) {
+          Replacement pending = replacements.get(tableId);
+          if (pending == null || pending.envelope != envelope) {
+            return false;
+          }
+          if (deadline - pending.deadlineNanos < 0L) {
+            replacements.put(tableId, new Replacement(envelope, deadline));
+          }
+          return true;
+        }
         if (bits == IDLE) {
           enqueue(envelope, bits, deadline);
         } else {
@@ -239,9 +275,9 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
   public boolean detach(long tableId) {
     heapLock.lock();
     try {
-      TableControlEnvelope replacement = replacements.remove(tableId);
+      Replacement replacement = replacements.remove(tableId);
       if (replacement != null) {
-        replacement.compareAndSetMailboxState(IDLE, DETACHED | IDLE);
+        replacement.envelope.compareAndSetMailboxState(IDLE, DETACHED | IDLE);
         return true;
       }
       TableControlEnvelope envelope = registry.get(tableId);
@@ -526,10 +562,17 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
         int bits = envelope.mailboxState();
         if ((bits & DETACHED) != 0) {
           envelope.compareAndSetMailboxState(bits, DETACHED | IDLE);
-          registry.remove(envelope.getTableId());
-          TableControlEnvelope replacement = replacements.remove(envelope.getTableId());
-          if (replacement != null && registerUnderLock(replacement)) {
-            enqueue(replacement, IDLE, clock.nanoTime());
+          long tableId = envelope.getTableId();
+          registry.remove(tableId);
+          Replacement replacement = replacements.remove(tableId);
+          if (replacement != null
+              && !closed
+              && !replacement.envelope.isDetached()
+              && replacement.envelope.mailboxState() == IDLE
+              && !registry.containsKey(tableId)) {
+            registry.put(tableId, replacement.envelope);
+            envelopeCount++;
+            enqueue(replacement.envelope, IDLE, replacement.deadlineNanos);
           }
           return;
         }
@@ -610,6 +653,9 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
         } while (!envelope.compareAndSetMailboxState(bits, DETACHED | (bits & RUNNING)));
       }
       registry.clear();
+      for (Replacement replacement : replacements.values()) {
+        replacement.envelope.compareAndSetMailboxState(IDLE, DETACHED | IDLE);
+      }
       replacements.clear();
       envelopeCount = 0;
       headChanged.signalAll();
@@ -722,6 +768,16 @@ public final class SingleFlightMailBoxScheduler implements AutoCloseable {
 
     public long nextDelayNanos() {
       return nextDelayNanos;
+    }
+  }
+
+  private static final class Replacement {
+    private final TableControlEnvelope envelope;
+    private final long deadlineNanos;
+
+    private Replacement(TableControlEnvelope envelope, long deadlineNanos) {
+      this.envelope = envelope;
+      this.deadlineNanos = deadlineNanos;
     }
   }
 }

@@ -1019,14 +1019,20 @@ public class DefaultTableService extends PersistentBase implements TableService 
                 continue;
               }
               if (status == ProcessStatus.PENDING
-                  && checkpoint != null
-                  && !checkpoint.isLegacyRecoveryBarrierActive()
-                  && checkpoint.getProcessId() == process.getProcessId()
-                  && (ProcessRecoveryEvidence.PREPARED.equals(checkpoint.getRemoteSubmitState())
-                      || ProcessRecoveryEvidence.DISPATCHING.equals(
-                          checkpoint.getRemoteSubmitState()))
                   && process.normalizedExternalProcessIdentifier() == null) {
-                continue;
+                // Barrier siblings carry their own hold evidence on the process row.
+                String remoteState =
+                    checkpoint != null && checkpoint.getProcessId() == process.getProcessId()
+                        ? checkpoint.getRemoteSubmitState()
+                        : null;
+                if ("unknown_submit_hold".equals(process.getProcessStage())
+                    || ProcessRecoveryEvidence.UNKNOWN_SUBMIT_HOLD.equals(remoteState)
+                    || (checkpoint != null
+                        && !checkpoint.isLegacyRecoveryBarrierActive()
+                        && (ProcessRecoveryEvidence.PREPARED.equals(remoteState)
+                            || ProcessRecoveryEvidence.DISPATCHING.equals(remoteState)))) {
+                  continue;
+                }
               }
               String failMessage =
                   process.getFailMessage() == null || process.getFailMessage().trim().isEmpty()

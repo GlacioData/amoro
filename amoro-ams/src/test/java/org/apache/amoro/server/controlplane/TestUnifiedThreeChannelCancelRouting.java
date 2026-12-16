@@ -272,6 +272,33 @@ class TestUnifiedThreeChannelCancelRouting {
   }
 
   @Test
+  void planningLookupSkipsCorruptCheckpointsOnOtherTables() {
+    long corrupt = derby.createTable("corrupt", 0L).getId();
+    long healthy = derby.createTable("healthy", 0L).getId();
+    long pid = PID_SEQ.incrementAndGet();
+    saveCheckpoint(corrupt, "{bad json");
+    saveCheckpoint(
+        healthy,
+        checkpointJson(
+            ControlPhase.PLANNING,
+            pid,
+            TableActionClass.RECLAIM_STORAGE,
+            "clean-orphans",
+            null,
+            false,
+            null,
+            null,
+            false));
+
+    UnifiedProcessCancelService service = UnifiedProcessCancelService.builder().build();
+    // A miss forces a full scan regardless of Derby's row order.
+    assertFalse(service.cancelByProcessId(pid + 1));
+    assertTrue(service.cancelByProcessId(pid));
+    assertEquals(ControlPhase.IDLE, loadCheckpoint(healthy).getPhase());
+    assertThrows(IllegalStateException.class, () -> loadCheckpoint(corrupt));
+  }
+
+  @Test
   void allCancelPathsRouteAcrossChannelsPreRowPlanningLegacyBarrierAndNonLocalShard() {
     ActionLaneStore lanes = new ActionLaneStore();
     VersionPinStore pins = new VersionPinStore();

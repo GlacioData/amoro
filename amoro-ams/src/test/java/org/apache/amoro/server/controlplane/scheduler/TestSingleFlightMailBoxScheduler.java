@@ -858,6 +858,317 @@ class TestSingleFlightMailBoxScheduler {
     }
   }
 
+  @Test
+  void delayedReplacementWaitsForDetachedRunningEnvelopeAndHonorsDelay() {
+    AtomicLong now = new AtomicLong(TimeUnit.SECONDS.toNanos(10));
+    long delay = TimeUnit.SECONDS.toNanos(5);
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    BlockingQueue<TableControlEnvelope> invoked = new LinkedBlockingQueue<>();
+    TableControlEnvelope original = table(1);
+    TableControlEnvelope replacement = table(1);
+    try (SingleFlightMailBoxScheduler scheduler =
+        new SingleFlightMailBoxScheduler(
+            1,
+            current -> {
+              invoked.add(current);
+              if (current == original) {
+                started.countDown();
+                await(release);
+              }
+              return IDLE;
+            },
+            now::get,
+            new long[] {delay})) {
+      assertTrue(scheduler.registerAndWake(original));
+      await(started);
+      assertSame(original, takeEnvelope(invoked));
+
+      assertTrue(scheduler.detach(1));
+      assertTrue(scheduler.registerAndWake(replacement, delay));
+      assertFalse(replacement.isDetached());
+
+      release.countDown();
+      // Flushing a marker on the single worker proves original finished release() and installed
+      // replacement into the queue without running it early.
+      TableControlEnvelope marker1 = table(2);
+      assertTrue(scheduler.registerAndWake(marker1));
+      assertSame(marker1, takeEnvelope(invoked));
+      assertTrue(invoked.isEmpty());
+      assertEquals(1, scheduler.queuedCount());
+      assertEquals(2, scheduler.envelopeCount());
+      assertEquals(now.get() + delay, replacement.getNextDesiredNanos());
+
+      now.addAndGet(delay - 1);
+      scheduler.signalTimeAdvanced();
+      TableControlEnvelope marker2 = table(3);
+      assertTrue(scheduler.registerAndWake(marker2));
+      assertSame(marker2, takeEnvelope(invoked));
+      assertTrue(invoked.isEmpty());
+      assertEquals(1, scheduler.queuedCount());
+
+      now.addAndGet(1L);
+      scheduler.signalTimeAdvanced();
+      assertSame(replacement, takeEnvelope(invoked));
+      assertEquals(0, scheduler.queuedCount());
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test
+  void doubleReplacementDetachesDisplacedEnvelopeAndRunsOnlyLatestReplacement() {
+    AtomicLong now = new AtomicLong(TimeUnit.SECONDS.toNanos(10));
+    long longDelay = TimeUnit.SECONDS.toNanos(10);
+    long shortDelay = TimeUnit.SECONDS.toNanos(2);
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    BlockingQueue<TableControlEnvelope> invoked = new LinkedBlockingQueue<>();
+    TableControlEnvelope original = table(1);
+    TableControlEnvelope displaced = table(1);
+    TableControlEnvelope latest = table(1);
+    try (SingleFlightMailBoxScheduler scheduler =
+        new SingleFlightMailBoxScheduler(
+            1,
+            current -> {
+              invoked.add(current);
+              if (current == original) {
+                started.countDown();
+                await(release);
+              }
+              return IDLE;
+            },
+            now::get,
+            new long[] {longDelay})) {
+      assertTrue(scheduler.registerAndWake(original));
+      await(started);
+      assertSame(original, takeEnvelope(invoked));
+
+      assertTrue(scheduler.detach(1));
+      assertTrue(scheduler.registerAndWake(displaced, longDelay));
+      assertFalse(displaced.isDetached());
+
+      assertTrue(scheduler.registerAndWake(latest, longDelay));
+      assertTrue(displaced.isDetached());
+      assertFalse(latest.isDetached());
+      // Re-registering the same latest envelope updates its deadline without detaching it.
+      assertTrue(scheduler.registerAndWake(latest, shortDelay));
+      assertFalse(latest.isDetached());
+
+      release.countDown();
+      TableControlEnvelope marker = table(2);
+      assertTrue(scheduler.registerAndWake(marker));
+      assertSame(marker, takeEnvelope(invoked));
+      assertTrue(invoked.isEmpty());
+      assertEquals(now.get() + shortDelay, latest.getNextDesiredNanos());
+
+      now.addAndGet(shortDelay);
+      scheduler.signalTimeAdvanced();
+      assertSame(latest, takeEnvelope(invoked));
+      assertTrue(invoked.isEmpty());
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test
+  void delayedReplacementTracksElapsedTimeWhileDetachedRunnerIsActive() {
+    AtomicLong now = new AtomicLong(TimeUnit.SECONDS.toNanos(10));
+    long delay = TimeUnit.SECONDS.toNanos(5);
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    BlockingQueue<TableControlEnvelope> invoked = new LinkedBlockingQueue<>();
+    TableControlEnvelope original = table(1);
+    TableControlEnvelope replacement = table(1);
+    try (SingleFlightMailBoxScheduler scheduler =
+        new SingleFlightMailBoxScheduler(
+            1,
+            current -> {
+              invoked.add(current);
+              if (current == original) {
+                started.countDown();
+                await(release);
+              }
+              return IDLE;
+            },
+            now::get,
+            new long[] {delay})) {
+      assertTrue(scheduler.registerAndWake(original));
+      await(started);
+      assertSame(original, takeEnvelope(invoked));
+
+      assertTrue(scheduler.detach(1));
+      assertTrue(scheduler.registerAndWake(replacement, delay));
+      // Advance 3s while original is still running -> 2s remaining once installed.
+      now.addAndGet(TimeUnit.SECONDS.toNanos(3));
+      release.countDown();
+
+      TableControlEnvelope marker1 = table(2);
+      assertTrue(scheduler.registerAndWake(marker1));
+      assertSame(marker1, takeEnvelope(invoked));
+      assertTrue(invoked.isEmpty());
+
+      now.addAndGet(TimeUnit.MILLISECONDS.toNanos(1_900));
+      scheduler.signalTimeAdvanced();
+      TableControlEnvelope marker2 = table(3);
+      assertTrue(scheduler.registerAndWake(marker2));
+      assertSame(marker2, takeEnvelope(invoked));
+      assertTrue(invoked.isEmpty());
+      assertEquals(1, scheduler.queuedCount());
+
+      now.addAndGet(TimeUnit.MILLISECONDS.toNanos(100));
+      scheduler.signalTimeAdvanced();
+      assertSame(replacement, takeEnvelope(invoked));
+      assertEquals(0, scheduler.queuedCount());
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test
+  void delayedReplacementFiresImmediatelyIfDelayElapsesWhileDetachedRunnerIsActive() {
+    AtomicLong now = new AtomicLong(TimeUnit.SECONDS.toNanos(10));
+    long delay = TimeUnit.SECONDS.toNanos(5);
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    BlockingQueue<TableControlEnvelope> invoked = new LinkedBlockingQueue<>();
+    TableControlEnvelope original = table(1);
+    TableControlEnvelope replacement = table(1);
+    try (SingleFlightMailBoxScheduler scheduler =
+        new SingleFlightMailBoxScheduler(
+            1,
+            current -> {
+              invoked.add(current);
+              if (current == original) {
+                started.countDown();
+                await(release);
+              }
+              return IDLE;
+            },
+            now::get,
+            new long[] {delay})) {
+      assertTrue(scheduler.registerAndWake(original));
+      await(started);
+      assertSame(original, takeEnvelope(invoked));
+
+      assertTrue(scheduler.detach(1));
+      assertTrue(scheduler.registerAndWake(replacement, delay));
+      // Advance 6s (> 5s delay) before releasing original -> fires immediately upon release.
+      now.addAndGet(TimeUnit.SECONDS.toNanos(6));
+      release.countDown();
+
+      assertSame(replacement, takeEnvelope(invoked));
+      assertEquals(0, scheduler.queuedCount());
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test
+  void reRegisteringDisplacedDetachedEnvelopeIsRejectedWithoutLeakingRegistry() {
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    BlockingQueue<TableControlEnvelope> invoked = new LinkedBlockingQueue<>();
+    TableControlEnvelope original = table(1);
+    TableControlEnvelope displaced = table(1);
+    TableControlEnvelope latest = table(1);
+    TableControlEnvelope fresh = table(1);
+    try (SingleFlightMailBoxScheduler scheduler =
+        new SingleFlightMailBoxScheduler(
+            1,
+            current -> {
+              invoked.add(current);
+              if (current == original) {
+                started.countDown();
+                await(release);
+              }
+              return IDLE;
+            })) {
+      assertTrue(scheduler.registerAndWake(original));
+      await(started);
+      assertSame(original, takeEnvelope(invoked));
+
+      assertTrue(scheduler.detach(1));
+      assertTrue(scheduler.registerAndWake(displaced, 0));
+      assertTrue(scheduler.registerAndWake(latest, 0));
+      assertTrue(displaced.isDetached());
+
+      release.countDown();
+      assertSame(latest, takeEnvelope(invoked));
+      assertTrue(scheduler.detach(1));
+      assertEquals(0, scheduler.envelopeCount());
+
+      assertFalse(scheduler.register(displaced));
+      assertFalse(scheduler.registerAndWake(displaced, 0));
+      assertEquals(0, scheduler.envelopeCount());
+
+      assertTrue(scheduler.registerAndWake(fresh));
+      assertSame(fresh, takeEnvelope(invoked));
+      assertEquals(1, scheduler.envelopeCount());
+    } finally {
+      release.countDown();
+    }
+  }
+
+  @Test
+  void foreignSchedulerEnvelopeRejectedInReplacementPathAndWakeUpExpeditesPendingOnly() {
+    AtomicLong now = new AtomicLong(TimeUnit.SECONDS.toNanos(10));
+    long delay = TimeUnit.SECONDS.toNanos(10);
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    BlockingQueue<TableControlEnvelope> s1Invoked = new LinkedBlockingQueue<>();
+    BlockingQueue<TableControlEnvelope> s2Invoked = new LinkedBlockingQueue<>();
+    TableControlEnvelope original = table(1);
+    TableControlEnvelope pending = table(1);
+    TableControlEnvelope foreign = table(1);
+    try (SingleFlightMailBoxScheduler s1 =
+            new SingleFlightMailBoxScheduler(
+                1,
+                current -> {
+                  s1Invoked.add(current);
+                  if (current == original) {
+                    started.countDown();
+                    await(release);
+                  }
+                  return IDLE;
+                },
+                now::get,
+                new long[] {delay});
+        SingleFlightMailBoxScheduler s2 =
+            new SingleFlightMailBoxScheduler(
+                1,
+                current -> {
+                  s2Invoked.add(current);
+                  return IDLE;
+                },
+                now::get,
+                new long[] {delay})) {
+      assertTrue(s2.register(foreign));
+      assertTrue(s1.registerAndWake(original));
+      await(started);
+      assertSame(original, takeEnvelope(s1Invoked));
+
+      assertTrue(s1.detach(1));
+      assertTrue(s1.registerAndWake(pending, delay));
+      // Foreign envelope already owned by s2 must be rejected and left intact.
+      assertFalse(s1.registerAndWake(foreign, 0));
+      assertFalse(foreign.isDetached());
+      assertTrue(s2.wakeUp(foreign, 0));
+      assertSame(foreign, takeEnvelope(s2Invoked));
+
+      // WakeUp on a pending replacement expedites its deadline without bypassing the running
+      // detached envelope.
+      assertTrue(s1.wakeUp(pending, 0));
+      assertEquals(0, s1.queuedCount());
+      assertTrue(s1Invoked.isEmpty());
+
+      release.countDown();
+      assertSame(pending, takeEnvelope(s1Invoked));
+    } finally {
+      release.countDown();
+    }
+  }
+
   private static TableControlEnvelope table(long id) {
     return new TableControlEnvelope(id, (byte) 1);
   }
@@ -884,6 +1195,17 @@ class TestSingleFlightMailBoxScheduler {
       Long id = queue.poll(10, TimeUnit.SECONDS);
       assertTrue(id != null, "Timed out waiting for reconcile");
       return id;
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError(e);
+    }
+  }
+
+  private static TableControlEnvelope takeEnvelope(BlockingQueue<TableControlEnvelope> queue) {
+    try {
+      TableControlEnvelope envelope = queue.poll(10, TimeUnit.SECONDS);
+      assertTrue(envelope != null, "Timed out waiting for reconcile");
+      return envelope;
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new AssertionError(e);

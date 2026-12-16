@@ -24,6 +24,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import org.apache.amoro.AmoroTable;
@@ -36,14 +38,18 @@ import org.apache.amoro.controlplane.spi.CommitReceipt;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.VersionPin;
 import org.apache.amoro.exception.OptimizingCommitException;
+import org.apache.amoro.exception.OptimizingCommitSkippedException;
 import org.apache.amoro.exception.RuntimeStateConflictException;
 import org.apache.amoro.formats.iceberg.controlplane.MixedCommitPublicationProbe;
 import org.apache.amoro.formats.iceberg.optimizing.UnKeyedTableCommit;
 import org.apache.amoro.optimizing.RewriteFilesOutput;
 import org.apache.amoro.optimizing.RewriteStageTask;
+import org.apache.amoro.optimizing.TableOptimizingCommitter;
+import org.apache.amoro.optimizing.TableOptimizingCommitter.CommitMode;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.server.controlplane.ControlPlaneDerbyFixture;
 import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator.CommitOutcome;
+import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator.RecoveryCommitter;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneEntry;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
 import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
@@ -58,6 +64,8 @@ import org.apache.iceberg.DataFile;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -73,6 +81,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 class TestFencedCommitCoordinator {
   private static final long EPOCH = 7;
@@ -130,18 +140,7 @@ class TestFencedCommitCoordinator {
 
   @Test
   void activeOptimizeLeaseSealsBeforeAnyNativeCall() {
-    long now = System.currentTimeMillis();
-    derby.write(
-        TableBlockerMapper.class,
-        mapper ->
-            mapper.insert(
-                TableBlocker.buildTableBlocker(
-                    identifier.getIdentifier().buildTableIdentifier(),
-                    Collections.singletonList(BlockableOperation.OPTIMIZE),
-                    Collections.emptyMap(),
-                    now,
-                    TimeUnit.MINUTES.toMillis(5),
-                    -1)));
+    blockOptimize(System.currentTimeMillis(), TimeUnit.MINUTES.toMillis(5));
     assertEquals(
         CommitOutcome.SEALED_ABORTED,
         coordinator.commit(
@@ -158,8 +157,33 @@ class TestFencedCommitCoordinator {
     assertEquals(CommitReceipt.State.SEALED, receipts.loadOrGetReceipt(id()).getState());
   }
 
-  @Test
-  void definitiveIcebergValidationFailureSettlesWithoutProbing() {
+  @ParameterizedTest
+  @CsvSource({"CANCELING, false", "CANCELING, true", "CANCELED, false", "CANCELED, true"})
+  void cancellationDuringNativeCommitStillWritesTheTerminalStatus(
+      ProcessStatus cancellation, boolean staleFull) {
+    assertEquals(
+        staleFull ? CommitOutcome.STALE_FULL_SKIPPED : CommitOutcome.COMMITTED,
+        coordinator.commit(
+            id(),
+            processId,
+            EPOCH,
+            token(),
+            table,
+            () -> false,
+            () -> {
+              cancelProcess(cancellation);
+              if (staleFull) {
+                throw new OptimizingCommitSkippedException(
+                    OptimizingCommitSkippedException.Reason.STALE_FULL, "stale full");
+              }
+            },
+            CommitPublicationProbe.unsupported()));
+    assertFinalized(staleFull ? ProcessStatus.CLOSED : ProcessStatus.SUCCESS, EPOCH);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void definitiveIcebergValidationFailureSettlesWithoutProbing(boolean canceling) {
     org.apache.amoro.formats.iceberg.controlplane.IcebergCommitPublicationProbe classifier =
         new org.apache.amoro.formats.iceberg.controlplane.IcebergCommitPublicationProbe();
     CommitPublicationProbe probe =
@@ -184,10 +208,13 @@ class TestFencedCommitCoordinator {
             table,
             () -> false,
             () -> {
+              if (canceling) {
+                cancelProcess(ProcessStatus.CANCELING);
+              }
               throw new org.apache.iceberg.exceptions.ValidationException("Rejected");
             },
             probe));
-    assertFinalized(ProcessStatus.FAILED, EPOCH);
+    assertFinalized(canceling ? ProcessStatus.CLOSED : ProcessStatus.FAILED, EPOCH);
     assertFalse(
         classifier.isDefinitelyNotPublished(
             new org.apache.iceberg.exceptions.CommitStateUnknownException(
@@ -285,7 +312,7 @@ class TestFencedCommitCoordinator {
   @ValueSource(booleans = {false, true})
   void deterministicFailurePersistsOriginalStackTraceAfterOptionalRollback(boolean rollback) {
     IllegalStateException conflict = new IllegalStateException("Paimon native file conflict");
-    java.util.function.Supplier<CommitOutcome> commit =
+    Supplier<CommitOutcome> commit =
         () ->
             coordinator.commit(
                 id(),
@@ -330,7 +357,7 @@ class TestFencedCommitCoordinator {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  void probesBeforeApplyingTheExactInFlightDeadline(boolean published) {
+  void onlyDefinitiveProbesResolveAtOrAfterTheDeadline(boolean published) {
     long startedAt = 1_000L;
     long timeout = 50L;
     long deadline = startedAt + timeout;
@@ -338,7 +365,7 @@ class TestFencedCommitCoordinator {
     AtomicInteger probes = new AtomicInteger();
     FencedCommitCoordinator bounded =
         new FencedCommitCoordinator(receipts, pins, lanes, now::get, timeout);
-    receipts.markInFlight(id(), processId, EPOCH, token(), startedAt, EPOCH);
+    CommitReceipt intent = markInFlight(startedAt);
     CommitPublicationProbe probe =
         (target, receipt) -> {
           assertEquals(startedAt, receipt.getUpdatedAt());
@@ -356,21 +383,38 @@ class TestFencedCommitCoordinator {
         CommitOutcome.INDETERMINATE_RETRY,
         bounded.reconcileInFlightCommit(id(), processId, EPOCH, table, probe));
     assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
-    assertEquals(CommitReceipt.State.IN_FLIGHT, receipts.loadOrGetReceipt(id()).getState());
-    assertEquals(1, pins.loadOrGetActivePins(id()).size());
-    assertEquals(1, lanes.loadOrGetActiveLanes(id()).size());
+    assertInFlight(intent);
 
     now.set(deadline);
     assertEquals(
-        published ? CommitOutcome.RECONCILED_PUBLISHED : CommitOutcome.RECONCILED_NOT_PUBLISHED,
+        published ? CommitOutcome.RECONCILED_PUBLISHED : CommitOutcome.INDETERMINATE_RETRY,
         bounded.reconcileInFlightCommit(id(), processId, EPOCH, table, probe));
     assertEquals(2, probes.get());
-    assertFinalized(published ? ProcessStatus.SUCCESS : ProcessStatus.FAILED, EPOCH);
     if (!published) {
+      assertInFlight(intent);
+      now.incrementAndGet();
+      AtomicInteger attempts = new AtomicInteger();
       assertEquals(
-          "In-flight commit reconciliation timed out after 50 ms without observed publication",
-          derby.process(processId).getFailMessage());
+          CommitOutcome.INDETERMINATE_RETRY,
+          bounded.reconcileInFlightCommit(
+              id(),
+              processId,
+              EPOCH,
+              receipt -> table,
+              probe,
+              () -> false,
+              (target, receipt) -> Optional.of(attempts::incrementAndGet),
+              null));
+      assertEquals(3, probes.get());
+      assertEquals(0, attempts.get());
+      assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
+      assertInFlight(intent);
+      assertEquals(
+          CommitOutcome.RECONCILED_PUBLISHED,
+          bounded.reconcileInFlightCommit(
+              id(), processId, EPOCH, table, (target, receipt) -> ProbeOutcome.PUBLISHED));
     }
+    assertFinalized(ProcessStatus.SUCCESS, EPOCH);
   }
 
   @Test
@@ -455,27 +499,29 @@ class TestFencedCommitCoordinator {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void durableCancellationResolvesOnlyAfterCheckingPublication(boolean published) {
-    receipts.markInFlight(id(), processId, EPOCH, token(), System.currentTimeMillis(), EPOCH);
-    long version = derby.process(processId).getStateVersion();
-    derby.write(
-        TableProcessMapper.class,
-        mapper ->
-            assertEquals(
-                1,
-                mapper.updateProcessIfVersion(
-                    id(),
-                    processId,
-                    "",
-                    ProcessStatus.CANCELED,
-                    "committing",
-                    0,
-                    System.currentTimeMillis(),
-                    "User canceled",
-                    Collections.emptyMap(),
-                    Collections.emptyMap(),
-                    version)));
+  @CsvSource({"CANCELING, false", "CANCELING, true", "CANCELED, false", "CANCELED, true"})
+  void durableCancellationResolvesOnlyAfterCheckingPublication(
+      ProcessStatus cancellation, boolean published) {
+    CommitReceipt intent = markInFlight(System.currentTimeMillis());
+    cancelProcess(cancellation);
+    AtomicInteger probes = new AtomicInteger();
+    AtomicInteger preparations = new AtomicInteger();
+    assertEquals(
+        CommitOutcome.INDETERMINATE_RETRY,
+        reconcile(
+            (target, receipt) -> {
+              probes.incrementAndGet();
+              return ProbeOutcome.INDETERMINATE;
+            },
+            () -> false,
+            (target, receipt) -> {
+              preparations.incrementAndGet();
+              return Optional.empty();
+            }));
+    assertEquals(1, probes.get());
+    assertEquals(0, preparations.get());
+    assertEquals(cancellation, derby.process(processId).getStatus());
+    assertInFlight(intent);
     assertEquals(
         published ? CommitOutcome.RECONCILED_PUBLISHED : CommitOutcome.RECONCILED_NOT_PUBLISHED,
         coordinator.reconcileInFlightCommit(
@@ -483,8 +529,259 @@ class TestFencedCommitCoordinator {
             processId,
             EPOCH,
             table,
-            (target, receipt) -> published ? ProbeOutcome.PUBLISHED : ProbeOutcome.INDETERMINATE));
+            (target, receipt) -> published ? ProbeOutcome.PUBLISHED : ProbeOutcome.NOT_PUBLISHED));
     assertFinalized(published ? ProcessStatus.SUCCESS : ProcessStatus.CLOSED, EPOCH);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void cancellationBeforeOrDuringReplayPreparationPreventsPublication(boolean before) {
+    CommitReceipt intent = markInFlight(System.currentTimeMillis());
+    AtomicBoolean canceled = new AtomicBoolean(before);
+    AtomicInteger attempts = new AtomicInteger();
+    assertEquals(
+        CommitOutcome.INDETERMINATE_RETRY,
+        reconcile(
+            CommitPublicationProbe.unsupported(),
+            canceled::get,
+            (target, receipt) -> {
+              canceled.set(true);
+              return Optional.of(attempts::incrementAndGet);
+            }));
+    assertEquals(0, attempts.get());
+    assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
+    assertInFlight(intent);
+    assertEquals(
+        CommitOutcome.RECONCILED_NOT_PUBLISHED,
+        reconcile((target, receipt) -> ProbeOutcome.NOT_PUBLISHED, canceled::get, null));
+    assertFinalized(ProcessStatus.CLOSED, EPOCH);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void optimizeBlockerAllowsProbesAndDefersOnlyReplayUntilExpiry(boolean published)
+      throws Exception {
+    AtomicLong now = new AtomicLong(1_000L);
+    FencedCommitCoordinator bounded = new FencedCommitCoordinator(receipts, pins, lanes, now::get);
+    CommitReceipt intent = markInFlight(now.get());
+    blockOptimize(now.get(), 50L);
+    AtomicInteger probes = new AtomicInteger();
+    TableOptimizingCommitter committer = mock(TableOptimizingCommitter.class);
+    Supplier<CommitOutcome> reconcile =
+        () ->
+            bounded.reconcileInFlightCommit(
+                id(),
+                processId,
+                EPOCH,
+                receipt -> table,
+                (target, receipt) -> {
+                  probes.incrementAndGet();
+                  return published ? ProbeOutcome.PUBLISHED : ProbeOutcome.INDETERMINATE;
+                },
+                () -> false,
+                (target, receipt) -> Optional.of(committer),
+                null);
+    assertEquals(
+        published ? CommitOutcome.RECONCILED_PUBLISHED : CommitOutcome.BLOCKED_RETRY,
+        reconcile.get());
+    assertEquals(1, probes.get());
+    verifyNoInteractions(committer);
+    if (!published) {
+      assertInFlight(intent);
+      assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
+      now.addAndGet(50L);
+      assertEquals(CommitOutcome.RECONCILED_PUBLISHED, reconcile.get());
+      assertEquals(2, probes.get());
+      verify(committer).commit(CommitMode.RECOVERY_REPLAY);
+    }
+    assertFinalized(ProcessStatus.SUCCESS, EPOCH);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void rejectedReplayDoesNotDisproveAnEarlierPublication(boolean staleFull) {
+    CommitReceipt intent = markInFlight(System.currentTimeMillis());
+    OptimizingCommitException rejection =
+        staleFull
+            ? new OptimizingCommitSkippedException(
+                OptimizingCommitSkippedException.Reason.STALE_FULL, "stale replay")
+            : OptimizingCommitException.beforePublication("replay rejected", null);
+    AtomicInteger attempts = new AtomicInteger();
+    assertEquals(
+        CommitOutcome.INDETERMINATE_RETRY,
+        reconcile(
+            CommitPublicationProbe.unsupported(),
+            () -> false,
+            (target, receipt) ->
+                Optional.of(
+                    () -> {
+                      attempts.incrementAndGet();
+                      throw rejection;
+                    })));
+    assertEquals(1, attempts.get());
+    assertInFlight(intent);
+    assertEquals(
+        CommitOutcome.RECONCILED_PUBLISHED,
+        coordinator.reconcileInFlightCommit(
+            id(), processId, EPOCH, table, (target, receipt) -> ProbeOutcome.PUBLISHED));
+    assertFinalized(ProcessStatus.SUCCESS, EPOCH);
+  }
+
+  @Test
+  void cancellationDuringReplayPreparationIsRecheckedInTheAdmissionTransaction() {
+    CommitReceipt intent = markInFlight(System.currentTimeMillis());
+    AtomicInteger attempts = new AtomicInteger();
+    assertEquals(
+        CommitOutcome.INDETERMINATE_RETRY,
+        reconcile(
+            CommitPublicationProbe.unsupported(),
+            () -> false,
+            (target, receipt) -> {
+              cancelProcess(ProcessStatus.CANCELING);
+              return Optional.of(attempts::incrementAndGet);
+            }));
+    assertEquals(0, attempts.get());
+    assertEquals(ProcessStatus.CANCELING, derby.process(processId).getStatus());
+    assertInFlight(intent);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void operatorResolutionRecordsEvidenceAndIsIdempotentAfterHandoff(boolean published) {
+    CommitReceipt intent = markInFlight(System.currentTimeMillis());
+    cancelProcess(ProcessStatus.CANCELING);
+    derby.write(
+        TableRuntimeMapper.class, mapper -> mapper.updateShardEpochIfMatch(id(), EPOCH, EPOCH + 1));
+    String reason = "verified in HMS";
+    assertThrows(
+        RuntimeStateConflictException.class,
+        () ->
+            coordinator.forceResolveInFlightCommit(
+                id(), processId, EPOCH, published, reason, null));
+    assertInFlight(intent);
+    assertEquals(
+        published ? CommitOutcome.RECONCILED_PUBLISHED : CommitOutcome.RECONCILED_NOT_PUBLISHED,
+        coordinator.forceResolveInFlightCommit(
+            id(), processId, EPOCH + 1, published, reason, null));
+    assertFinalized(published ? ProcessStatus.SUCCESS : ProcessStatus.CLOSED, EPOCH + 1);
+    assertEquals(reason, derby.process(processId).getFailMessage());
+    long version = derby.process(processId).getStateVersion();
+    assertEquals(
+        published ? CommitOutcome.COMMITTED : CommitOutcome.SEALED_ABORTED,
+        coordinator.forceResolveInFlightCommit(
+            id(), processId, EPOCH + 1, !published, "late request", null));
+    assertEquals(version, derby.process(processId).getStateVersion());
+    assertEquals(reason, derby.process(processId).getFailMessage());
+  }
+
+  @ParameterizedTest
+  @NullAndEmptySource
+  @ValueSource(strings = {" \t", "\u2003"})
+  void operatorResolutionRequiresANonBlankReason(String reason) {
+    CommitReceipt intent = markInFlight(System.currentTimeMillis());
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> coordinator.forceResolveInFlightCommit(id(), processId, EPOCH, false, reason, null));
+    assertInFlight(intent);
+  }
+
+  @Test
+  void operatorResolutionRequiresAnIndependentTransactionAndMatchingInFlightIntent() {
+    String reason = "verified in HMS";
+    assertEquals(
+        CommitOutcome.RETRY_NORMAL_COMMIT,
+        coordinator.forceResolveInFlightCommit(id(), processId, EPOCH, true, reason, null));
+    CommitReceipt intent = markInFlight(System.currentTimeMillis());
+    derby.transaction(
+        () ->
+            assertThrows(
+                IllegalStateException.class,
+                () ->
+                    coordinator.forceResolveInFlightCommit(
+                        id(), processId, EPOCH, true, reason, null)));
+    assertEquals(
+        CommitOutcome.INDETERMINATE_RETRY,
+        coordinator.forceResolveInFlightCommit(id(), Long.MAX_VALUE, EPOCH, false, reason, null));
+    assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
+    assertInFlight(intent);
+  }
+
+  @Test
+  void resolutionRejectsAProcessFromAnotherTable() {
+    CommitReceipt intent = markInFlight(System.currentTimeMillis());
+    long otherPid = IDS.incrementAndGet();
+    ServerTableIdentifier other = derby.createTable("commit-" + otherPid, EPOCH);
+    derby.createRunningProcess(other.getId(), otherPid);
+
+    assertThrows(
+        RuntimeStateConflictException.class,
+        () ->
+            coordinator.forceResolveInFlightCommit(
+                id(), otherPid, EPOCH, true, "verified in HMS", null));
+    assertThrows(
+        RuntimeStateConflictException.class,
+        () ->
+            coordinator.reconcileInFlightCommit(
+                id(), otherPid, EPOCH, table, CommitPublicationProbe.unsupported()));
+    assertEquals(ProcessStatus.RUNNING, derby.process(otherPid).getStatus());
+    assertInFlight(intent);
+  }
+
+  @Test
+  void rolledBackOperatorResolutionDoesNotSuppressTheNextProbe() {
+    rollBackOperatorResolution();
+    AtomicInteger probes = new AtomicInteger();
+    assertEquals(
+        CommitOutcome.RECONCILED_PUBLISHED,
+        coordinator.reconcileInFlightCommit(
+            id(),
+            processId,
+            EPOCH,
+            table,
+            (target, receipt) -> {
+              probes.incrementAndGet();
+              return ProbeOutcome.PUBLISHED;
+            }));
+    assertEquals(1, probes.get());
+    assertFinalized(ProcessStatus.SUCCESS, EPOCH);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false, verified in HMS", "true, corrected"})
+  void rolledBackOperatorResolutionAcceptsRetriedOrCorrectedInput(
+      boolean published, String reason) {
+    rollBackOperatorResolution();
+    assertEquals(
+        published ? CommitOutcome.RECONCILED_PUBLISHED : CommitOutcome.RECONCILED_NOT_PUBLISHED,
+        coordinator.forceResolveInFlightCommit(id(), processId, EPOCH, published, reason, null));
+    assertFinalized(published ? ProcessStatus.SUCCESS : ProcessStatus.CLOSED, EPOCH);
+    assertEquals(reason, derby.process(processId).getFailMessage());
+  }
+
+  @Test
+  void observedPublicationSurvivesRollbackAndTakesPrecedenceOverOperatorInput() {
+    CommitReceipt intent = markInFlight(System.currentTimeMillis());
+    IllegalStateException failure = new IllegalStateException("terminal write interrupted");
+    assertSame(
+        failure,
+        assertThrows(
+            IllegalStateException.class,
+            () ->
+                coordinator.reconcileInFlightCommit(
+                    id(),
+                    processId,
+                    EPOCH,
+                    table,
+                    (target, receipt) -> ProbeOutcome.PUBLISHED,
+                    (session, status, reason) -> {
+                      throw failure;
+                    })));
+    assertInFlight(intent);
+    assertEquals(
+        CommitOutcome.RECONCILED_PUBLISHED,
+        coordinator.forceResolveInFlightCommit(
+            id(), processId, EPOCH, false, "late request", null));
+    assertFinalized(ProcessStatus.SUCCESS, EPOCH);
   }
 
   @Test
@@ -575,6 +872,10 @@ class TestFencedCommitCoordinator {
                       },
                       CommitPublicationProbe.unsupported()));
       assertTrue(entered.await(10, TimeUnit.SECONDS));
+      assertEquals(
+          CommitOutcome.CONCURRENT_PUBLISH_RETRY,
+          coordinator.forceResolveInFlightCommit(
+              id(), processId, EPOCH, false, "verified in HMS", null));
       assertEquals(
           CommitOutcome.RECONCILE_REQUIRED,
           coordinator.sealOnDrain(id(), processId, EPOCH, token()));
@@ -681,6 +982,88 @@ class TestFencedCommitCoordinator {
         coordinator.reconcileInFlightCommit(
             id(), processId, EPOCH, table, (target, receipt) -> ProbeOutcome.PUBLISHED));
     assertFinalized(ProcessStatus.SUCCESS, EPOCH);
+  }
+
+  private CommitOutcome reconcile(
+      CommitPublicationProbe probe, BooleanSupplier canceled, RecoveryCommitter replay) {
+    return coordinator.reconcileInFlightCommit(
+        id(), processId, EPOCH, receipt -> table, probe, canceled, replay, null);
+  }
+
+  private void rollBackOperatorResolution() {
+    CommitReceipt intent = markInFlight(System.currentTimeMillis());
+    String reason = "verified in HMS";
+    IllegalStateException failure = new IllegalStateException("terminal write interrupted");
+    assertSame(
+        failure,
+        assertThrows(
+            IllegalStateException.class,
+            () ->
+                coordinator.forceResolveInFlightCommit(
+                    id(),
+                    processId,
+                    EPOCH,
+                    false,
+                    reason,
+                    (session, status, message) -> {
+                      FencedTableTransaction.requireFence(session, id(), EPOCH);
+                      assertEquals(ProcessStatus.CLOSED, status);
+                      assertEquals(reason, message);
+                      throw failure;
+                    })));
+    assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
+    assertInFlight(intent);
+  }
+
+  private void cancelProcess(ProcessStatus cancellation) {
+    long version = derby.process(processId).getStateVersion();
+    derby.write(
+        TableProcessMapper.class,
+        mapper ->
+            assertEquals(
+                1,
+                mapper.updateProcessIfVersion(
+                    id(),
+                    processId,
+                    "",
+                    cancellation,
+                    "committing",
+                    0,
+                    cancellation == ProcessStatus.CANCELING ? 0L : System.currentTimeMillis(),
+                    "User canceled",
+                    Collections.emptyMap(),
+                    Collections.emptyMap(),
+                    version)));
+  }
+
+  private void blockOptimize(long now, long duration) {
+    derby.write(
+        TableBlockerMapper.class,
+        mapper ->
+            mapper.insert(
+                TableBlocker.buildTableBlocker(
+                    identifier.getIdentifier().buildTableIdentifier(),
+                    Collections.singletonList(BlockableOperation.OPTIMIZE),
+                    Collections.emptyMap(),
+                    now,
+                    duration,
+                    -1)));
+  }
+
+  private CommitReceipt markInFlight(long now) {
+    receipts.markInFlight(id(), processId, EPOCH, token(), now, EPOCH);
+    return receipts.loadOrGetReceipt(id());
+  }
+
+  private void assertInFlight(CommitReceipt intent) {
+    assertTrue(intent.isInFlight());
+    assertEquals(intent, new CommitReceiptStore().loadOrGetReceipt(id()));
+    List<VersionPin> activePins = new VersionPinStore().loadOrGetActivePins(id());
+    assertEquals(1, activePins.size());
+    assertEquals(processId, activePins.get(0).getProcessId());
+    List<ActionLaneEntry> activeLanes = new ActionLaneStore().loadOrGetActiveLanes(id());
+    assertEquals(1, activeLanes.size());
+    assertEquals(processId, activeLanes.get(0).getProcessId());
   }
 
   private void assertFinalized(ProcessStatus status, long epoch) {

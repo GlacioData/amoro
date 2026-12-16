@@ -53,6 +53,20 @@ public final class ManagedReadyProcessRing {
 
   public void configure(
       String groupName, int quotaLimit, SorterFactory sorter, LongSupplier availableCores) {
+    configure(
+        groupName,
+        quotaLimit,
+        sorter,
+        availableCores,
+        ManagedOptimizingProcess.DEFAULT_MAX_TIMEOUT_RETRIES);
+  }
+
+  void configure(
+      String groupName,
+      int quotaLimit,
+      SorterFactory sorter,
+      LongSupplier availableCores,
+      int maxTimeoutRetries) {
     if (quotaLimit <= 0) {
       throw new IllegalArgumentException("Task quota must be positive");
     }
@@ -68,6 +82,7 @@ public final class ManagedReadyProcessRing {
       }
       group.registrations.forEach(ManagedReadyProcessRing::dequeue);
       group.quotaLimit = quotaLimit;
+      group.maxTimeoutRetries = maxTimeoutRetries;
       group.availableCores = availableCores;
       group.cores = Math.max(1, availableCores.getAsLong());
       group.sorter = sorter;
@@ -165,7 +180,8 @@ public final class ManagedReadyProcessRing {
                       refresh(entry);
                       wakeup.run();
                     },
-                    group.assignments);
+                    group.assignments,
+                    () -> group.maxTimeoutRetries);
               } catch (IllegalStateException staleActivation) {
                 return null;
               }
@@ -341,11 +357,18 @@ public final class ManagedReadyProcessRing {
   }
 
   public Runnable planningStarted(String groupName) {
+    return planningStarted(groupName, null);
+  }
+
+  public Runnable planningStarted(String groupName, CapabilityTag capability) {
     Group group = currentGroup(groupName);
     if (group == null) {
       return null;
     }
-    return planningStarted(group, Collections.emptySet(), Collections.emptyMap());
+    return planningStarted(
+        group,
+        capability == null ? Collections.emptySet() : Collections.singleton(capability),
+        Collections.emptyMap());
   }
 
   private Runnable planningStarted(
@@ -355,19 +378,25 @@ public final class ManagedReadyProcessRing {
       if (group.closed || group.hasEligible(supported, skippedVersions)) {
         return null;
       }
-      group.activePlans++;
-      group.changed();
-      return () -> changePlanning(group, -1);
-    } finally {
-      group.waitLock.unlock();
-    }
-  }
+      // A grant may outlive the poll and its caller-owned capability set.
+      CapabilityTag[] scope = supported.toArray(new CapabilityTag[0]);
+      group.changePlanning(scope, 1);
+      return new Runnable() {
+        private boolean finished;
 
-  private static void changePlanning(Group group, int delta) {
-    group.waitLock.lock();
-    try {
-      group.activePlans += delta;
-      group.changed();
+        @Override
+        public void run() {
+          group.waitLock.lock();
+          try {
+            if (!finished) {
+              finished = true;
+              group.changePlanning(scope, -1);
+            }
+          } finally {
+            group.waitLock.unlock();
+          }
+        }
+      };
     } finally {
       group.waitLock.unlock();
     }
@@ -449,7 +478,7 @@ public final class ManagedReadyProcessRing {
                     && (generation != requestedGeneration || intervalRemaining <= 0)))) {
           requestGeneration = generation;
         } else {
-          if (candidate == null && breakQuotaLimit && group.activePlans == 0) {
+          if (candidate == null && breakQuotaLimit && !group.hasActivePlanning(supported)) {
             candidate = group.best(supported, true, skippedVersions);
             quotaLimit = Integer.MAX_VALUE;
           }
@@ -526,7 +555,9 @@ public final class ManagedReadyProcessRing {
     private final LongAdder pendingTasks = new LongAdder();
     private final LongAdder ackedTasks = new LongAdder();
     private final Map<CapabilityTag, Tiers> partitions = new HashMap<>();
-    private int activePlans;
+    private final Map<CapabilityTag, Integer> activePlansByCapability = new HashMap<>();
+    private int unscopedActivePlans;
+    private volatile int maxTimeoutRetries;
     private int waiters;
     private final Set<Entry> registrations = new HashSet<>();
     private boolean closed;
@@ -534,6 +565,28 @@ public final class ManagedReadyProcessRing {
     private LongSupplier availableCores = () -> 1L;
     private long cores = 1;
     private final TaskAssignments assignments = new TaskAssignments();
+
+    private void changePlanning(CapabilityTag[] scope, int delta) {
+      if (scope.length == 0) {
+        unscopedActivePlans += delta;
+      } else {
+        for (CapabilityTag capability : scope) {
+          int count = activePlansByCapability.getOrDefault(capability, 0) + delta;
+          if (count == 0) {
+            activePlansByCapability.remove(capability);
+          } else {
+            activePlansByCapability.put(capability, count);
+          }
+        }
+      }
+      changed();
+    }
+
+    private boolean hasActivePlanning(Set<CapabilityTag> supported) {
+      return unscopedActivePlans > 0
+          || (!activePlansByCapability.isEmpty()
+              && !Collections.disjoint(activePlansByCapability.keySet(), supported));
+    }
 
     private boolean refreshCoreCount() {
       long available = Math.max(1, availableCores.getAsLong());

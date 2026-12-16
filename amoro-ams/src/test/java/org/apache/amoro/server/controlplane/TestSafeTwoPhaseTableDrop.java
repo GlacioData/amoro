@@ -73,6 +73,7 @@ import org.apache.amoro.server.controlplane.reconcile.LifecycleCheckpoint;
 import org.apache.amoro.server.controlplane.reconcile.LifecycleMetrics;
 import org.apache.amoro.server.controlplane.reconcile.TableLifecycleController;
 import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
+import org.apache.amoro.server.controlplane.reconcile.UnifiedProcessCancelService;
 import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker;
 import org.apache.amoro.server.controlplane.scheduler.BoundedAsyncStagePools;
 import org.apache.amoro.server.controlplane.scheduler.LocalMaintenanceExecutor;
@@ -104,6 +105,7 @@ import java.sql.Statement;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -236,29 +238,7 @@ class TestSafeTwoPhaseTableDrop {
         AsyncExternalActionTracker tracker =
             new AsyncExternalActionTracker(pools, 15, 1000, System::nanoTime, new long[] {10, 20});
         LifecycleMetrics metrics = new LifecycleMetrics()) {
-      TableTransitions transitions =
-          new TableTransitions(
-                  new VersionPinStore(),
-                  new ActionLaneStore(),
-                  new CommitReceiptStore(),
-                  new ReadyProcessRing(),
-                  tracker,
-                  pools,
-                  key -> ENGINE.equals(key) ? engine : null,
-                  TimeUnit.SECONDS.toNanos(30))
-              .enableUnifiedMaintenance(null, metrics, config, tables::isTableDropping);
-      TableLifecycleController controller =
-          new TableLifecycleController(
-              envelope(),
-              runtime,
-              mock(FormatLifecyclePlugin.class),
-              () -> derby.table(id),
-              () -> EPOCH,
-              () -> true,
-              ignored -> {},
-              transitions);
-      assertEquals(0L, controller.recoverAtStartup());
-      assertTrue(tracker.isTracked(tableId, PID));
+      recoverRemote(runtime, engine, tracker, pools, metrics, mock(FormatLifecyclePlugin.class));
       tables.setDropCancelHook(
           (key, blocking) -> {
             assertFalse(NestedSqlSession.hasActiveSession());
@@ -400,6 +380,179 @@ class TestSafeTwoPhaseTableDrop {
                 return null;
               });
     }
+  }
+
+  private void recoverRemote(
+      DefaultTableRuntime runtime,
+      ExecuteEngine engine,
+      AsyncExternalActionTracker tracker,
+      BoundedAsyncStagePools pools,
+      LifecycleMetrics metrics,
+      FormatLifecyclePlugin plugin) {
+    TableTransitions transitions =
+        new TableTransitions(
+                new VersionPinStore(),
+                new ActionLaneStore(),
+                new CommitReceiptStore(),
+                new ReadyProcessRing(),
+                tracker,
+                pools,
+                key -> ENGINE.equals(key) ? engine : null,
+                TimeUnit.SECONDS.toNanos(30))
+            .enableUnifiedMaintenance(null, metrics, config, tables::isTableDropping);
+    TableLifecycleController controller =
+        new TableLifecycleController(
+            envelope(),
+            runtime,
+            plugin,
+            () -> derby.table(id),
+            () -> EPOCH,
+            () -> true,
+            ignored -> {},
+            transitions);
+    assertEquals(0L, controller.recoverAtStartup());
+    assertTrue(tracker.isTracked(tableId, PID));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void repeatedCancelRetainsLaneAndPinUntilSubmitReturns(boolean accepted) throws Exception {
+    startService(Duration.ZERO);
+    internalTable();
+    tables.initialize();
+    DefaultTableRuntime runtime = (DefaultTableRuntime) tables.getRuntime(tableId);
+    seedRemote(ProcessStatus.PENDING, ProcessRecoveryEvidence.PREPARED, null);
+    registerRemoteResources();
+    FormatLifecyclePlugin plugin = mock(FormatLifecyclePlugin.class);
+    when(plugin.supportedActionClasses(any())).thenReturn(Set.of(TableActionClass.RECLAIM_STORAGE));
+    when(plugin.isActionEnabled(any(), any())).thenReturn(true);
+    CountDownLatch submitting = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    ExecuteEngine engine = mock(ExecuteEngine.class);
+    when(engine.submitTableProcess(any(), eq(intent())))
+        .thenAnswer(
+            call -> {
+              submitting.countDown();
+              assertTrue(release.await(15, TimeUnit.SECONDS));
+              return accepted ? JOB : null;
+            });
+    when(engine.tryCancelTableProcess(any(), eq(JOB))).thenReturn(ProcessStatus.KILLED);
+    try (BoundedAsyncStagePools pools = new BoundedAsyncStagePools(1, 1, 1, 8, 1, 8);
+        AsyncExternalActionTracker tracker = new AsyncExternalActionTracker(pools);
+        LifecycleMetrics metrics = new LifecycleMetrics()) {
+      UnifiedProcessCancelService service =
+          UnifiedProcessCancelService.builder()
+              .remoteProcessCanceller(tracker::latchCancel)
+              .build();
+      try {
+        recoverRemote(runtime, engine, tracker, pools, metrics, plugin);
+        assertTrue(submitting.await(10, TimeUnit.SECONDS));
+        service.cancel(tableId, PID);
+        long version = state(TableTransitions.STATE_KEY).getStateVersion();
+        service.cancel(tableId, PID);
+        assertEquals(version, state(TableTransitions.STATE_KEY).getStateVersion());
+        assertEquals(ProcessRecoveryEvidence.DISPATCHING, checkpoint().getRemoteSubmitState());
+        assertTrue(checkpoint().isCancelRequested());
+        assertEquals(ProcessStatus.PENDING, derby.process(PID).getStatus());
+        assertEquals(1, new ActionLaneStore().loadOrGetActiveLanes(tableId).size());
+        assertEquals(1, new VersionPinStore().loadOrGetActivePins(tableId).size());
+      } finally {
+        release.countDown();
+      }
+      pools.asyncExternalPollerExecutor().submit(() -> {}).get(10, TimeUnit.SECONDS);
+      if (accepted) {
+        verify(engine).tryCancelTableProcess(any(), eq(JOB));
+        assertEquals(JOB, derby.process(PID).getExternalProcessIdentifier());
+        assertEquals(ProcessStatus.KILLED, derby.process(PID).getStatus());
+      } else {
+        assertEquals(
+            ProcessRecoveryEvidence.UNKNOWN_SUBMIT_HOLD, checkpoint().getRemoteSubmitState());
+        service.cancel(tableId, PID);
+        assertEquals(ProcessStatus.CANCELED, derby.process(PID).getStatus());
+        verify(engine, never()).tryCancelTableProcess(any(), any());
+      }
+      assertEquals(ControlPhase.IDLE, checkpoint().getPhase());
+      assertTrue(new ActionLaneStore().loadOrGetActiveLanes(tableId).isEmpty());
+      assertTrue(new VersionPinStore().loadOrGetActivePins(tableId).isEmpty());
+    }
+  }
+
+  private void registerRemoteResources() {
+    new ActionLaneStore()
+        .registerLane(
+            tableId,
+            ActionArbiter.planningLaneEntry(
+                PID, checkpoint().getAction(), ExecutionRequirement.externalAsyncEngine(ENGINE)),
+            EPOCH);
+    new VersionPinStore()
+        .addPin(tableId, VersionPin.of(PID, TableActionClass.RECLAIM_STORAGE, 55L, 1L, 1L), EPOCH);
+  }
+
+  @Test
+  void repeatedBoundHoldCancelReleasesResourcesOnlyAfterLastRpc() throws Exception {
+    startService(Duration.ZERO);
+    internalTable();
+    tables.initialize();
+    DefaultTableRuntime runtime = (DefaultTableRuntime) tables.getRuntime(tableId);
+    seedRemote(ProcessStatus.RUNNING, ProcessRecoveryEvidence.UNKNOWN_SUBMIT_HOLD, JOB);
+    registerRemoteResources();
+    ExecuteEngine engine = mock(ExecuteEngine.class);
+    CountDownLatch first = new CountDownLatch(1);
+    CountDownLatch second = new CountDownLatch(1);
+    when(engine.tryCancelTableProcess(any(), eq(JOB)))
+        .thenAnswer(
+            call -> {
+              first.countDown();
+              return ProcessStatus.UNKNOWN;
+            })
+        .thenAnswer(
+            call -> {
+              second.countDown();
+              throw new IllegalStateException("History purged");
+            });
+    try (BoundedAsyncStagePools pools = new BoundedAsyncStagePools(1, 1, 1, 8, 1, 8);
+        LifecycleMetrics metrics = new LifecycleMetrics();
+        AsyncExternalActionTracker tracker = new AsyncExternalActionTracker(pools, 0L, metrics)) {
+      recoverRemote(runtime, engine, tracker, pools, metrics, mock(FormatLifecyclePlugin.class));
+      UnifiedProcessCancelService service =
+          UnifiedProcessCancelService.builder()
+              .remoteProcessCanceller(tracker::latchCancel)
+              .build();
+      service.cancel(tableId, PID);
+      assertTrue(first.await(10, TimeUnit.SECONDS));
+      pools.asyncExternalPollerExecutor().submit(() -> {}).get(10, TimeUnit.SECONDS);
+      assertEquals(
+          ProcessRecoveryEvidence.UNKNOWN_SUBMIT_HOLD, checkpoint().getRemoteSubmitState());
+      assertEquals(ProcessStatus.CANCELING, derby.process(PID).getStatus());
+      assertEquals(1, new ActionLaneStore().loadOrGetActiveLanes(tableId).size());
+      assertEquals(1, new VersionPinStore().loadOrGetActivePins(tableId).size());
+      service.cancel(tableId, PID);
+      assertTrue(second.await(10, TimeUnit.SECONDS));
+      pools.asyncExternalPollerExecutor().submit(() -> {}).get(10, TimeUnit.SECONDS);
+      assertEquals(ProcessStatus.CANCELED, derby.process(PID).getStatus());
+      assertEquals(ControlPhase.IDLE, checkpoint().getPhase());
+      assertTrue(new ActionLaneStore().loadOrGetActiveLanes(tableId).isEmpty());
+      assertTrue(new VersionPinStore().loadOrGetActivePins(tableId).isEmpty());
+      assertFalse(tracker.isTracked(tableId, PID));
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void dropPreservesPendingUnboundHoldForFastCancel(boolean barrier) {
+    startService(Duration.ZERO);
+    internalTable();
+    if (barrier) {
+      insertProcess(ENGINE, null, ProcessStatus.PENDING, "unknown_submit_hold");
+      save(LifecycleCheckpoint.initial(envelope()).withLegacyRecoveryBarrierActive(true));
+    } else {
+      seedRemote(ProcessStatus.PENDING, ProcessRecoveryEvidence.UNKNOWN_SUBMIT_HOLD, null);
+    }
+    assertRejected(() -> manager.dropTableMetadata(name, false), "table_process");
+    assertEquals(ProcessStatus.PENDING, derby.process(PID).getStatus());
+    assertEquals(0L, derby.process(PID).getStateVersion());
+    UnifiedProcessCancelService.builder().build().cancel(tableId, PID);
+    assertEquals(ProcessStatus.CANCELED, derby.process(PID).getStatus());
   }
 
   @ParameterizedTest
@@ -664,6 +817,10 @@ class TestSafeTwoPhaseTableDrop {
   }
 
   private void insertProcess(String engine, String externalId, ProcessStatus status) {
+    insertProcess(engine, externalId, status, "executing");
+  }
+
+  private void insertProcess(String engine, String externalId, ProcessStatus status, String stage) {
     derby.write(
         TableProcessMapper.class,
         mapper ->
@@ -673,7 +830,7 @@ class TestSafeTwoPhaseTableDrop {
                 externalId,
                 status,
                 ACTION,
-                "executing",
+                stage,
                 engine,
                 0,
                 1L,

@@ -28,6 +28,7 @@ import org.apache.amoro.exception.RuntimeStateConflictException;
 import org.apache.amoro.optimizing.OptimizingType;
 import org.apache.amoro.process.ProcessStatus;
 import org.apache.amoro.process.StagedTaskDescriptor;
+import org.apache.amoro.server.AmoroManagementConf;
 import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator;
 import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator.CommitOutcome;
 import org.apache.amoro.server.controlplane.envelope.ControlPhase;
@@ -48,7 +49,7 @@ import javax.annotation.Nullable;
 
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
-import java.util.ArrayList;
+import java.lang.reflect.Field;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
@@ -59,6 +60,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 
 /** Owns one table's task attempts. SQL and projection use the same per-process ordering. */
@@ -68,6 +70,15 @@ public final class ManagedOptimizingProcess extends PersistentBase {
     INELIGIBLE,
     DEFER
   }
+
+  public enum ExecutionReconcileOutcome {
+    WAITING_TASKS,
+    COMMIT_DEFERRED,
+    PHASE_CHANGED
+  }
+
+  static final int DEFAULT_MAX_TIMEOUT_RETRIES =
+      AmoroManagementConf.SELF_OPTIMIZING_MAX_TIMEOUT_RETRY_COUNT.defaultValue();
 
   private static final long IMPLICIT_ACK_ATTEMPT = Long.MIN_VALUE;
   private static final ReferenceQueue<ManagedOptimizingProcess> QUOTA_REF_QUEUE =
@@ -84,6 +95,7 @@ public final class ManagedOptimizingProcess extends PersistentBase {
   private final boolean allowPartialCommit;
   private final boolean replanOnRecovery;
   private final QuotaLedger quota;
+  private final PlanningMemoryBudget budget;
   private final Function<byte[], TaskCompletion> decodeOutput;
   private final Supplier<CommitReadiness> commitReadiness;
   private final FencedOptimizingTransaction transaction = new FencedOptimizingTransaction();
@@ -91,6 +103,9 @@ public final class ManagedOptimizingProcess extends PersistentBase {
   private final ManagedTasks tasks;
   private final Map<Worker, Set<ManagedTask>> assignments = new ConcurrentHashMap<>();
   private TaskAssignments assignmentIndex;
+  private IntSupplier maxTimeoutRetries;
+  private volatile boolean commitDeferred;
+  private volatile long executionProgressVersion;
   private volatile boolean ready;
   private volatile int pendingTasks;
   private volatile int ackedTasks;
@@ -213,6 +228,7 @@ public final class ManagedOptimizingProcess extends PersistentBase {
     this.allowPartialCommit = allowPartialCommit;
     this.replanOnRecovery = replanOnRecovery;
     this.quota = Objects.requireNonNull(quota, "quota");
+    this.budget = budget;
     this.decodeOutput =
         decodeOutput == null
             ? bytes ->
@@ -228,11 +244,15 @@ public final class ManagedOptimizingProcess extends PersistentBase {
 
   /** Call after publishing the durable process or completing its recovery transaction. */
   public void activate(ControlPhase initialPhase, boolean canceled, Runnable listener) {
-    activate(initialPhase, canceled, listener, null);
+    activate(initialPhase, canceled, listener, null, () -> DEFAULT_MAX_TIMEOUT_RETRIES);
   }
 
   void activate(
-      ControlPhase initialPhase, boolean canceled, Runnable listener, TaskAssignments index) {
+      ControlPhase initialPhase,
+      boolean canceled,
+      Runnable listener,
+      TaskAssignments index,
+      IntSupplier maxTimeoutRetries) {
     lock.lock();
     try {
       if (active
@@ -251,6 +271,7 @@ public final class ManagedOptimizingProcess extends PersistentBase {
       cancelRequested = canceled;
       onChange = Objects.requireNonNull(listener, "listener");
       assignmentIndex = index;
+      this.maxTimeoutRetries = maxTimeoutRetries;
       tasks.recomputeQuota();
       tasks.forEachAcked(this::recordAssignment);
       active = true;
@@ -328,7 +349,14 @@ public final class ManagedOptimizingProcess extends PersistentBase {
     lock.lock();
     try {
       ManagedTask task = task(id);
-      attempt = reported == ManagedTask.MISSING_ATTEMPT && task != null ? task.attempt : reported;
+      if (reported == ManagedTask.MISSING_ATTEMPT) {
+        if (task == null || task.attempt > 1 || task.retry != 0 || task.timeoutRetries != 0) {
+          return false;
+        }
+        attempt = task.attempt;
+      } else {
+        attempt = reported;
+      }
       if (!matches(task, Status.ACKED, token, result.getThreadId(), attempt)) {
         return false;
       }
@@ -336,9 +364,9 @@ public final class ManagedOptimizingProcess extends PersistentBase {
     } finally {
       lock.unlock();
     }
-    TaskCompletion completion =
+    TaskCompletion decoded =
         TaskCompletion.decode(result, bytes -> decodeOutput.apply(bytes).summarize(descriptor));
-    byte[] persistedOutput = OptimizingPayloadCodec.encode(completion.output);
+    byte[] persistedOutput = OptimizingPayloadCodec.encode(decoded.output);
     return Boolean.TRUE.equals(
         mutate(
             session -> {
@@ -348,30 +376,42 @@ public final class ManagedOptimizingProcess extends PersistentBase {
               }
               long cost = Math.max(0, task.cost) + Math.max(0, now - task.start);
               int retry = Math.addExact(task.retry, 1);
+              long[] actualReleased = new long[1];
+              boolean rejected =
+                  decoded.reason == null
+                      && !tasks.tradeTaskPayload(
+                          task.inputBytes, decoded.outputBytes, actualReleased);
+              TaskCompletion completion =
+                  rejected
+                      ? TaskCompletion.failure(
+                          "Retained task output ("
+                              + decoded.outputBytes
+                              + " bytes) exceeds planning memory budget")
+                      : decoded;
               Status status = completion.reason == null ? Status.SUCCESS : Status.FAILED;
               boolean retrying =
-                  status == Status.FAILED && task.retry < maxRetries && !cancelRequested;
-              long retainedOutputBytes = status == Status.SUCCESS ? completion.outputBytes : 0L;
-              long[] actualReleased = new long[1];
-              if (!retrying) {
-                if (!tasks.tradeTaskPayload(task.inputBytes, retainedOutputBytes, actualReleased)) {
-                  throw new IllegalStateException(
-                      "Retained task output exceeds available planning memory");
-                }
-                NestedSqlSession.registerAfterRollback(
-                    () -> tasks.revertTaskPayload(retainedOutputBytes, actualReleased[0]));
+                  status == Status.FAILED
+                      && task.retry < maxRetries
+                      && !cancelRequested
+                      && (!rejected || !exceedsBudgetLimit(decoded.outputBytes));
+              Runnable revertTrade = null;
+              if (status == Status.SUCCESS) {
+                revertTrade =
+                    () -> tasks.revertTaskPayload(completion.outputBytes, actualReleased[0]);
+                NestedSqlSession.registerAfterRollback(revertTrade);
               }
               if (!task.complete(
                   mapper(session),
                   completion,
-                  persistedOutput,
+                  status == Status.SUCCESS ? persistedOutput : null,
                   status,
                   now,
                   cost,
                   retry,
                   retrying)) {
-                if (!retrying) {
-                  tasks.revertTaskPayload(retainedOutputBytes, actualReleased[0]);
+                if (revertTrade != null) {
+                  // The outer transaction may still roll back. Compensate exactly once.
+                  NestedSqlSession.registerAfterCommit(revertTrade);
                 }
                 return false;
               }
@@ -390,15 +430,19 @@ public final class ManagedOptimizingProcess extends PersistentBase {
                     task.retry = retry;
                     task.runtime.projectCompletedAttempt(
                         now, cost, retry, completion.reason, completion.output, completion.summary);
-                    if (publishUserQuota && publishQuota != null) {
-                      publishQuota.accept(attemptQuota);
-                    }
                     removeAssignment(task);
                     quota.onCompletedOrFailed(tableId);
                     if (retrying) {
-                      tasks.reset(task);
+                      resetForRetry(task);
                     } else {
-                      tasks.completeTerminal(task, status, retainedOutputBytes);
+                      // Keep failed input reserved until the SQL commit is acknowledged.
+                      if (status == Status.FAILED) {
+                        tasks.tradeTaskPayload(task.inputBytes, 0L, actualReleased);
+                      }
+                      tasks.completeTerminal(task, status, completion.outputBytes);
+                    }
+                    if (publishUserQuota && publishQuota != null) {
+                      publishQuota.accept(attemptQuota);
                     }
                   });
               if (!retrying) {
@@ -406,6 +450,25 @@ public final class ManagedOptimizingProcess extends PersistentBase {
               }
               return true;
             }));
+  }
+
+  // PlanningMemoryBudget exposes usage but no capacity accessor. Only inspect its immutable limit
+  // on rejection. Probing capacity with a reservation would interfere with other tables.
+  // https://docs.oracle.com/javase/8/docs/api/java/lang/reflect/Field.html#getLong-java.lang.Object-
+  private boolean exceedsBudgetLimit(long bytes) {
+    try {
+      Field limit = PlanningMemoryBudget.class.getDeclaredField("limit");
+      limit.setAccessible(true);
+      return bytes > limit.getLong(budget);
+    } catch (ReflectiveOperationException | SecurityException unavailable) {
+      // If the limit cannot be read, the normal execution retry bound still applies.
+      return false;
+    }
+  }
+
+  private void resetForRetry(ManagedTask task) {
+    commitDeferred = false;
+    tasks.reset(task);
   }
 
   public boolean timeoutReset(
@@ -421,26 +484,32 @@ public final class ManagedOptimizingProcess extends PersistentBase {
                   || task.attempt != attempt) {
                 return false;
               }
-              boolean retry = task.timeoutRetries < maxRetries && !cancelRequested;
-              if (!task.timeout(mapper(session), now, retry)) {
-                return false;
-              }
-              afterCommit(
-                  () -> {
-                    removeAssignment(task);
-                    task.timeoutRetries++;
-                    quota.onReset(tableId);
-                    if (retry) {
-                      tasks.reset(task);
-                    } else {
-                      tasks.terminal(task, Status.FAILED);
-                    }
-                  });
-              if (!retry) {
-                prepareCommit(session, Status.FAILED, now, false);
-              }
-              return true;
+              return timeout(session, task, now, maxRetries) != null;
             }));
+  }
+
+  /** Returns the fenced transition's destination, or null if another attempt won. */
+  @Nullable
+  private Status timeout(NestedSqlSession session, ManagedTask task, long now, int maxRetries) {
+    boolean retry = task.timeoutRetries < maxRetries && !cancelRequested;
+    if (!task.timeout(mapper(session), now, retry)) {
+      return null;
+    }
+    afterCommit(
+        () -> {
+          removeAssignment(task);
+          task.timeoutRetries++;
+          quota.onReset(tableId);
+          if (retry) {
+            resetForRetry(task);
+          } else {
+            tasks.terminal(task, Status.FAILED);
+          }
+        });
+    if (!retry) {
+      prepareCommit(session, Status.FAILED, now, false);
+    }
+    return retry ? Status.PLANNED : Status.FAILED;
   }
 
   private void recordAssignment(ManagedTask task) {
@@ -493,18 +562,18 @@ public final class ManagedOptimizingProcess extends PersistentBase {
               if (assigned == null || getPhase() != ControlPhase.EXECUTING) {
                 return false;
               }
+              int maxRetries = maxTimeoutRetries.getAsInt();
+              long now = System.currentTimeMillis();
               boolean reset = false;
-              for (ManagedTask task : new ArrayList<>(assigned)) {
-                if (task.status() == Status.ACKED
-                    && mapper(session).resetTaskFenced(processId, task.id(), task.attempt, false)
-                        == 1) {
-                  reset = true;
-                  afterCommit(
-                      () -> {
-                        removeAssignment(task);
-                        quota.onReset(tableId);
-                        tasks.reset(task);
-                      });
+              // Assignment removal runs after commit, under this same process lock.
+              for (ManagedTask task : assigned) {
+                if (task.status() == Status.ACKED) {
+                  Status next = timeout(session, task, now, maxRetries);
+                  if (next == Status.FAILED) {
+                    // prepareCommit owns cancellation of the remaining siblings.
+                    return true;
+                  }
+                  reset |= next == Status.PLANNED;
                 }
               }
               return reset;
@@ -562,36 +631,48 @@ public final class ManagedOptimizingProcess extends PersistentBase {
   }
 
   boolean reconcileCancellation(long now, FencedCommitCoordinator commits) {
-    return reconcileExecution(now, commits, false);
+    return cancelRequested && reconcileExecution(now, commits);
+  }
+
+  public boolean reconcileExecution(long now) {
+    return reconcileExecutionOutcome(now) == ExecutionReconcileOutcome.PHASE_CHANGED;
   }
 
   boolean reconcileExecution(long now, FencedCommitCoordinator commits) {
-    return reconcileExecution(now, commits, true);
+    // Legacy callers ask whether there was work to perform in this invocation.
+    return (getPhase() == ControlPhase.EXECUTING || shouldSealOnDrain(commits))
+        && reconcileExecutionOutcome(now, commits) == ExecutionReconcileOutcome.PHASE_CHANGED;
   }
 
-  private boolean reconcileExecution(
-      long now, FencedCommitCoordinator commits, boolean allowPendingCommit) {
-    boolean readyToPrepare =
-        cancelRequested
-            || (allowPendingCommit
-                && getPhase() == ControlPhase.EXECUTING
-                && pendingTasks == 0
-                && ackedTasks == 0);
-    if (!readyToPrepare) {
-      return false;
+  private boolean shouldSealOnDrain(FencedCommitCoordinator commits) {
+    return cancelRequested
+        && commits != null
+        && getPhase() == ControlPhase.COMMITTING
+        && !canCommitCanceled();
+  }
+
+  /** An execution step can observe a phase change already committed by the final task. */
+  public ExecutionReconcileOutcome reconcileExecutionOutcome(long now) {
+    return reconcileExecutionOutcome(now, null);
+  }
+
+  ExecutionReconcileOutcome reconcileExecutionOutcome(long now, FencedCommitCoordinator commits) {
+    if (getPhase() != ControlPhase.EXECUTING && !shouldSealOnDrain(commits)) {
+      return ExecutionReconcileOutcome.PHASE_CHANGED;
     }
-    return Boolean.TRUE.equals(
+    if (!cancelRequested && !commitDeferred && (pendingTasks != 0 || ackedTasks != 0)) {
+      return ExecutionReconcileOutcome.WAITING_TASKS;
+    }
+    ExecutionReconcileOutcome result =
         mutate(
             session -> {
               if (getPhase() == ControlPhase.EXECUTING) {
-                if (!cancelRequested && tasks.unfinished() > 0) {
-                  return false;
+                if (!cancelRequested && !commitDeferred && tasks.unfinished() > 0) {
+                  return ExecutionReconcileOutcome.WAITING_TASKS;
                 }
-                prepareCommit(session, null, now, cancelRequested);
-              } else if (cancelRequested
-                  && commits != null
-                  && getPhase() == ControlPhase.COMMITTING
-                  && !canCommitCanceled()) {
+                return prepareCommit(session, null, now, cancelRequested);
+              }
+              if (shouldSealOnDrain(commits)) {
                 CommitOutcome outcome = commits.sealOnDrain(tableId, processId, shardEpoch, null);
                 if (outcome != CommitOutcome.COMMITTED) {
                   ControlPhase next =
@@ -604,17 +685,26 @@ public final class ManagedOptimizingProcess extends PersistentBase {
                       true,
                       outcome == CommitOutcome.RECONCILE_REQUIRED ? null : ProcessStatus.CLOSED);
                 }
-              } else {
-                return false;
               }
-              return true;
-            }));
+              return ExecutionReconcileOutcome.PHASE_CHANGED;
+            });
+    return result == null ? ExecutionReconcileOutcome.WAITING_TASKS : result;
   }
 
-  private void prepareCommit(NestedSqlSession session, Status completed, long now, boolean cancel) {
+  /** Changes once per committed mutation, including a change in commit readiness. */
+  public long executionProgressVersion() {
+    return executionProgressVersion;
+  }
+
+  public boolean isCommitDeferred() {
+    return commitDeferred && !detached && getPhase() == ControlPhase.EXECUTING;
+  }
+
+  private ExecutionReconcileOutcome prepareCommit(
+      NestedSqlSession session, Status completed, long now, boolean cancel) {
     int remaining = tasks.unfinished() - (completed == null ? 0 : 1);
     if (!cancel && completed == Status.SUCCESS && remaining > 0) {
-      return;
+      return ExecutionReconcileOutcome.WAITING_TASKS;
     }
     int successes = tasks.successes() + (completed == Status.SUCCESS ? 1 : 0);
     boolean canceled = cancel || cancelRequested;
@@ -623,7 +713,10 @@ public final class ManagedOptimizingProcess extends PersistentBase {
     CommitReadiness readiness =
         attemptPublish ? evaluateCommitReadiness(session) : CommitReadiness.READY;
     if (attemptPublish && readiness == CommitReadiness.DEFER) {
-      return;
+      if (!commitDeferred) {
+        afterCommit(() -> commitDeferred = true);
+      }
+      return ExecutionReconcileOutcome.COMMIT_DEFERRED;
     }
     boolean ineligible = attemptPublish && readiness == CommitReadiness.INELIGIBLE;
     boolean publish = attemptPublish && !ineligible;
@@ -651,6 +744,7 @@ public final class ManagedOptimizingProcess extends PersistentBase {
       afterCommit(tasks::releaseCompletedOutputs);
     }
     persistPhase(session, next, canceled, outcome);
+    return ExecutionReconcileOutcome.PHASE_CHANGED;
   }
 
   private CommitReadiness evaluateCommitReadiness(NestedSqlSession session) {
@@ -743,14 +837,21 @@ public final class ManagedOptimizingProcess extends PersistentBase {
             return null;
           }
           transactionChanged = false;
-          NestedSqlSession.registerAfterRollback(lock::unlock);
-          T result = change.apply(session);
+          T result;
+          try {
+            result = change.apply(session);
+          } finally {
+            // Rollback hooks run in registration order. Restore the payload before unlocking.
+            NestedSqlSession.registerAfterRollback(lock::unlock);
+          }
           NestedSqlSession.registerAfterCommit(
               () -> {
                 boolean changed = transactionChanged;
                 try {
                   if (changed) {
                     updateReady();
+                    // Publish all committed projections before waking lock-free observers.
+                    executionProgressVersion++;
                   }
                 } finally {
                   lock.unlock();
@@ -764,9 +865,13 @@ public final class ManagedOptimizingProcess extends PersistentBase {
   }
 
   private void updateReady() {
+    boolean executing = getPhase() == ControlPhase.EXECUTING;
+    if (!executing) {
+      commitDeferred = false;
+    }
     pendingTasks = tasks.unfinished() - tasks.acked();
     ackedTasks = tasks.acked();
-    ready = getPhase() == ControlPhase.EXECUTING && !cancelRequested && tasks.peek() != null;
+    ready = executing && !cancelRequested && tasks.peek() != null;
   }
 
   private void afterCommit(Runnable callback) {

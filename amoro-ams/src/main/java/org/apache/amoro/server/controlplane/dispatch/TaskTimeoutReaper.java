@@ -19,6 +19,7 @@
 package org.apache.amoro.server.controlplane.dispatch;
 
 import org.apache.amoro.optimizing.TaskProperties;
+import org.apache.amoro.server.controlplane.envelope.ControlPhase;
 import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcess;
 import org.apache.amoro.server.controlplane.optimizing.ManagedTask;
 import org.apache.amoro.server.optimizing.TaskRuntime;
@@ -43,18 +44,29 @@ public final class TaskTimeoutReaper {
       long now,
       int maxTimeoutRetryCount,
       Predicate<String> deadToken) {
-    for (ManagedTask.Attempt attempt : process.inFlightTasks()) {
-      if (shouldRetry(attempt.status, attempt.token, attempt.startTime, now, deadToken)) {
-        process.timeoutReset(
-            attempt.taskId, attempt.status, attempt.attemptId, now, maxTimeoutRetryCount);
-      }
-    }
+    resetMatching(
+        process,
+        now,
+        maxTimeoutRetryCount,
+        attempt -> shouldRetry(attempt.status, attempt.token, attempt.startTime, now, deadToken));
   }
 
   public void evict(
       ManagedOptimizingProcess process, long now, int maxTimeoutRetryCount, String token) {
+    resetMatching(process, now, maxTimeoutRetryCount, attempt -> token.equals(attempt.token));
+  }
+
+  private static void resetMatching(
+      ManagedOptimizingProcess process,
+      long now,
+      int maxTimeoutRetryCount,
+      Predicate<ManagedTask.Attempt> matches) {
     for (ManagedTask.Attempt attempt : process.inFlightTasks()) {
-      if (token.equals(attempt.token)) {
+      if (matches.test(attempt)) {
+        // An exhausted attempt can drain its siblings in the same transaction.
+        if (process.isDetached() || process.getPhase() != ControlPhase.EXECUTING) {
+          return;
+        }
         process.timeoutReset(
             attempt.taskId, attempt.status, attempt.attemptId, now, maxTimeoutRetryCount);
       }

@@ -36,6 +36,7 @@ import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator.Commi
 import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
 import org.apache.amoro.server.controlplane.envelope.ControlPhase;
 import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
+import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcess.ExecutionReconcileOutcome;
 import org.apache.amoro.server.controlplane.reconcile.TableTransitions;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
@@ -114,7 +115,12 @@ public final class OptimizingGroupCoordinator {
 
   public void configure(Config updated) {
     planning.configure(groupName, updated.planningSlots);
-    ready.configure(groupName, updated.taskQuota, updated.sorter, updated.availableCores);
+    ready.configure(
+        groupName,
+        updated.taskQuota,
+        updated.sorter,
+        updated.availableCores,
+        updated.maxTimeoutRetries);
     config = updated;
     ready.pendingChanged(groupName);
   }
@@ -293,6 +299,13 @@ public final class OptimizingGroupCoordinator {
   public boolean reconcileExecution(long pid) {
     ManagedOptimizingProcess process = process(pid);
     return process != null && process.reconcileExecution(System.currentTimeMillis(), commits);
+  }
+
+  public ExecutionReconcileOutcome reconcileExecutionOutcome(long processId, long now) {
+    ManagedOptimizingProcess process = process(processId);
+    return process == null
+        ? ExecutionReconcileOutcome.WAITING_TASKS
+        : process.reconcileExecutionOutcome(now, commits);
   }
 
   public void finished(TableControlEnvelope envelope, long pid) {

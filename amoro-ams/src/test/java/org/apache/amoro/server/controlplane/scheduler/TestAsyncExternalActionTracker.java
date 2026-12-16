@@ -35,6 +35,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import org.apache.amoro.TableRuntime;
 import org.apache.amoro.controlplane.spi.CleanupTimestampField;
 import org.apache.amoro.controlplane.spi.ExternalAsyncJobSpec;
 import org.apache.amoro.process.ExecuteEngine;
@@ -907,7 +908,7 @@ class TestAsyncExternalActionTracker {
       lane.assertHeld();
       lane.fire(POLL_MS);
       lane.assertTerminal(ProcessStatus.KILLED);
-      verify(lane.engine, times(cancel ? 1 : 0)).tryCancelTableProcess(any(), eq("job"));
+      verify(lane.engine, times(cancel ? 2 : 0)).tryCancelTableProcess(any(), eq("job"));
     }
   }
 
@@ -1056,24 +1057,230 @@ class TestAsyncExternalActionTracker {
     }
   }
 
-  @Test
-  void recoveredCancelingPollsWithoutIssuingAnotherCancel() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void recoveredCancelingRedeliversEvenWithoutCheckpointCancelFlag(boolean rowOnly)
+      throws Exception {
     try (Lane lane = new Lane()) {
       lane.checkpoint =
-          lane.checkpoint
-              .withRemoteSubmission(FIRST_KEY, ProcessRecoveryEvidence.CANCELING, 0)
-              .withCancelRequested(true);
-      lane.store.status.set(ProcessStatus.CANCELING);
+          lane.checkpoint.withRemoteSubmission(
+              FIRST_KEY,
+              rowOnly ? ProcessRecoveryEvidence.TRACKING : ProcessRecoveryEvidence.CANCELING,
+              0);
+      lane.store.status.set(rowOnly ? ProcessStatus.CANCELING : ProcessStatus.RUNNING);
       lane.store.identifier.set("job");
+      when(lane.engine.tryCancelTableProcess(any(), eq("job"))).thenReturn(ProcessStatus.CANCELING);
       when(lane.engine.getStatusInfo("job"))
           .thenReturn(status(ProcessStatus.RUNNING), status(ProcessStatus.FAILED));
       lane.adopt();
       lane.fire(POLL_MS);
+      verify(lane.engine).tryCancelTableProcess(any(), eq("job"));
+      assertEquals(ProcessStatus.CANCELING, lane.store.status.get());
+      lane.fire(POLL_MS);
       assertTrue(lane.terminals.isEmpty());
       lane.fire(POLL_MS);
       lane.assertTerminal(ProcessStatus.FAILED);
-      verify(lane.engine, never()).tryCancelTableProcess(any(), any());
+      verify(lane.engine).tryCancelTableProcess(any(), eq("job"));
       verify(lane.engine, never()).buildRetrySummary(any(), any());
+    }
+  }
+
+  @Test
+  void retriesUnacknowledgedCancelWithoutStarvingPollOrRewritingIntent() throws Exception {
+    try (Lane lane = new Lane()) {
+      lane.store.identifier.set("job");
+      lane.store.status.set(ProcessStatus.RUNNING);
+      lane.checkpoint = lane.checkpoint.withCancelRequested(true);
+      when(lane.engine.tryCancelTableProcess(any(), eq("job")))
+          .thenThrow(new IllegalStateException("lost reply"))
+          .thenReturn(
+              ProcessStatus.UNKNOWN,
+              ProcessStatus.RUNNING,
+              ProcessStatus.SUBMITTED,
+              ProcessStatus.CANCELING);
+      when(lane.engine.getStatusInfo("job")).thenReturn(status(ProcessStatus.RUNNING));
+      lane.adopt();
+      lane.fire(POLL_MS);
+      lane.fire(POLL_MS);
+      verify(lane.engine).tryCancelTableProcess(any(), eq("job"));
+      assertEquals(ProcessStatus.CANCELING, lane.store.status.get());
+      for (int i = 0; i < 4; i++) {
+        lane.now.addAndGet(TimeUnit.MILLISECONDS.toNanos(BACKOFF_MS[i] - POLL_MS));
+        lane.fire(POLL_MS);
+        verify(lane.engine, times(i + 2)).tryCancelTableProcess(any(), eq("job"));
+        verify(lane.engine, times(i + 2)).getStatusInfo("job");
+      }
+      assertEquals(1, lane.writes.size());
+      lane.now.addAndGet(TimeUnit.MINUTES.toNanos(1));
+      when(lane.engine.getStatusInfo("job")).thenReturn(status(ProcessStatus.KILLED));
+      lane.fire(POLL_MS);
+      lane.assertTerminal(ProcessStatus.KILLED);
+      verify(lane.engine, times(5)).tryCancelTableProcess(any(), eq("job"));
+    }
+  }
+
+  @Test
+  void manualCancelBypassesBackoffAndPollAcknowledgementStopsRetries() throws Exception {
+    try (Lane lane = new Lane()) {
+      when(lane.engine.submitTableProcess(any(), any())).thenReturn("job");
+      when(lane.engine.tryCancelTableProcess(any(), eq("job"))).thenReturn(ProcessStatus.UNKNOWN);
+      when(lane.engine.getStatusInfo("job"))
+          .thenReturn(
+              status(ProcessStatus.CANCELING),
+              status(ProcessStatus.RUNNING),
+              status(ProcessStatus.KILLED));
+      assertTrue(lane.start());
+      lane.fire(0);
+      for (int i = 0; i < 2; i++) {
+        assertTrue(lane.tracker.cancelProcess(1, 2, "stop"));
+        assertTrue(take(lane.timer.dispatches).isCancelled());
+        lane.fire(0);
+      }
+      verify(lane.engine, times(2)).tryCancelTableProcess(any(), eq("job"));
+      lane.fire(POLL_MS);
+      lane.now.addAndGet(TimeUnit.MINUTES.toNanos(1));
+      lane.fire(POLL_MS);
+      lane.fire(POLL_MS);
+      lane.assertTerminal(ProcessStatus.KILLED);
+      verify(lane.engine, times(2)).tryCancelTableProcess(any(), eq("job"));
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void cancelsAcceptedJobWhenOwnerRetiresOrPublicationLosesToTerminal(boolean retired)
+      throws Exception {
+    try (Lane lane = new Lane()) {
+      when(lane.engine.submitTableProcess(any(), any()))
+          .thenAnswer(
+              call -> {
+                if (retired) {
+                  lane.tracker.retireProcess(1, 2);
+                } else {
+                  lane.rejectCommit = true;
+                  lane.terminalOnRejection = true;
+                }
+                return "late-job";
+              });
+      when(lane.engine.tryCancelTableProcess(any(), eq("late-job")))
+          .thenThrow(new IllegalStateException("unavailable"));
+      assertTrue(lane.start());
+      lane.fire(0);
+      verify(lane.engine).tryCancelTableProcess(any(), eq("late-job"));
+      assertFalse(lane.tracker.isTracked(1, 2));
+      assertTrue(lane.terminals.isEmpty());
+      assertNull(lane.store.identifier.get());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void cancelsLateRunningProbeWhenRetirementOrTerminalWins(boolean retired) throws Exception {
+    try (Lane lane = new Lane()) {
+      lane.recoverDispatch(false);
+      lane.assertHeld();
+      CountDownLatch probing = new CountDownLatch(1);
+      CountDownLatch release = new CountDownLatch(1);
+      when(lane.engine.submitRecoveryCapability()).thenReturn(SubmitRecoveryCapability.LOOKUP);
+      when(lane.engine.probeSubmitIntent(FIRST_KEY))
+          .thenAnswer(
+              call -> {
+                probing.countDown();
+                await(release);
+                return SubmitProbeResult.found("late-job", status(ProcessStatus.RUNNING));
+              });
+      lane.timer.fireNext(POLL_MS, lane.now);
+      try {
+        await(probing);
+        if (retired) {
+          assertTrue(lane.tracker.retireProcess(1, 2));
+        } else {
+          lane.store.status.set(ProcessStatus.CANCELED);
+        }
+      } finally {
+        release.countDown();
+      }
+      drain(lane.pools);
+      verify(lane.engine).tryCancelTableProcess(any(), eq("late-job"));
+      assertFalse(lane.tracker.isTracked(1, 2));
+      assertEquals(1, lane.writes.size());
+      assertNull(lane.store.identifier.get());
+      assertTrue(lane.terminals.isEmpty());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void cancelsOnlyUnfinishedProbeResultsAfterTerminalCommitConflict(boolean terminal)
+      throws Exception {
+    try (Lane lane = new Lane()) {
+      when(lane.engine.submitRecoveryCapability()).thenReturn(SubmitRecoveryCapability.LOOKUP);
+      when(lane.engine.probeSubmitIntent(FIRST_KEY))
+          .thenReturn(
+              terminal
+                  ? SubmitProbeResult.found("late-job", status(ProcessStatus.SUCCESS))
+                  : SubmitProbeResult.found("late-job"));
+      lane.rejectCommit = true;
+      lane.terminalOnRejection = true;
+      lane.recoverDispatch(false);
+      verify(lane.engine, times(terminal ? 0 : 1)).tryCancelTableProcess(any(), eq("late-job"));
+      assertEquals(ProcessStatus.CANCELED, lane.store.status.get());
+      assertFalse(lane.tracker.isTracked(1, 2));
+      assertTrue(lane.writes.isEmpty());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void preservesLateJobOnShardHandoffDuringSubmitOrProbe(boolean probe) throws Exception {
+    try (Lane lane = new Lane()) {
+      when(lane.process.getTableRuntime()).thenReturn(mock(TableRuntime.class));
+      CountDownLatch started = new CountDownLatch(1);
+      CountDownLatch release = new CountDownLatch(1);
+      if (probe) {
+        lane.checkpoint =
+            lane.checkpoint.withRemoteSubmission(FIRST_KEY, ProcessRecoveryEvidence.DISPATCHING, 0);
+        when(lane.engine.submitRecoveryCapability()).thenReturn(SubmitRecoveryCapability.LOOKUP);
+        when(lane.engine.probeSubmitIntent(FIRST_KEY))
+            .thenAnswer(
+                call -> {
+                  started.countDown();
+                  await(release);
+                  return SubmitProbeResult.found("late-job", status(ProcessStatus.RUNNING));
+                });
+        lane.adopt();
+      } else {
+        when(lane.engine.submitTableProcess(any(), eq(FIRST_KEY)))
+            .thenAnswer(
+                call -> {
+                  started.countDown();
+                  await(release);
+                  return "late-job";
+                });
+        assertTrue(lane.start());
+      }
+      lane.timer.fireNext(0, lane.now);
+      try {
+        await(started);
+        lane.tracker.detachTableWithoutCancel(1);
+      } finally {
+        release.countDown();
+      }
+      drain(lane.pools);
+      verify(lane.engine, never()).tryCancelTableProcess(any(), any());
+      assertFalse(lane.tracker.isTracked(1, 2));
+      assertEquals(ProcessRecoveryEvidence.DISPATCHING, lane.checkpoint.getRemoteSubmitState());
+      assertNull(lane.store.identifier.get());
+      assertTrue(lane.terminals.isEmpty());
+
+      // The successor can resolve the original intent without another submission.
+      when(lane.engine.submitRecoveryCapability()).thenReturn(SubmitRecoveryCapability.LOOKUP);
+      doReturn(SubmitProbeResult.found("late-job")).when(lane.engine).probeSubmitIntent(FIRST_KEY);
+      lane.adopt();
+      lane.fire(0);
+      assertEquals("late-job", lane.store.identifier.get());
+      verify(lane.engine, times(probe ? 0 : 1)).submitTableProcess(any(), any());
+      verify(lane.engine, never()).tryCancelTableProcess(any(), any());
     }
   }
 
@@ -1192,6 +1399,84 @@ class TestAsyncExternalActionTracker {
     }
   }
 
+  @ParameterizedTest
+  @EnumSource(
+      value = ProcessStatus.class,
+      names = {"UNKNOWN", "RUNNING", "SUBMITTED", "KILLED"})
+  void boundHoldSurvivesRestartAndProbesBeforeExpiring(ProcessStatus answer) throws Exception {
+    try (Lane lane = new Lane(2 * POLL_MS)) {
+      when(lane.engine.submitTableProcess(any(), any())).thenReturn("job");
+      when(lane.engine.getStatusInfo("job"))
+          .thenReturn(status(ProcessStatus.UNKNOWN))
+          .thenThrow(new IllegalStateException("history purged"));
+      when(lane.engine.tryCancelTableProcess(any(), eq("job"))).thenReturn(answer);
+      assertTrue(lane.start());
+      lane.fire(0);
+      lane.fire(POLL_MS);
+      lane.fire(3_000);
+      lane.assertHeld();
+      assertEquals(lane.millis(), lane.checkpoint.getUnknownHoldSinceMs());
+      lane.tracker.detachTableWithoutCancel(1);
+      assertTrue(take(lane.timer.dispatches).isCancelled());
+      lane.now.addAndGet(TimeUnit.MILLISECONDS.toNanos(POLL_MS));
+      lane.adopt();
+      lane.fire(POLL_MS);
+      verify(lane.engine).tryCancelTableProcess(any(), eq("job"));
+      if (answer == ProcessStatus.UNKNOWN) {
+        lane.assertTerminal(ProcessStatus.FAILED);
+        assertEquals(
+            "Remote status remained UNKNOWN in unknown_submit_hold after 200ms (externalId=job)",
+            lane.last().getMessage());
+      } else if (answer == ProcessStatus.KILLED) {
+        lane.assertTerminal(answer);
+      } else {
+        assertTrue(lane.tracker.isTracked(1, 2));
+        assertEquals(ProcessRecoveryEvidence.TRACKING, lane.checkpoint.getRemoteSubmitState());
+        assertEquals(0, lane.metrics.getRemoteUnknownProcesses());
+      }
+      assertEquals(0, lane.retry);
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = ProcessStatus.class,
+      names = {"UNKNOWN", "RUNNING", "SUBMITTED", "KILLED"})
+  void repeatedBoundHoldCancelRequiresOneLastEngineCheck(ProcessStatus answer) throws Exception {
+    try (Lane lane = new Lane(0)) {
+      lane.store.identifier.set("job");
+      lane.store.status.set(ProcessStatus.RUNNING);
+      lane.checkpoint =
+          lane.checkpoint.withRemoteSubmission(
+              FIRST_KEY, ProcessRecoveryEvidence.UNKNOWN_SUBMIT_HOLD, 0, lane.millis());
+      when(lane.engine.tryCancelTableProcess(any(), eq("job")))
+          .thenThrow(new IllegalStateException("lost response"))
+          .thenReturn(answer);
+      when(lane.engine.getStatusInfo("job")).thenReturn(status(ProcessStatus.UNKNOWN));
+      lane.adopt();
+      assertTrue(lane.tracker.cancelProcess(1, 2, "first"));
+      assertTrue(take(lane.timer.dispatches).isCancelled());
+      lane.fire(0);
+      lane.fire(POLL_MS);
+      lane.assertHeld();
+      assertEquals(ProcessStatus.CANCELING, lane.store.status.get());
+      assertTrue(lane.tracker.cancelProcess(1, 2, "second"));
+      assertTrue(take(lane.timer.dispatches).isCancelled());
+      lane.fire(0);
+      verify(lane.engine, times(2)).tryCancelTableProcess(any(), eq("job"));
+      if (answer == ProcessStatus.UNKNOWN) {
+        lane.assertTerminal(ProcessStatus.CANCELED);
+      } else if (answer == ProcessStatus.KILLED) {
+        lane.assertTerminal(answer);
+      } else {
+        assertTrue(lane.tracker.isTracked(1, 2));
+        assertEquals(ProcessStatus.CANCELING, lane.store.status.get());
+        assertEquals(ProcessRecoveryEvidence.CANCELING, lane.checkpoint.getRemoteSubmitState());
+        assertEquals(0, lane.metrics.getRemoteUnknownProcesses());
+      }
+    }
+  }
+
   @Test
   void explicitHoldCancelReleasesWithoutWaitingForLookupOrExpiry() throws Exception {
     try (Lane lane = new Lane(0)) {
@@ -1236,6 +1521,24 @@ class TestAsyncExternalActionTracker {
         assertEquals(ProcessRecoveryEvidence.TRACKING, lane.checkpoint.getRemoteSubmitState());
       }
       verify(lane.engine, never()).getStatusInfo(any());
+    }
+  }
+
+  @Test
+  void restoredDispatchObservesCancelBeforeItsFirstProbeAndNeverReplays() throws Exception {
+    try (Lane lane = new Lane()) {
+      lane.checkpoint =
+          lane.checkpoint.withRemoteSubmission(FIRST_KEY, ProcessRecoveryEvidence.DISPATCHING, 0);
+      lane.adopt();
+      lane.checkpoint = lane.checkpoint.withCancelRequested(true);
+      when(lane.engine.submitRecoveryCapability())
+          .thenReturn(SubmitRecoveryCapability.IDEMPOTENT_SUBMIT_AND_LOOKUP);
+      when(lane.engine.probeSubmitIntent(FIRST_KEY)).thenReturn(SubmitProbeResult.unknown());
+      lane.fire(0);
+      lane.assertHeld();
+      assertTrue(lane.checkpoint.isCancelRequested());
+      verify(lane.engine).probeSubmitIntent(FIRST_KEY);
+      verify(lane.engine, never()).submitTableProcess(any(), any());
     }
   }
 
@@ -1382,7 +1685,7 @@ class TestAsyncExternalActionTracker {
       lane.assertHeld();
       assertEquals(
           ExternalStatusReportResult.ACCEPTED_TERMINAL,
-          lane.report(null, "job-1", ProcessStatus.SUCCESS));
+          lane.report(LAST_KEY, "job-1", ProcessStatus.SUCCESS));
       assertEquals(Long.valueOf(734), lane.last().getEffectiveTimestampMillis());
     }
   }
@@ -1398,11 +1701,51 @@ class TestAsyncExternalActionTracker {
       assertEquals(
           ExternalStatusReportResult.REJECTED_STALE_OR_MISMATCH,
           lane.report(" ", "job-0", ProcessStatus.SUCCESS));
+      assertEquals(
+          ExternalStatusReportResult.REJECTED_STALE_OR_MISMATCH,
+          lane.report(LAST_KEY, "job-0", ProcessStatus.FAILED));
       assertTrue(lane.writes.isEmpty());
       assertEquals(
           ExternalStatusReportResult.ACCEPTED_TRACKING,
-          lane.report(null, "job-1", ProcessStatus.RUNNING));
+          lane.report(LAST_KEY, "job-1", ProcessStatus.RUNNING));
       assertEquals("job-1", lane.store.identifier.get());
+    }
+  }
+
+  @Test
+  void restoredUnboundRetryRequiresIntentAndRejectsRetiredIdWithoutEngineHistory()
+      throws Exception {
+    try (Lane lane = new Lane()) {
+      when(lane.engine.buildRetrySummary(eq("extA"), any())).thenCallRealMethod();
+      lane.recoverDispatch(false);
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TRACKING,
+          lane.report(FIRST_KEY, "extA", ProcessStatus.FAILED));
+      assertEquals("[\"extA\"]", lane.store.summary.get().get("amoro.retiredExternalIds"));
+      assertFalse(lane.store.summary.get().containsKey("qids"));
+      lane.tracker.detachTableWithoutCancel(1);
+      lane.checkpoint =
+          lane.checkpoint.withRemoteSubmission(LAST_KEY, ProcessRecoveryEvidence.DISPATCHING, 0);
+      lane.adopt();
+      assertEquals(1, lane.retry);
+      assertEquals(
+          ExternalStatusReportResult.REJECTED_STALE_OR_MISMATCH,
+          lane.report(null, "extA", ProcessStatus.FAILED));
+      assertEquals(
+          ExternalStatusReportResult.REJECTED_STALE_OR_MISMATCH,
+          lane.report(LAST_KEY, "extA", ProcessStatus.FAILED));
+      assertEquals(
+          ExternalStatusReportResult.REJECTED_STALE_OR_MISMATCH,
+          lane.report(null, "extB", ProcessStatus.FAILED));
+      assertNull(lane.store.identifier.get());
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TRACKING,
+          lane.report(LAST_KEY, "extB", ProcessStatus.RUNNING));
+      assertEquals("extB", lane.store.identifier.get());
+      assertEquals(
+          ExternalStatusReportResult.ACCEPTED_TERMINAL,
+          lane.report(null, "extB", ProcessStatus.SUCCESS));
+      lane.assertTerminal(ProcessStatus.SUCCESS);
     }
   }
 
@@ -1591,6 +1934,7 @@ class TestAsyncExternalActionTracker {
     private boolean enabled = true;
     private boolean dropping;
     private boolean rejectCommit;
+    private boolean terminalOnRejection;
 
     private Lane() {
       this(600_000L);
@@ -1630,6 +1974,9 @@ class TestAsyncExternalActionTracker {
               new AttemptGuard(
                   checkpoint.isCancelRequested(), enabled, dropping, maxRetries, RETRY_MS));
       if (change == null || rejectCommit) {
+        if (terminalOnRejection) {
+          store.status.set(ProcessStatus.CANCELED);
+        }
         rejectCommit = false;
         return null;
       }

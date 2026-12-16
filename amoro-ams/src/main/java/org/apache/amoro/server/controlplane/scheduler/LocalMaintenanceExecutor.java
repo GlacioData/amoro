@@ -587,12 +587,15 @@ public final class LocalMaintenanceExecutor extends PersistentBase {
         } catch (InterruptedException | CancellationException stop) {
           failure = stop;
           outcome = Outcome.CANCELLED;
-        } catch (Exception failed) {
+        } catch (VirtualMachineError | ThreadDeath fatal) {
+          throw fatal;
+        } catch (Throwable failed) {
           failure = failed;
           outcome = Outcome.FAILED;
         }
         interrupted = stopInterrupts();
-        if (cancelled || (interrupted && rejected == null)) {
+        boolean taskError = failure instanceof Error;
+        if (!taskError && (cancelled || (interrupted && rejected == null))) {
           outcome = Outcome.CANCELLED;
         }
         outcome = settle(outcome, summary, failure);
@@ -1008,12 +1011,68 @@ public final class LocalMaintenanceExecutor extends PersistentBase {
         });
   }
 
+  /**
+   * Explicitly releases a stuck cross-node local maintenance handoff after an operator has
+   * externally confirmed the prior owner process is dead. Refuses if a live worker for the same
+   * table and process is still tracked in this JVM incarnation.
+   */
+  public boolean forceReleaseStuckLocalHandoff(
+      DefaultTableRuntime runtime, long processId, long newEpoch, String operatorReason) {
+    Objects.requireNonNull(runtime, "runtime");
+    if (isBlank(operatorReason)) {
+      throw new IllegalArgumentException("Operator reason must not be blank");
+    }
+    if (NestedSqlSession.hasActiveSession()) {
+      throw new IllegalStateException("Force-release local handoff outside the table transaction");
+    }
+    long id = runtime.getTableIdentifier().getId();
+    String reason = "Local maintenance force-released by operator: " + operatorReason;
+    if (workers.consumeExit(
+        id,
+        processId,
+        newEpoch,
+        (session, current) -> converge(session, runtime, id, newEpoch, current, reason))) {
+      return true;
+    }
+    return transactions.execute(
+        id,
+        newEpoch,
+        session -> {
+          LifecycleCheckpoint current = activeCheckpoint(session, id, processId);
+          if (sameIncarnation(current) && isTracked(id, processId)) {
+            throw new IllegalStateException(
+                "Cannot force-release live local maintenance worker for table "
+                    + id
+                    + " process "
+                    + processId);
+          }
+          converge(session, runtime, id, newEpoch, current, reason);
+          return true;
+        });
+  }
+
   private void converge(
       NestedSqlSession session,
       DefaultTableRuntime runtime,
       long tableId,
       long epoch,
       LifecycleCheckpoint current) {
+    converge(
+        session,
+        runtime,
+        tableId,
+        epoch,
+        current,
+        "Local maintenance interrupted by ownership transfer");
+  }
+
+  private void converge(
+      NestedSqlSession session,
+      DefaultTableRuntime runtime,
+      long tableId,
+      long epoch,
+      LifecycleCheckpoint current,
+      String reason) {
     finish(
         session,
         runtime,
@@ -1023,8 +1082,22 @@ public final class LocalMaintenanceExecutor extends PersistentBase {
         Outcome.FAILED,
         null,
         Collections.emptyMap(),
-        "Local maintenance interrupted by ownership transfer");
+        reason);
     EpochShardCoordinator.clearLocalWorkerBinding(session, tableId, current.getProcessId(), epoch);
+  }
+
+  private static boolean isBlank(@Nullable String value) {
+    if (value == null) {
+      return true;
+    }
+    for (int i = 0; i < value.length(); ) {
+      int codePoint = value.codePointAt(i);
+      if (!Character.isWhitespace(codePoint)) {
+        return false;
+      }
+      i += Character.charCount(codePoint);
+    }
+    return true;
   }
 
   private Observation observeOwner(

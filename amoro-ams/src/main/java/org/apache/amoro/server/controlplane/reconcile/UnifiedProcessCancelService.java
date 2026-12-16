@@ -33,6 +33,7 @@ import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
 import org.apache.amoro.server.controlplane.persistence.ProcessChannelResolver;
 import org.apache.amoro.server.controlplane.persistence.ProcessRecoveryEvidence;
 import org.apache.amoro.server.controlplane.persistence.VersionPinStore;
+import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker;
 import org.apache.amoro.server.persistence.NestedSqlSession;
 import org.apache.amoro.server.persistence.PersistentBase;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
@@ -324,7 +325,7 @@ public class UnifiedProcessCancelService extends PersistentBase {
               checkpointRow,
               checkpoint.withLegacyRecoveryBarrierActive(false));
         }
-        notifyRemoteCancel(tableId, processId);
+        notifyRemoteCancel(tableId, processId, false);
         return true;
       }
       if (meta.getStatus() != ProcessStatus.CANCELING) {
@@ -392,12 +393,16 @@ public class UnifiedProcessCancelService extends PersistentBase {
     String externalId = meta.normalizedExternalProcessIdentifier();
     String remoteState = checkpoint.getRemoteSubmitState();
 
-    if (externalId != null) {
+    if (externalId != null || ProcessRecoveryEvidence.DISPATCHING.equals(remoteState)) {
+      // Only the submit worker (or its recovery probe) can settle an in-flight dispatch.
       persistCheckpointCancelRequested(runtimeMapper, tableId, checkpointRow, checkpoint, true);
-      if (meta.getStatus() != ProcessStatus.CANCELING) {
+      boolean alreadyCanceling = meta.getStatus() == ProcessStatus.CANCELING;
+      if (externalId != null && !alreadyCanceling) {
         persistCancelingStatus(processMapper, tableId, meta);
       }
-      notifyRemoteCancel(tableId, processId);
+      boolean releaseHold =
+          alreadyCanceling && ProcessRecoveryEvidence.UNKNOWN_SUBMIT_HOLD.equals(remoteState);
+      notifyRemoteCancel(tableId, processId, releaseHold);
       return true;
     }
 
@@ -422,19 +427,18 @@ public class UnifiedProcessCancelService extends PersistentBase {
       if (prepared) {
         NestedSqlSession.registerAfterCommit(() -> tableMailboxWaker.wakeUp(tableId));
       } else {
-        notifyRemoteCancel(tableId, processId);
+        notifyRemoteCancel(tableId, processId, false);
       }
       return true;
     }
 
-    // DISPATCHING, untrusted/mismatched PREPARED, or non-PENDING/keyed NONE without externalId:
+    // Untrusted/mismatched PREPARED or non-PENDING/keyed NONE without externalId:
     // latch cancellation and move to UNKNOWN_SUBMIT_HOLD while preserving submitIntentKey so
     // recovery can probe or hold without replaying or resubmitting.
     LifecycleCheckpoint updated = checkpoint.withCancelRequested(true);
     updated.commitOnCancel = false;
     boolean moveToUnknownSubmitHold =
-        ProcessRecoveryEvidence.DISPATCHING.equals(remoteState)
-            || ProcessRecoveryEvidence.PREPARED.equals(remoteState)
+        ProcessRecoveryEvidence.PREPARED.equals(remoteState)
             || checkpoint.getSubmitIntentKey() != null
             || meta.getStatus() != ProcessStatus.PENDING;
     if (moveToUnknownSubmitHold) {
@@ -453,15 +457,18 @@ public class UnifiedProcessCancelService extends PersistentBase {
     if (meta.getStatus() != ProcessStatus.PENDING && meta.getStatus() != ProcessStatus.CANCELING) {
       persistCancelingStatus(processMapper, tableId, meta);
     }
-    notifyRemoteCancel(tableId, processId);
+    notifyRemoteCancel(tableId, processId, false);
     return true;
   }
 
-  private void notifyRemoteCancel(long tableId, long processId) {
+  private void notifyRemoteCancel(long tableId, long processId, boolean releaseHold) {
+    String reason =
+        releaseHold
+            ? AsyncExternalActionTracker.RELEASE_UNKNOWN_HOLD_REASON
+            : DEFAULT_CANCEL_REASON;
     NestedSqlSession.registerAfterCommit(
         () ->
-            dispatchChannelCancel(
-                ExecutionMode.EXTERNAL_ASYNC_ENGINE, tableId, processId, DEFAULT_CANCEL_REASON));
+            dispatchChannelCancel(ExecutionMode.EXTERNAL_ASYNC_ENGINE, tableId, processId, reason));
   }
 
   private static String holdCancelMessage(TableProcessMeta meta) {
@@ -712,7 +719,13 @@ public class UnifiedProcessCancelService extends PersistentBase {
         getAs(TableRuntimeMapper.class, TableRuntimeMapper::selectAllStates);
     for (TableRuntimeState state : states) {
       if (TableTransitions.STATE_KEY.equals(state.getStateKey())) {
-        LifecycleCheckpoint checkpoint = LifecycleCheckpoint.decode(state);
+        LifecycleCheckpoint checkpoint;
+        try {
+          checkpoint = LifecycleCheckpoint.decode(state);
+        } catch (RuntimeException e) {
+          LOG.warn("Skipping invalid lifecycle checkpoint for table {}", state.getTableId(), e);
+          continue;
+        }
         if (checkpoint.getProcessId() == processId
             && (checkpoint.getPhase() == ControlPhase.PLANNING
                 || (checkpoint.getPhase() == ControlPhase.IDLE

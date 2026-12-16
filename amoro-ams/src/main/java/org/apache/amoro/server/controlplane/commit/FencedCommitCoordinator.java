@@ -43,8 +43,11 @@ import org.apache.amoro.server.table.FullCompactionCompletion;
 import org.apache.amoro.server.table.blocker.TableBlocker;
 import org.apache.amoro.table.TableIdentifier;
 import org.apache.amoro.utils.ExceptionUtil;
+import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -61,8 +64,6 @@ import java.util.function.LongSupplier;
 public final class FencedCommitCoordinator extends PersistentBase {
   public static final long IN_FLIGHT_RECONCILE_TIMEOUT_MILLIS = TimeUnit.MINUTES.toMillis(15);
   private static final Logger LOG = LoggerFactory.getLogger(FencedCommitCoordinator.class);
-  private static final String CANCELED_RECONCILIATION =
-      "In-flight commit reconciliation canceled before publication was observed";
 
   private final CommitReceiptStore receipts;
   private final VersionPinStore pins;
@@ -205,12 +206,7 @@ public final class FencedCommitCoordinator extends PersistentBase {
                 boolean cancel =
                     draining.getAsBoolean()
                         || TableTransitions.blocksManagedCommit(session, tableId, processId);
-                boolean blocked =
-                    TableBlocker.conflict(
-                        BlockableOperation.OPTIMIZE,
-                        getMapper(session, TableBlockerMapper.class)
-                            .selectBlockers(
-                                id.getCatalog(), id.getDatabase(), id.getTableName(), now));
+                boolean blocked = isOptimizeBlocked(session, id, now);
                 if (blocked && !cancel && finish != null) {
                   return CommitOutcome.BLOCKED_RETRY;
                 }
@@ -233,8 +229,14 @@ public final class FencedCommitCoordinator extends PersistentBase {
       CommitOutcome outcome =
           publish(tableId, processId, shardEpoch, committer, CommitMode.NORMAL, probe, finish);
       return outcome == CommitOutcome.INDETERMINATE_RETRY
-          ? probeAndFinalize(
-              tableId, processId, shardEpoch, receipt -> table, probe, null, null, finish)
+          ? resolveReceipt(
+              tableId,
+              processId,
+              shardEpoch,
+              finish,
+              receipt ->
+                  probeAndFinalize(
+                      tableId, shardEpoch, receipt, table, probe, draining, null, finish))
           : outcome;
     } catch (TerminalState detached) {
       pendingPublication.remove(tableId);
@@ -274,13 +276,66 @@ public final class FencedCommitCoordinator extends PersistentBase {
       BooleanSupplier cancelRequested,
       RecoveryCommitter replay,
       TerminalWriter finish) {
+    return resolveInFlight(
+        tableId,
+        processId,
+        shardEpoch,
+        finish,
+        receipt ->
+            probeAndFinalize(
+                tableId,
+                shardEpoch,
+                receipt,
+                loadTable.apply(receipt),
+                probe,
+                cancelRequested,
+                replay,
+                finish));
+  }
+
+  /**
+   * Records an operator-verified outcome for an unresolved commit. Before reporting
+   * non-publication, verify that the original attempt cannot still publish. The reason is persisted
+   * with the process.
+   */
+  public CommitOutcome forceResolveInFlightCommit(
+      long tableId,
+      long processId,
+      long shardEpoch,
+      boolean published,
+      String operatorReason,
+      @Nullable TerminalWriter finish) {
+    if (StringUtils.isBlank(operatorReason)) {
+      throw new IllegalArgumentException("operatorReason must not be blank");
+    }
+    KnownPublication decision =
+        new KnownPublication(
+            processId,
+            shardEpoch,
+            published,
+            published ? CommitOutcome.RECONCILED_PUBLISHED : CommitOutcome.RECONCILED_NOT_PUBLISHED,
+            published ? ProcessStatus.SUCCESS : ProcessStatus.CLOSED,
+            operatorReason);
+    return resolveInFlight(
+        tableId,
+        processId,
+        shardEpoch,
+        finish,
+        ignored -> finalizeReceipt(tableId, decision, finish, false));
+  }
+
+  private CommitOutcome resolveInFlight(
+      long tableId,
+      long processId,
+      long shardEpoch,
+      TerminalWriter finish,
+      Function<CommitReceipt, CommitOutcome> resolution) {
     requireIndependentTransaction();
     if (publishing.putIfAbsent(tableId, new AtomicBoolean()) != null) {
       return CommitOutcome.CONCURRENT_PUBLISH_RETRY;
     }
     try {
-      return probeAndFinalize(
-          tableId, processId, shardEpoch, loadTable, probe, cancelRequested, replay, finish);
+      return resolveReceipt(tableId, processId, shardEpoch, finish, resolution);
     } catch (TerminalState detached) {
       pendingPublication.remove(tableId);
       throw detached;
@@ -289,35 +344,31 @@ public final class FencedCommitCoordinator extends PersistentBase {
     }
   }
 
-  private CommitOutcome probeAndFinalize(
+  private CommitOutcome resolveReceipt(
       long tableId,
       long processId,
       long shardEpoch,
-      Function<CommitReceipt, AmoroTable<?>> loadTable,
-      CommitPublicationProbe probe,
-      BooleanSupplier cancelRequested,
-      RecoveryCommitter replay,
-      TerminalWriter finish) {
+      TerminalWriter finish,
+      Function<CommitReceipt, CommitOutcome> resolution) {
     CommitReceipt receipt =
         transaction.execute(tableId, shardEpoch, session -> freshReceipt(tableId));
-    if (receipt.isBound()
-        && receipt.getProcessId() == processId
-        && receipt.getState() == State.SEALED) {
-      return CommitOutcome.SEALED_ABORTED;
-    }
-    if (receipt.isBound()
-        && receipt.getProcessId() == processId
-        && receipt.getState() == State.COMMITTED) {
-      return CommitOutcome.COMMITTED;
+    if (receipt.isTerminal() && receipt.getProcessId() == processId) {
+      return receipt.getState() == State.COMMITTED
+          ? CommitOutcome.COMMITTED
+          : CommitOutcome.SEALED_ABORTED;
     }
     if (!receipt.isInFlight() || receipt.getProcessId() != processId) {
-      pendingPublication.remove(tableId);
       TableProcessMeta process =
           getAs(TableProcessMapper.class, mapper -> mapper.getProcessMeta(processId));
+      if (process != null && process.getTableId() != tableId) {
+        throw new RuntimeStateConflictException(tableId, "table_process");
+      }
+      if (!receipt.isInFlight()) {
+        pendingPublication.remove(tableId);
+      }
       if (receipt.getState() == State.EMPTY
           && (!receipt.isBound() || receipt.getProcessId() == processId)
           && process != null
-          && process.getTableId() == tableId
           && process.getStatus() == ProcessStatus.RUNNING) {
         return CommitOutcome.RETRY_NORMAL_COMMIT;
       }
@@ -326,11 +377,23 @@ public final class FencedCommitCoordinator extends PersistentBase {
     KnownPublication pending = pendingPublication.get(tableId);
     if (pending != null) {
       if (pending.processId == processId && pending.shardEpoch == shardEpoch) {
-        return finalizeReceipt(tableId, pending, finish);
+        return finalizeReceipt(tableId, pending, finish, true);
       }
       pendingPublication.remove(tableId, pending);
     }
-    AmoroTable<?> table = loadTable.apply(receipt);
+    return resolution.apply(receipt);
+  }
+
+  private CommitOutcome probeAndFinalize(
+      long tableId,
+      long shardEpoch,
+      CommitReceipt receipt,
+      AmoroTable<?> table,
+      CommitPublicationProbe probe,
+      BooleanSupplier cancelRequested,
+      RecoveryCommitter replay,
+      TerminalWriter finish) {
+    long processId = receipt.getProcessId();
     ProbeOutcome outcome = ProbeOutcome.INDETERMINATE;
     if (table != null) {
       try {
@@ -346,73 +409,7 @@ public final class FencedCommitCoordinator extends PersistentBase {
           tableId, processId, shardEpoch, true, CommitOutcome.RECONCILED_PUBLISHED, finish);
     }
     if (outcome == ProbeOutcome.NOT_PUBLISHED) {
-      return finalizeReceipt(
-          tableId, processId, shardEpoch, false, CommitOutcome.RECONCILED_NOT_PUBLISHED, finish);
-    }
-    if (cancelRequested != null) {
-      TableProcessMeta process =
-          getAs(TableProcessMapper.class, mapper -> mapper.getProcessMeta(processId));
-      if (cancelRequested.getAsBoolean() || isCanceling(process)) {
-        return cancelReconciliation(tableId, processId, shardEpoch, finish);
-      }
-      if (table != null
-          && replay != null
-          && process != null
-          && process.getStatus() == ProcessStatus.RUNNING) {
-        Optional<TableOptimizingCommitter> committer = loadReplay(replay, table, receipt, tableId);
-        if (committer.isPresent()) {
-          // Recheck ownership and durable intent after reading task payloads, before native I/O.
-          ProcessStatus admissionStatus =
-              transaction.execute(
-                  tableId,
-                  shardEpoch,
-                  session -> {
-                    TableProcessMeta current = process(session, tableId, processId);
-                    if (!receipt.equals(freshReceipt(tableId))) {
-                      throw new RuntimeStateConflictException(
-                          tableId, CommitReceiptStore.STATE_KEY);
-                    }
-                    return TableTransitions.hasManagedCancellation(session, tableId, processId)
-                        ? ProcessStatus.CANCELING
-                        : current.getStatus();
-                  });
-          if (admissionStatus == ProcessStatus.CANCELING
-              || admissionStatus == ProcessStatus.CANCELED
-              || cancelRequested.getAsBoolean()) {
-            return cancelReconciliation(tableId, processId, shardEpoch, finish);
-          }
-          if (admissionStatus == ProcessStatus.RUNNING) {
-            CommitOutcome replayed =
-                publish(
-                    tableId,
-                    processId,
-                    shardEpoch,
-                    committer.get(),
-                    CommitMode.RECOVERY_REPLAY,
-                    probe,
-                    finish);
-            if (replayed != CommitOutcome.INDETERMINATE_RETRY) {
-              return replayed;
-            }
-            // An uncertain replay may have published. A new cancel must go through another probe.
-            if (cancelRequested.getAsBoolean()) {
-              return CommitOutcome.INDETERMINATE_RETRY;
-            }
-          }
-        } else if (cancelRequested.getAsBoolean()) {
-          return cancelReconciliation(tableId, processId, shardEpoch, finish);
-        }
-      }
-    }
-    long updatedAt = receipt.getUpdatedAt();
-    long elapsedMillis = updatedAt > 0L ? clock.getAsLong() - updatedAt : 0L;
-    if (updatedAt > 0L && elapsedMillis >= inFlightReconcileTimeoutMillis) {
-      LOG.warn(
-          "In-flight commit reconciliation timed out for table {} process {} after {} ms (token={})",
-          tableId,
-          processId,
-          elapsedMillis,
-          receipt.getCommitToken());
+      boolean canceled = cancelRequested != null && cancelRequested.getAsBoolean();
       return finalizeReceipt(
           tableId,
           processId,
@@ -420,12 +417,83 @@ public final class FencedCommitCoordinator extends PersistentBase {
           false,
           CommitOutcome.RECONCILED_NOT_PUBLISHED,
           finish,
-          null,
-          "In-flight commit reconciliation timed out after "
-              + elapsedMillis
-              + " ms without observed publication");
+          canceled ? ProcessStatus.CLOSED : null,
+          "Commit publication ruled out");
     }
-    return CommitOutcome.INDETERMINATE_RETRY;
+    // Neither elapsed time nor cancellation proves that the original attempt cannot publish.
+    if (reconciliationTimedOut(tableId, receipt)
+        || table == null
+        || replay == null
+        || cancelRequested == null
+        || cancelRequested.getAsBoolean()) {
+      return CommitOutcome.INDETERMINATE_RETRY;
+    }
+    TableProcessMeta process =
+        getAs(TableProcessMapper.class, mapper -> mapper.getProcessMeta(processId));
+    if (process == null || process.getStatus() != ProcessStatus.RUNNING) {
+      return CommitOutcome.INDETERMINATE_RETRY;
+    }
+    Optional<TableOptimizingCommitter> committer = loadReplay(replay, table, receipt, tableId);
+    if (!committer.isPresent()) {
+      return CommitOutcome.INDETERMINATE_RETRY;
+    }
+
+    // Recheck ownership, intent, cancellation and blockers after loading the task payloads.
+    CommitOutcome admission = admitReplay(tableId, shardEpoch, receipt, table.id());
+    if (reconciliationTimedOut(tableId, receipt) || cancelRequested.getAsBoolean()) {
+      return CommitOutcome.INDETERMINATE_RETRY;
+    }
+    if (admission != null) {
+      return admission;
+    }
+    return publish(
+        tableId, processId, shardEpoch, committer.get(), CommitMode.RECOVERY_REPLAY, probe, finish);
+  }
+
+  private boolean reconciliationTimedOut(long tableId, CommitReceipt receipt) {
+    long updatedAt = receipt.getUpdatedAt();
+    long elapsedMillis = updatedAt > 0L ? clock.getAsLong() - updatedAt : 0L;
+    if (elapsedMillis < inFlightReconcileTimeoutMillis) {
+      return false;
+    }
+    LOG.error(
+        "Commit still IN_FLIGHT: tableId={}, processId={}, commitToken={}, elapsedMillis={}. "
+            + "Verify publication in storage before calling forceResolveInFlightCommit.",
+        tableId,
+        receipt.getProcessId(),
+        receipt.getCommitToken(),
+        elapsedMillis);
+    return true;
+  }
+
+  @Nullable
+  private CommitOutcome admitReplay(
+      long tableId, long shardEpoch, CommitReceipt receipt, TableIdentifier id) {
+    long processId = receipt.getProcessId();
+    return transaction.execute(
+        tableId,
+        shardEpoch,
+        id,
+        session -> {
+          TableProcessMeta current = process(session, tableId, processId);
+          if (!receipt.equals(freshReceipt(tableId))) {
+            throw new RuntimeStateConflictException(tableId, CommitReceiptStore.STATE_KEY);
+          }
+          if (current.getStatus() != ProcessStatus.RUNNING
+              || TableTransitions.hasManagedCancellation(session, tableId, processId)) {
+            return CommitOutcome.INDETERMINATE_RETRY;
+          }
+          return isOptimizeBlocked(session, id, clock.getAsLong())
+              ? CommitOutcome.BLOCKED_RETRY
+              : null;
+        });
+  }
+
+  private static boolean isOptimizeBlocked(NestedSqlSession session, TableIdentifier id, long now) {
+    return TableBlocker.conflict(
+        BlockableOperation.OPTIMIZE,
+        getMapper(session, TableBlockerMapper.class)
+            .selectBlockers(id.getCatalog(), id.getDatabase(), id.getTableName(), now));
   }
 
   private Optional<TableOptimizingCommitter> loadReplay(
@@ -461,7 +529,8 @@ public final class FencedCommitCoordinator extends PersistentBase {
         committer.commit();
       }
     } catch (OptimizingCommitSkippedException skip) {
-      if (!skip.isPublicationUncertain()
+      if (mode == CommitMode.NORMAL
+          && !skip.isPublicationUncertain()
           && skip.getReason() == OptimizingCommitSkippedException.Reason.STALE_FULL) {
         return finalizeReceipt(
             tableId, processId, shardEpoch, false, CommitOutcome.STALE_FULL_SKIPPED, finish);
@@ -470,7 +539,10 @@ public final class FencedCommitCoordinator extends PersistentBase {
     } catch (VirtualMachineError | ThreadDeath fatal) {
       throw fatal;
     } catch (Exception | Error failure) {
-      if (failure instanceof Exception && probe.isDefinitelyNotPublished((Exception) failure)) {
+      // Rejecting a replay cannot rule out publication by the original attempt.
+      if (mode == CommitMode.NORMAL
+          && failure instanceof Exception
+          && probe.isDefinitelyNotPublished((Exception) failure)) {
         return finalizeReceipt(
             tableId,
             processId,
@@ -494,19 +566,6 @@ public final class FencedCommitCoordinator extends PersistentBase {
           tableId, processId, shardEpoch, true, CommitOutcome.RECONCILED_PUBLISHED, finish);
     }
     return finalizeReceipt(tableId, processId, shardEpoch, true, CommitOutcome.COMMITTED, finish);
-  }
-
-  private CommitOutcome cancelReconciliation(
-      long tableId, long processId, long shardEpoch, TerminalWriter finish) {
-    return finalizeReceipt(
-        tableId,
-        processId,
-        shardEpoch,
-        false,
-        CommitOutcome.RECONCILED_NOT_PUBLISHED,
-        finish,
-        ProcessStatus.CLOSED,
-        CANCELED_RECONCILIATION);
   }
 
   private static boolean isCanceling(TableProcessMeta process) {
@@ -575,21 +634,23 @@ public final class FencedCommitCoordinator extends PersistentBase {
     return finalizeReceipt(
         tableId,
         new KnownPublication(processId, shardEpoch, published, outcome, statusOverride, reason),
-        finish);
+        finish,
+        true);
   }
 
   private CommitOutcome finalizeReceipt(
-      long tableId, KnownPublication known, TerminalWriter finish) {
-    // The current owner already knows the publication outcome. If SQL rolls back, it can retry
-    // the terminal writes even if the format's metadata is temporarily unavailable.
+      long tableId, KnownPublication known, TerminalWriter finish, boolean retainPending) {
     long processId = known.processId;
     long shardEpoch = known.shardEpoch;
     CommitOutcome outcome = known.outcome;
     boolean published = known.published;
     String reason = known.reason;
-    pendingPublication.put(tableId, known);
-    if (publishing.get(tableId).get()) {
-      pendingPublication.remove(tableId, known);
+    // Storage observations survive SQL rollback. Operator decisions take effect only on commit.
+    if (retainPending) {
+      pendingPublication.put(tableId, known);
+      if (publishing.get(tableId).get()) {
+        pendingPublication.remove(tableId, known);
+      }
     }
     CommitOutcome result =
         transaction.execute(
@@ -627,13 +688,10 @@ public final class FencedCommitCoordinator extends PersistentBase {
                     FullCompactionCompletion.REASON_KEY, FullCompactionCompletion.REASON);
                 parameters.put(FullCompactionCompletion.TIME_KEY, Long.toString(now));
               }
-              ProcessStatus status = completionStatus(session, tableId, known);
+              ProcessStatus status = completionStatus(session, tableId, known, process);
               TableProcessMapper mapper = getMapper(session, TableProcessMapper.class);
               if (process != null
-                  && (process.getStatus() == ProcessStatus.RUNNING
-                      || (isCanceling(process)
-                          && (outcome == CommitOutcome.RECONCILED_PUBLISHED
-                              || known.statusOverride == ProcessStatus.CLOSED)))
+                  && (process.getStatus() == ProcessStatus.RUNNING || isCanceling(process))
                   && mapper.updateProcessIfVersion(
                           tableId,
                           processId,
@@ -660,20 +718,25 @@ public final class FencedCommitCoordinator extends PersistentBase {
               }
               return outcome;
             });
-    pendingPublication.remove(tableId);
+    if (retainPending) {
+      pendingPublication.remove(tableId, known);
+    }
     return result;
   }
 
   private static ProcessStatus completionStatus(
-      NestedSqlSession session, long tableId, KnownPublication known) {
+      NestedSqlSession session,
+      long tableId,
+      KnownPublication known,
+      @Nullable TableProcessMeta process) {
     if (known.statusOverride != null) {
       return known.statusOverride;
     }
-    if (known.outcome == CommitOutcome.STALE_FULL_SKIPPED) {
-      return ProcessStatus.CLOSED;
-    }
     if (known.published) {
       return TableTransitions.committedStatus(session, tableId, known.processId);
+    }
+    if (isCanceling(process) || known.outcome == CommitOutcome.STALE_FULL_SKIPPED) {
+      return ProcessStatus.CLOSED;
     }
     return TableTransitions.unpublishedStatus(
         session, tableId, known.processId, ProcessStatus.FAILED);
