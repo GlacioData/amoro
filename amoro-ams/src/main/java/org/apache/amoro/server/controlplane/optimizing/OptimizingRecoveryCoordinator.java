@@ -2379,7 +2379,8 @@ public final class OptimizingRecoveryCoordinator extends PersistentBase {
                       || table.canceled(pid)
                       || (owner
                           && (locked.isCancelRequested()
-                              || locked.getPhase() == ControlPhase.DRAINING));
+                              || (!locked.isLegacyRecoveryBarrierActive()
+                                  && locked.getPhase() == ControlPhase.DRAINING)));
               boolean enabled = owner && !locked.isLegacyRecoveryBarrierActive() && canRetry(row);
               AttemptUpdate update =
                   decide.apply(
@@ -2422,9 +2423,16 @@ public final class OptimizingRecoveryCoordinator extends PersistentBase {
                 releaseResources(table, pid);
               }
               LifecycleCheckpoint next = owner ? update.applyTo(locked) : locked;
+              if (owner && locked.isLegacyRecoveryBarrierActive() && !locked.isCancelRequested()) {
+                next = next.withCancelRequested(false);
+              }
               if (owner && terminal) {
                 boolean success = update.getStatus() == ProcessStatus.SUCCESS;
-                next = TableTransitions.settleAttempt(locked, success || cancel);
+                boolean canceledTerminal =
+                    cancel
+                        || update.getStatus() == ProcessStatus.CANCELED
+                        || update.getStatus() == ProcessStatus.KILLED;
+                next = TableTransitions.settleAttempt(locked, success || canceledTerminal);
                 if (locked.getAction() != null) {
                   String key = LifecycleCheckpoint.actionKey(locked.getAction());
                   ActionScheduleState prior = locked.getActionSchedules().get(key);
@@ -2434,7 +2442,7 @@ public final class OptimizingRecoveryCoordinator extends PersistentBase {
                     next =
                         next.withActionSchedule(
                             key, ActionArbiter.onExecutionSucceeded(prior, now, nextDueAtMs));
-                  } else if (!cancel) {
+                  } else if (!canceledTerminal) {
                     next =
                         next.withActionSchedule(
                             key,

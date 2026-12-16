@@ -62,6 +62,7 @@ import org.apache.amoro.optimizing.RewriteFilesInput;
 import org.apache.amoro.optimizing.RewriteStageTask;
 import org.apache.amoro.process.ExecuteEngine;
 import org.apache.amoro.process.ProcessStatus;
+import org.apache.amoro.process.ProcessStatusInfo;
 import org.apache.amoro.server.controlplane.ControlPlaneDerbyFixture;
 import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator;
 import org.apache.amoro.server.controlplane.commit.FencedTableTransaction;
@@ -80,6 +81,7 @@ import org.apache.amoro.server.controlplane.optimizing.PlanningMemoryBudget;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneEntry;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
 import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
+import org.apache.amoro.server.controlplane.persistence.ProcessRecoveryEvidence;
 import org.apache.amoro.server.controlplane.persistence.VersionPinStore;
 import org.apache.amoro.server.controlplane.reconcile.LifecycleCheckpoint.ActionScheduleState;
 import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker;
@@ -835,6 +837,84 @@ class TestTransitionsAndRecoveryHardening {
     assertFalse(admitted.contains(pid));
   }
 
+  @Test
+  void legacyBarrierExternalCancelKeepsCheckpointCancelRequestedFalse() throws Exception {
+    long pidA = pid;
+    long pidB = pid + 1;
+    row(pidA, "job-A", "sync", "available", "SYNC_METADATA", ProcessStatus.RUNNING);
+    row(pidB, "job-B", "sync", "available", "SYNC_METADATA", ProcessStatus.RUNNING);
+    when(engine.tryCancelTableProcess(any(), eq("job-A"))).thenReturn(ProcessStatus.CANCELING);
+    when(engine.getStatusInfo("job-A")).thenReturn(ProcessStatusInfo.of(ProcessStatus.RUNNING));
+    when(engine.getStatusInfo("job-B")).thenReturn(ProcessStatusInfo.of(ProcessStatus.RUNNING));
+
+    BoundedAsyncStagePools pools = new BoundedAsyncStagePools(1, 1, 2, 32, 1, 16);
+    AsyncExternalActionTracker tracker =
+        new AsyncExternalActionTracker(pools, 20, 1_000, System::nanoTime, new long[] {5, 10, 15});
+    try {
+      TableTransitions realTransitions =
+          new TableTransitions(
+              pins,
+              lanes,
+              receipts,
+              commits,
+              null,
+              tracker,
+              pools,
+              name -> "available".equals(name) ? engine : null,
+              () -> pid + 2,
+              COLD);
+      realTransitions.enableUnifiedMaintenance(null, new LifecycleMetrics(), new Configurations());
+      AmoroTable<?> target = db.table(identifier);
+      TableLifecycleController realController =
+          new TableLifecycleController(
+              envelope,
+              runtime,
+              plugin,
+              () -> target,
+              () -> EPOCH,
+              () -> false,
+              ignored -> {},
+              realTransitions);
+      assertEquals(0L, realController.recoverAtStartup());
+      assertTrue(saved().isLegacyRecoveryBarrierActive());
+      assertEquals(pidA, saved().getProcessId());
+      assertFalse(saved().isCancelRequested());
+      assertTrue(tracker.isTracked(id, pidA));
+      assertTrue(tracker.isTracked(id, pidB));
+
+      UnifiedProcessCancelService cancelService =
+          UnifiedProcessCancelService.builder()
+              .shardOwnershipVerifier(tableId -> true)
+              .actionLaneStore(lanes)
+              .versionPinStore(pins)
+              .remoteProcessCanceller(tracker::cancelProcess)
+              .tableMailboxWaker(ignored -> {})
+              .build();
+      cancelService.cancel(id, pidA);
+
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+      while (System.nanoTime() < deadline) {
+        if (db.process(pidA).getStatus() == ProcessStatus.CANCELING
+            && ProcessRecoveryEvidence.CANCELING.equals(saved().getRemoteSubmitState())) {
+          break;
+        }
+        Thread.sleep(10L);
+      }
+
+      verify(engine).tryCancelTableProcess(any(), eq("job-A"));
+      verify(engine, never()).tryCancelTableProcess(any(), eq("job-B"));
+      LifecycleCheckpoint barrier = saved();
+      assertTrue(barrier.isLegacyRecoveryBarrierActive());
+      assertEquals(ProcessRecoveryEvidence.CANCELING, barrier.getRemoteSubmitState());
+      assertFalse(barrier.isCancelRequested());
+      assertEquals(ProcessStatus.CANCELING, db.process(pidA).getStatus());
+      assertEquals(ProcessStatus.RUNNING, db.process(pidB).getStatus());
+    } finally {
+      tracker.close();
+      pools.close();
+    }
+  }
+
   private static ActionDescriptor action(
       String name, CapabilityTag capability, ActionUrgency urgency) {
     return ActionDescriptor.builder(TableActionClass.SYNC_METADATA, name, urgency)
@@ -911,13 +991,23 @@ class TestTransitionsAndRecoveryHardening {
 
   private void row(
       long processId, String type, String engine, String actionClass, ProcessStatus status) {
+    row(processId, "job", type, engine, actionClass, status);
+  }
+
+  private void row(
+      long processId,
+      String externalId,
+      String type,
+      String engine,
+      String actionClass,
+      ProcessStatus status) {
     db.write(
         TableProcessMapper.class,
         mapper ->
             mapper.insertProcessWithActionClass(
                 id,
                 processId,
-                "job",
+                externalId,
                 status,
                 type,
                 "executing",

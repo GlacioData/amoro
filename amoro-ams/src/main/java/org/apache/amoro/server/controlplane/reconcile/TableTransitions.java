@@ -780,7 +780,11 @@ public final class TableTransitions extends PersistentBase {
             return coldPatrol();
           }
           if (table.group != null && !table.optimizingAllowed.getAsBoolean()) {
-            table.withdrawPendingPlanning();
+            if (!unifiedMaintenanceEnabled
+                || current.action == null
+                || current.action.getActionClass().isOptimizingLane()) {
+              table.withdrawPendingPlanning();
+            }
             DefaultTableRuntime runtime = (DefaultTableRuntime) table.runtime;
             if (hasNonIdleOptimizingState(table.envelope, runtime, current)) {
               clearIdleOptimizingDemand(table, current, TableActionClass.REWRITE_DATA);
