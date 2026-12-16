@@ -631,8 +631,10 @@ class TestControlPlaneW4BReviewFixes {
 
       await(
           () ->
-              CANCEL_REQUESTED_METHOD.<Boolean>invoke(paimonController, paimonPid)
-                  && CANCEL_REQUESTED_METHOD.<Boolean>invoke(icebergController, icebergPid));
+              (CANCEL_REQUESTED_METHOD.<Boolean>invoke(paimonController, paimonPid)
+                      || derby.process(paimonPid).getStatus() == ProcessStatus.CANCELED)
+                  && (CANCEL_REQUESTED_METHOD.<Boolean>invoke(icebergController, icebergPid)
+                      || derby.process(icebergPid).getStatus() == ProcessStatus.CANCELED));
       await(
           () ->
               derby.process(paimonPid).getStatus() == ProcessStatus.CANCELED

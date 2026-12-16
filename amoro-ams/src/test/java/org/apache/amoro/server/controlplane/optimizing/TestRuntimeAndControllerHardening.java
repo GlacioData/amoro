@@ -176,6 +176,56 @@ class TestRuntimeAndControllerHardening {
   }
 
   @Test
+  void unblockingDuringEvaluationSchedulesAnotherPass() throws Exception {
+    ServerTableIdentifier id = derby.createTable("unblock-in-flight", EPOCH);
+    DefaultTableRuntime runtime = runtime(id);
+    TableBlocker blocker =
+        TableBlocker.buildTableBlocker(
+            id.getIdentifier().buildTableIdentifier(),
+            Collections.singletonList(BlockableOperation.OPTIMIZE),
+            Collections.emptyMap(),
+            System.currentTimeMillis(),
+            TimeUnit.MINUTES.toMillis(1),
+            -1);
+    derby.write(TableBlockerMapper.class, mapper -> mapper.insert(blocker));
+    configurePlugin(TableActionClass.REWRITE_DATA);
+    CountDownLatch entered = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    CountDownLatch reevaluated = new CountDownLatch(1);
+    try (OptimizingControlPlaneRuntime plane = plane(unused -> OptimizingOwnership.OWNED)) {
+      OptimizingGroupCoordinator group = plane.createGroup("group", GROUP_CONFIG);
+      try {
+        plane.attachAndRecover(runtime, group);
+        assertTrue(runtime.requestManagedEvaluationAndAwait(5000));
+        when(plugin.evaluateAll(any()))
+            .thenAnswer(
+                invocation -> {
+                  if (plane.blockers().isBlocked(id.getIdentifier(), BlockableOperation.OPTIMIZE)) {
+                    entered.countDown();
+                    assertTrue(release.await(10, TimeUnit.SECONDS));
+                  } else {
+                    reevaluated.countDown();
+                  }
+                  return Collections.emptyList();
+                });
+        runtime.requestManagedEvaluation();
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+        long now = System.currentTimeMillis();
+        derby.write(
+            TableBlockerMapper.class,
+            mapper -> assertEquals(1, mapper.renewBlocker(blocker.getBlockerId(), now, now - 1)));
+        plane.blockerChanged(id.getIdentifier());
+        release.countDown();
+        assertTrue(reevaluated.await(5, TimeUnit.SECONDS));
+      } finally {
+        release.countDown();
+        plane.detach(runtime);
+        group.close();
+      }
+    }
+  }
+
+  @Test
   void groupChangeDuringMaintenancePlanningFencesPublicationAndRebinds() throws Exception {
     ServerTableIdentifier id = derby.createTable("maintenance-planning-group-change", EPOCH);
     DefaultTableRuntime runtime = runtime(id);

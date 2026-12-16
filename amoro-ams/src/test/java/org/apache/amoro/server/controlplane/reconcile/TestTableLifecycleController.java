@@ -26,11 +26,13 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -182,6 +184,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongPredicate;
 
 class TestTableLifecycleController {
   private static final long EPOCH = 11;
@@ -401,6 +404,84 @@ class TestTableLifecycleController {
                 && envelope.getActiveProcessId() == 0);
     assertReleased();
     assertEquals(0, budget.getUsedBytes());
+  }
+
+  @Test
+  void offloadedIdleHandsUnsettledRequestToEvaluation() throws Exception {
+    bindPullGroup(new AtomicLong(1));
+    assertEquals(0L, controller.recoverAtStartup());
+    envelope.observeVersions(41, -1);
+
+    CountDownLatch checkingDrop = new CountDownLatch(1);
+    CountDownLatch resume = new CountDownLatch(1);
+    LongPredicate dropping = mock(LongPredicate.class);
+    when(dropping.test(id.getId()))
+        .thenAnswer(
+            invocation -> {
+              checkingDrop.countDown();
+              assertTrue(resume.await(5, TimeUnit.SECONDS));
+              return false;
+            });
+    transitions.enableUnifiedMaintenance(
+        null, new LifecycleMetrics(), new Configurations(), dropping);
+
+    long requestVersion = controller.beginEvaluationRequest();
+    try {
+      assertSame(ReconcileResult.asyncPending(), controller.reconcile().getRight());
+      assertTrue(checkingDrop.await(5, TimeUnit.SECONDS));
+      assertEquals(ControlPhase.IDLE, envelope.getPhase());
+      assertSame(ReconcileResult.asyncPending(), controller.reconcile().getRight());
+      assertFalse(controller.awaitEvaluationRequest(requestVersion, 0L));
+    } finally {
+      resume.countDown();
+    }
+    await(() -> !controller.isTransitionActive());
+    assertEquals(0L, controller.reconcile().getRight().nextDelayNanos());
+    assertEquals(ControlPhase.EVALUATING, envelope.getPhase());
+    assertEquals(requestVersion, controller.checkpoint.evaluationRequestVersion);
+    assertTrue(controller.hasUnsettledEvaluationRequest());
+  }
+
+  @Test
+  void offloadedEvaluationKeepsRequestOpenUntilPendingRegistrationCompletes() throws Exception {
+    bindPullGroup(new AtomicLong(1));
+    assertEquals(0L, controller.recoverAtStartup());
+    envelope.observeVersions(41, -1);
+    long requestVersion = controller.beginEvaluationRequest();
+    assertEquals(0L, controller.reconcile().getRight().nextDelayNanos());
+    assertEquals(ControlPhase.EVALUATING, envelope.getPhase());
+    assertTrue(controller.hasUnsettledEvaluationRequest());
+
+    // Pause project() after it publishes IDLE but before the group registers the demand.
+    CountDownLatch registering = new CountDownLatch(1);
+    CountDownLatch resume = new CountDownLatch(1);
+    OptimizingGroupCoordinator group = spy(pullGroup);
+    doAnswer(
+            invocation -> {
+              registering.countDown();
+              assertTrue(resume.await(5, TimeUnit.SECONDS));
+              return invocation.callRealMethod();
+            })
+        .when(group)
+        .registerPending(
+            eq(envelope), any(DefaultTableRuntime.class), any(), anyInt(), any(), any());
+    controller.bindOptimizingGroup(group, null, () -> true);
+
+    try {
+      assertSame(ReconcileResult.asyncPending(), controller.reconcile().getRight());
+      assertTrue(registering.await(5, TimeUnit.SECONDS));
+      assertEquals(ControlPhase.IDLE, envelope.getPhase());
+      assertTrue(controller.isTransitionActive());
+      assertSame(ReconcileResult.asyncPending(), controller.reconcile().getRight());
+      assertTrue(controller.hasUnsettledEvaluationRequest());
+      assertFalse(controller.awaitEvaluationRequest(requestVersion, 0L));
+    } finally {
+      resume.countDown();
+    }
+    await(() -> !controller.isTransitionActive());
+    assertTrue(controller.reconcile().isRight());
+    assertFalse(controller.hasUnsettledEvaluationRequest());
+    assertTrue(controller.awaitEvaluationRequest(requestVersion, 0L));
   }
 
   @Test

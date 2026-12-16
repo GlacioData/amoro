@@ -159,6 +159,8 @@ public final class TableLifecycleController implements Controller {
   }
 
   private volatile CompletableFuture<ReconcileResult> pending;
+  // project() can publish IDLE before the dispatched evaluation finishes registering demand.
+  private ControlPhase pendingStagePhase;
   private long asyncStepExecutionVersion;
   private volatile boolean terminated;
   volatile boolean retiring;
@@ -314,9 +316,11 @@ public final class TableLifecycleController implements Controller {
     try {
       if (pending != null) {
         if (!pending.isDone()) {
+          // IDLE can hand the request to EVALUATING. Both stages settle their own requests.
           if (checkpoint != null
               && !pendingInitialRecovery
-              && envelope.getPhase() != ControlPhase.EVALUATING) {
+              && pendingStagePhase != ControlPhase.IDLE
+              && pendingStagePhase != ControlPhase.EVALUATING) {
             settleAllEvaluationRequests();
           }
           return Either.right(ReconcileResult.asyncPending());
@@ -325,6 +329,7 @@ public final class TableLifecycleController implements Controller {
         boolean completedInitialRecovery = pendingInitialRecovery;
         pending = null;
         pendingInitialRecovery = false;
+        pendingStagePhase = null;
         try {
           ReconcileResult result = completed.join();
           if (completedInitialRecovery) {
@@ -370,11 +375,13 @@ public final class TableLifecycleController implements Controller {
       CompletableFuture<ReconcileResult> stepFuture =
           CompletableFuture.supplyAsync(() -> transitions.step(this), executor);
       asyncStepExecutionVersion = preStepExecutionVersion;
+      pendingStagePhase = phase;
       pending = stepFuture;
       stepFuture.whenComplete((result, failure) -> wakeUp());
       return Either.right(ReconcileResult.asyncPending());
     } catch (RejectedExecutionException saturated) {
       pendingInitialRecovery = false;
+      pendingStagePhase = null;
       pending = null;
       withdrawPendingPlanning();
       return Either.left(
@@ -562,6 +569,7 @@ public final class TableLifecycleController implements Controller {
 
   private Either<ControlFailure, ReconcileResult> dispatchAsyncInitialRecovery(Executor executor) {
     pendingInitialRecovery = true;
+    pendingStagePhase = null;
     try {
       CompletableFuture<ReconcileResult> recoveryTask =
           CompletableFuture.supplyAsync(this::restoreAtMailboxOffload, executor);
@@ -570,6 +578,7 @@ public final class TableLifecycleController implements Controller {
       return Either.right(ReconcileResult.asyncPending());
     } catch (RuntimeException | Error failure) {
       pendingInitialRecovery = false;
+      pendingStagePhase = null;
       pending = null;
       throw failure;
     }
@@ -685,6 +694,7 @@ public final class TableLifecycleController implements Controller {
   private Either<ControlFailure, ReconcileResult> failure(Throwable failure) {
     pending = null;
     pendingInitialRecovery = false;
+    pendingStagePhase = null;
     if (failure instanceof VirtualMachineError || failure instanceof ThreadDeath) {
       throw (Error) failure;
     }

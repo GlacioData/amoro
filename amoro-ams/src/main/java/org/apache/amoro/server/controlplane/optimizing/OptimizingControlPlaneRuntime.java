@@ -1502,6 +1502,9 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
       } else {
         blockedTables.remove(envelope);
         registration.reevaluate.set(true);
+        // A refresh can share the completion wakeup of an older IDLE or EVALUATING step.
+        // Version this request so the step cannot send the mailbox back to cold patrol.
+        registration.controller.beginEvaluationRequest();
       }
     }
     OptimizingGroupCoordinator group = registration.group;
