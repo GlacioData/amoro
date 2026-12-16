@@ -1650,6 +1650,7 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
       lanes.evictCache(id);
       if (detachMaintenance) {
         external.detachTableWithoutCancel(id);
+        transitions.forgetAdmittedTable(id);
       }
       closeRetiredGroupIfUnused(registration.group);
       if (canceled != null

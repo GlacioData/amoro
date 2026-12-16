@@ -50,6 +50,7 @@ import org.apache.amoro.controlplane.spi.ActionCommitContext;
 import org.apache.amoro.controlplane.spi.ActionDescriptor;
 import org.apache.amoro.controlplane.spi.ActionPlanContext;
 import org.apache.amoro.controlplane.spi.ActionUrgency;
+import org.apache.amoro.controlplane.spi.CapabilityTag;
 import org.apache.amoro.controlplane.spi.CommitPublicationProbe;
 import org.apache.amoro.controlplane.spi.CommitReceipt;
 import org.apache.amoro.controlplane.spi.ExecutionMode;
@@ -174,6 +175,8 @@ public final class TableTransitions extends PersistentBase {
   private final Map<Long, Set<Long>> admittedProcessesByTable = new ConcurrentHashMap<>();
   private final Set<Long> admittedProcessIds = ConcurrentHashMap.newKeySet();
   private final Set<Long> pendingIdleOptimizingProjectionClear = ConcurrentHashMap.newKeySet();
+  private final Map<Long, Set<CapabilityTag>> pendingCapabilitiesByTable =
+      new ConcurrentHashMap<>();
 
   public TableTransitions enableUnifiedMaintenance(
       LocalMaintenanceExecutor executor,
@@ -241,6 +244,7 @@ public final class TableTransitions extends PersistentBase {
   }
 
   public void forgetAdmittedTable(long tableId) {
+    pendingCapabilitiesByTable.remove(tableId);
     admittedProcessesByTable.computeIfPresent(
         tableId,
         (id, processes) -> {
@@ -252,6 +256,7 @@ public final class TableTransitions extends PersistentBase {
   /** Unbinds the optimizing group in-place without interrupting active maintenance transitions. */
   public void unbindOptimizingGroup(TableLifecycleController controller) {
     if (controller != null) {
+      pendingCapabilitiesByTable.remove(controller.envelope.getTableId());
       controller.withdrawPendingPlanning();
       if (controller.group != null) {
         // Clear the private startup recovery supplier through the controller's binding API.
@@ -881,6 +886,7 @@ public final class TableTransitions extends PersistentBase {
           && schedules.equals(current.getActionSchedules())
           && isPendingSummaryCleared((DefaultTableRuntime) table.runtime)
           && ((DefaultTableRuntime) table.runtime).getOptimizingStatus() == OptimizingStatus.IDLE) {
+        pendingCapabilitiesByTable.remove(id);
         table.withdrawPendingPlanning();
         settleIdleInMemory(table, current.idle(true), current.version);
         table.recordIdleCheck();
@@ -918,6 +924,7 @@ public final class TableTransitions extends PersistentBase {
                           ? TableActionClass.REWRITE_DATA
                           : actionClass(evaluated, null);
                   write(table, session, current.version, evaluated.idle(false), lane);
+                  session.afterCommit(() -> pendingCapabilitiesByTable.remove(id));
                   if (clearOptimizing) {
                     NestedSqlSession.registerAfterCommit(
                         () -> clearOptimizingDemandState(table.runtime));
@@ -928,6 +935,7 @@ public final class TableTransitions extends PersistentBase {
                   table.evaluateAfterMs =
                       Math.min(table.evaluateAfterMs, System.currentTimeMillis());
                   if (current.persistedEvaluating) {
+                    session.afterCommit(() -> pendingCapabilitiesByTable.remove(id));
                     write(
                         table,
                         session,
@@ -988,9 +996,13 @@ public final class TableTransitions extends PersistentBase {
                       evaluated.planning(
                           pid, descriptor, pin, evaluateAgain || evaluations.size() > 1);
                   write(table, session, planning);
-                  if (!managed) {
-                    session.afterCommit(() -> planning.analysis = evaluation.getReusableAnalysis());
-                  }
+                  session.afterCommit(
+                      () -> {
+                        pendingCapabilitiesByTable.remove(id);
+                        if (!managed) {
+                          planning.analysis = evaluation.getReusableAnalysis();
+                        }
+                      });
                   return NEXT;
                 }
                 if (table.group != null) {
@@ -1005,6 +1017,15 @@ public final class TableTransitions extends PersistentBase {
                           protectedVersions,
                           decisionTime);
                   if (descriptor != null) {
+                    Set<CapabilityTag> pendingCaps =
+                        TableTransitionAdmission.pendingCapabilities(
+                            arbiter,
+                            evaluated,
+                            candidates,
+                            active,
+                            blockers,
+                            protectedVersions,
+                            decisionTime);
                     TableActionEvaluation evaluation = evaluations.get(descriptor);
                     if (OptimizingProjectionPolicy.allowPendingAndMetricsUpdate(
                         descriptor.getActionClass())) {
@@ -1017,6 +1038,15 @@ public final class TableTransitions extends PersistentBase {
                       clearOptimizingProjection(
                           table.envelope, table.runtime, table.shardEpoch(), session);
                     }
+                    // Update pending capabilities before write() registers post-commit projection.
+                    session.afterCommit(
+                        () -> {
+                          if (pendingCaps.size() > 1) {
+                            pendingCapabilitiesByTable.put(id, pendingCaps);
+                          } else {
+                            pendingCapabilitiesByTable.remove(id);
+                          }
+                        });
                     // Demand is revocable. Do not allocate a PID, pin or lane until a worker
                     // grants the table.
                     write(
@@ -1040,12 +1070,16 @@ public final class TableTransitions extends PersistentBase {
                 if (noDispatcher || (!evaluateAgain && evaluations.isEmpty())) {
                   TableActionClass idleLane =
                       clearOptimizing ? TableActionClass.REWRITE_DATA : evaluatedLane;
+                  session.afterCommit(() -> pendingCapabilitiesByTable.remove(id));
                   write(table, session, current.version, evaluated.idle(true), idleLane);
                   if (clearOptimizing) {
                     NestedSqlSession.registerAfterCommit(
                         () -> clearOptimizingDemandState(table.runtime));
                   }
                 } else {
+                  if (table.group != null) {
+                    session.afterCommit(() -> pendingCapabilitiesByTable.remove(id));
+                  }
                   if (clearOptimizing) {
                     clearOptimizingProjection(
                         table.envelope, table.runtime, table.shardEpoch(), session);
@@ -1057,6 +1091,7 @@ public final class TableTransitions extends PersistentBase {
                 return null;
               });
       if (settleIdleAfterEvaluate[0]) {
+        pendingCapabilitiesByTable.remove(id);
         settleIdleInMemory(table, current.idle(false), current.version);
       }
       if (admission.maintenance() && table.checkpoint.phase == ControlPhase.PLANNING) {
@@ -1252,16 +1287,30 @@ public final class TableTransitions extends PersistentBase {
   }
 
   private void registerPending(TableLifecycleController table, LifecycleCheckpoint current) {
-    table.group.registerPending(
-        table.envelope,
-        (DefaultTableRuntime) table.runtime,
-        current.action.getRequiredCapability(),
-        current.action.getUrgency().weight(),
+    Set<CapabilityTag> caps = pendingCapabilitiesByTable.get(table.envelope.getTableId());
+    CapabilityTag required = current.action.getRequiredCapability();
+    BooleanSupplier eligible =
         () ->
             !isAdmissionStopped()
                 && !table.retiring
                 && optimizerAllowed(table, current)
-                && !isPlanningBlocked(table),
+                && !isPlanningBlocked(table);
+    if (caps != null && caps.size() > 1 && caps.contains(required)) {
+      table.group.registerPendingCapabilities(
+          table.envelope,
+          (DefaultTableRuntime) table.runtime,
+          caps,
+          current.action.getUrgency().weight(),
+          eligible,
+          table::wakeUp);
+      return;
+    }
+    table.group.registerPending(
+        table.envelope,
+        (DefaultTableRuntime) table.runtime,
+        required,
+        current.action.getUrgency().weight(),
+        eligible,
         table::wakeUp);
   }
 

@@ -58,9 +58,12 @@ import org.apache.amoro.server.table.blocker.TableBlocker;
 import org.apache.amoro.table.StateKey;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -284,6 +287,45 @@ class TestRuntimeAndControllerHardening {
         plane.detach(runtime);
         oldGroup.close();
         next.close();
+      }
+    }
+  }
+
+  @Test
+  void detachForgetsAdmittedProcessForDetachedTable() throws Exception {
+    ServerTableIdentifier id = derby.createTable("detach-forgets-admitted", EPOCH);
+    DefaultTableRuntime runtime = runtime(id);
+    configureMaintenanceEvaluation();
+    when(plugin.plan(any()))
+        .thenAnswer(invocation -> maintenancePlan(id, invocation.getArgument(0)));
+    try (OptimizingControlPlaneRuntime plane = plane(unused -> OptimizingOwnership.OWNED)) {
+      OptimizingGroupCoordinator group = plane.createGroup("group", GROUP_CONFIG);
+      try {
+        plane.attachAndRecover(runtime, group);
+        runtime.requestManagedEvaluation();
+        OptimizingTask task = group.pollTask(null, "worker", 1, TimeUnit.SECONDS.toNanos(10));
+        assertNotNull(task);
+        long pid = task.getTaskId().getProcessId();
+        Field transitionsField =
+            OptimizingControlPlaneRuntime.class.getDeclaredField("transitions");
+        transitionsField.setAccessible(true);
+        TableTransitions transitions = (TableTransitions) transitionsField.get(plane);
+        Field admittedIdsField = TableTransitions.class.getDeclaredField("admittedProcessIds");
+        admittedIdsField.setAccessible(true);
+        Set<?> admittedIds = (Set<?>) admittedIdsField.get(transitions);
+        Field admittedByTableField =
+            TableTransitions.class.getDeclaredField("admittedProcessesByTable");
+        admittedByTableField.setAccessible(true);
+        Map<?, ?> admittedByTable = (Map<?, ?>) admittedByTableField.get(transitions);
+        assertTrue(admittedIds.contains(pid));
+        assertTrue(admittedByTable.containsKey(id.getId()));
+
+        plane.detach(runtime);
+        assertFalse(admittedIds.contains(pid));
+        assertFalse(admittedByTable.containsKey(id.getId()));
+      } finally {
+        plane.detach(runtime);
+        group.close();
       }
     }
   }

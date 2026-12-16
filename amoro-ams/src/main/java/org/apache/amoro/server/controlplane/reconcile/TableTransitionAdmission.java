@@ -57,6 +57,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -235,8 +236,7 @@ final class TableTransitionAdmission {
     }
   }
 
-  @Nullable
-  static ActionDescriptor pending(
+  private static List<ActionCandidate> eligiblePendingCandidates(
       ActionArbiter arbiter,
       LifecycleCheckpoint current,
       List<ActionCandidate> candidates,
@@ -247,7 +247,7 @@ final class TableTransitionAdmission {
     if (!active.isEmpty()
         || current.isLegacyRecoveryBarrierActive()
         || ActionArbiter.hasOptimizeBlocker(blockers, now)) {
-      return null;
+      return Collections.emptyList();
     }
     List<ActionCandidate> pending = new ArrayList<>();
     for (ActionCandidate candidate : candidates) {
@@ -257,20 +257,30 @@ final class TableTransitionAdmission {
         pending.add(candidate);
       }
     }
+    if (pending.size() > 1) {
+      // Match ActionArbiter's starvation, urgency and stable tie breaks without granting a slot
+      // or recording a promotion. ActionCandidate.of carries the evaluated schedule's first due
+      // time.
+      pending.sort(
+          Comparator.comparingLong(
+                  (ActionCandidate c) ->
+                      arbiter.isStarved(c, now) ? c.getFirstDueAtMs() : Long.MAX_VALUE)
+              .thenComparing(c -> c.getDescriptor().getUrgency(), ActionUrgency.comparator())
+              .thenComparingInt(c -> c.getDescriptor().getPriorityOrder())
+              .thenComparingLong(c -> c.getDescriptor().getCreatedAtMillis())
+              .thenComparing(ActionCandidate::getActionKey)
+              .thenComparing(
+                  ActionCandidate::getDescriptor, ActionDescriptor.admissionComparator()));
+    }
+    return pending;
+  }
+
+  @Nullable
+  private static ActionDescriptor selectPrimaryPending(
+      LifecycleCheckpoint current, List<ActionCandidate> pending) {
     if (pending.size() <= 1) {
       return pending.isEmpty() ? null : pending.get(0).getDescriptor();
     }
-    // Match ActionArbiter's starvation, urgency and stable tie breaks without granting a slot
-    // or recording a promotion. ActionCandidate.of carries the evaluated schedule's first due time.
-    pending.sort(
-        Comparator.comparingLong(
-                (ActionCandidate c) ->
-                    arbiter.isStarved(c, now) ? c.getFirstDueAtMs() : Long.MAX_VALUE)
-            .thenComparing(c -> c.getDescriptor().getUrgency(), ActionUrgency.comparator())
-            .thenComparingInt(c -> c.getDescriptor().getPriorityOrder())
-            .thenComparingLong(c -> c.getDescriptor().getCreatedAtMillis())
-            .thenComparing(ActionCandidate::getActionKey)
-            .thenComparing(ActionCandidate::getDescriptor, ActionDescriptor.admissionComparator()));
     ActionDescriptor first = pending.get(0).getDescriptor();
     if (current.action == null) {
       return first;
@@ -303,6 +313,42 @@ final class TableTransitionAdmission {
     return first;
   }
 
+  @Nullable
+  static ActionDescriptor pending(
+      ActionArbiter arbiter,
+      LifecycleCheckpoint current,
+      List<ActionCandidate> candidates,
+      List<ActionLaneEntry> active,
+      List<TableBlocker> blockers,
+      List<VersionPin> pins,
+      long now) {
+    return selectPrimaryPending(
+        current,
+        eligiblePendingCandidates(arbiter, current, candidates, active, blockers, pins, now));
+  }
+
+  static Set<CapabilityTag> pendingCapabilities(
+      ActionArbiter arbiter,
+      LifecycleCheckpoint current,
+      List<ActionCandidate> candidates,
+      List<ActionLaneEntry> active,
+      List<TableBlocker> blockers,
+      List<VersionPin> pins,
+      long now) {
+    List<ActionCandidate> pending =
+        eligiblePendingCandidates(arbiter, current, candidates, active, blockers, pins, now);
+    ActionDescriptor primary = selectPrimaryPending(current, pending);
+    if (primary == null) {
+      return Collections.emptySet();
+    }
+    Set<CapabilityTag> capabilities = new LinkedHashSet<>();
+    capabilities.add(primary.getRequiredCapability());
+    for (ActionCandidate candidate : pending) {
+      capabilities.add(candidate.getDescriptor().getRequiredCapability());
+    }
+    return Collections.unmodifiableSet(capabilities);
+  }
+
   private static boolean sameOffer(ActionDescriptor left, ActionDescriptor right) {
     return left.getActionClass() == right.getActionClass()
         && left.getActionName().equals(right.getActionName())
@@ -332,6 +378,8 @@ final class TableTransitionAdmission {
         Collection<TableActionEvaluation> evaluations,
         Map<String, ActionScheduleState> schedules,
         boolean legacyReady) {
+      CapabilityTag grantedCapability =
+          table.group == null ? null : table.group.grantedCapability(table.envelope.getTableId());
       List<ActionCandidate> candidates = new ArrayList<>(evaluations.size());
       for (TableActionEvaluation evaluation : evaluations) {
         ActionDescriptor action = evaluation.getDescriptor();
@@ -340,13 +388,15 @@ final class TableTransitionAdmission {
         boolean available;
         switch (execution.getMode()) {
           case OPTIMIZER_TASKS:
+            CapabilityTag required = action.getRequiredCapability();
+            boolean capabilityMatches =
+                grantedCapability != null
+                    ? grantedCapability.equals(required)
+                    : (offered == null || offered.getRequiredCapability().equals(required));
             available =
                 table.group == null
                     ? legacyReady
-                    : (offered == null
-                            || offered
-                                .getRequiredCapability()
-                                .equals(action.getRequiredCapability()))
+                    : capabilityMatches
                         && table.group.hasPlanningGrant(table.envelope.getTableId())
                         && table.group.onlineCores() > 0
                         && !TableTransitions.isPlanningBlocked(table);

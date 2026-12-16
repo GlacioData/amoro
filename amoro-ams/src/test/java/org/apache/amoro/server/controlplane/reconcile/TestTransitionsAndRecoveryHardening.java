@@ -20,6 +20,7 @@ package org.apache.amoro.server.controlplane.reconcile;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -27,6 +28,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -38,10 +40,12 @@ import static org.mockito.Mockito.when;
 import org.apache.amoro.AmoroTable;
 import org.apache.amoro.ServerTableIdentifier;
 import org.apache.amoro.TableFormat;
+import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.api.OptimizingTaskId;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.controlplane.TransitionResult;
 import org.apache.amoro.controlplane.spi.ActionDescriptor;
+import org.apache.amoro.controlplane.spi.ActionPlanContext;
 import org.apache.amoro.controlplane.spi.ActionUrgency;
 import org.apache.amoro.controlplane.spi.CapabilityTag;
 import org.apache.amoro.controlplane.spi.CommitReceipt;
@@ -65,11 +69,14 @@ import org.apache.amoro.server.controlplane.envelope.ControlPhase;
 import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
 import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcess;
 import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcess.ExecutionReconcileOutcome;
+import org.apache.amoro.server.controlplane.optimizing.ManagedReadyProcessRing;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingRecoveryCoordinator.ProcessRecovery;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingRecoveryCoordinator.RecoveryAnomaly;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingRecoveryCoordinator.RecoveryAnomaly.Reason;
+import org.apache.amoro.server.controlplane.optimizing.OwnerReconciler;
 import org.apache.amoro.server.controlplane.optimizing.PlanningAdmissionCoordinator;
+import org.apache.amoro.server.controlplane.optimizing.PlanningMemoryBudget;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneEntry;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
 import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
@@ -98,12 +105,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -664,20 +673,24 @@ class TestTransitionsAndRecoveryHardening {
     evaluateDue();
     assertEquals(GPU, saved().getAction());
     verify(group)
-        .registerPending(
+        .registerPendingCapabilities(
             eq(envelope),
             eq(runtime),
-            eq(CapabilityTag.GPU_VECTOR),
+            eq(
+                new LinkedHashSet<>(
+                    Arrays.asList(CapabilityTag.GPU_VECTOR, CapabilityTag.CPU_GENERAL))),
             eq(GPU.getUrgency().weight()),
             any(),
             any());
     evaluateDue();
     assertEquals(SYNC, saved().getAction());
     verify(group)
-        .registerPending(
+        .registerPendingCapabilities(
             eq(envelope),
             eq(runtime),
-            eq(CapabilityTag.CPU_GENERAL),
+            eq(
+                new LinkedHashSet<>(
+                    Arrays.asList(CapabilityTag.CPU_GENERAL, CapabilityTag.GPU_VECTOR))),
             eq(SYNC.getUrgency().weight()),
             any(),
             any());
@@ -686,6 +699,98 @@ class TestTransitionsAndRecoveryHardening {
     evaluateDue();
     assertEquals(ControlPhase.PLANNING, saved().getPhase());
     assertEquals(SYNC, saved().getAction());
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void multiCapabilityPendingGrantsAndPlansMatchingCpuActionOnFirstPoll() throws Exception {
+    ManagedReadyProcessRing ready = new ManagedReadyProcessRing();
+    PlanningAdmissionCoordinator planning =
+        new PlanningAdmissionCoordinator(new PlanningMemoryBudget(128 * 1024), ready);
+    OptimizingGroupCoordinator realGroup =
+        spy(
+            new OptimizingGroupCoordinator(
+                "group",
+                new OptimizingGroupCoordinator.Config(1, 1, 0, 0, false, null),
+                planning,
+                ready,
+                new OwnerReconciler(receipts, System::currentTimeMillis),
+                null,
+                null,
+                commits,
+                null));
+    AtomicBoolean woken = new AtomicBoolean();
+    AmoroTable<?> target = db.table(identifier);
+    TableLifecycleController realController =
+        new TableLifecycleController(
+            envelope,
+            runtime,
+            plugin,
+            () -> target,
+            () -> EPOCH,
+            () -> false,
+            ignored -> woken.set(true),
+            transitions);
+    realController.checkpoint = LifecycleCheckpoint.initial(envelope);
+    realController.bindOptimizingGroup(realGroup, null, () -> true);
+    when(plugin.evaluateAll(any())).thenReturn(Arrays.asList(evaluate(GPU), evaluate(SYNC)));
+    when(plugin.plan(any()))
+        .thenAnswer(
+            invocation -> {
+              ActionPlanContext ctx = invocation.getArgument(0);
+              return TableActionPlan.optimizerTasks(
+                  SYNC,
+                  VERSION,
+                  ctx.getProcessId(),
+                  false,
+                  Collections.singletonList(task()),
+                  Collections.emptyMap(),
+                  Collections.emptyMap(),
+                  0);
+            });
+    try {
+      realController.evaluateAfterMs = 0L;
+      assertEquals(TransitionResult.UNCOMPLETED, transitions.step(realController).transition());
+      assertEquals(ControlPhase.EVALUATING, realController.checkpoint.getPhase());
+      transitions.step(realController);
+      assertEquals(GPU, saved().getAction());
+
+      ArgumentCaptor<Set<CapabilityTag>> capsCaptor = ArgumentCaptor.forClass(Set.class);
+      verify(realGroup)
+          .registerPendingCapabilities(
+              eq(envelope),
+              eq(runtime),
+              capsCaptor.capture(),
+              eq(GPU.getUrgency().weight()),
+              any(),
+              any());
+      assertEquals(
+          Arrays.asList(CapabilityTag.GPU_VECTOR, CapabilityTag.CPU_GENERAL),
+          new ArrayList<>(capsCaptor.getValue()));
+
+      assertNull(
+          realGroup.pollTask(Collections.singleton(CapabilityTag.CPU_GENERAL), "cpu-worker", 1, 0));
+      assertTrue(woken.get());
+      assertEquals(CapabilityTag.CPU_GENERAL, realGroup.grantedCapability(id));
+      assertTrue(realGroup.hasPlanningGrant(id));
+
+      assertEquals(TransitionResult.UNCOMPLETED, transitions.step(realController).transition());
+      assertEquals(ControlPhase.EVALUATING, realController.checkpoint.getPhase());
+      assertEquals(TransitionResult.UNCOMPLETED, transitions.step(realController).transition());
+      assertEquals(ControlPhase.PLANNING, saved().getPhase());
+      assertEquals(SYNC, saved().getAction());
+      assertEquals(TransitionResult.UNCOMPLETED, transitions.step(realController).transition());
+      assertEquals(ControlPhase.EXECUTING, saved().getPhase());
+      assertEquals(SYNC, saved().getAction());
+      verify(plugin).plan(argThat(ctx -> SYNC.equals(ctx.getDescriptor())));
+
+      OptimizingTask polled =
+          realGroup.pollTask(Collections.singleton(CapabilityTag.CPU_GENERAL), "cpu-worker", 1, 0);
+      assertNotNull(polled);
+      assertEquals(pid, polled.getTaskId().getProcessId());
+    } finally {
+      realGroup.close();
+    }
   }
 
   @Test
