@@ -49,7 +49,6 @@ import javax.annotation.Nullable;
 
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
-import java.lang.reflect.Field;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
@@ -452,18 +451,8 @@ public final class ManagedOptimizingProcess extends PersistentBase {
             }));
   }
 
-  // PlanningMemoryBudget exposes usage but no capacity accessor. Only inspect its immutable limit
-  // on rejection. Probing capacity with a reservation would interfere with other tables.
-  // https://docs.oracle.com/javase/8/docs/api/java/lang/reflect/Field.html#getLong-java.lang.Object-
   private boolean exceedsBudgetLimit(long bytes) {
-    try {
-      Field limit = PlanningMemoryBudget.class.getDeclaredField("limit");
-      limit.setAccessible(true);
-      return bytes > limit.getLong(budget);
-    } catch (ReflectiveOperationException | SecurityException unavailable) {
-      // If the limit cannot be read, the normal execution retry bound still applies.
-      return false;
-    }
+    return bytes > budget.getLimitBytes();
   }
 
   private void resetForRetry(ManagedTask task) {
@@ -484,7 +473,11 @@ public final class ManagedOptimizingProcess extends PersistentBase {
                   || task.attempt != attempt) {
                 return false;
               }
-              return timeout(session, task, now, maxRetries) != null;
+              Status next = timeout(session, task, now, maxRetries);
+              if (next == Status.FAILED) {
+                prepareCommit(session, next, now, false);
+              }
+              return next != null;
             }));
   }
 
@@ -506,9 +499,6 @@ public final class ManagedOptimizingProcess extends PersistentBase {
             tasks.terminal(task, Status.FAILED);
           }
         });
-    if (!retry) {
-      prepareCommit(session, Status.FAILED, now, false);
-    }
     return retry ? Status.PLANNED : Status.FAILED;
   }
 
@@ -565,16 +555,26 @@ public final class ManagedOptimizingProcess extends PersistentBase {
               int maxRetries = maxTimeoutRetries.getAsInt();
               long now = System.currentTimeMillis();
               boolean reset = false;
+              boolean deferred = false;
               // Assignment removal runs after commit, under this same process lock.
               for (ManagedTask task : assigned) {
                 if (task.status() == Status.ACKED) {
                   Status next = timeout(session, task, now, maxRetries);
-                  if (next == Status.FAILED) {
-                    // prepareCommit owns cancellation of the remaining siblings.
-                    return true;
+                  reset |= next != null;
+                  if (next == Status.FAILED && !deferred) {
+                    // The envelope phase changes only after commit. Only a staged phase change
+                    // cancels siblings. A deferred batch still owns all remaining assignments.
+                    if (prepareCommit(session, next, now, false)
+                        == ExecutionReconcileOutcome.PHASE_CHANGED) {
+                      return true;
+                    }
+                    deferred = true;
                   }
-                  reset |= next == Status.PLANNED;
                 }
+              }
+              if (deferred) {
+                // A retryable sibling's reset callback may clear the flag in this same batch.
+                afterCommit(() -> commitDeferred = true);
               }
               return reset;
             }));
@@ -635,7 +635,7 @@ public final class ManagedOptimizingProcess extends PersistentBase {
   }
 
   public boolean reconcileExecution(long now) {
-    return reconcileExecutionOutcome(now) == ExecutionReconcileOutcome.PHASE_CHANGED;
+    return reconcileExecution(now, null);
   }
 
   boolean reconcileExecution(long now, FencedCommitCoordinator commits) {

@@ -45,7 +45,10 @@ import org.apache.amoro.server.optimizing.sorter.SorterFactory;
 import org.apache.amoro.server.persistence.OptimizingPayloadCodec;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 
+import javax.annotation.Nullable;
+
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -214,8 +217,20 @@ public final class OptimizingGroupCoordinator {
       int urgency,
       BooleanSupplier eligible,
       BooleanSupplier wakeUp) {
+    registerPendingCapabilities(
+        envelope, runtime, Collections.singleton(capability), urgency, eligible, wakeUp);
+  }
+
+  public void registerPendingCapabilities(
+      TableControlEnvelope envelope,
+      DefaultTableRuntime runtime,
+      @Nullable Set<CapabilityTag> capabilities,
+      int urgency,
+      BooleanSupplier eligible,
+      BooleanSupplier wakeUp) {
     if (groupName.equals(envelope.getGroupName())) {
-      planning.registerPending(envelope, runtime, capability, urgency, eligible, wakeUp);
+      planning.registerPendingCapabilities(
+          envelope, runtime, capabilities, urgency, eligible, wakeUp);
     }
   }
 
@@ -247,6 +262,11 @@ public final class OptimizingGroupCoordinator {
 
   public boolean hasPlanningGrant(long tableId) {
     return hasPlanningGrant(tableId, PlanningAdmissionCoordinator.TABLE_DEMAND);
+  }
+
+  @Nullable
+  public CapabilityTag grantedCapability(long tableId) {
+    return planning.grantedCapability(tableId, groupName);
   }
 
   public boolean consumePlanningGrant(long tableId) {

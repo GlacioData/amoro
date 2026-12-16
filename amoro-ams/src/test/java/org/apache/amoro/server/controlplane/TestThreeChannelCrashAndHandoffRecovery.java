@@ -1297,7 +1297,7 @@ class TestThreeChannelCrashAndHandoffRecovery {
           .build()
           .cancel(tableId, PID);
       assertTrue(checkpoint().isCancelRequested());
-      assertEquals(UNKNOWN_SUBMIT_HOLD, checkpoint().getRemoteSubmitState());
+      assertEquals(DISPATCHING, checkpoint().getRemoteSubmitState());
       assertHeld(ControlPhase.EXECUTING);
       assertEquals(1, new VersionPinStore().loadOrGetActivePins(tableId).size());
       controlPlane.attachAndRecover(runtime(), null);
@@ -1565,11 +1565,15 @@ class TestThreeChannelCrashAndHandoffRecovery {
       assertHeld(ControlPhase.EXECUTING);
       assertEquals(CANCELING, checkpoint().getRemoteSubmitState());
       assertEquals(ProcessStatus.CANCELING, db.process(PID).getStatus());
+      // The new owner reissues cancellation before polling for the terminal result.
+      verify(engine, times(2)).tryCancelTableProcess(any(), eq("qid"));
+      owner.step();
+      assertHeld(ControlPhase.EXECUTING);
       owner.step();
       owner.terminal(terminal);
       assertEquals(0, db.process(PID).getRetryNumber());
       assertEquals(terminal == ProcessStatus.SUCCESS ? WATERMARK : 0L, persistedWatermark());
-      verify(engine).tryCancelTableProcess(any(), eq("qid"));
+      verify(engine, times(2)).tryCancelTableProcess(any(), eq("qid"));
       verify(engine, times(2)).getStatusInfo("qid");
       verify(engine, never()).submitTableProcess(any(), any());
     }

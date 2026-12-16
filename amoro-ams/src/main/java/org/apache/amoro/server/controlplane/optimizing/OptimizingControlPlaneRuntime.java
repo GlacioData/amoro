@@ -113,6 +113,7 @@ import java.util.function.Supplier;
 public final class OptimizingControlPlaneRuntime extends PersistentBase implements AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(OptimizingControlPlaneRuntime.class);
   private static final int EXTERNAL_PROCESS_SCAN_PAGE_SIZE = 64;
+  private static final long BLOCKER_RECHECK_NANOS = TimeUnit.SECONDS.toNanos(5);
 
   private final Map<TableFormat, FormatLifecyclePlugin> plugins = new HashMap<>();
   private final Map<Long, Registration> tables = new ConcurrentHashMap<>();
@@ -143,7 +144,10 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
   private final Function<DefaultTableRuntime, OptimizingOwnership> ownership;
   private final Predicate<DefaultTableRuntime> localOwnership;
   private final Set<Long> blockerRefreshWaiters = ConcurrentHashMap.newKeySet();
-  private final AtomicBoolean blockerRetryScheduled = new AtomicBoolean();
+  private final Set<TableControlEnvelope> blockedTables = ConcurrentHashMap.newKeySet();
+  // Guarded by blockerRetryTimer. Short cache-miss retries can preempt the slower expiry sweep.
+  private boolean blockerRetryScheduled;
+  private long blockerExpiryDeadline;
   private final Set<DefaultTableRuntime> retiredRefreshPending = ConcurrentHashMap.newKeySet();
   private final AtomicBoolean retirementRetryScheduled = new AtomicBoolean();
   private final Runnable blockerRefreshListener = this::onBlockerRefreshCompleted;
@@ -209,6 +213,7 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
       Predicate<DefaultTableRuntime> localOwnership) {
     this.ownership = Objects.requireNonNull(ownership, "ownership");
     this.localOwnership = Objects.requireNonNull(localOwnership, "localOwnership");
+    // DefaultOptimizingService.startMaintenance drives each group's reaper once per second.
     this.timeouts = timeouts;
     this.defaultTableService = tableService;
     this.engines = engineResolver == null ? name -> null : engineResolver;
@@ -669,7 +674,7 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     controller.bindMailboxThreadPredicate(mailbox::isCurrentWorkerThread);
     controller.bindAsyncOffloadExecutors(pools.evalPlanExecutor(), pools.commitProbeExecutor());
     controller.bindOptimizingBlocker(
-        () -> isOptimizingBlockedForController(identifier.getIdentifier(), identifier.getId()));
+        () -> isOptimizingBlockedForController(identifier.getIdentifier(), envelope));
     if (effectiveGroup != null) {
       transitions.clearPendingIdleOptimizingProjectionClear(identifier.getId());
       OptimizingGroupCoordinator boundGroup = effectiveGroup;
@@ -714,11 +719,7 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
         }
       }
       long retryDelayNanos = recoverSynchronously ? controller.recoverAtStartup() : 0L;
-      boolean registered =
-          retryDelayNanos > 0L
-              ? mailbox.register(envelope) && mailbox.wakeUp(envelope, retryDelayNanos)
-              : mailbox.registerAndWake(envelope);
-      if (registered) {
+      if (mailbox.registerAndWake(envelope, retryDelayNanos)) {
         return;
       }
     } catch (TerminalState unowned) {
@@ -882,9 +883,7 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
       return false;
     }
     if (activeMode != null && activeMode != ExecutionMode.OPTIMIZER_TASKS) {
-      // Maintenance continues uninterrupted when optimizing group disappears or changes; only
-      // revoke
-      // optimizing group binding in-place.
+      // Local and external maintenance can continue without an optimizing group.
       if (targetGroup == null && currentGroup != null) {
         GroupTransition canceled = registration.pendingTransition;
         registration.scheduleGroupUnbind(currentGroup);
@@ -905,7 +904,21 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
           ? process.cancelBeforeCommit()
           : registration.controller.requestCancel(tableId, activeId);
     }
-    if (process != null) {
+    TableActionClass actionClass = process == null ? null : process.getActionClass();
+    if (actionClass == null) {
+      ActionDescriptor action = TableTransitions.activeAction(registration.controller);
+      actionClass = action == null ? null : action.getActionClass();
+    }
+    // PLANNING has no mode yet. Only optimizer tasks retain a planning grant at this point.
+    boolean optimizerTasks =
+        activeMode == ExecutionMode.OPTIMIZER_TASKS
+            || (activeMode == null && planning.isPlanning(tableId));
+    if (optimizerTasks && actionClass != null && !actionClass.isOptimizingLane()) {
+      // Only optimizing actions refresh their group on normal drain. Retire this binding so
+      // finishRetirement resolves the latest group after the old tasks have settled.
+      registration.clearPendingGroupTransition(null);
+      registration.controller.retire();
+    } else if (process != null) {
       process.requestCancel(false);
     } else {
       registration.controller.requestCancel(tableId, activeId);
@@ -1445,10 +1458,7 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
               try {
                 refreshDispatchBlocker(registration);
               } catch (RuntimeException unavailable) {
-                registration.envelope.setDispatchBlocked(true);
-                if (registration.group != null) {
-                  registration.group.dispatchPriorityChanged(registration.envelope);
-                }
+                updateDispatchBlocker(registration, true);
               } finally {
                 mailbox.wakeUp(registration.envelope, 0);
               }
@@ -1460,9 +1470,7 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
         blockers.isBlocked(
             registration.runtime.getTableIdentifier().getIdentifier(), BlockableOperation.OPTIMIZE);
     blockerRefreshWaiters.remove(registration.envelope.getTableId());
-    if (registration.envelope.setDispatchBlocked(blocked) && registration.group != null) {
-      registration.group.dispatchPriorityChanged(registration.envelope);
-    }
+    updateDispatchBlocker(registration, blocked);
   }
 
   private void refreshDispatchBlockerNonBlocking(Registration registration) {
@@ -1470,17 +1478,52 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
         isOptimizingBlockedNonBlocking(
             registration.runtime.getTableIdentifier().getIdentifier(),
             registration.envelope.getTableId());
-    if (registration.envelope.setDispatchBlocked(blocked) && registration.group != null) {
-      registration.group.dispatchPriorityChanged(registration.envelope);
+    updateDispatchBlocker(registration, blocked);
+  }
+
+  private void updateDispatchBlocker(Registration registration, boolean blocked) {
+    TableControlEnvelope envelope = registration.envelope;
+    if (envelope.isDispatchBlocked() == blocked) {
+      return;
+    }
+    // Keep membership and the dispatch bit together when a push races a mailbox refresh.
+    synchronized (blockerRetryTimer) {
+      if (closed || envelope.isDetached() || !envelope.setDispatchBlocked(blocked)) {
+        return;
+      }
+      if (blocked) {
+        blockedTables.add(envelope);
+        if (blockerExpiryDeadline == 0L) {
+          blockerExpiryDeadline = System.nanoTime() + BLOCKER_RECHECK_NANOS;
+          if (!blockerRetryScheduled) {
+            blockerRetryTimer.schedule(this::checkBlockers, BLOCKER_RECHECK_NANOS);
+          }
+        }
+      } else {
+        blockedTables.remove(envelope);
+        registration.reevaluate.set(true);
+      }
+    }
+    OptimizingGroupCoordinator group = registration.group;
+    if (group != null) {
+      group.dispatchPriorityChanged(envelope);
     }
   }
 
-  private boolean isOptimizingBlockedForController(TableIdentifier identifier, long tableId) {
-    if (mailbox.isCurrentWorkerThread()
-        || Thread.currentThread().getName().startsWith("ams-mailbox-")) {
-      return isOptimizingBlockedNonBlocking(identifier, tableId);
+  private boolean isOptimizingBlockedForController(
+      TableIdentifier identifier, TableControlEnvelope envelope) {
+    boolean blocked =
+        mailbox.isCurrentWorkerThread()
+                || Thread.currentThread().getName().startsWith("ams-mailbox-")
+            ? isOptimizingBlockedNonBlocking(identifier, envelope.getTableId())
+            : blockers.isBlocked(identifier, BlockableOperation.OPTIMIZE);
+    if (blocked) {
+      Registration registration = tables.get(envelope.getTableId());
+      if (registration != null && registration.envelope == envelope) {
+        updateDispatchBlocker(registration, true);
+      }
     }
-    return blockers.isBlocked(identifier, BlockableOperation.OPTIMIZE);
+    return blocked;
   }
 
   private boolean isOptimizingBlockedNonBlocking(TableIdentifier identifier, long tableId) {
@@ -1518,18 +1561,44 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
   }
 
   private void scheduleBlockerRefreshRetry() {
-    if (!closed && blockerRetryScheduled.compareAndSet(false, true)) {
-      try {
-        blockerRetryTimer.schedule(
-            () -> {
-              blockerRetryScheduled.set(false);
-              wakeBlockerRefreshWaiters();
-            },
-            TimeUnit.MILLISECONDS.toNanos(50));
-      } catch (RuntimeException | Error failure) {
-        blockerRetryScheduled.set(false);
-        if (!closed) {
-          throw failure;
+    synchronized (blockerRetryTimer) {
+      if (!closed && !blockerRetryScheduled) {
+        blockerRetryTimer.schedule(this::checkBlockers, TimeUnit.MILLISECONDS.toNanos(50));
+        blockerRetryScheduled = true;
+      }
+    }
+  }
+
+  private void checkBlockers() {
+    boolean retry;
+    boolean checkExpiry;
+    synchronized (blockerRetryTimer) {
+      if (closed) {
+        return;
+      }
+      retry = blockerRetryScheduled;
+      blockerRetryScheduled = false;
+      long now = System.nanoTime();
+      checkExpiry = blockerExpiryDeadline != 0L && now - blockerExpiryDeadline >= 0L;
+      if (blockedTables.isEmpty()) {
+        blockerExpiryDeadline = 0L;
+      } else {
+        if (checkExpiry) {
+          blockerExpiryDeadline = now + BLOCKER_RECHECK_NANOS;
+        }
+        blockerRetryTimer.schedule(this::checkBlockers, blockerExpiryDeadline - now);
+      }
+    }
+    if (retry) {
+      wakeBlockerRefreshWaiters();
+    }
+    if (checkExpiry) {
+      // Only wake blocked mailboxes. Their non-blocking lookups share one cache refresh.
+      for (TableControlEnvelope envelope : blockedTables) {
+        if (envelope.isDetached()) {
+          blockedTables.remove(envelope);
+        } else if (envelope.isDispatchBlocked()) {
+          mailbox.wakeUp(envelope, 0L);
         }
       }
     }
@@ -1569,6 +1638,7 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
       transitions.clearPendingIdleOptimizingProjectionClear(id);
       blockerRefreshWaiters.remove(id);
       mailbox.detach(id);
+      blockedTables.remove(registration.envelope);
       registration.controller.settleAllEvaluationRequests();
       if (registration.group != null) {
         registration.group.detach(registration.envelope);
@@ -1602,6 +1672,7 @@ public final class OptimizingControlPlaneRuntime extends PersistentBase implemen
     }
     blockers.removeRefreshListener(blockerRefreshListener);
     blockerRetryTimer.close();
+    blockedTables.clear();
     retirementRetryTimer.close();
     retiredRefreshPending.clear();
     mailbox.close();

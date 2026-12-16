@@ -159,6 +159,7 @@ public final class TableLifecycleController implements Controller {
   }
 
   private volatile CompletableFuture<ReconcileResult> pending;
+  private long asyncStepExecutionVersion;
   private volatile boolean terminated;
   volatile boolean retiring;
   BooleanSupplier optimizingBlocked = () -> false;
@@ -322,23 +323,21 @@ public final class TableLifecycleController implements Controller {
         }
         CompletableFuture<ReconcileResult> completed = pending;
         boolean completedInitialRecovery = pendingInitialRecovery;
-        ReconcileResult completedResult;
+        pending = null;
+        pendingInitialRecovery = false;
         try {
-          completedResult = completed.join();
-        } finally {
-          pending = null;
-          pendingInitialRecovery = false;
-        }
-        if (completedInitialRecovery) {
-          if (checkpoint == null) {
-            settleAllEvaluationRequests();
+          ReconcileResult result = completed.join();
+          if (completedInitialRecovery) {
+            if (checkpoint == null) {
+              settleAllEvaluationRequests();
+            }
+          } else if (shouldResumeAfterAsyncStep(result)) {
+            return Either.right(ReconcileResult.of(TransitionResult.UNCOMPLETED));
           }
-          return Either.right(completedResult);
+          return Either.right(result);
+        } finally {
+          asyncStepExecutionVersion = 0L;
         }
-        if (shouldResumeAfterAsyncStep(completedResult)) {
-          return Either.right(ReconcileResult.of(TransitionResult.UNCOMPLETED));
-        }
-        return Either.right(completedResult);
       }
 
       ControlPhase phase = envelope.getPhase();
@@ -367,8 +366,10 @@ public final class TableLifecycleController implements Controller {
         return Either.right(transitions.step(this));
       }
       pendingInitialRecovery = false;
+      long preStepExecutionVersion = currentExecutionProgressVersion();
       CompletableFuture<ReconcileResult> stepFuture =
           CompletableFuture.supplyAsync(() -> transitions.step(this), executor);
+      asyncStepExecutionVersion = preStepExecutionVersion;
       pending = stepFuture;
       stepFuture.whenComplete((result, failure) -> wakeUp());
       return Either.right(ReconcileResult.asyncPending());
@@ -396,12 +397,20 @@ public final class TableLifecycleController implements Controller {
     }
   }
 
+  private long currentExecutionProgressVersion() {
+    if (checkpoint == null || checkpoint.phase != ControlPhase.EXECUTING || group == null) {
+      return 0L;
+    }
+    ManagedOptimizingProcess process = group.process(checkpoint.processId);
+    return process == null ? 0L : process.executionProgressVersion();
+  }
+
   // A poll, task completion or cancellation may share the async step's mailbox wakeup.
   private boolean shouldResumeAfterAsyncStep(ReconcileResult result) {
     if (checkpoint == null) {
       return false;
     }
-    if (retiring && result.nextDelayNanos() != 0L && !isIdleAndSettled()) {
+    if (retiring && result.nextDelayNanos() < 0L && !isIdleAndSettled()) {
       return true;
     }
     if (checkpoint.phase == ControlPhase.IDLE && result.nextDelayNanos() > 0L) {
@@ -414,7 +423,10 @@ public final class TableLifecycleController implements Controller {
       ManagedOptimizingProcess process = group.process(checkpoint.processId);
       return envelope.getPhase() != checkpoint.phase
           || cancelRequested(checkpoint.processId)
-          || (process != null && process.isCancelRequested());
+          || process == null
+          || process.isCancelRequested()
+          || process.isCommitDeferred()
+          || process.executionProgressVersion() != asyncStepExecutionVersion;
     }
     return false;
   }

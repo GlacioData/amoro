@@ -51,7 +51,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -209,6 +211,80 @@ class TestPullPlanningAdmission {
     assertEquals(1, planning.availableSlots(GROUP));
     assertNull(group.pollTask(Collections.singleton(CapabilityTag.GPU_VECTOR), "gpu", 1, 0));
     assertTrue(woken.isEmpty());
+  }
+
+  @Test
+  void missingCapabilitiesDefaultToCpuGeneral() throws Exception {
+    group.registerPendingCapabilities(idle(1), null, null, 1, () -> true, () -> woken.add(1L));
+    group.registerPendingCapabilities(
+        idle(2), null, Collections.emptySet(), 1, () -> true, () -> woken.add(2L));
+    group.registerPendingCapabilities(
+        idle(3), null, Collections.singleton(null), 1, () -> true, () -> woken.add(3L));
+    group.registerPending(idle(4), null, null, 1, () -> true, () -> woken.add(4L));
+
+    assertNull(group.pollTask(Collections.singleton(CapabilityTag.GPU_VECTOR), "gpu", 1, 0));
+    assertTrue(woken.isEmpty());
+    for (long tableId = 1; tableId <= 4; tableId++) {
+      assertNull(poll(0));
+      assertEquals(Long.valueOf(tableId), woken.poll());
+      assertEquals(CapabilityTag.CPU_GENERAL, group.grantedCapability(tableId));
+      assertTrue(group.consumePlanningGrant(tableId));
+    }
+  }
+
+  @Test
+  void firstSupportedCandidateWinsOneTableGrant() throws Exception {
+    group.configure(config(2, null));
+    OptimizingDerbyFixture fixture = new OptimizingDerbyFixture(2);
+    assertTrue(group.admit(fixture.managed(false, false), null, () -> {}));
+    assertNotNull(poll(0));
+    TableControlEnvelope envelope = idle(1);
+    Set<CapabilityTag> candidates =
+        new LinkedHashSet<>(Arrays.asList(CapabilityTag.GPU_VECTOR, CapabilityTag.CPU_GENERAL));
+    group.registerPendingCapabilities(
+        envelope, null, candidates, 2, () -> true, () -> woken.add(1L));
+    candidates.clear();
+    assertNull(poll(0));
+    assertEquals(CapabilityTag.CPU_GENERAL, group.grantedCapability(1));
+    assertNull(planning.grantedCapability(1, "other"));
+    assertEquals(1, planning.availableSlots(GROUP));
+
+    candidates.add(CapabilityTag.GPU_VECTOR);
+    candidates.add(CapabilityTag.CPU_GENERAL);
+    group.registerPendingCapabilities(
+        envelope, null, candidates, 2, () -> true, () -> woken.add(1L));
+    assertNull(group.pollTask(Collections.singleton(CapabilityTag.GPU_VECTOR), "gpu", 1, 0));
+    assertEquals(CapabilityTag.CPU_GENERAL, group.grantedCapability(1));
+    assertEquals(1, woken.size());
+    assertEquals(1, planning.availableSlots(GROUP));
+    assertTrue(group.consumePlanningGrant(1));
+    assertNull(group.grantedCapability(1));
+    assertEquals(2, planning.availableSlots(GROUP));
+    assertNotNull(poll(0));
+  }
+
+  @Test
+  void multiCapabilityWorkerAndHandoffOnlyReserveTheMatchedTier() throws Exception {
+    OptimizingDerbyFixture fixture = new OptimizingDerbyFixture(3);
+    assertTrue(group.admit(fixture.managed(false, false), null, () -> {}));
+    assertNotNull(poll(0));
+    Set<CapabilityTag> candidates =
+        new LinkedHashSet<>(
+            Arrays.asList(null, CapabilityTag.GPU_VECTOR, CapabilityTag.CPU_GENERAL));
+    for (long id = 1; id <= 2; id++) {
+      TableControlEnvelope envelope = idle(id);
+      group.registerPendingCapabilities(
+          envelope, null, candidates, 1, () -> true, () -> woken.add(envelope.getTableId()));
+    }
+    Set<CapabilityTag> worker =
+        new LinkedHashSet<>(Arrays.asList(CapabilityTag.CPU_GENERAL, CapabilityTag.GPU_VECTOR));
+    assertNull(group.pollTask(worker, "both", 1, 0));
+    assertEquals(CapabilityTag.GPU_VECTOR, group.grantedCapability(1));
+    assertNotNull(poll(0));
+    assertTrue(group.withdrawPending(1));
+    assertEquals(CapabilityTag.GPU_VECTOR, group.grantedCapability(2));
+    assertNotNull(poll(0));
+    assertTrue(group.withdrawPending(2));
   }
 
   @Test

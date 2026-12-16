@@ -28,7 +28,10 @@ import org.apache.amoro.server.optimizing.sorter.SorterFactory;
 import org.apache.amoro.server.persistence.NestedSqlSession;
 import org.apache.amoro.server.table.DefaultTableRuntime;
 
+import javax.annotation.Nullable;
+
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -114,7 +117,19 @@ public final class PlanningAdmissionCoordinator {
       int urgency,
       BooleanSupplier eligible,
       BooleanSupplier wakeUp) {
-    registerPending(envelope, TABLE_DEMAND, runtime, capability, urgency, eligible, wakeUp);
+    registerPendingCapabilities(
+        envelope, runtime, Collections.singleton(capability), urgency, eligible, wakeUp);
+  }
+
+  /** Tries candidates in iteration order, defaulting to CPU_GENERAL if none are specified. */
+  public void registerPendingCapabilities(
+      TableControlEnvelope envelope,
+      DefaultTableRuntime runtime,
+      @Nullable Set<CapabilityTag> capabilities,
+      int urgency,
+      BooleanSupplier eligible,
+      BooleanSupplier wakeUp) {
+    registerPending(envelope, TABLE_DEMAND, runtime, capabilities, urgency, eligible, wakeUp);
   }
 
   void registerPending(
@@ -124,14 +139,15 @@ public final class PlanningAdmissionCoordinator {
       CapabilityTag capability,
       BooleanSupplier eligible,
       BooleanSupplier wakeUp) {
-    registerPending(envelope, processId, runtime, capability, 0, eligible, wakeUp);
+    registerPending(
+        envelope, processId, runtime, Collections.singleton(capability), 0, eligible, wakeUp);
   }
 
   private void registerPending(
       TableControlEnvelope envelope,
       long processId,
       DefaultTableRuntime runtime,
-      CapabilityTag capability,
+      @Nullable Set<CapabilityTag> capabilities,
       int urgency,
       BooleanSupplier eligible,
       BooleanSupplier wakeUp) {
@@ -141,7 +157,7 @@ public final class PlanningAdmissionCoordinator {
       return;
     }
     Pending entry =
-        new Pending(envelope, processId, runtime, capability, urgency, eligible, wakeUp);
+        new Pending(envelope, processId, runtime, capabilities, urgency, eligible, wakeUp);
     Grant replaced = null;
     synchronized (slots) {
       long tableId = envelope.getTableId();
@@ -165,7 +181,7 @@ public final class PlanningAdmissionCoordinator {
           && previous.generation == entry.generation
           && previous.epoch == entry.epoch
           && previous.urgency == urgency
-          && previous.capability.equals(entry.capability)
+          && previous.capabilities.equals(entry.capabilities)
           && previous.runtime == runtime) {
         return;
       }
@@ -183,8 +199,14 @@ public final class PlanningAdmissionCoordinator {
       LongSupplier onlineCores,
       Set<CapabilityTag> capabilities,
       Supplier<Runnable> start) {
+    // A single-capability poll already has the exact scope and its skipped-task snapshot.
     return requestPlanning(
-        planningSlots.get(group), sorter, onlineCores, capabilities, start, false);
+        planningSlots.get(group),
+        sorter,
+        onlineCores,
+        capabilities,
+        capabilities.size() == 1 ? start : null,
+        false);
   }
 
   private long requestPlanning(
@@ -192,7 +214,7 @@ public final class PlanningAdmissionCoordinator {
       SorterFactory sorter,
       LongSupplier onlineCores,
       Set<CapabilityTag> capabilities,
-      Supplier<Runnable> start,
+      @Nullable Supplier<Runnable> start,
       boolean handoff) {
     long cores = onlineCores.getAsLong();
     if (slots == null || cores <= 0L) {
@@ -215,7 +237,7 @@ public final class PlanningAdmissionCoordinator {
     List<Pending> eligible = new ArrayList<>();
     for (Pending entry : candidates) {
       if (!entry.isPending()
-          || !capabilities.contains(entry.capability)
+          || entry.firstMatch(capabilities) == null
           || isPlanning(entry.envelope.getTableId())
           || entry.envelope.isDispatchBlocked()
           || !isEligible(entry)) {
@@ -231,6 +253,10 @@ public final class PlanningAdmissionCoordinator {
     sortPending(eligible, sorter, cores);
     Runnable next = null;
     for (Pending entry : eligible) {
+      CapabilityTag matched = entry.firstMatch(capabilities);
+      if (matched == null) {
+        continue;
+      }
       Grant grant;
       synchronized (slots) {
         if (slots.available() == 0 || onlineCores.getAsLong() <= 0L) {
@@ -245,24 +271,20 @@ public final class PlanningAdmissionCoordinator {
         if (entry.processId == TABLE_DEMAND && next == null) {
           // Share the worker's capabilities, never a poller's mutable skipped-task map.
           Set<CapabilityTag> supported = handoff ? capabilities : new HashSet<>(capabilities);
-          String group = entry.group;
-          next =
-              () ->
-                  requestPlanning(
-                      slots,
-                      sorter,
-                      onlineCores,
-                      supported,
-                      () -> ring.planningStarted(group),
-                      true);
+          next = () -> requestPlanning(slots, sorter, onlineCores, supported, null, true);
         }
         grant =
             reserve(
-                slots, entry.envelope, entry.processId, entry.generation, entry.epoch, entry.group);
+                slots,
+                entry.envelope,
+                entry.processId,
+                entry.generation,
+                entry.epoch,
+                entry.group,
+                matched);
         if (grant == null) {
           continue;
         }
-        grant.capability = entry.capability;
         grant.handoff = entry.processId == TABLE_DEMAND ? next : null;
         if (!startGrant(grant, start)) {
           break;
@@ -371,6 +393,12 @@ public final class PlanningAdmissionCoordinator {
 
   boolean hasPlanningGrant(long tableId, long processId, String group) {
     return grantFor(tableId, processId, group) != null;
+  }
+
+  @Nullable
+  public CapabilityTag grantedCapability(long tableId, String group) {
+    Grant grant = grantFor(tableId, TABLE_DEMAND, group);
+    return grant == null ? null : grant.grantedCapability;
   }
 
   private Grant grantFor(TableControlEnvelope envelope, long processId) {
@@ -483,8 +511,8 @@ public final class PlanningAdmissionCoordinator {
     }
     Grant grant;
     synchronized (slots) {
-      grant = reserve(slots, envelope, 0L, generation, epoch, group);
-      if (grant == null || !startGrant(grant, () -> ring.planningStarted(group))) {
+      grant = reserve(slots, envelope, 0L, generation, epoch, group, null);
+      if (grant == null || !startGrant(grant, null)) {
         return false;
       }
     }
@@ -497,20 +525,25 @@ public final class PlanningAdmissionCoordinator {
       long processId,
       long generation,
       long epoch,
-      String group) {
+      String group,
+      @Nullable CapabilityTag grantedCapability) {
     if (slots.available() == 0
         || planningSlots.get(group) != slots
         || slots.grants.containsKey(envelope.getTableId())
         || !sameLease(envelope, generation, epoch, group)) {
       return null;
     }
-    Grant grant = new Grant(slots, envelope, processId, generation, epoch, group);
+    Grant grant =
+        new Grant(slots, envelope, processId, generation, epoch, group, grantedCapability);
     return planningTables.putIfAbsent(grant.tableId(), grant) == null ? grant : null;
   }
 
-  private boolean startGrant(Grant grant, Supplier<Runnable> start) {
+  private boolean startGrant(Grant grant, @Nullable Supplier<Runnable> scopedStart) {
     try {
-      grant.finish = start.get();
+      grant.finish =
+          scopedStart == null
+              ? ring.planningStarted(grant.group, grant.grantedCapability)
+              : scopedStart.get();
       if (grant.finish == null) {
         return false;
       }
@@ -664,7 +697,7 @@ public final class PlanningAdmissionCoordinator {
     private final long epoch;
     private final String group;
     private final AtomicBoolean used = new AtomicBoolean();
-    private CapabilityTag capability;
+    @Nullable private final CapabilityTag grantedCapability;
     private Runnable handoff;
     private Runnable finish;
     private volatile boolean active;
@@ -675,7 +708,9 @@ public final class PlanningAdmissionCoordinator {
         long processId,
         long generation,
         long epoch,
-        String group) {
+        String group,
+        @Nullable CapabilityTag grantedCapability) {
+      this.grantedCapability = grantedCapability;
       this.slots = slots;
       this.envelope = envelope;
       this.processId = processId;
@@ -693,7 +728,7 @@ public final class PlanningAdmissionCoordinator {
           && generation == entry.generation
           && epoch == entry.epoch
           && processId == entry.processId
-          && entry.capability.equals(capability);
+          && entry.capabilities.contains(grantedCapability);
     }
 
     private void handoff() {
@@ -707,7 +742,7 @@ public final class PlanningAdmissionCoordinator {
     private final TableControlEnvelope envelope;
     private final long processId;
     private final DefaultTableRuntime runtime;
-    private final CapabilityTag capability;
+    private final List<CapabilityTag> capabilities;
     private final int urgency;
     private final long generation;
     private final long epoch;
@@ -719,20 +754,40 @@ public final class PlanningAdmissionCoordinator {
         TableControlEnvelope envelope,
         long processId,
         DefaultTableRuntime runtime,
-        CapabilityTag capability,
+        @Nullable Set<CapabilityTag> capabilities,
         int urgency,
         BooleanSupplier eligible,
         BooleanSupplier wakeUp) {
       this.envelope = envelope;
       this.processId = processId;
       this.runtime = runtime;
-      this.capability = capability == null ? CapabilityTag.CPU_GENERAL : capability;
+      if (capabilities == null || capabilities.isEmpty()) {
+        this.capabilities = Collections.singletonList(CapabilityTag.CPU_GENERAL);
+      } else if (capabilities.size() == 1) {
+        CapabilityTag capability = capabilities.iterator().next();
+        this.capabilities =
+            Collections.singletonList(capability == null ? CapabilityTag.CPU_GENERAL : capability);
+      } else {
+        this.capabilities = new ArrayList<>(capabilities);
+        this.capabilities.remove(null);
+      }
       this.urgency = urgency;
       this.generation = envelope.useManagedSpecGeneration();
       this.epoch = envelope.getShardEpoch();
       this.group = envelope.getGroupName();
       this.eligible = eligible;
       this.wakeUp = wakeUp;
+    }
+
+    @Nullable
+    private CapabilityTag firstMatch(Set<CapabilityTag> supported) {
+      for (int i = 0; i < capabilities.size(); i++) {
+        CapabilityTag candidate = capabilities.get(i);
+        if (supported.contains(candidate)) {
+          return candidate;
+        }
+      }
+      return null;
     }
 
     private boolean isPending() {

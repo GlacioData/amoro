@@ -42,6 +42,7 @@ import org.apache.amoro.TableRuntime;
 import org.apache.amoro.api.BlockableOperation;
 import org.apache.amoro.api.OptimizingTask;
 import org.apache.amoro.api.OptimizingTaskId;
+import org.apache.amoro.api.OptimizingTaskResult;
 import org.apache.amoro.config.Configurations;
 import org.apache.amoro.controlplane.ControlFailure;
 import org.apache.amoro.controlplane.Either;
@@ -89,13 +90,16 @@ import org.apache.amoro.server.controlplane.dispatch.TaskTimeoutReaper;
 import org.apache.amoro.server.controlplane.envelope.ControlPhase;
 import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
 import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcess;
+import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcess.CommitReadiness;
 import org.apache.amoro.server.controlplane.optimizing.ManagedProcessFinalizer;
 import org.apache.amoro.server.controlplane.optimizing.ManagedReadyProcessRing;
+import org.apache.amoro.server.controlplane.optimizing.ManagedTask;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingRecoveryCoordinator;
 import org.apache.amoro.server.controlplane.optimizing.OwnerReconciler;
 import org.apache.amoro.server.controlplane.optimizing.PlanningAdmissionCoordinator;
 import org.apache.amoro.server.controlplane.optimizing.PlanningMemoryBudget;
+import org.apache.amoro.server.controlplane.optimizing.TaskCompletion;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneEntry;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
 import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
@@ -106,6 +110,7 @@ import org.apache.amoro.server.controlplane.scheduler.LocalMaintenanceExecutor;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler.ReconcileResult;
 import org.apache.amoro.server.controlplane.sharding.OwnerLivenessProbe;
+import org.apache.amoro.server.optimizing.OptimizingOwnership;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.NestedSqlSession;
@@ -415,9 +420,7 @@ class TestTableLifecycleController {
     assertEquals(0L, controller.reconcile().getRight().nextDelayNanos());
   }
 
-  @Test
-  void taskCompletionBeforeAsyncExecutionResultIsConsumedWakesCommit() throws Exception {
-    bindPullGroup(new AtomicLong(1));
+  private void seedExecutingCheckpoint() {
     controller.checkpoint =
         LifecycleCheckpoint.initial(envelope)
             .planning(processId, ACTION, VERSION, false)
@@ -425,6 +428,103 @@ class TestTableLifecycleController {
                 processId, VERSION, ExecutionMode.OPTIMIZER_TASKS, true, OptimizingType.MAJOR);
     envelope.setActiveProcessId(processId);
     envelope.setInternalPhase(ControlPhase.EXECUTING, ExecutionMode.OPTIMIZER_TASKS);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"UNKNOWN", "NOT_OWNED"})
+  void retirementPreservesAsyncOwnershipDelay(String ownership) throws Exception {
+    bindPullGroup(new AtomicLong(1));
+    seedExecutingCheckpoint();
+    Thread mailbox = Thread.currentThread();
+    controller.bindMailboxThreadPredicate(() -> Thread.currentThread() == mailbox);
+    controller.bindOwnership(() -> OptimizingOwnership.valueOf(ownership));
+    controller.retire();
+    assertSame(ReconcileResult.asyncPending(), controller.reconcile().getRight());
+    await(() -> !controller.isTransitionActive());
+    assertEquals(TimeUnit.SECONDS.toNanos(1), controller.reconcile().getRight().nextDelayNanos());
+  }
+
+  @Test
+  void missingProcessResumesAsyncExecution() throws Exception {
+    bindPullGroup(new AtomicLong(1));
+    seedExecutingCheckpoint();
+    assertSame(ReconcileResult.asyncPending(), controller.reconcile().getRight());
+    await(() -> !controller.isTransitionActive());
+    assertEquals(0L, controller.reconcile().getRight().nextDelayNanos());
+  }
+
+  @Test
+  void asyncExecutionRechecksProgressAndDeferredFinalTaskBeforeParking() throws Exception {
+    PlanningMemoryBudget budget = bindPullGroup(new AtomicLong(1));
+    seedExecutingCheckpoint();
+    derby.createRunningProcess(id.getId(), processId);
+    RewriteFilesInput input =
+        new RewriteFilesInput(
+            new DataFile[0], new DataFile[0], new ContentFile<?>[0], new ContentFile<?>[0], null);
+    TaskRuntime<RewriteStageTask> task =
+        new TaskRuntime<>(
+            new OptimizingTaskId(processId, 1),
+            new RewriteStageTask(id.getId(), "", input, new HashMap<>()));
+    derby.write(
+        OptimizingProcessMapper.class,
+        mapper -> mapper.insertTaskRuntimes(Collections.singletonList(task)));
+    AtomicReference<CommitReadiness> readiness = new AtomicReference<>(CommitReadiness.DEFER);
+    ManagedOptimizingProcess process =
+        new ManagedOptimizingProcess(
+            envelope,
+            processId,
+            OptimizingType.MAJOR,
+            CapabilityTag.CPU_GENERAL,
+            false,
+            false,
+            pullGroup.quota(),
+            budget,
+            Collections.singletonList(new ManagedTask(task, 0, 0, 0)),
+            ignored ->
+                TaskCompletion.success(
+                    new RewriteFilesOutput(
+                        new DataFile[0], new DeleteFile[0], Collections.emptyMap()),
+                    null),
+            readiness::get);
+    assertTrue(pullGroup.admit(process, null, () -> {}));
+    OptimizingTask dispatched = pollPullGroup(0);
+    assertNotNull(dispatched);
+
+    // Drive consumption separately from the stage so task and stage share a single wake.
+    finishAsyncStep();
+    assertTrue(process.ackLegacy(dispatched.getTaskId(), "optimizer", 0));
+    assertFalse(process.isCommitDeferred());
+    assertEquals(0L, controller.reconcile().getRight().nextDelayNanos());
+    finishAsyncStep();
+    assertTrue(controller.reconcile().getRight().nextDelayNanos() < 0L);
+
+    finishAsyncStep();
+    OptimizingTaskResult completed =
+        new OptimizingTaskResult(dispatched.getTaskId(), 0)
+            .setSummary(dispatched.getProperties())
+            .setTaskOutput(new byte[] {1});
+    assertTrue(process.complete("optimizer", completed, System.currentTimeMillis(), 0));
+    assertEquals(ControlPhase.EXECUTING, envelope.getPhase());
+    assertTrue(process.isCommitDeferred());
+    assertEquals(0L, controller.reconcile().getRight().nextDelayNanos());
+
+    // Even an unchanged deferred version cannot park without a retry deadline.
+    finishAsyncStep();
+    assertEquals(0L, controller.reconcile().getRight().nextDelayNanos());
+    readiness.set(CommitReadiness.READY);
+    finishAsyncStep();
+    assertEquals(ControlPhase.COMMITTING, envelope.getPhase());
+  }
+
+  private void finishAsyncStep() throws InterruptedException {
+    assertSame(ReconcileResult.asyncPending(), controller.reconcile().getRight());
+    await(() -> !controller.isTransitionActive());
+  }
+
+  @Test
+  void taskCompletionBeforeAsyncExecutionResultIsConsumedWakesCommit() throws Exception {
+    bindPullGroup(new AtomicLong(1));
+    seedExecutingCheckpoint();
 
     controller.reconcile();
     await(() -> !controller.isTransitionActive());
@@ -436,13 +536,7 @@ class TestTableLifecycleController {
   @Test
   void retireBeforeAsyncExecutionResultIsConsumedWakesDrain() throws Exception {
     bindPullGroup(new AtomicLong(1));
-    controller.checkpoint =
-        LifecycleCheckpoint.initial(envelope)
-            .planning(processId, ACTION, VERSION, false)
-            .executing(
-                processId, VERSION, ExecutionMode.OPTIMIZER_TASKS, true, OptimizingType.MAJOR);
-    envelope.setActiveProcessId(processId);
-    envelope.setInternalPhase(ControlPhase.EXECUTING, ExecutionMode.OPTIMIZER_TASKS);
+    seedExecutingCheckpoint();
 
     controller.reconcile();
     await(() -> !controller.isTransitionActive());
@@ -778,28 +872,27 @@ class TestTableLifecycleController {
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
-  void expiredInFlightCommitSettlesEvenIfTableCannotBeLoaded(boolean unloadable) throws Exception {
+  void expiredInFlightCommitWaitsForProofEvenIfTableCannotBeLoaded(boolean unloadable)
+      throws Exception {
     seedInFlight(System.currentTimeMillis() - RECONCILE_TIMEOUT_MILLIS);
     if (unloadable) {
       tableLoadFailure.set(new IllegalStateException("catalog unavailable"));
     }
-    AtomicInteger probes = new AtomicInteger();
+    AtomicReference<ProbeOutcome> outcome = new AtomicReference<>(ProbeOutcome.INDETERMINATE);
     when(plugin.publicationProbe(TableFormat.ICEBERG))
-        .thenReturn(
-            (target, receipt) -> {
-              probes.incrementAndGet();
-              return ProbeOutcome.INDETERMINATE;
-            });
+        .thenReturn((target, receipt) -> outcome.get());
     assertTrue(scheduler.registerAndWake(envelope));
+    await(() -> envelope.getConsecutiveFailures() > 0);
+    assertEquals(0, controller.commitProbeResolutions());
+    assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
+    assertTrue(receipts.loadOrGetReceipt(id.getId()).isInFlight());
+
+    tableLoadFailure.set(null);
+    outcome.set(ProbeOutcome.PUBLISHED);
+    assertTrue(scheduler.wakeUp(envelope, 0));
     await(
         () -> controller.commitProbeResolutions() == 1 && envelope.getPhase() == ControlPhase.IDLE);
-    assertEquals(unloadable ? 0 : 1, probes.get());
-    assertEquals(ProcessStatus.FAILED, derby.process(processId).getStatus());
-    assertTrue(
-        derby
-            .process(processId)
-            .getFailMessage()
-            .startsWith("In-flight commit reconciliation timed out after "));
+    assertEquals(ProcessStatus.SUCCESS, derby.process(processId).getStatus());
     assertEquals(0, nativeCommits.get());
     assertReleased();
   }
@@ -834,24 +927,30 @@ class TestTableLifecycleController {
   @ValueSource(booleans = {false, true})
   void cancelRechecksPublicationBeforeReleasingTheTable(boolean published) throws Exception {
     seedInFlight(System.currentTimeMillis());
-    AtomicBoolean observed = new AtomicBoolean();
+    AtomicReference<ProbeOutcome> outcome = new AtomicReference<>(ProbeOutcome.INDETERMINATE);
     when(plugin.publicationProbe(TableFormat.ICEBERG))
-        .thenReturn(
-            (target, receipt) ->
-                observed.get() ? ProbeOutcome.PUBLISHED : ProbeOutcome.INDETERMINATE);
+        .thenReturn((target, receipt) -> outcome.get());
     assertTrue(scheduler.registerAndWake(envelope));
     await(() -> envelope.getConsecutiveFailures() > 0);
-    assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
-    observed.set(published);
+    long failures = scheduler.totalTransientFailures();
     assertTrue(controller.requestCancel(id.getId(), processId));
+    await(
+        () -> {
+          TableRuntimeState state = savedState();
+          return state != null
+              && TableTransitions.persistedCancellation(state)
+              && scheduler.totalTransientFailures() > failures;
+        });
+    assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
+    assertTrue(receipts.loadOrGetReceipt(id.getId()).isInFlight());
+    outcome.set(published ? ProbeOutcome.PUBLISHED : ProbeOutcome.NOT_PUBLISHED);
+    assertTrue(scheduler.wakeUp(envelope, 0));
     await(() -> envelope.getPhase() == ControlPhase.IDLE);
     assertEquals(
         published ? ProcessStatus.SUCCESS : ProcessStatus.CLOSED,
         derby.process(processId).getStatus());
     if (!published) {
-      assertEquals(
-          "In-flight commit reconciliation canceled before publication was observed",
-          derby.process(processId).getFailMessage());
+      assertEquals("Commit publication ruled out", derby.process(processId).getFailMessage());
     }
     assertReleased();
   }
@@ -1003,12 +1102,14 @@ class TestTableLifecycleController {
       persistSuccessfulTask();
     }
     List<String> calls = new CopyOnWriteArrayList<>();
+    AtomicReference<ProbeOutcome> outcome =
+        new AtomicReference<>(published ? ProbeOutcome.PUBLISHED : ProbeOutcome.INDETERMINATE);
     when(plugin.publicationProbe(format))
         .thenReturn(
             (target, receipt) -> {
               assertEquals(nativeToken, receipt.getCommitToken());
               calls.add("probe");
-              return published ? ProbeOutcome.PUBLISHED : ProbeOutcome.INDETERMINATE;
+              return outcome.get();
             });
     TableOptimizingCommitter committer = mock(TableOptimizingCommitter.class);
     doAnswer(
@@ -1042,6 +1143,10 @@ class TestTableLifecycleController {
       await(() -> envelope.getConsecutiveFailures() > 0);
       assertEquals(ProcessStatus.RUNNING, derby.process(processId).getStatus());
       assertTrue(controller.requestCancel(id.getId(), processId));
+      await(() -> TableTransitions.persistedCancellation(savedState()));
+      assertTrue(receipts.loadOrGetReceipt(id.getId()).isInFlight());
+      outcome.set(ProbeOutcome.NOT_PUBLISHED);
+      assertTrue(scheduler.wakeUp(envelope, 0));
       await(() -> envelope.getPhase() == ControlPhase.IDLE);
       assertEquals(ProcessStatus.CLOSED, derby.process(processId).getStatus());
     }
@@ -1318,6 +1423,7 @@ class TestTableLifecycleController {
     seedRemote(processId, "canceling", ProcessStatus.CANCELING, 2);
     seedRemote(processId + 1, "running", ProcessStatus.RUNNING, 1);
     AtomicBoolean done = new AtomicBoolean();
+    when(engine.tryCancelTableProcess(any(), eq("canceling"))).thenReturn(ProcessStatus.CANCELING);
     when(engine.getStatusInfo("canceling"))
         .thenAnswer(
             call ->
@@ -1346,7 +1452,8 @@ class TestTableLifecycleController {
         TableCleanupState.KEY.deserialize(cleanup.getStateValue()).getLastOrphanFilesCleanTime());
     verify(plugin, never()).recoverExternalAction(any(), any());
     verify(engine, never()).submitTableProcess(any(), any());
-    verify(engine, never()).tryCancelTableProcess(any(), any());
+    verify(engine).tryCancelTableProcess(any(), eq("canceling"));
+    verify(engine, never()).tryCancelTableProcess(any(), eq("running"));
   }
 
   @Test

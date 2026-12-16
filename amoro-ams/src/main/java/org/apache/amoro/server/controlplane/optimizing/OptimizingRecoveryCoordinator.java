@@ -20,6 +20,7 @@ package org.apache.amoro.server.controlplane.optimizing;
 
 import org.apache.amoro.Action;
 import org.apache.amoro.AmoroTable;
+import org.apache.amoro.TableFormat;
 import org.apache.amoro.TableRuntime;
 import org.apache.amoro.api.OptimizingTaskId;
 import org.apache.amoro.config.Configurations;
@@ -47,8 +48,10 @@ import org.apache.amoro.process.StagedTaskDescriptor;
 import org.apache.amoro.process.TableProcess;
 import org.apache.amoro.server.AmoroManagementConf;
 import org.apache.amoro.server.controlplane.commit.FencedCommitCoordinator.CommitOutcome;
+import org.apache.amoro.server.controlplane.commit.FencedTableTransaction;
 import org.apache.amoro.server.controlplane.envelope.ControlPhase;
 import org.apache.amoro.server.controlplane.envelope.TableControlEnvelope;
+import org.apache.amoro.server.controlplane.optimizing.OptimizingRecoveryCoordinator.RecoveryAnomaly.Reason;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneEntry;
 import org.apache.amoro.server.controlplane.persistence.ActionLaneStore;
 import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
@@ -64,6 +67,7 @@ import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker
 import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker.AttemptGuard;
 import org.apache.amoro.server.controlplane.scheduler.AsyncExternalActionTracker.AttemptUpdate;
 import org.apache.amoro.server.controlplane.scheduler.SingleFlightMailBoxScheduler;
+import org.apache.amoro.server.controlplane.sharding.EpochShardCoordinator;
 import org.apache.amoro.server.optimizing.OptimizingCommitObservation;
 import org.apache.amoro.server.optimizing.OptimizingStatus;
 import org.apache.amoro.server.optimizing.TaskRuntime;
@@ -110,6 +114,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -1589,6 +1594,40 @@ public final class OptimizingRecoveryCoordinator extends PersistentBase {
                     epoch));
   }
 
+  /** A diagnostic snapshot. Recheck termination independently before releasing protection. */
+  public static final class RecoveryAnomaly {
+    public enum Reason {
+      MISSING_PROCESS_ROW,
+      ENGINE_UNAVAILABLE,
+      UNRESOLVED_LEGACY_ROW,
+      ORPHANED_OPTIMIZER_ROW,
+      ORPHANED_LOCAL_ROW,
+      FOREIGN_LOCAL_HANDOFF
+    }
+
+    private final long tableId;
+    private final long processId;
+    private final Reason reason;
+
+    private RecoveryAnomaly(long tableId, long processId, Reason reason) {
+      this.tableId = tableId;
+      this.processId = processId;
+      this.reason = reason;
+    }
+
+    public long getTableId() {
+      return tableId;
+    }
+
+    public long getProcessId() {
+      return processId;
+    }
+
+    public Reason getReason() {
+      return reason;
+    }
+  }
+
   /** Shared fenced recovery of persisted lifecycle evidence and remote attempts. */
   public static final class ProcessRecovery extends PersistentBase {
     private static final Logger LOG = LoggerFactory.getLogger(ProcessRecovery.class);
@@ -1598,6 +1637,7 @@ public final class OptimizingRecoveryCoordinator extends PersistentBase {
     private final AsyncExternalActionTracker external;
     private final Function<String, ExecuteEngine> engines;
     private final Supplier<Configurations> config;
+    private final BiPredicate<Long, Long> liveLocalWorker;
 
     public ProcessRecovery(
         VersionPinStore pins,
@@ -1606,15 +1646,256 @@ public final class OptimizingRecoveryCoordinator extends PersistentBase {
         AsyncExternalActionTracker external,
         Function<String, ExecuteEngine> engines,
         Supplier<Configurations> config) {
+      this(pins, lanes, receipts, external, engines, config, (id, pid) -> false);
+    }
+
+    /** The local worker lookup runs under the table fence and must not wait for worker exit. */
+    public ProcessRecovery(
+        VersionPinStore pins,
+        ActionLaneStore lanes,
+        CommitReceiptStore receipts,
+        AsyncExternalActionTracker external,
+        Function<String, ExecuteEngine> engines,
+        Supplier<Configurations> config,
+        BiPredicate<Long, Long> liveLocalWorker) {
       this.pins = pins;
       this.lanes = lanes;
       this.receipts = receipts;
       this.external = external;
       this.engines = engines;
       this.config = config;
+      this.liveLocalWorker = Objects.requireNonNull(liveLocalWorker, "liveLocalWorker");
     }
 
     private static final int RECOVERY_PAGE_SIZE = 128;
+
+    /** Inspect durable blockers without adopting attempts, loading task payloads or making RPCs. */
+    public List<RecoveryAnomaly> inspectRecoveryAnomalies(
+        long tableId,
+        TableFormat format,
+        @Nullable String localNodeKey,
+        @Nullable String localIncarnationId) {
+      TableRuntimeState saved =
+          getAs(
+              TableRuntimeMapper.class,
+              mapper -> mapper.getCurrentState(tableId, TableTransitions.STATE_KEY));
+      LifecycleCheckpoint current = saved == null ? null : TableTransitions.restoredCursor(saved);
+      if (current == null || current.getProcessId() == 0) {
+        // Use the same durable ownership evidence as restore, including checkpoint-less lanes.
+        lanes.evictCache(tableId);
+        pins.evictCache(tableId);
+        receipts.evictCache(tableId);
+        current = recoverCheckpoint(new TableControlEnvelope(tableId, (byte) 1));
+      }
+      long pid = current.getProcessId();
+      List<RecoveryAnomaly> anomalies = new ArrayList<>();
+      if (isActiveMaintenance(current)
+          && getAs(TableProcessMapper.class, mapper -> mapper.getProcessMeta(pid)) == null) {
+        anomalies.add(new RecoveryAnomaly(tableId, pid, Reason.MISSING_PROCESS_ROW));
+      }
+      long after = Long.MIN_VALUE;
+      while (true) {
+        long cursor = after;
+        List<TableProcessMeta> page =
+            getAs(
+                TableProcessMapper.class,
+                mapper ->
+                    mapper.selectNonTerminalProcesses(
+                        Collections.singletonList(tableId), tableId, cursor, RECOVERY_PAGE_SIZE));
+        for (TableProcessMeta row : page) {
+          after = row.getProcessId();
+          ProcessChannelResolver.Resolution resolution = resolve(format, current, row);
+          Reason reason = null;
+          if (resolution.getOutcome() == ProcessChannelResolver.Outcome.UNRESOLVED) {
+            reason = Reason.UNRESOLVED_LEGACY_ROW;
+          } else if (resolution.getExecutionMode() == ExecutionMode.EXTERNAL_ASYNC_ENGINE) {
+            if (!external.isTracked(tableId, after)
+                && (external.isClosed() || lookupEngine(row.getExecutionEngine()) == null)) {
+              reason = Reason.ENGINE_UNAVAILABLE;
+            }
+          } else if (resolution.getExecutionMode() == ExecutionMode.OPTIMIZER_TASKS) {
+            if (after != pid) {
+              reason = Reason.ORPHANED_OPTIMIZER_ROW;
+            }
+          } else if (resolution.getExecutionMode() == ExecutionMode.LOCAL_AMS_MAINTENANCE) {
+            if (after != pid) {
+              reason = Reason.ORPHANED_LOCAL_ROW;
+            } else if (!current.isLocalGracefulReleased()
+                && (!Objects.equals(localNodeKey, current.getLocalOwnerNodeKey())
+                    || !Objects.equals(localIncarnationId, current.getLocalOwnerIncarnationId()))) {
+              reason = Reason.FOREIGN_LOCAL_HANDOFF;
+            }
+          }
+          if (reason != null) {
+            anomalies.add(new RecoveryAnomaly(tableId, after, reason));
+          }
+        }
+        if (page.size() < RECOVERY_PAGE_SIZE) {
+          return Collections.unmodifiableList(anomalies);
+        }
+      }
+    }
+
+    /**
+     * Operator override after independent verification that the worker cannot publish. The runtime
+     * fence serializes this decision with recovery, cancellation and publication. Returns false
+     * when the PID no longer owns any evidence on this table.
+     */
+    public boolean forceClearRecoveryAnomaly(
+        long tableId, long expectedEpoch, long processId, String operatorReason) {
+      if (operatorReason == null || operatorReason.codePoints().allMatch(Character::isWhitespace)) {
+        throw new IllegalArgumentException("operatorReason must not be blank");
+      }
+      if (processId <= 0) {
+        throw new IllegalArgumentException("processId must be positive");
+      }
+      if (NestedSqlSession.hasActiveSession()) {
+        throw new IllegalStateException("Recovery override requires an independent transaction");
+      }
+      return new FencedTableTransaction()
+          .execute(
+              tableId,
+              expectedEpoch,
+              session ->
+                  clearAnomalyOwned(session, tableId, expectedEpoch, processId, operatorReason));
+    }
+
+    private boolean clearAnomalyOwned(
+        NestedSqlSession session,
+        long tableId,
+        long expectedEpoch,
+        long processId,
+        String operatorReason) {
+      receipts.evictCache(tableId);
+      CommitReceipt receipt = receipts.loadOrGetReceipt(tableId);
+      boolean ownsReceipt = receipt.isBound() && receipt.getProcessId() == processId;
+      if (ownsReceipt && receipt.isInFlight()) {
+        throw new IllegalStateException(
+            "Resolve IN_FLIGHT via FencedCommitCoordinator.forceResolveInFlightCommit");
+      }
+      TableProcessMapper processes = getMapper(session, TableProcessMapper.class);
+      TableProcessMeta row = processes.getProcessMeta(processId);
+      if (row != null && row.getTableId() != tableId) {
+        return false;
+      }
+      TableRuntimeMapper runtime = getMapper(session, TableRuntimeMapper.class);
+      TableRuntimeState saved = runtime.getCurrentState(tableId, TableTransitions.STATE_KEY);
+      LifecycleCheckpoint current = saved == null ? null : TableTransitions.restoredCursor(saved);
+      boolean ownsCursor = current != null && current.getProcessId() == processId;
+      if (liveLocalWorker.test(tableId, processId)) {
+        throw new IllegalStateException("Cannot force-clear a live local worker");
+      }
+      if (external != null && external.isTracked(tableId, processId)) {
+        boolean cancelLatched =
+            (row != null && row.getStatus() == ProcessStatus.CANCELING)
+                || (ownsCursor && current.isCancelRequested());
+        if (!cancelLatched) {
+          throw new IllegalStateException("Cancel the tracked external process before force-clear");
+        }
+        session.afterCommit(() -> external.retireProcess(tableId, processId));
+      }
+      boolean active = row != null && !isTerminal(row.getStatus());
+      pins.evictCache(tableId);
+      lanes.evictCache(tableId);
+      if (!active && !ownsCursor && !ownsReceipt && !hasProtection(tableId, processId)) {
+        return false;
+      }
+      long now = System.currentTimeMillis();
+      String message = "Recovery anomaly force-cleared by operator: " + operatorReason;
+      if (active) {
+        OwnerReconciler.updateProcess(session, row, ProcessStatus.CLOSED, now, message);
+      }
+      getMapper(session, OptimizingProcessMapper.class)
+          .cancelUnfinishedTasksFenced(tableId, processId, now, message);
+      if (ownsReceipt) {
+        if (receipt.getState() == CommitReceipt.State.EMPTY) {
+          receipts.markSealed(
+              tableId,
+              processId,
+              receipt.getShardEpoch(),
+              receipt.getCommitToken(),
+              now,
+              expectedEpoch);
+        }
+        receipts.clearTerminalReceipt(tableId, processId, receipt.getShardEpoch(), expectedEpoch);
+      }
+      releaseResources(tableId, processId, expectedEpoch);
+      boolean clearedOwner = clearBindings(session, runtime, tableId, processId, expectedEpoch);
+      boolean resetCursor =
+          ownsCursor
+              || (current != null
+                  && current.getProcessId() == 0
+                  && current.isLegacyRecoveryBarrierActive());
+      // A legacy optimizing owner may predate the cursor. Never project over a sibling's cursor.
+      boolean ownerWithoutCursor = clearedOwner && (current == null || current.getProcessId() == 0);
+      if (resetCursor || ownerWithoutCursor) {
+        boolean remaining =
+            !processes
+                .selectNonTerminalProcesses(
+                    Collections.singletonList(tableId), tableId, Long.MIN_VALUE, 1)
+                .isEmpty();
+        if (resetCursor) {
+          updateCheckpoint(
+              runtime,
+              tableId,
+              saved,
+              TableTransitions.recoveryPhase(current, ControlPhase.IDLE)
+                  .withLegacyRecoveryBarrierActive(remaining));
+        }
+        if ((ownsCursor || (ownerWithoutCursor && !remaining))
+            && OptimizingProjectionPolicy.allowStatusProjection(
+                TableTransitions.actionClass(current, row))) {
+          projectStatusCode(
+              session, runtime, tableId, expectedEpoch, ControlPhase.IDLE, null, 0, null);
+        }
+      }
+      session.afterCommit(
+          () ->
+              LOG.warn(
+                  "Recovery anomaly force-cleared tableId={} processId={} epoch={} reason={}",
+                  tableId,
+                  processId,
+                  expectedEpoch,
+                  operatorReason.replace('\n', ' ').replace('\r', ' ')));
+      return true;
+    }
+
+    private static boolean clearBindings(
+        NestedSqlSession session,
+        TableRuntimeMapper runtime,
+        long tableId,
+        long processId,
+        long expectedEpoch) {
+      boolean ownsOptimizingBinding =
+          OwnerReconciler.ownerId(runtime.getCurrentState(tableId, OwnerReconciler.OWNER_KEY))
+              == processId;
+      if (ownsOptimizingBinding) {
+        OwnerReconciler.clearOwner(session, tableId, processId);
+      }
+      // clearLocalWorkerBinding also deletes the table's exit receipt. Preserve a
+      // sibling's exit.
+      TableRuntimeState binding =
+          runtime.getCurrentState(tableId, EpochShardCoordinator.LOCAL_WORKER_KEY);
+      if (binding == null
+          || EpochShardCoordinator.LocalExitReceipt.decode(binding.getStateValue()).processId
+              == processId) {
+        EpochShardCoordinator.clearLocalWorkerBinding(session, tableId, processId, expectedEpoch);
+      }
+      return ownsOptimizingBinding;
+    }
+
+    private static boolean isActiveMaintenance(LifecycleCheckpoint current) {
+      return current.getProcessId() > 0
+          && current.getMode() != ExecutionMode.OPTIMIZER_TASKS
+          && TableTransitions.isMaintenance(current)
+          && (current.getPhase() == ControlPhase.EXECUTING
+              || current.getPhase() == ControlPhase.DRAINING);
+    }
+
+    private boolean hasProtection(long id, long pid) {
+      return lanes.loadOrGetActiveLanes(id).stream().anyMatch(lane -> lane.getProcessId() == pid)
+          || pins.loadOrGetActivePins(id).stream().anyMatch(pin -> pin.getProcessId() == pid);
+    }
 
     /**
      * Scan every status even when the cursor is absent or idle. Only the barrier bit is durable.
@@ -1704,7 +1985,14 @@ public final class OptimizingRecoveryCoordinator extends PersistentBase {
           boolean missingOwner =
               owner == null
                   && (!receipt.isBound() || receipt.getProcessId() != current.getProcessId());
-          if (isTerminalOwner(id, owner) || missingOwner) {
+          if (missingOwner
+              && isActiveMaintenance(current)
+              && hasProtection(id, current.getProcessId())) {
+            // A lost process row is not evidence of worker exit. Keep the PID across restarts.
+            current = TableTransitions.recoveryPhase(current, ControlPhase.DRAINING);
+            unresolved = true;
+          } else if (isTerminalOwner(id, owner)
+              || (missingOwner && current.getMode() != ExecutionMode.OPTIMIZER_TASKS)) {
             releaseResources(table, current.getProcessId());
             if (missingOwner) {
               table.reevaluate();
@@ -1716,7 +2004,12 @@ public final class OptimizingRecoveryCoordinator extends PersistentBase {
             && (receipt.isBound() || !lanes.loadOrGetActiveLanes(id).isEmpty())) {
           current = recoverCheckpoint(table.envelope());
           TableProcessMeta owner = processes.getProcessMeta(current.getProcessId());
-          if (!receipt.isBound() && (owner == null || isTerminalOwner(id, owner))) {
+          if (!receipt.isBound() && owner == null && isActiveMaintenance(current)) {
+            current = TableTransitions.recoveryPhase(current, ControlPhase.DRAINING);
+            unresolved = true;
+          } else if (!receipt.isBound()
+              && (isTerminalOwner(id, owner)
+                  || (owner == null && current.getMode() != ExecutionMode.OPTIMIZER_TASKS))) {
             releaseResources(table, current.getProcessId());
             if (owner == null) {
               table.reevaluate();
@@ -1787,9 +2080,14 @@ public final class OptimizingRecoveryCoordinator extends PersistentBase {
 
     private static ProcessChannelResolver.Resolution resolve(
         RecoveryContext table, LifecycleCheckpoint checkpoint, TableProcessMeta meta) {
+      return resolve(table.runtime().getFormat(), checkpoint, meta);
+    }
+
+    private static ProcessChannelResolver.Resolution resolve(
+        TableFormat format, LifecycleCheckpoint checkpoint, TableProcessMeta meta) {
       return ProcessChannelResolver.resolve(
           meta,
-          table.runtime().getFormat(),
+          format,
           checkpoint.getProcessId() == meta.getProcessId()
               ? checkpoint.toRecoveryEvidence(meta.getRetryNumber())
               : ProcessRecoveryEvidence.none());
@@ -1826,12 +2124,15 @@ public final class OptimizingRecoveryCoordinator extends PersistentBase {
     }
 
     private void releaseResources(RecoveryContext table, long pid) {
-      long id = table.envelope().getTableId();
+      releaseResources(table.envelope().getTableId(), pid, table.envelope().getShardEpoch());
+    }
+
+    private void releaseResources(long id, long pid, long epoch) {
       if (lanes.loadOrGetActiveLanes(id).stream().anyMatch(lane -> lane.getProcessId() == pid)) {
-        lanes.removeLane(id, pid, table.envelope().getShardEpoch());
+        lanes.removeLane(id, pid, epoch);
       }
       if (pins.loadOrGetActivePins(id).stream().anyMatch(pin -> pin.getProcessId() == pid)) {
-        pins.removePin(id, pid, table.envelope().getShardEpoch());
+        pins.removePin(id, pid, epoch);
       }
     }
 
@@ -1916,22 +2217,42 @@ public final class OptimizingRecoveryCoordinator extends PersistentBase {
 
     public void recoverExternal(
         RecoveryContext table, LifecycleCheckpoint checkpoint, TableProcessMeta meta) {
+      recoverExternalHandle(table, checkpoint, meta);
+    }
+
+    @Nullable
+    public Reason recoverExternalHandle(
+        RecoveryContext table, LifecycleCheckpoint checkpoint, TableProcessMeta meta) {
       if (external.isTracked(meta.getTableId(), meta.getProcessId())) {
-        return;
+        return null;
       }
       ProcessChannelResolver.Resolution resolution = resolve(table, checkpoint, meta);
       if (resolution.getExecutionMode() != ExecutionMode.EXTERNAL_ASYNC_ENGINE
           || resolution.getOutcome() == ProcessChannelResolver.Outcome.UNRESOLVED) {
-        return;
+        return Reason.UNRESOLVED_LEGACY_ROW;
       }
       ExecuteEngine engine = lookupEngine(meta.getExecutionEngine());
-      if (engine != null) {
-        trackExternal(table, checkpoint, meta, engine, true);
+      if (engine == null) {
+        return Reason.ENGINE_UNAVAILABLE;
       }
+      // A concurrent adopter may win registration. A closed or saturated tracker can refuse it.
+      return registerExternal(table, checkpoint, meta, engine, true)
+              || external.isTracked(meta.getTableId(), meta.getProcessId())
+          ? null
+          : Reason.ENGINE_UNAVAILABLE;
     }
 
     /** No plugin construction, plan re-evaluation or completion hook is needed for polling. */
     public void trackExternal(
+        RecoveryContext table,
+        LifecycleCheckpoint checkpoint,
+        TableProcessMeta meta,
+        ExecuteEngine engine,
+        boolean adopt) {
+      registerExternal(table, checkpoint, meta, engine, adopt);
+    }
+
+    private boolean registerExternal(
         RecoveryContext table,
         LifecycleCheckpoint checkpoint,
         TableProcessMeta meta,
@@ -1968,11 +2289,9 @@ public final class OptimizingRecoveryCoordinator extends PersistentBase {
       ExternalAttempt delegate = new ExternalAttempt(table, checkpoint, store);
       AsyncExternalActionTracker.CompletionCallback completion =
           (tableId, processId, status) -> table.wakeUp();
-      if (adopt) {
-        external.adoptRecovered(id, pid, proxy, store, engine, delegate, completion);
-      } else {
-        external.trackAndSubmit(id, pid, proxy, store, engine, delegate, completion);
-      }
+      return adopt
+          ? external.adoptRecovered(id, pid, proxy, store, engine, delegate, completion)
+          : external.trackAndSubmit(id, pid, proxy, store, engine, delegate, completion);
     }
 
     /**
@@ -2132,6 +2451,7 @@ public final class OptimizingRecoveryCoordinator extends PersistentBase {
                 }
               }
               if (terminal
+                  && (owner || locked.getProcessId() == 0)
                   && locked.isLegacyRecoveryBarrierActive()
                   && mapper
                       .selectNonTerminalProcesses(

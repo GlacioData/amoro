@@ -45,6 +45,7 @@ import org.apache.amoro.controlplane.spi.ExecutionMode;
 import org.apache.amoro.controlplane.spi.FormatLifecyclePlugin;
 import org.apache.amoro.controlplane.spi.TableActionClass;
 import org.apache.amoro.controlplane.spi.TableVersionStamp;
+import org.apache.amoro.controlplane.spi.VersionPin;
 import org.apache.amoro.formats.paimon.controlplane.PaimonCommitPublicationProbe;
 import org.apache.amoro.formats.paimon.controlplane.PaimonFormatLifecyclePlugin;
 import org.apache.amoro.formats.paimon.optimizing.PaimonCompactionExecutorFactory;
@@ -65,6 +66,7 @@ import org.apache.amoro.server.controlplane.optimizing.ManagedOptimizingProcess;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingControlPlaneRuntime;
 import org.apache.amoro.server.controlplane.optimizing.OptimizingGroupCoordinator;
 import org.apache.amoro.server.controlplane.persistence.CommitReceiptStore;
+import org.apache.amoro.server.controlplane.persistence.VersionPinStore;
 import org.apache.amoro.server.optimizing.TaskRuntime;
 import org.apache.amoro.server.persistence.TableRuntimeMeta;
 import org.apache.amoro.server.persistence.TableRuntimeState;
@@ -105,22 +107,31 @@ class TestOptimizingCommitCancellation {
 
   @ParameterizedTest
   @CsvSource({
-    "COMMITTING, INDETERMINATE, CLOSED",
-    "COMMITTING, PUBLISHED, SUCCESS",
-    "RECONCILING_COMMIT, INDETERMINATE, CLOSED",
-    "RECONCILING_COMMIT, PUBLISHED, SUCCESS",
-    ", INDETERMINATE, CLOSED"
+    "COMMITTING, INDETERMINATE, NOT_PUBLISHED, CLOSED",
+    "COMMITTING, INDETERMINATE, PUBLISHED, SUCCESS",
+    "COMMITTING, PUBLISHED, , SUCCESS",
+    "RECONCILING_COMMIT, INDETERMINATE, NOT_PUBLISHED, CLOSED",
+    "RECONCILING_COMMIT, PUBLISHED, , SUCCESS",
+    ", INDETERMINATE, NOT_PUBLISHED, CLOSED"
   })
   void productionCancelAfterRestartResolvesTheInFlightReceipt(
-      ControlPhase savedPhase, ProbeOutcome publication, ProcessStatus expected) throws Exception {
+      ControlPhase savedPhase,
+      ProbeOutcome publication,
+      ProbeOutcome confirmation,
+      ProcessStatus expected)
+      throws Exception {
     try (Fixture fixture = new Fixture(false)) {
       fixture.seed(savedPhase, false, ProcessStatus.SUCCESS, true);
+      fixture.persistTasks(false);
+      when(fixture.plugin.supportsRecoveryCommitReplay()).thenReturn(true);
       CountDownLatch entered = new CountDownLatch(1);
       AtomicInteger probes = new AtomicInteger();
       when(fixture.plugin.publicationProbe(TableFormat.PAIMON))
           .thenReturn(
               (target, receipt) -> {
-                probes.incrementAndGet();
+                if (probes.incrementAndGet() > 1) {
+                  return fixture.confirmPublication(confirmation);
+                }
                 entered.countDown();
                 await(fixture.releaseProbe);
                 return publication;
@@ -135,8 +146,11 @@ class TestOptimizingCommitCancellation {
       assertFalse(TableTransitions.persistedCommitOnCancel(fixture.checkpoint()));
       fixture.releaseProbe.countDown();
 
+      if (publication == ProbeOutcome.INDETERMINATE) {
+        fixture.assertHeldUntilConfirmation();
+      }
       fixture.assertSettled(expected);
-      assertEquals(1, probes.get(), "Cancellation during probing must not force a CAS retry");
+      assertEquals(publication == ProbeOutcome.INDETERMINATE ? 2 : 1, probes.get());
       assertEquals(0, fixture.controller().casConflictCount());
       verify(fixture.plugin, never()).createCommitter(any());
     }
@@ -212,7 +226,12 @@ class TestOptimizingCommitCancellation {
       when(fixture.plugin.publicationProbe(TableFormat.PAIMON))
           .thenReturn(
               (target, receipt) -> {
-                if (probes.incrementAndGet() == (initialProbe ? 1 : 2)) {
+                int attempt = probes.incrementAndGet();
+                int cancelAt = initialProbe ? 1 : 2;
+                if (attempt > cancelAt) {
+                  return fixture.confirmPublication(ProbeOutcome.NOT_PUBLISHED);
+                }
+                if (attempt == cancelAt) {
                   reconciling.countDown();
                   await(fixture.releaseProbe);
                 }
@@ -241,8 +260,10 @@ class TestOptimizingCommitCancellation {
       fixture.assertDiscardRequested(process);
       fixture.releaseProbe.countDown();
 
+      fixture.assertHeldUntilConfirmation();
       fixture.assertSettled(ProcessStatus.CLOSED);
-      assertEquals(2, probes.get(), "Only the initial and reconciliation probes should run");
+      assertEquals(initialProbe ? 2 : 3, probes.get());
+      verify(fixture.committer, never()).commit(CommitMode.RECOVERY_REPLAY);
       assertEquals(0, fixture.controller().casConflictCount());
       verify(fixture.committer).commit(CommitMode.NORMAL);
     }
@@ -305,6 +326,8 @@ class TestOptimizingCommitCancellation {
     private final FormatLifecyclePlugin plugin = mock(FormatLifecyclePlugin.class);
     private final TableOptimizingCommitter committer = mock(TableOptimizingCommitter.class);
     private final CountDownLatch releaseProbe = new CountDownLatch(1);
+    private final CountDownLatch confirming = new CountDownLatch(1);
+    private final CountDownLatch evidence = new CountDownLatch(1);
     private final OptimizingControlPlaneRuntime runtime;
     private final OptimizingGroupCoordinator group;
     private final DefaultTableRuntime table;
@@ -361,6 +384,9 @@ class TestOptimizingCommitCancellation {
           OptimizingProcessMapper.class,
           mapper -> mapper.insertInternalProcessState(id.getId(), pid, 41L, -1L, null, null));
       long now = System.currentTimeMillis();
+      new VersionPinStore()
+          .addPin(
+              id.getId(), VersionPin.of(pid, TableActionClass.REWRITE_DATA, 41L, now, now), EPOCH);
       receipts.bindEmpty(id.getId(), CommitReceipt.empty(pid, EPOCH, token, now), EPOCH);
       if (inFlight) {
         receipts.markInFlight(id.getId(), pid, EPOCH, token, now, EPOCH);
@@ -426,17 +452,44 @@ class TestOptimizingCommitCancellation {
       assertFalse(TableTransitions.persistedCommitOnCancel(canceled));
     }
 
+    ProbeOutcome confirmPublication(ProbeOutcome outcome) {
+      confirming.countDown();
+      await(evidence);
+      return outcome;
+    }
+
+    void assertHeldUntilConfirmation() throws Exception {
+      // Drive another mailbox turn without sleeping through the production retry backoff.
+      TableLifecycleController binding = controller();
+      await(
+          () -> {
+            if (confirming.getCount() == 0) {
+              return true;
+            }
+            binding.wakeUp();
+            return false;
+          });
+      assertTrue(new CommitReceiptStore().loadOrGetReceipt(id.getId()).isInFlight());
+      assertEquals(
+          pid, new VersionPinStore().loadOrGetActivePins(id.getId()).get(0).getProcessId());
+      assertEquals(ProcessStatus.RUNNING, derby.process(pid).getStatus());
+      verify(committer, never()).commit(CommitMode.RECOVERY_REPLAY);
+      evidence.countDown();
+    }
+
     void assertSettled(ProcessStatus expected) throws InterruptedException {
       await(() -> derby.process(pid).getStatus() != ProcessStatus.RUNNING);
       assertEquals(expected, derby.process(pid).getStatus());
       assertEquals(ControlPhase.IDLE, TableTransitions.persistedPhase(checkpoint()));
       receipts.evictCache(id.getId());
       assertFalse(receipts.loadOrGetReceipt(id.getId()).isBound());
+      assertTrue(new VersionPinStore().loadOrGetActivePins(id.getId()).isEmpty());
     }
 
     @Override
     public void close() {
       releaseProbe.countDown();
+      evidence.countDown();
       runtime.close();
       group.close();
     }

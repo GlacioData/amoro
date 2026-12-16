@@ -168,6 +168,10 @@ public final class PlanningMemoryBudget {
         });
   }
 
+  public long getLimitBytes() {
+    return limit;
+  }
+
   public long getUsedBytes() {
     return used.get();
   }

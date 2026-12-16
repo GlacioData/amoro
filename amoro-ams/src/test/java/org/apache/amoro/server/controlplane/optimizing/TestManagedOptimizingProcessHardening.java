@@ -52,12 +52,14 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 class TestManagedOptimizingProcessHardening {
   @Test
   void oversizedOutputFailsImmediatelyEvenWithOtherTablesInMemory() {
     OptimizingDerbyFixture fixture = new OptimizingDerbyFixture(1);
-    ManagedOptimizingProcess process = process(fixture, 129, null);
+    assertEquals(128L, fixture.budget.getLimitBytes());
+    ManagedOptimizingProcess process = process(fixture, fixture.budget.getLimitBytes() + 1, null);
     process.activate(ControlPhase.EXECUTING, false, () -> {});
     assertTrue(fixture.budget.reservePayload(-1, 0, 16));
     OptimizingTask task = dispatch(process);
@@ -175,6 +177,41 @@ class TestManagedOptimizingProcessHardening {
   }
 
   @Test
+  void staleAssignmentsAllFailWhenPartialCommitIsDeferred() {
+    OptimizingDerbyFixture fixture = new OptimizingDerbyFixture(3);
+    AtomicReference<CommitReadiness> readiness = new AtomicReference<>(CommitReadiness.DEFER);
+    ManagedOptimizingProcess process = process(fixture, 8, true, readiness::get);
+    process.activate(ControlPhase.EXECUTING, false, () -> {}, null, () -> 0);
+    assertTrue(process.complete(TOKEN, success(dispatch(process)), NOW + 1, 0));
+    dispatch(process);
+    dispatch(process);
+
+    assertTrue(process.resetStaleTasks(new TaskAssignments.Worker(TOKEN, THREAD)));
+    assertEquals(Arrays.asList(Status.SUCCESS, Status.FAILED, Status.FAILED), fixture.statuses());
+    assertReleased(process);
+    assertTrue(process.isCommitDeferred());
+    assertEquals(ControlPhase.EXECUTING, process.getPhase());
+    readiness.set(CommitReadiness.READY);
+    assertTrue(process.reconcileExecution(NOW + 2));
+    assertEquals(ControlPhase.COMMITTING, process.getPhase());
+    assertFalse(process.reconcileExecution(NOW + 3));
+  }
+
+  @Test
+  void staleAssignmentsDrainOnceWhenPublicationIsImpossible() {
+    OptimizingDerbyFixture fixture = new OptimizingDerbyFixture(2);
+    ManagedOptimizingProcess process = fixture.managed(false, false);
+    process.activate(ControlPhase.EXECUTING, false, () -> {}, null, () -> 0);
+    dispatch(process);
+    dispatch(process);
+    assertTrue(process.resetStaleTasks(new TaskAssignments.Worker(TOKEN, THREAD)));
+    assertReleased(process);
+    assertEquals(ControlPhase.DRAINING, process.getPhase());
+    assertFalse(process.reconcileExecution(NOW + 1));
+    assertTrue(fixture.statuses().containsAll(Arrays.asList(Status.FAILED, Status.CANCELED)));
+  }
+
+  @Test
   void exhaustedTimeoutDrainsSiblingsOnlyOnce() {
     OptimizingDerbyFixture fixture = new OptimizingDerbyFixture(2);
     ManagedOptimizingProcess process = fixture.activate(false, false);
@@ -197,6 +234,7 @@ class TestManagedOptimizingProcessHardening {
     assertTrue(process.complete(TOKEN, legacy(first), NOW + 1, 0));
     assertReleased(process);
     assertEquals(ControlPhase.COMMITTING, process.getPhase());
+    assertFalse(process.reconcileExecution(NOW + 2));
   }
 
   @Test
@@ -352,19 +390,29 @@ class TestManagedOptimizingProcessHardening {
 
   private static ManagedOptimizingProcess process(
       OptimizingDerbyFixture fixture, long bytes, Supplier<CommitReadiness> readiness) {
+    return process(fixture, bytes, false, readiness);
+  }
+
+  private static ManagedOptimizingProcess process(
+      OptimizingDerbyFixture fixture,
+      long bytes,
+      boolean partial,
+      Supplier<CommitReadiness> readiness) {
     assertTrue(
         fixture.budget.reservePayload(
-            fixture.id.getId(), fixture.envelope.useManagedSpecGeneration(), 8));
+            fixture.id.getId(),
+            fixture.envelope.useManagedSpecGeneration(),
+            8L * fixture.tasks.size()));
     return new ManagedOptimizingProcess(
         fixture.envelope,
         fixture.pid,
         OptimizingType.MAJOR,
         CapabilityTag.CPU_GENERAL,
-        false,
+        partial,
         false,
         fixture.quota,
         fixture.budget,
-        Collections.singletonList(new ManagedTask(fixture.tasks.get(0), 0, 0, 8)),
+        fixture.tasks.stream().map(t -> new ManagedTask(t, 0, 0, 8)).collect(Collectors.toList()),
         ignored -> TaskCompletion.success("result", null, bytes),
         readiness);
   }
