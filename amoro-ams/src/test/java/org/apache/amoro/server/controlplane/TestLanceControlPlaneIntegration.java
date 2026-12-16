@@ -259,7 +259,8 @@ class TestLanceControlPlaneIntegration {
               lanceTable.manifest().fragments().size() == 1
                   && lanceTable.manifest().version() == 2L
                   && derby.process(rewritePid).getStatus() == ProcessStatus.SUCCESS);
-      assertTrue(lanceTable.hasHistory());
+      // PRUNE_VERSIONS may already have run while BUILD_INDEX waits for a GPU optimizer.
+      assertTrue(lanceTable.hasHistory() || stubProvider.expireSnapshotsCalls() >= 1);
 
       // Step 2: Now BUILD_INDEX (GPU_VECTOR) is pending; CPU-only optimizer cannot poll it.
       runtime.requestManagedEvaluation();

@@ -510,7 +510,8 @@ class TestTableLifecycleController {
 
     // Even an unchanged deferred version cannot park without a retry deadline.
     finishAsyncStep();
-    assertEquals(0L, controller.reconcile().getRight().nextDelayNanos());
+    long nextDelay = controller.reconcile().getRight().nextDelayNanos();
+    assertTrue(nextDelay >= 0L && nextDelay <= TimeUnit.SECONDS.toNanos(1));
     readiness.set(CommitReadiness.READY);
     finishAsyncStep();
     assertEquals(ControlPhase.COMMITTING, envelope.getPhase());

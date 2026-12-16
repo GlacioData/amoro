@@ -141,7 +141,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
@@ -301,7 +300,6 @@ class TestMaintenanceZeroPollutionIsolation {
     AtomicLong localPid = new AtomicLong();
     AtomicLong remotePid = new AtomicLong();
     AtomicLong distPid = new AtomicLong();
-    AtomicInteger remotePolls = new AtomicInteger();
 
     ExecuteEngine remoteEngine = mock(ExecuteEngine.class);
     when(remoteEngine.name()).thenReturn(REMOTE_ENGINE);
@@ -309,10 +307,11 @@ class TestMaintenanceZeroPollutionIsolation {
         .thenReturn("remote-maint-job-1");
     when(remoteEngine.getStatusInfo("remote-maint-job-1"))
         .thenAnswer(
-            inv ->
-                remotePolls.incrementAndGet() >= 1
-                    ? ProcessStatusInfo.of(ProcessStatus.SUCCESS)
-                    : ProcessStatusInfo.of(ProcessStatus.RUNNING));
+            inv -> {
+              // Completion can trigger another evaluation before the test observes the Derby row.
+              remoteFinished.set(true);
+              return ProcessStatusInfo.of(ProcessStatus.SUCCESS);
+            });
 
     FormatLifecyclePlugin plugin = mock(FormatLifecyclePlugin.class);
     when(plugin.name()).thenReturn("test-paimon-isolation");
@@ -488,7 +487,7 @@ class TestMaintenanceZeroPollutionIsolation {
               remotePid.get() > 0L
                   && derby.process(remotePid.get()) != null
                   && derby.process(remotePid.get()).getStatus() == ProcessStatus.SUCCESS);
-      remoteFinished.set(true);
+      verify(remoteEngine).submitTableProcess(any(TableProcess.class), anyString());
       assertEquals(OptimizingStatus.PENDING, runtime.getOptimizingStatus());
       assertEquals(0L, runtime.getProcessId());
 
@@ -712,7 +711,7 @@ class TestMaintenanceZeroPollutionIsolation {
         .thenAnswer(
             inv -> {
               remoteCanceled.set(true);
-              return true;
+              return ProcessStatus.CANCELING;
             });
 
     FormatLifecyclePlugin plugin = mock(FormatLifecyclePlugin.class);

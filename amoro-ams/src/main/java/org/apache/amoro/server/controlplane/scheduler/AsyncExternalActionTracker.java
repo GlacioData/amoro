@@ -1002,6 +1002,7 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
       if (!active) {
         return false;
       }
+      boolean firstCancel = cancelReason == null;
       // A delayed first notification must never authorize release, even if the worker has
       // already entered hold. The service distinguishes a repeat under the table fence.
       boolean releaseHold =
@@ -1010,11 +1011,15 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
                   ? releaseUnknownHold
                   : RELEASE_UNKNOWN_HOLD_REASON.equals(reason)
                       || (releaseUnknownHold && cancelReason != null));
-      if (cancelReason == null || releaseHold) {
+      if (firstCancel || releaseHold) {
         cancelReason = reason;
       }
       if (releaseHold) {
         forceCancelHold = true;
+      }
+      // A patrol replays durable intent. Keep the pending poll and its cancel retry deadline.
+      if (!firstCancel && !releaseUnknownHold && !releaseHold) {
+        return true;
       }
       if (externalId != null) {
         nextCancelAttemptNanos = 0L;
@@ -1116,12 +1121,9 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
       long deadline = nextCancelAttemptNanos;
       // Compare by subtraction across nanoTime wraparound. Zero requests immediate delivery.
       // https://docs.oracle.com/javase/8/docs/api/java/lang/System.html#nanoTime--
-      if (active
-          && pendingObservation == null
-          && !cancelAcknowledged
-          && deadline != 0L
-          && clock.nanoTime() - deadline >= 0L) {
-        return Math.min(delay, cancel());
+      if (active && pendingObservation == null && !cancelAcknowledged && deadline != 0L) {
+        long remaining = deadline - clock.nanoTime();
+        return Math.min(delay, remaining <= 0L ? cancel() : remaining);
       }
       return delay;
     }
@@ -1344,7 +1346,8 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
     private synchronized void deferCancel() {
       // A manual request received during the RPC takes precedence over its backoff.
       if (!wakeForCancel) {
-        nextCancelAttemptNanos = clock.nanoTime() + backoff.delay(cancelRetryStep);
+        long deadline = clock.nanoTime() + backoff.delay(cancelRetryStep);
+        nextCancelAttemptNanos = deadline == 0L ? 1L : deadline;
         cancelRetryStep = backoff.advance(cancelRetryStep);
       }
     }
@@ -1353,7 +1356,13 @@ public final class AsyncExternalActionTracker implements AutoCloseable {
       // An inconclusive cancel must not erase the hold or restart its timeout.
       String phase = UNKNOWN_SUBMIT_HOLD.equals(state) ? UNKNOWN_SUBMIT_HOLD : CANCELING;
       if (active && (store.getStatus() != ProcessStatus.CANCELING || !phase.equals(state))) {
-        commit(guard -> update(phase, ProcessStatus.CANCELING, cancelReason, true));
+        if (commit(guard -> update(phase, ProcessStatus.CANCELING, cancelReason, true)) == null) {
+          return pollIntervalNanos;
+        }
+      }
+      long deadline = nextCancelAttemptNanos;
+      if (!cancelAcknowledged && deadline != 0L) {
+        return Math.min(pollIntervalNanos, Math.max(0L, deadline - clock.nanoTime()));
       }
       return pollIntervalNanos;
     }

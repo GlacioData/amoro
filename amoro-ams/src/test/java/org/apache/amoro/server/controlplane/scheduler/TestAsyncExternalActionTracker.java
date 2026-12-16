@@ -886,12 +886,7 @@ class TestAsyncExternalActionTracker {
     try (Lane lane = new Lane()) {
       when(lane.engine.submitTableProcess(any(), eq(FIRST_KEY))).thenReturn("job");
       when(lane.engine.tryCancelTableProcess(any(), eq("job"))).thenReturn(ProcessStatus.UNKNOWN);
-      when(lane.engine.getStatusInfo("job"))
-          .thenReturn(
-              status(ProcessStatus.UNKNOWN),
-              status(ProcessStatus.UNKNOWN),
-              status(ProcessStatus.UNKNOWN),
-              status(ProcessStatus.KILLED));
+      when(lane.engine.getStatusInfo("job")).thenReturn(status(ProcessStatus.UNKNOWN));
       assertTrue(lane.start());
       lane.fire(0);
       if (cancel) {
@@ -900,14 +895,23 @@ class TestAsyncExternalActionTracker {
         assertEquals(ProcessStatus.CANCELING, lane.store.status.get());
       }
       lane.fire(POLL_MS);
-      lane.fire(3_000);
+      if (cancel) {
+        // The first cancel preceded the first UNKNOWN poll by one poll interval.
+        lane.fire(BACKOFF_MS[0] - POLL_MS);
+        assertEquals(ProcessRecoveryEvidence.CANCELING, lane.checkpoint.getRemoteSubmitState());
+        lane.fire(POLL_MS);
+      } else {
+        lane.fire(3_000);
+      }
       lane.assertHeld();
       assertEquals(
           cancel ? ProcessStatus.CANCELING : ProcessStatus.SUBMITTED, lane.store.status.get());
       lane.fire(POLL_MS);
       lane.assertHeld();
+      when(lane.engine.getStatusInfo("job")).thenReturn(status(ProcessStatus.KILLED));
       lane.fire(POLL_MS);
       lane.assertTerminal(ProcessStatus.KILLED);
+      verify(lane.engine, times(cancel ? 5 : 4)).getStatusInfo("job");
       verify(lane.engine, times(cancel ? 2 : 0)).tryCancelTableProcess(any(), eq("job"));
     }
   }
@@ -1116,6 +1120,82 @@ class TestAsyncExternalActionTracker {
       lane.fire(POLL_MS);
       lane.assertTerminal(ProcessStatus.KILLED);
       verify(lane.engine, times(5)).tryCancelTableProcess(any(), eq("job"));
+    }
+  }
+
+  @Test
+  void rejectedCancelingCommitWaitsForPollIntervalAfterCancelDeadline() throws Exception {
+    try (Lane lane = new Lane()) {
+      lane.store.identifier.set("job");
+      lane.store.status.set(ProcessStatus.RUNNING);
+      lane.checkpoint = lane.checkpoint.withCancelRequested(true);
+      when(lane.engine.tryCancelTableProcess(any(), eq("job"))).thenReturn(ProcessStatus.UNKNOWN);
+      lane.adopt();
+      lane.rejectCommit = true;
+      lane.fire(POLL_MS);
+
+      // The cancel retry is overdue, but the CANCELING transition still cannot be persisted.
+      lane.now.addAndGet(TimeUnit.MILLISECONDS.toNanos(BACKOFF_MS[0]));
+      lane.rejectCommit = true;
+      lane.fire(POLL_MS);
+      assertEquals(ProcessStatus.RUNNING, lane.store.status.get());
+
+      lane.fire(POLL_MS);
+      assertEquals(ProcessStatus.CANCELING, lane.store.status.get());
+      verify(lane.engine).tryCancelTableProcess(any(), eq("job"));
+    }
+  }
+
+  @Test
+  void repeatedPatrolCancelPreservesPollingAndBackoffUntilTerminal() throws Exception {
+    long patrolMs = 1_000L;
+    try (Lane lane = new Lane(600_000L, patrolMs)) {
+      lane.store.identifier.set("job");
+      lane.store.status.set(ProcessStatus.RUNNING);
+      when(lane.engine.tryCancelTableProcess(any(), eq("job")))
+          .thenThrow(new IllegalStateException("lost reply"))
+          .thenReturn(ProcessStatus.UNKNOWN);
+      when(lane.engine.getStatusInfo("job")).thenReturn(status(ProcessStatus.RUNNING));
+      lane.adopt();
+      assertTrue(lane.tracker.latchCancel(1, 2, "Lifecycle action canceled"));
+      assertTrue(take(lane.timer.dispatches).isCancelled());
+      lane.fire(0);
+      assertEquals(ProcessStatus.CANCELING, lane.store.status.get());
+
+      for (int tick = 1; tick <= 4; tick++) {
+        assertTrue(lane.tracker.latchCancel(1, 2, "Lifecycle action canceled"));
+        lane.fire(patrolMs);
+        verify(lane.engine, times(tick)).getStatusInfo("job");
+        verify(lane.engine, times(tick < 3 ? 1 : 2)).tryCancelTableProcess(any(), eq("job"));
+      }
+
+      assertTrue(lane.tracker.cancelProcess(1, 2, "Operator request"));
+      assertTrue(take(lane.timer.dispatches).isCancelled());
+      lane.fire(0);
+      verify(lane.engine, times(3)).tryCancelTableProcess(any(), eq("job"));
+      when(lane.engine.getStatusInfo("job")).thenReturn(status(ProcessStatus.CANCELED));
+      assertTrue(lane.tracker.latchCancel(1, 2, "Lifecycle action canceled"));
+      lane.fire(patrolMs);
+      lane.assertTerminal(ProcessStatus.CANCELED);
+      verify(lane.engine, times(3)).tryCancelTableProcess(any(), eq("job"));
+    }
+  }
+
+  @Test
+  void zeroRetryDeadlineStillPollsBeforeCancelWhenPollIntervalIsLonger() throws Exception {
+    long pollMs = 5_000L;
+    try (Lane lane = new Lane(600_000L, pollMs)) {
+      lane.store.identifier.set("job");
+      lane.store.status.set(ProcessStatus.CANCELING);
+      when(lane.engine.tryCancelTableProcess(any(), eq("job"))).thenReturn(ProcessStatus.UNKNOWN);
+      when(lane.engine.getStatusInfo("job")).thenReturn(status(ProcessStatus.CANCELED));
+      lane.now.set(-TimeUnit.MILLISECONDS.toNanos(pollMs + BACKOFF_MS[0]));
+      lane.adopt();
+      lane.fire(pollMs);
+      lane.fire(BACKOFF_MS[0]);
+      assertEquals(1L, lane.now.get());
+      lane.assertTerminal(ProcessStatus.CANCELED);
+      verify(lane.engine).tryCancelTableProcess(any(), eq("job"));
     }
   }
 
@@ -1941,9 +2021,13 @@ class TestAsyncExternalActionTracker {
     }
 
     private Lane(long timeoutMs) {
+      this(timeoutMs, POLL_MS);
+    }
+
+    private Lane(long timeoutMs, long pollMs) {
       tracker =
           new AsyncExternalActionTracker(
-              pools, POLL_MS, 3_000, timeoutMs, now::get, BACKOFF_MS, this::millis, metrics);
+              pools, pollMs, 3_000, timeoutMs, now::get, BACKOFF_MS, this::millis, metrics);
       TableRuntimeState row = new TableRuntimeState();
       String initial = LifecycleCheckpoint.initial(new TableControlEnvelope(1, (byte) 1)).encode();
       row.setStateValue(initial.replace("\"processId\":0", "\"processId\":2"));

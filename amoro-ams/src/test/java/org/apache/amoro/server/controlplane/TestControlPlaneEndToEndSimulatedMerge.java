@@ -602,6 +602,7 @@ class TestControlPlaneEndToEndSimulatedMerge {
       when(plugin.supportedActionClasses(id.getFormat())).thenReturn(actions);
       when(plugin.conflictPolicy(id.getFormat())).thenCallRealMethod();
       when(plugin.publicationProbe(id.getFormat())).thenCallRealMethod();
+      when(plugin.isActionEnabled(any(), any())).thenCallRealMethod();
     }
 
     private void start(AmoroTable<?> table, long epoch) {

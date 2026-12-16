@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -409,7 +410,7 @@ class TestLegacyMaintenanceUpgradeNormalization {
       assertEquals(ProcessStatus.SUCCESS, derby.process(pidB).getStatus());
       assertIdle();
     }
-    verify(engine).tryCancelTableProcess(any(), eq("A"));
+    verify(engine, atLeastOnce()).tryCancelTableProcess(any(), eq("A"));
     verify(engine, never()).tryCancelTableProcess(any(), eq("B"));
   }
 
